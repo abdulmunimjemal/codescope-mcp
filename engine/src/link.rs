@@ -49,6 +49,8 @@ pub struct Links {
     pub possible: Vec<(u32, u32)>,
     /// References to a member that their fully known type does not have.
     pub absent: Vec<(u32, u32)>,
+    /// The same for a type that also gets attributes while it runs.
+    pub doubtful: Vec<(u32, u32)>,
     /// Python: calls that do not fit what they call, and why.
     pub misfits: Vec<Misfit>,
     /// References to a member that one half of a union does not have.
@@ -101,6 +103,12 @@ static PY_STD: std::sync::LazyLock<FxHashMap<Name, FxHashSet<Name>>> = std::sync
             (nm(w.next().unwrap_or("")), w.map(nm).collect())
         })
         .collect()
+});
+
+/// `(os, path, os.path)`: the standard modules inside standard modules.
+static PY_PARTS: std::sync::LazyLock<Vec<(&str, Name, &str)>> = std::sync::LazyLock::new(|| {
+    let whole = include_str!("py_std.txt").lines().filter_map(|l| l.split(' ').next());
+    whole.filter_map(|m| m.rsplit_once('.').filter(|(up, _)| !up.is_empty()).map(|(up, n)| (up, nm(n), m))).collect()
 });
 
 /// Python: is `name` not in standard module `spec`? `false` when the module is not known.
@@ -223,6 +231,7 @@ pub fn link(files: &[File]) -> Links {
         out.edges.extend(p.edges);
         out.possible.extend(p.possible);
         out.absent.extend(p.absent);
+        out.doubtful.extend(p.doubtful);
         out.misfits.extend(p.misfits);
         out.partial.extend(p.partial);
         out.inherited.extend(p.inherited);
@@ -234,6 +243,7 @@ pub fn link(files: &[File]) -> Links {
     out.edges.dedup_by_key(|e| (e.to, e.file, e.rf));
     out.possible.sort_unstable();
     out.absent.sort_unstable();
+    out.doubtful.sort_unstable();
     out.misfits.sort_unstable();
     out.partial.sort_unstable();
     out.inherited.sort_unstable();
@@ -314,10 +324,14 @@ pub struct Misfit {
     pub at: (u32, u32),
     pub to: Gid,
     pub why: String,
+    /// The line of the wrong argument.
+    pub line: Option<u32>,
 }
 
+type Why = (String, Option<u32>);
+
 /// Why a call that passes `p` cannot go to something that takes `a`.
-fn mismatch(a: &Accepts, p: &Passed, given_self: bool) -> Option<String> {
+fn mismatch(a: &Accepts, p: &Passed, given_self: bool) -> Option<Why> {
     let quote = |v: Vec<&str>| v.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
     let mut by_place = p.by_place as usize;
     if given_self {
@@ -329,20 +343,21 @@ fn mismatch(a: &Accepts, p: &Passed, given_self: bool) -> Option<String> {
     }
     let places: Vec<&PyParam> = a.params.iter().filter(|x| x.by_place).collect();
     if by_place > places.len() && !a.rest {
-        return Some(match places.len() {
+        let why = match places.len() {
             0 => format!("passes {by_place} by position, takes none"),
             n => format!("passes {by_place} by position, takes at most {n}"),
-        });
+        };
+        return Some((why, None));
     }
-    let named = |n: &str| p.by_name.iter().any(|k| **k == *n);
-    if let Some(x) = places.iter().take(by_place).find(|x| x.by_name && named(&x.name)) {
-        return Some(format!("gives `{}` twice", x.name));
+    let named = |n: &str| p.by_name.iter().find(|k| *k.0 == *n);
+    if let Some(x) = places.iter().take(by_place).find(|x| x.by_name && named(&x.name).is_some()) {
+        return Some((format!("gives `{}` twice", x.name), named(&x.name).map(|k| k.1)));
     }
     if !a.kwargs {
         let known = |k: &str| a.params.iter().any(|x| x.by_name && *x.name == *k);
-        let extra: Vec<&str> = p.by_name.iter().filter(|k| !known(k)).map(|k| &**k).collect();
-        if !extra.is_empty() {
-            return Some(format!("passes {}, which it does not take", quote(extra)));
+        let extra: Vec<_> = p.by_name.iter().filter(|k| !known(&k.0)).collect();
+        if let Some(first) = extra.first() {
+            return Some((format!("passes {}, which it does not take", quote(extra.iter().map(|k| &*k.0).collect())), Some(first.1)));
         }
     }
     let mut place = 0;
@@ -352,11 +367,11 @@ fn mismatch(a: &Accepts, p: &Passed, given_self: bool) -> Option<String> {
             place += 1;
             place <= by_place || p.star
         };
-        if x.required && !filled && !p.stars && !(x.by_name && named(&x.name)) {
+        if x.required && !filled && !p.stars && !(x.by_name && named(&x.name).is_some()) {
             missing.push(&*x.name);
         }
     }
-    (!missing.is_empty()).then(|| format!("does not pass {}", quote(missing)))
+    (!missing.is_empty()).then(|| (format!("does not pass {}", quote(missing)), None))
 }
 
 // ── Values ────────────────────────────────────────────────────────────────
@@ -617,6 +632,8 @@ struct Eval<'g, 'a> {
     py: bool,
     /// Count attributes that are only ever assigned from outside as missing.
     any_stored: bool,
+    /// A class that gets attributes while it runs was on the way.
+    opened: bool,
     on_py_object: FxHashSet<Name>,
     /// Members of `Object.prototype`.
     on_any_object: FxHashSet<Name>,
@@ -677,6 +694,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             digits: (0..32).map(|i| (nm(&i.to_string()), i)).collect(),
             py: false,
             any_stored: false,
+            opened: false,
             on_py_object: PY_OBJECT.iter().map(|n| nm(n)).collect(),
             on_any_object: [
                 "constructor",
@@ -794,7 +812,12 @@ impl<'g, 'a> Eval<'g, 'a> {
                 if unknown {
                     out.possible.push((f, i as u32));
                 }
-                if !self.limited && !self.tainted && self.is_absent(f, r) {
+                self.opened = false;
+                let absent = !self.limited && !self.tainted && self.is_absent(f, r);
+                if absent && self.opened {
+                    out.doubtful.push((f, i as u32));
+                }
+                if absent && !self.opened {
                     out.absent.push((f, i as u32));
                 } else if !unknown && self.is_inherited(f, r) || facts.py && self.is_only_assigned(f, r) {
                     out.inherited.push((f, i as u32));
@@ -808,11 +831,11 @@ impl<'g, 'a> Eval<'g, 'a> {
                 && let Target::Ex(e) = r.target
             {
                 self.start();
-                if let Some((to, why)) = self.misfit(f, e, p)
+                if let Some((to, (why, line))) = self.misfit(f, e, p)
                     && !self.limited
                     && !self.tainted
                 {
-                    out.misfits.push(Misfit { at: (f, i as u32), to, why });
+                    out.misfits.push(Misfit { at: (f, i as u32), to, why, line });
                 }
             }
         }
@@ -2276,7 +2299,7 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     /// Python: does the call `e(p)` not fit the only thing it can go to?
-    fn misfit(&mut self, f: u32, e: ExId, p: &Passed) -> Option<(Gid, String)> {
+    fn misfit(&mut self, f: u32, e: ExId, p: &Passed) -> Option<(Gid, Why)> {
         let v = self.ex(f, e);
         let on = match self.facts(f).exs[e as usize] {
             Ex::Member(o, _) => Some(self.ex(f, o)),
@@ -2345,7 +2368,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let Some(at) = at else {
                     // Nothing but `object()`.
                     let some = p.by_place > 0 || !p.by_name.is_empty();
-                    return some.then(|| (g, "passes arguments, takes none".to_string()));
+                    return some.then(|| (g, ("passes arguments, takes none".to_string(), None)));
                 };
                 if let (c, Some(init)) = classes[at] {
                     let init = Gid { file: c.file, def: init? };
@@ -2372,7 +2395,7 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     /// No signature of `g` takes this call: why the last one does not.
-    fn fits_none(&self, g: Gid, p: &Passed, given_self: bool) -> Option<String> {
+    fn fits_none(&self, g: Gid, p: &Passed, given_self: bool) -> Option<Why> {
         let mut why = None;
         for fx in &self.def(g).funcs {
             why = Some(mismatch(self.facts(g.file).accepts.get(fx)?, p, given_self)?);
@@ -2398,10 +2421,13 @@ impl<'g, 'a> Eval<'g, 'a> {
             let N::Inst(c, _) = *v.0 else { return self.builtin_lacks(*v, name) == Some(true) };
             let facts = self.facts(c.file);
             let k = facts.classes.get(&c.def);
-            if k.is_some_and(|k| k.odd || k.open || k.std.is_some_and(|s| PY_STD[&nm(s)].contains(&name))) || facts.tuples.contains(&c.def)
+            if k.is_some_and(|k| {
+                k.odd || k.open && self.amb.members.contains(&name) || k.std.is_some_and(|s| PY_STD[&nm(s)].contains(&name))
+            }) || facts.tuples.contains(&c.def)
             {
                 return false;
             }
+            self.opened |= k.is_some_and(|k| k.open);
             self.def(c).shape.is_some_and(|s| {
                 facts.shapes[s as usize].members.iter().all(|m| m.name != name && !matches!(m.name, GETATTR | GETATTRIBUTE))
             })
@@ -2416,6 +2442,25 @@ impl<'g, 'a> Eval<'g, 'a> {
             && !self.amb.submodules.contains_key(&(f, name))
             && !facts.open
             && closed(self.files, f, 0)
+    }
+
+    /// Python: the name of the outside module this value is.
+    fn std_module(&self, f: u32, e: ExId) -> Option<String> {
+        let facts = self.facts(f);
+        let spec = match &facts.exs[e as usize] {
+            Ex::Module(spec) => spec,
+            Ex::Sym(s) => match &facts.syms[*s as usize].src {
+                SymSrc::Import(spec, ImportName::Namespace) if facts.syms[*s as usize].defs.is_empty() => spec,
+                _ => return None,
+            },
+            Ex::Member(o, name) => {
+                let up = self.std_module(f, *o)?;
+                let sub = PY_PARTS.iter().find(|(m, n, _)| *m == up && *n == *name)?;
+                return Some(sub.2.to_string());
+            }
+            _ => return None,
+        };
+        (self.dest(f, spec) == Dest::External).then(|| spec.to_string())
     }
 
     /// Is this a member that cannot be there? Only when the whole type is known.
@@ -2434,20 +2479,12 @@ impl<'g, 'a> Eval<'g, 'a> {
                     if self.on_py_object.contains(&name) || !self.any_stored && self.amb.stored.contains(&name) {
                         return false;
                     }
-                    // `os.nothing`
-                    let module = match &facts.exs[o as usize] {
-                        Ex::Global(_) => return false,
-                        Ex::Module(spec) => Some(spec),
-                        Ex::Sym(s) => match &facts.syms[*s as usize].src {
-                            SymSrc::Import(spec, ImportName::Namespace) if facts.syms[*s as usize].defs.is_empty() => Some(spec),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    if let Some(spec) = module
-                        && self.dest(f, spec) == Dest::External
-                    {
-                        return std_lacks(spec, name);
+                    // `os.nothing`, `os.path.nothing`
+                    if matches!(facts.exs[o as usize], Ex::Global(_)) {
+                        return false;
+                    }
+                    if let Some(spec) = self.std_module(f, o) {
+                        return std_lacks(&spec, name);
                     }
                     // A mixin uses what the classes it is mixed into have, and a test
                     // knows which subclass it was given.
@@ -2574,7 +2611,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         self.any_stored = true;
         let yes = self.is_absent(f, r);
         self.any_stored = false;
-        yes && !self.limited && !self.tainted
+        yes && !self.opened && !self.limited && !self.tainted
     }
 
     fn is_inherited(&mut self, f: u32, r: &Ref) -> bool {

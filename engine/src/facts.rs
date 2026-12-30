@@ -373,7 +373,8 @@ pub struct Accepts {
 #[derive(Debug, Clone, Default)]
 pub struct Passed {
     pub by_place: u32,
-    pub by_name: Vec<Str>,
+    /// Each with its line.
+    pub by_name: Vec<(Str, u32)>,
     /// `*args`, `**kwargs`: any number more.
     pub star: bool,
     pub stars: bool,

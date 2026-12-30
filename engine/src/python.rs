@@ -109,6 +109,8 @@ struct P<'t> {
     handler: bool,
     /// Fields of the data class being read are given by name from here on.
     by_name_only: bool,
+    /// Where an `x.__dict__` starts that is only looked at.
+    only_read: Option<u32>,
 }
 
 /// Names a block binds, without going into nested functions and classes.
@@ -2126,7 +2128,7 @@ impl<'t> P<'t> {
             pos,
             Passed {
                 by_place: args.iter().filter(|a| !a.is_starred_expr()).count() as u32,
-                by_name: keys.iter().filter_map(|k| Some(k.arg.as_ref()?.as_str().into())).collect(),
+                by_name: keys.iter().filter_map(|k| Some((k.arg.as_ref()?.as_str().into(), self.line(k.range.start().to_u32())))).collect(),
                 star: args.iter().any(|a| a.is_starred_expr()),
                 stars: keys.iter().any(|k| k.arg.is_none()),
             },
@@ -2377,6 +2379,18 @@ impl<'a> Visitor<'a> for P<'_> {
     }
 
     fn visit_expr(&mut self, e: &'a Expr) {
+        // `"a" in x.__dict__` and `x.__dict__.items()` add nothing to `x`.
+        let read = match e {
+            Expr::Compare(c) => c.comparators().first(),
+            Expr::Subscript(s) if s.ctx == ExprContext::Load => Some(&*s.value),
+            Expr::Attribute(a) if matches!(a.attr.as_str(), "get" | "items" | "keys" | "values" | "copy") => Some(&*a.value),
+            _ => None,
+        };
+        if let Some(Expr::Attribute(a)) = read
+            && a.attr.as_str() == "__dict__"
+        {
+            self.only_read = Some(a.range.start().to_u32());
+        }
         match e {
             Expr::Name(n) => {
                 if n.ctx == ExprContext::Load || n.ctx == ExprContext::Del {
@@ -2386,7 +2400,7 @@ impl<'a> Visitor<'a> for P<'_> {
                 }
             }
             Expr::Attribute(a) => {
-                if a.attr.as_str() == "__dict__" {
+                if a.attr.as_str() == "__dict__" && self.only_read != Some(a.range.start().to_u32()) {
                     self.open_up(&a.value);
                 }
                 let mut v = self.lower(e);

@@ -52,6 +52,7 @@ pub struct BadCall {
     pub needs: (u32, Option<u32>),
     /// Python: what is wrong with it, in words.
     pub why: Option<String>,
+    pub line: u32,
 }
 
 /// An object written for an interface that now requires more.
@@ -85,6 +86,8 @@ pub struct Check {
     pub bad_imports: Vec<(u32, u32)>,
     /// Edited lines that ask a fully known type for a member it does not have.
     pub no_member: Vec<((u32, u32), String)>,
+    /// The same for types that also get attributes while they run.
+    pub doubtful: Vec<((u32, u32), String)>,
     /// Names used without being declared or imported, and where the project has them.
     pub undeclared: Vec<Undeclared>,
     pub tests: Vec<TestHit>,
@@ -275,6 +278,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     let lacks = lacks(&g, &og, &pairs, &now_ix);
     let (broken, retargeted) = broken(&g, &og, &pairs, &now_ix, &survives, &changed, &bad_calls);
     let (no_member, undeclared) = invented(&g, &og, &pairs, &broken);
+    let doubtful = no_members(&g, &og, &pairs, &broken, |l| &l.doubtful);
     prune(&g, &og, &mut changed);
     let bad_imports = bad_imports(&g, &og, &pairs, &broken);
     let (tests, loading_tests) = tests_to_run(&g, &og, &changed, &broken, &top_level);
@@ -306,6 +310,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         lacks,
         bad_imports,
         no_member,
+        doubtful,
         undeclared,
         tests,
         loading_tests,
@@ -764,7 +769,7 @@ fn bad_calls(g: &Graph, og: &Graph, changed: &[Changed], pairs: &[Pair]) -> Vec<
     };
     let mut out: Vec<BadCall> = at
         .into_iter()
-        .filter_map(|u| misfit(g, u).map(|(to, passes, needs)| BadCall { at: u, to, passes, needs, why: None }))
+        .filter_map(|u| misfit(g, u).map(|(to, passes, needs)| BadCall { at: u, to, passes, needs, why: None, line: g.rf(u).line }))
         .filter(|b| !odd(b.to))
         .collect();
     out.extend(python_calls(g, og, pairs));
@@ -782,7 +787,7 @@ fn python_calls(g: &Graph, og: &Graph, pairs: &[Pair]) -> Vec<BadCall> {
     let mut before: FxHashSet<(u32, u32, String)> = FxHashSet::default();
     let mut often: FxHashMap<String, (usize, usize)> = FxHashMap::default();
     for m in &og.p.links.misfits {
-        let line = og.rf(m.at).line;
+        let line = m.line.unwrap_or(og.rf(m.at).line);
         let now = match by_old.get(&m.at.0) {
             Some(p) => p.new.and_then(|n| Some((n.0, moved(&p.change.hunks, line)?))),
             None => now_ix.get(og.path(m.at.0)).map(|n| (*n, line)),
@@ -794,13 +799,17 @@ fn python_calls(g: &Graph, og: &Graph, pairs: &[Pair]) -> Vec<BadCall> {
         often.entry(t).or_insert_with(|| (0, og.uses(m.to).count())).0 += 1;
     }
     let ours = g.p.links.misfits.iter().filter(|m| {
-        let (line, t) = (g.rf(m.at).line, g.title(m.to));
+        let (line, t) = (m.line.unwrap_or(g.rf(m.at).line), g.title(m.to));
         // One odd call may be a test of the error; many mean something here is not understood.
         !before.contains(&(m.at.0, line, t.clone()))
             && often.get(&t).is_none_or(|(odd, all)| odd * 4 <= *all)
             && !g.facts(m.at.0).excused.contains(&line)
     });
-    ours.map(|m| BadCall { at: m.at, to: m.to, passes: 0, needs: (0, None), why: Some(m.why.clone()) }).collect()
+    ours.map(|m| {
+        let line = m.line.unwrap_or(g.rf(m.at).line);
+        BadCall { at: m.at, to: m.to, passes: 0, needs: (0, None), why: Some(m.why.clone()), line }
+    })
+    .collect()
 }
 
 fn lacking<'g>(g: &'g Graph) -> impl Iterator<Item = ((u32, u32), Gid)> + 'g {
@@ -876,7 +885,7 @@ pub fn audit(p: &Project) -> Vec<String> {
     for m in &p.links.misfits {
         let r = g.rf(m.at);
         if ok(m.at.0, r.line) {
-            out.push(format!("arguments {}:{} {}: {}", g.path(m.at.0), r.line, g.title(m.to), m.why));
+            out.push(format!("arguments {}:{} {}: {}", g.path(m.at.0), m.line.unwrap_or(r.line), g.title(m.to), m.why));
         }
     }
     for (f, file) in p.files.iter().enumerate().filter(|(_, f)| f.facts.py) {
@@ -978,26 +987,11 @@ pub type Undeclared = ((u32, u32), String, Option<Gid>);
 /// already looked missing before the change is one this engine cannot follow.
 fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((u32, u32), String)>, Vec<Undeclared>) {
     let told: FxHashSet<(u32, u32)> = broken.iter().map(|b| b.at).collect();
-    let named = |g: &Graph, u: &(u32, u32)| ref_name(g.facts(u.0), g.rf(*u));
-    let usual: FxHashSet<Name> = og.p.links.absent.iter().filter_map(|u| named(og, u)).collect();
-    let mut members = vec![];
     let mut names: Vec<Undeclared> = vec![];
     let mut ambient: Option<FxHashSet<Name>> = None;
     for p in pairs {
         let Some((f, text)) = p.new else { continue };
         let facts = g.facts(f);
-        let from = g.p.links.absent.partition_point(|u| u.0 < f);
-        for u in g.p.links.absent[from..].iter().take_while(|u| u.0 == f) {
-            let line = g.rf(*u).line;
-            if fresh(p.change, line)
-                && strict(g, f)
-                && !facts.excused.contains(&line)
-                && !told.contains(u)
-                && named(g, u).is_some_and(|n| !usual.contains(&n))
-            {
-                members.push((*u, word_at(text, g.rf(*u).pos).to_string()));
-            }
-        }
         let had: FxHashSet<&str> = p.old.map_or(FxHashSet::default(), |o| og.facts(o.0).syms.iter().map(|s| &*s.name).collect());
         for (i, r) in facts.refs.iter().enumerate() {
             let at = (f, i as u32);
@@ -1025,9 +1019,38 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
             }
         }
     }
-    members.dedup_by_key(|u| (u.0.0, g.rf(u.0).line));
     names.dedup_by(|a, b| (a.0.0, &a.1) == (b.0.0, &b.1));
-    (members, names)
+    (no_members(g, og, pairs, broken, |l| &l.absent), names)
+}
+
+fn no_members(
+    g: &Graph,
+    og: &Graph,
+    pairs: &[Pair],
+    broken: &[Broken],
+    list: impl Fn(&crate::link::Links) -> &Vec<(u32, u32)>,
+) -> Vec<((u32, u32), String)> {
+    let told: FxHashSet<(u32, u32)> = broken.iter().map(|b| b.at).collect();
+    let named = |g: &Graph, u: &(u32, u32)| ref_name(g.facts(u.0), g.rf(*u));
+    let usual: FxHashSet<Name> = list(&og.p.links).iter().filter_map(|u| named(og, u)).collect();
+    let mut out = vec![];
+    for p in pairs {
+        let Some((f, text)) = p.new else { continue };
+        let all = list(&g.p.links);
+        for u in all[all.partition_point(|u| u.0 < f)..].iter().take_while(|u| u.0 == f) {
+            let line = g.rf(*u).line;
+            if fresh(p.change, line)
+                && strict(g, f)
+                && !g.facts(f).excused.contains(&line)
+                && !told.contains(u)
+                && named(g, u).is_some_and(|n| !usual.contains(&n))
+            {
+                out.push((*u, word_at(text, g.rf(*u).pos).to_string()));
+            }
+        }
+    }
+    out.dedup_by_key(|u| (u.0.0, g.rf(u.0).line));
+    out
 }
 
 /// Names the language, a browser, Node or a test runner supplies.

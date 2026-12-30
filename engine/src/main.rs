@@ -168,7 +168,10 @@ fn dump(p: &Project) -> String {
                 let def = &d.facts.defs[e.to.def as usize];
                 let mut to = vec![format!("{}:{}", d.path, def.line)];
                 to.extend(def.more_lines.iter().map(|l| format!("{}:{l}", d.path)));
-                serde_json::json!([f.path, f.facts.refs[e.rf as usize].pos, to])
+                {
+                    let r = &f.facts.refs[e.rf as usize];
+                    serde_json::json!([f.path, r.pos, to, r.kind.is_call()])
+                }
             })
             .collect()
     };

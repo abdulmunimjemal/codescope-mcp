@@ -481,7 +481,7 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
     let mut calls = section();
     for b in &c.bad_calls {
         match &b.why {
-            Some(why) => calls.add(format!("{} ({})", g.title(b.to), g.at(b.to)), b.at, format!("  {why}")),
+            Some(why) => calls.add_line(format!("{} ({})", g.title(b.to), g.at(b.to)), (b.at.0, b.line), format!("  {why}")),
             None => calls.add(format!("{} {} ({})", g.title(b.to), needs(b.needs), g.at(b.to)), b.at, format!("  passes {}", b.passes)),
         }
     }
@@ -590,8 +590,20 @@ pub fn check(c: &Check, all: bool) -> String {
 
     out += &tests(c, &g, all);
 
-    if !c.unsure.is_empty() || c.broken.iter().any(|b| b.unsure) {
+    if !c.unsure.is_empty() || !c.doubtful.is_empty() || c.broken.iter().any(|b| b.unsure) {
         let _ = writeln!(out, "\nCANNOT TELL");
+        for (u, n) in c.doubtful.iter().take(8) {
+            let line = g.rf(*u).line;
+            let _ = writeln!(
+                out,
+                "  {}:{line}: {}  nothing here declares `{n}`, but the class also sets attributes while it runs",
+                g.path(u.0),
+                t.line(u.0, line, 80)
+            );
+        }
+        if c.doubtful.len() > 8 {
+            let _ = writeln!(out, "  … {} more like these", c.doubtful.len() - 8);
+        }
         let v: Vec<_> = c.broken.iter().filter(|b| b.unsure).collect();
         for b in v.iter().take(8) {
             let line = g.rf(b.at).line;
@@ -846,7 +858,9 @@ pub fn check_json(c: &Check) -> String {
     c.bad_imports.iter().for_each(|u| add("import", *u, json!(null)));
     c.undeclared.iter().for_each(|(u, n, _)| add("undeclared", *u, json!(n)));
     c.no_member.iter().for_each(|(u, n)| add("member", *u, json!(n)));
-    c.bad_calls.iter().for_each(|b| add("arguments", b.at, def(&g, b.to)));
+    problems.extend(
+        c.bad_calls.iter().map(|b| json!({"file": g.path(b.at.0), "line": b.line, "problem": "arguments", "about": def(&g, b.to)})),
+    );
     problems.extend(lacks);
     let changed: Vec<_> = c
         .changed
@@ -866,7 +880,7 @@ pub fn check_json(c: &Check) -> String {
         "base": c.base,
         "problems": problems,
         "changed": changed,
-        "unsure": c.broken.iter().filter(|b| b.unsure).map(|b| at(b.at)).collect::<Vec<_>>(),
+        "unsure": c.broken.iter().filter(|b| b.unsure).map(|b| at(b.at)).chain(c.doubtful.iter().map(|d| at(d.0))).collect::<Vec<_>>(),
         "tests": tests,
         "loading_tests": c.loading_tests.iter().map(|f| g.path(*f)).collect::<Vec<_>>(),
         "syntax_errors": c.syntax.iter().map(|f| g.path(*f)).collect::<Vec<_>>(),
