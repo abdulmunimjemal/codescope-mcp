@@ -5,3 +5,6 @@ dist/
 coverage/
 .codescope/
 *.codescope.db
+
+# Rust engine build output
+engine/target/

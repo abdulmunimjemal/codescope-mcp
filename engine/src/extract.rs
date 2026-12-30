@@ -1,0 +1,1545 @@
+//! TypeScript / JavaScript source text -> [`FileFacts`].
+
+use crate::facts::{Str, *};
+use oxc_allocator::Allocator;
+use oxc_ast::ast::*;
+use oxc_ast_visit::{Visit, walk};
+use oxc_parser::{ParseOptions, Parser};
+use oxc_semantic::{Scoping, SemanticBuilder};
+use oxc_span::{GetSpan, SourceType, Span};
+use oxc_syntax::scope::ScopeFlags;
+use rustc_hash::FxHashMap;
+
+pub fn extract(path: &str, text: &str) -> FileFacts {
+    let allocator = Allocator::default();
+    let mut st = SourceType::from_path(path).unwrap_or_else(|_| SourceType::tsx());
+    if st.is_javascript() {
+        st = st.with_jsx(true);
+    }
+    let opts = ParseOptions { preserve_parens: false, ..ParseOptions::default() };
+    let ret = Parser::new(&allocator, text, st).with_options(opts).parse();
+    let program = allocator_ref(&allocator, ret.program);
+    let sem = SemanticBuilder::new().build(program);
+    let scoping = sem.semantic.scoping();
+
+    let mut x = X {
+        text,
+        lines: line_starts(text),
+        sc: scoping,
+        f: FileFacts {
+            parse_errors: ret.diagnostics.len() as u32,
+            panicked: program.is_empty() && !ret.diagnostics.is_empty(),
+            syms: scoping
+                .symbol_ids()
+                .map(|s| Sym { name: scoping.symbol_name(s).into(), src: SymSrc::None, defs: vec![] })
+                .collect(),
+            ..Default::default()
+        },
+        ex_memo: FxHashMap::default(),
+        fn_memo: FxHashMap::default(),
+        shape_memo: FxHashMap::default(),
+        class_memo: FxHashMap::default(),
+        kind_at: FxHashMap::default(),
+        cur: None,
+        this: ThisCtx::None,
+        fns: vec![],
+        exported: false,
+        depth: 0,
+    };
+    x.f.exs.push(Ex::Unknown);
+    x.f.exs.push(Ex::Prim);
+    x.f.tys.push(Ty::Unknown);
+    x.f.tys.push(Ty::Prim);
+    x.visit_program(program);
+    x.finish()
+}
+
+fn allocator_ref<'a>(a: &'a Allocator, p: Program<'a>) -> &'a Program<'a> {
+    a.alloc(p)
+}
+
+fn line_starts(text: &str) -> Vec<u32> {
+    let mut v = vec![0u32];
+    v.extend(text.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i as u32 + 1));
+    v
+}
+
+const EX_UNKNOWN: ExId = 0;
+const EX_PRIM: ExId = 1;
+const TY_UNKNOWN: TyId = 0;
+const TY_PRIM: TyId = 1;
+
+struct X<'s> {
+    text: &'s str,
+    lines: Vec<u32>,
+    sc: &'s Scoping,
+    f: FileFacts,
+    ex_memo: FxHashMap<(u32, u32), ExId>,
+    fn_memo: FxHashMap<u32, FnIx>,
+    shape_memo: FxHashMap<u32, ShapeIx>,
+    class_memo: FxHashMap<u32, DefIx>,
+    /// Role of the expression starting/ending at a span, set by its parent.
+    kind_at: FxHashMap<(u32, u32), RefKind>,
+    cur: Option<DefIx>,
+    this: ThisCtx,
+    fns: Vec<FnIx>,
+    exported: bool,
+    /// Function/class/block nesting: 0 is module level.
+    depth: u32,
+}
+
+impl<'s> X<'s> {
+    fn line(&self, pos: u32) -> u32 {
+        self.lines.partition_point(|&s| s <= pos) as u32
+    }
+
+    fn ex(&mut self, e: Ex) -> ExId {
+        self.f.exs.push(e);
+        self.f.exs.len() as u32 - 1
+    }
+
+    fn ty(&mut self, t: Ty) -> TyId {
+        self.f.tys.push(t);
+        self.f.tys.len() as u32 - 1
+    }
+
+    fn sym_of(&self, r: &IdentifierReference) -> Option<SymIx> {
+        let id = r.reference_id.get()?;
+        self.sc.get_reference(id).symbol_id().map(|s| s.index() as u32)
+    }
+
+    fn sym_ix(b: &BindingIdentifier) -> Option<SymIx> {
+        b.symbol_id.get().map(|s| s.index() as u32)
+    }
+
+    fn spec(&mut self, s: &str) -> Str {
+        if !self.f.specs.iter().any(|x| &**x == s) {
+            self.f.specs.push(s.into());
+        }
+        s.into()
+    }
+
+    fn push_ref(&mut self, target: Target, kind: RefKind, pos: u32) {
+        let line = self.line(pos);
+        self.f.refs.push(Ref { target, kind, pos, line, from: self.cur });
+    }
+
+    fn new_def(&mut self, name: &str, kind: Kind, name_pos: u32, span: Span, sym: Option<SymIx>) -> DefIx {
+        // Overloads and merged declarations share one symbol: keep one definition.
+        if let Some(s) = sym
+            && let Some(&d) = self.f.syms[s as usize]
+                .defs
+                .iter()
+                .find(|&&d| self.f.defs[d as usize].kind == kind)
+        {
+            let end_line = self.line(span.end.saturating_sub(1));
+            let def = &mut self.f.defs[d as usize];
+            if span.end > def.end {
+                def.end = span.end;
+                def.end_line = end_line;
+            }
+            return d;
+        }
+        let ix = self.f.defs.len() as u32;
+        self.f.defs.push(Def {
+            name: name.into(),
+            kind,
+            line: self.line(name_pos),
+            end_line: self.line(span.end.saturating_sub(1)),
+            name_pos,
+            start: span.start,
+            end: span.end,
+            owner: None,
+            parent: self.cur,
+            sym,
+            exported: self.exported,
+            shape: None,
+            func: None,
+            ty: None,
+            init: None,
+            extends: None,
+            bases: vec![],
+            tparams: vec![],
+        });
+        if let Some(s) = sym {
+            self.f.syms[s as usize].defs.push(ix);
+        }
+        ix
+    }
+
+    // ── Functions ─────────────────────────────────────────────────────────
+
+    fn func_at(&mut self, start: u32) -> FnIx {
+        if let Some(&f) = self.fn_memo.get(&start) {
+            return f;
+        }
+        let ix = self.f.funcs.len() as u32;
+        self.f.funcs.push(Func::default());
+        self.fn_memo.insert(start, ix);
+        ix
+    }
+
+    fn params(&mut self, fx: FnIx, params: &FormalParameters) {
+        let mut out = Vec::with_capacity(params.items.len());
+        for (i, p) in params.items.iter().enumerate() {
+            let ty = p.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation));
+            let pat = match &p.pattern {
+                BindingPattern::AssignmentPattern(a) => &a.left,
+                other => other,
+            };
+            let sym = match pat {
+                BindingPattern::BindingIdentifier(b) => Self::sym_ix(b),
+                _ => None,
+            };
+            if let (Some(s), None) = (sym, ty)
+                && let Some(init) = &p.initializer
+            {
+                let e = self.lower(init);
+                self.f.syms[s as usize].src = SymSrc::Init(e);
+            } else {
+                self.bind_param(pat, ty, fx, i as u32);
+            }
+            out.push((sym, ty));
+        }
+        self.f.funcs[fx as usize].params = out;
+    }
+
+    fn bind_param(&mut self, pat: &BindingPattern, ty: Option<TyId>, fx: FnIx, i: u32) {
+        match pat {
+            BindingPattern::BindingIdentifier(b) => {
+                if let Some(s) = Self::sym_ix(b) {
+                    self.f.syms[s as usize].src = match ty {
+                        Some(t) => SymSrc::Typed(t),
+                        None => SymSrc::Param(fx, i),
+                    };
+                }
+            }
+            BindingPattern::ObjectPattern(o) => {
+                for p in &o.properties {
+                    let Some(key) = key_name(&p.key) else { continue };
+                    let inner = match &p.value {
+                        BindingPattern::AssignmentPattern(a) => &a.left,
+                        v => v,
+                    };
+                    if let BindingPattern::BindingIdentifier(b) = inner {
+                        if let Some(s) = Self::sym_ix(b) {
+                            self.f.syms[s as usize].src = match ty {
+                                Some(t) => SymSrc::FieldTy(t, key.clone()),
+                                None => SymSrc::ParamField(fx, i, key.clone()),
+                            };
+                        }
+                    } else if let Some(t) = ty {
+                        let t2 = self.ty(Ty::Index(t, Some(key.clone())));
+                        self.bind_param(inner, Some(t2), fx, i);
+                    }
+                    if let Some(t) = ty {
+                        let q = self.ty(Ty::Index(t, Some(key)));
+                        self.push_ref(Target::Ty(q), RefKind::Use, p.key.span().start);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Bind the names of a destructuring pattern to pieces of `src`.
+    fn bind_pattern(&mut self, pat: &BindingPattern, src: ExId) {
+        match pat {
+            BindingPattern::BindingIdentifier(b) => {
+                if let Some(s) = Self::sym_ix(b) {
+                    self.f.syms[s as usize].src = SymSrc::Init(src);
+                }
+            }
+            BindingPattern::AssignmentPattern(a) => self.bind_pattern(&a.left, src),
+            BindingPattern::ObjectPattern(o) => {
+                for p in &o.properties {
+                    let Some(key) = key_name(&p.key) else { continue };
+                    let m = self.ex(Ex::Member(src, key.clone()));
+                    self.push_ref(Target::Ex(m), RefKind::Use, p.key.span().start);
+                    let inner = match &p.value {
+                        BindingPattern::AssignmentPattern(a) => &a.left,
+                        v => v,
+                    };
+                    if let BindingPattern::BindingIdentifier(b) = inner {
+                        if let Some(s) = Self::sym_ix(b) {
+                            self.f.syms[s as usize].src = SymSrc::Field(src, key);
+                        }
+                    } else {
+                        self.bind_pattern(inner, m);
+                    }
+                }
+            }
+            BindingPattern::ArrayPattern(a) => {
+                for (i, el) in a.elements.iter().enumerate() {
+                    if let Some(p) = el.as_binding_pattern() {
+                        let m = self.ex(Ex::Member(src, i.to_string().into()));
+                        self.bind_pattern(p, m);
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Expressions ───────────────────────────────────────────────────────
+
+    fn lower_args(&mut self, args: &[Argument], callee: ExId) -> Box<[ExId]> {
+        args.iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let Some(e) = a.as_expression() else { return EX_UNKNOWN };
+                let id = self.lower(e);
+                if let Ex::Fn(fx) = self.f.exs[id as usize] {
+                    self.f.funcs[fx as usize].ctx = Some((callee, i as u32));
+                }
+                id
+            })
+            .collect()
+    }
+
+    fn lower_targs(&mut self, t: &Option<oxc_allocator::Box<'_, TSTypeParameterInstantiation<'_>>>) -> Box<[TyId]> {
+        match t {
+            Some(t) => t.params.iter().map(|p| self.lower_ty(p)).collect(),
+            None => Box::new([]),
+        }
+    }
+
+    fn lower(&mut self, e: &Expression) -> ExId {
+        let span = e.span();
+        if let Some(&id) = self.ex_memo.get(&(span.start, span.end)) {
+            return id;
+        }
+        let id = self.lower_new(e);
+        self.ex_memo.insert((span.start, span.end), id);
+        id
+    }
+
+    fn lower_call(&mut self, c: &CallExpression) -> ExId {
+        if let Some(&id) = self.ex_memo.get(&(c.span.start, c.span.end)) {
+            return id;
+        }
+        let id = if let Expression::Identifier(i) = &c.callee
+            && i.name == "require"
+            && self.sym_of(i).is_none()
+            && let Some(Argument::StringLiteral(s)) = c.arguments.first()
+        {
+            let s = self.spec(js(&s.value));
+            self.ex(Ex::Module(s))
+        } else {
+            let callee = self.lower(&c.callee);
+            let targs = self.lower_targs(&c.type_arguments);
+            let args = self.lower_args(&c.arguments, callee);
+            self.ex(Ex::Call(callee, args, targs))
+        };
+        self.ex_memo.insert((c.span.start, c.span.end), id);
+        id
+    }
+
+    fn lower_new(&mut self, e: &Expression) -> ExId {
+        match e {
+            Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => self.ex(Ex::Str),
+            Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::RegExpLiteral(_)
+            | Expression::BinaryExpression(_)
+            | Expression::UnaryExpression(_)
+            | Expression::UpdateExpression(_)
+            | Expression::PrivateInExpression(_)
+            | Expression::JSXElement(_)
+            | Expression::JSXFragment(_) => EX_PRIM,
+            Expression::Identifier(i) => match self.sym_of(i) {
+                Some(s) => self.ex(Ex::Sym(s)),
+                None if i.name == "undefined" => EX_PRIM,
+                None => self.ex(Ex::Global(i.name.as_str().into())),
+            },
+            Expression::ThisExpression(_) => self.ex(Ex::This(self.this)),
+            Expression::Super(_) => self.ex(Ex::Super(self.this)),
+            Expression::StaticMemberExpression(m) => self.lower_static(m),
+            Expression::ComputedMemberExpression(m) => {
+                let o = self.lower(&m.object);
+                match &m.expression {
+                    Expression::StringLiteral(s) => self.ex(Ex::Member(o, js(&s.value).into())),
+                    Expression::NumericLiteral(n) => self.ex(Ex::Member(o, n.value.to_string().into())),
+                    _ => self.ex(Ex::Index(o)),
+                }
+            }
+            Expression::PrivateFieldExpression(m) => {
+                let o = self.lower(&m.object);
+                self.ex(Ex::Member(o, format!("#{}", m.field.name).into()))
+            }
+            Expression::ChainExpression(c) => match &c.expression {
+                ChainElement::CallExpression(c) => self.lower_call(c),
+                ChainElement::TSNonNullExpression(n) => self.lower(&n.expression),
+                ChainElement::StaticMemberExpression(m) => self.lower_static(m),
+                ChainElement::ComputedMemberExpression(m) => {
+                    let o = self.lower(&m.object);
+                    self.ex(Ex::Index(o))
+                }
+                ChainElement::PrivateFieldExpression(m) => {
+                    let o = self.lower(&m.object);
+                    self.ex(Ex::Member(o, format!("#{}", m.field.name).into()))
+                }
+            },
+            Expression::CallExpression(c) => self.lower_call(c),
+            Expression::NewExpression(n) => {
+                let callee = self.lower(&n.callee);
+                let targs = self.lower_targs(&n.type_arguments);
+                let args = self.lower_args(&n.arguments, callee);
+                self.ex(Ex::New(callee, args, targs))
+            }
+            Expression::AwaitExpression(a) => {
+                let v = self.lower(&a.argument);
+                self.ex(Ex::Await(v))
+            }
+            Expression::AssignmentExpression(a) => self.lower(&a.right),
+            Expression::SequenceExpression(s) => s.expressions.last().map_or(EX_UNKNOWN, |e| self.lower(e)),
+            Expression::ConditionalExpression(c) => {
+                let v = Box::new([self.lower(&c.consequent), self.lower(&c.alternate)]);
+                self.ex(Ex::OneOf(v))
+            }
+            Expression::LogicalExpression(l) => {
+                let v = Box::new([self.lower(&l.left), self.lower(&l.right)]);
+                self.ex(Ex::OneOf(v))
+            }
+            Expression::ArrayExpression(a) => {
+                let v = a
+                    .elements
+                    .iter()
+                    .map(|el| match el {
+                        ArrayExpressionElement::SpreadElement(s) => {
+                            let v = self.lower(&s.argument);
+                            self.ex(Ex::Elem(v))
+                        }
+                        el => el.as_expression().map_or(EX_PRIM, |e| self.lower(e)),
+                    })
+                    .collect();
+                self.ex(Ex::Array(v))
+            }
+            Expression::ObjectExpression(o) => {
+                let s = self.shape_at(o.span.start);
+                self.ex(Ex::Obj(s))
+            }
+            Expression::ArrowFunctionExpression(f) => {
+                let fx = self.func_at(f.span.start);
+                self.ex(Ex::Fn(fx))
+            }
+            Expression::FunctionExpression(f) => {
+                let fx = self.func_at(f.span.start);
+                self.ex(Ex::Fn(fx))
+            }
+            Expression::ClassExpression(c) => {
+                let d = self.class_def(c, None);
+                self.ex(Ex::Class(d))
+            }
+            Expression::TSAsExpression(a) => {
+                // `as const` keeps the value's own shape.
+                if matches!(&a.type_annotation, TSType::TSTypeReference(r)
+                    if matches!(&r.type_name, TSTypeName::IdentifierReference(i) if i.name == "const"))
+                {
+                    return self.lower(&a.expression);
+                }
+                let t = self.lower_ty(&a.type_annotation);
+                self.ex(Ex::As(t))
+            }
+            Expression::TSTypeAssertion(a) => {
+                let t = self.lower_ty(&a.type_annotation);
+                self.ex(Ex::As(t))
+            }
+            Expression::TSSatisfiesExpression(a) => self.lower(&a.expression),
+            Expression::TSNonNullExpression(a) => self.lower(&a.expression),
+            Expression::TSInstantiationExpression(a) => self.lower(&a.expression),
+            Expression::ParenthesizedExpression(p) => self.lower(&p.expression),
+            Expression::ImportExpression(i) => match &i.source {
+                Expression::StringLiteral(s) => {
+                    let s = self.spec(js(&s.value));
+                    let m = self.ex(Ex::Module(s));
+                    m
+                }
+                _ => EX_UNKNOWN,
+            },
+            _ => EX_UNKNOWN,
+        }
+    }
+
+    fn lower_static(&mut self, m: &StaticMemberExpression) -> ExId {
+        if let Some(&id) = self.ex_memo.get(&(m.span.start, m.span.end)) {
+            return id;
+        }
+        let o = self.lower(&m.object);
+        let id = self.ex(Ex::Member(o, m.property.name.as_str().into()));
+        self.ex_memo.insert((m.span.start, m.span.end), id);
+        id
+    }
+
+    fn shape_at(&mut self, start: u32) -> ShapeIx {
+        if let Some(&s) = self.shape_memo.get(&start) {
+            return s;
+        }
+        let ix = self.f.shapes.len() as u32;
+        self.f.shapes.push(Shape::default());
+        self.shape_memo.insert(start, ix);
+        ix
+    }
+
+    // ── Types ─────────────────────────────────────────────────────────────
+
+    fn lower_tn(&mut self, n: &TSTypeName, args: Box<[TyId]>) -> TyId {
+        match n {
+            TSTypeName::IdentifierReference(i) => match self.sym_of(i) {
+                Some(s) => self.ty(Ty::Sym(s, args)),
+                None => self.ty(Ty::Global(i.name.as_str().into(), args)),
+            },
+            TSTypeName::QualifiedName(q) => {
+                let l = self.lower_tn(&q.left, Box::new([]));
+                self.ty(Ty::Qual(l, q.right.name.as_str().into()))
+            }
+            TSTypeName::ThisExpression(_) => self.ty(Ty::This(self.this)),
+        }
+    }
+
+    fn tn_expr(&mut self, n: &TSTypeName) -> ExId {
+        match n {
+            TSTypeName::IdentifierReference(i) => match self.sym_of(i) {
+                Some(s) => self.ex(Ex::Sym(s)),
+                None => self.ex(Ex::Global(i.name.as_str().into())),
+            },
+            TSTypeName::QualifiedName(q) => {
+                let l = self.tn_expr(&q.left);
+                self.ex(Ex::Member(l, q.right.name.as_str().into()))
+            }
+            TSTypeName::ThisExpression(_) => self.ex(Ex::This(self.this)),
+        }
+    }
+
+    fn lower_ty(&mut self, t: &TSType) -> TyId {
+        match t {
+            TSType::TSStringKeyword(_) | TSType::TSTemplateLiteralType(_) => self.ty(Ty::Str),
+            TSType::TSLiteralType(l) => match &l.literal {
+                TSLiteral::StringLiteral(_) | TSLiteral::TemplateLiteral(_) => self.ty(Ty::Str),
+                _ => TY_PRIM,
+            },
+            TSType::TSBigIntKeyword(_)
+            | TSType::TSBooleanKeyword(_)
+            | TSType::TSNeverKeyword(_)
+            | TSType::TSNullKeyword(_)
+            | TSType::TSNumberKeyword(_)
+            | TSType::TSSymbolKeyword(_)
+            | TSType::TSUndefinedKeyword(_)
+            | TSType::TSVoidKeyword(_)
+            | TSType::TSTypePredicate(_) => TY_PRIM,
+            TSType::TSArrayType(a) => {
+                let e = self.lower_ty(&a.element_type);
+                self.ty(Ty::Array(e))
+            }
+            TSType::TSTupleType(a) => {
+                let v = a
+                    .element_types
+                    .iter()
+                    .map(|e| match e {
+                        TSTupleElement::TSOptionalType(o) => self.lower_ty(&o.type_annotation),
+                        TSTupleElement::TSRestType(_) => TY_UNKNOWN,
+                        e => e.as_ts_type().map_or(TY_UNKNOWN, |t| self.lower_ty(t)),
+                    })
+                    .collect();
+                self.ty(Ty::Tuple(v))
+            }
+            TSType::TSUnionType(u) => {
+                let v = u.types.iter().map(|t| self.lower_ty(t)).collect();
+                self.ty(Ty::Union(v))
+            }
+            TSType::TSIntersectionType(u) => {
+                let v = u.types.iter().map(|t| self.lower_ty(t)).collect();
+                self.ty(Ty::Inter(v))
+            }
+            TSType::TSConditionalType(c) => {
+                let v = Box::new([self.lower_ty(&c.true_type), self.lower_ty(&c.false_type)]);
+                self.ty(Ty::Union(v))
+            }
+            TSType::TSParenthesizedType(p) => self.lower_ty(&p.type_annotation),
+            TSType::TSTypeOperatorType(o) => match o.operator {
+                TSTypeOperatorOperator::Readonly => self.lower_ty(&o.type_annotation),
+                _ => TY_PRIM,
+            },
+            TSType::TSThisType(_) => self.ty(Ty::This(self.this)),
+            TSType::TSTypeReference(r) => {
+                let args = self.lower_targs(&r.type_arguments);
+                self.lower_tn(&r.type_name, args)
+            }
+            TSType::TSTypeQuery(q) => match &q.expr_name {
+                TSTypeQueryExprName::TSImportType(i) => {
+                    let s = self.spec(js(&i.source.value));
+                    self.ty(Ty::Module(s, None))
+                }
+                n => match n.as_ts_type_name() {
+                    Some(n) => {
+                        let e = self.tn_expr(n);
+                        self.ty(Ty::Typeof(e))
+                    }
+                    None => TY_UNKNOWN,
+                },
+            },
+            TSType::TSImportType(i) => {
+                let s = self.spec(js(&i.source.value));
+                let q = match &i.qualifier {
+                    Some(TSImportTypeQualifier::Identifier(n)) => Some(n.name.as_str().into()),
+                    _ => None,
+                };
+                self.ty(Ty::Module(s, q))
+            }
+            TSType::TSIndexedAccessType(i) => {
+                let o = self.lower_ty(&i.object_type);
+                let key = match &i.index_type {
+                    TSType::TSLiteralType(l) => match &l.literal {
+                        TSLiteral::StringLiteral(s) => Some(js(&s.value).into()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                self.ty(Ty::Index(o, key))
+            }
+            TSType::TSFunctionType(f) => {
+                let ps = f
+                    .params
+                    .items
+                    .iter()
+                    .map(|p| p.type_annotation.as_ref().map_or(TY_UNKNOWN, |t| self.lower_ty(&t.type_annotation)))
+                    .collect();
+                let r = self.lower_ty(&f.return_type.type_annotation);
+                self.ty(Ty::Fn(ps, r))
+            }
+            TSType::TSTypeLiteral(l) => {
+                let s = self.shape_at(l.span.start);
+                self.ty(Ty::Shape(s))
+            }
+            _ => TY_UNKNOWN,
+        }
+    }
+
+    fn tparams(&self, t: &Option<oxc_allocator::Box<'_, TSTypeParameterDeclaration<'_>>>) -> Vec<SymIx> {
+        t.iter().flat_map(|t| t.params.iter()).filter_map(|p| Self::sym_ix(&p.name)).collect()
+    }
+
+    // ── Members ───────────────────────────────────────────────────────────
+
+    fn owner_def(&self, shape: ShapeIx) -> Option<DefIx> {
+        self.f.shapes[shape as usize].owner
+    }
+
+    fn member_def(&mut self, shape: ShapeIx, name: &str, kind: Kind, key: Span, span: Span) -> DefIx {
+        // Overloaded signatures collapse onto the first one.
+        if let Some(d) = self.f.shapes[shape as usize]
+            .members
+            .iter()
+            .find(|m| &*m.name == name && m.def.is_some_and(|d| self.f.defs[d as usize].kind == kind))
+            .and_then(|m| m.def)
+        {
+            return d;
+        }
+        let d = self.new_def(name, kind, key.start, span, None);
+        self.f.defs[d as usize].owner = self.owner_def(shape);
+        d
+    }
+
+    fn signatures(&mut self, shape: ShapeIx, sigs: &[TSSignature]) {
+        for s in sigs {
+            match s {
+                TSSignature::TSPropertySignature(p) => {
+                    let Some(name) = key_name(&p.key) else { continue };
+                    let ty = p.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation));
+                    let kind = match p.type_annotation.as_ref().map(|t| &t.type_annotation) {
+                        Some(TSType::TSFunctionType(_)) => Kind::Method,
+                        _ => Kind::Property,
+                    };
+                    let d = self.member_def(shape, &name, kind, p.key.span(), p.span);
+                    self.f.defs[d as usize].ty = ty;
+                    self.f.shapes[shape as usize].members.push(Member {
+                        name,
+                        is_static: false,
+                        accessor: false,
+                        def: Some(d),
+                        ty,
+                        ex: None,
+                    });
+                }
+                TSSignature::TSMethodSignature(m) => {
+                    let Some(name) = key_name(&m.key) else { continue };
+                    let d = self.member_def(shape, &name, Kind::Method, m.key.span(), m.span);
+                    let fx = self.func_at(m.span.start);
+                    self.params(fx, &m.params);
+                    let ret = m.return_type.as_ref().map(|t| self.lower_ty(&t.type_annotation));
+                    self.f.funcs[fx as usize].ret = ret;
+                    self.f.funcs[fx as usize].tparams = self.tparams(&m.type_parameters);
+                    let def = &mut self.f.defs[d as usize];
+                    if def.func.is_none() {
+                        def.func = Some(fx);
+                    }
+                    self.f.shapes[shape as usize].members.push(Member {
+                        name,
+                        is_static: false,
+                        accessor: m.kind == TSMethodSignatureKind::Get,
+                        def: Some(d),
+                        ty: None,
+                        ex: None,
+                    });
+                }
+                TSSignature::TSIndexSignature(i) => {
+                    let t = self.lower_ty(&i.type_annotation.type_annotation);
+                    self.f.shapes[shape as usize].index = Some(t);
+                }
+                TSSignature::TSCallSignatureDeclaration(c) => {
+                    let t = c.return_type.as_ref().map(|t| self.lower_ty(&t.type_annotation));
+                    let sh = &mut self.f.shapes[shape as usize];
+                    if sh.call.is_none() {
+                        sh.call = t;
+                    }
+                }
+                TSSignature::TSConstructSignatureDeclaration(_) => {}
+            }
+        }
+    }
+
+    fn class_def(&mut self, c: &Class, name: Option<(&str, u32, Option<SymIx>)>) -> DefIx {
+        if let Some(&d) = self.class_memo.get(&c.span.start) {
+            return d;
+        }
+        let (n, pos, sym) = match (&c.id, name) {
+            (_, Some(n)) => n,
+            (Some(id), None) => (id.name.as_str(), id.span.start, Self::sym_ix(id)),
+            (None, None) => ("(anonymous class)", c.span.start, None),
+        };
+        let d = self.new_def(n, Kind::Class, pos, c.span, sym);
+        self.class_memo.insert(c.span.start, d);
+        let shape = match self.f.defs[d as usize].shape {
+            Some(s) => s,
+            None => self.shape_at(c.body.span.start),
+        };
+        self.f.shapes[shape as usize].owner = Some(d);
+        self.f.defs[d as usize].shape = Some(shape);
+        self.f.defs[d as usize].tparams = self.tparams(&c.type_parameters);
+        d
+    }
+
+    fn with_def<R>(&mut self, d: Option<DefIx>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let next = d.or(self.cur);
+        let prev = std::mem::replace(&mut self.cur, next);
+        let exp = std::mem::replace(&mut self.exported, false);
+        self.depth += 1;
+        let r = f(self);
+        self.depth -= 1;
+        self.exported = exp;
+        self.cur = prev;
+        r
+    }
+
+    fn mark(&mut self, e: &Expression, k: RefKind) {
+        let s = match e {
+            Expression::TSNonNullExpression(n) => n.expression.span(),
+            Expression::TSInstantiationExpression(n) => n.expression.span(),
+            e => e.span(),
+        };
+        self.kind_at.insert((s.start, s.end), k);
+    }
+
+    fn role(&self, s: Span) -> RefKind {
+        self.kind_at.get(&(s.start, s.end)).copied().unwrap_or(RefKind::Use)
+    }
+
+    fn finish(mut self) -> FileFacts {
+        // References to plain locals can never point at a definition.
+        let syms = &self.f.syms;
+        let exs = &self.f.exs;
+        let tys = &self.f.tys;
+        let keep = |s: SymIx| {
+            let s = &syms[s as usize];
+            !s.defs.is_empty() || matches!(s.src, SymSrc::Import(..))
+        };
+        self.f.refs.retain(|r| match r.target {
+            Target::Ex(e) => match exs[e as usize] {
+                Ex::Sym(s) => keep(s),
+                Ex::Global(_) => false,
+                _ => true,
+            },
+            Target::Ty(t) => match tys[t as usize] {
+                Ty::Sym(s, _) => keep(s),
+                Ty::Global(..) => false,
+                _ => true,
+            },
+            Target::Spec(_) => true,
+        });
+        // `export { local }` marks the definition as exported.
+        let named: Vec<SymIx> = self
+            .f
+            .exports
+            .iter()
+            .filter_map(|(_, e)| if let Export::Sym(s) = e { Some(*s) } else { None })
+            .collect();
+        for s in named {
+            for d in self.f.syms[s as usize].defs.clone() {
+                self.f.defs[d as usize].exported = true;
+            }
+        }
+        let _ = self.text;
+        self.f
+    }
+
+    fn export_sym(&mut self, b: &BindingIdentifier) {
+        if self.exported
+            && let Some(s) = Self::sym_ix(b)
+        {
+            self.f.exports.push((b.name.as_str().into(), Export::Sym(s)));
+        }
+    }
+
+    fn export_pattern(&mut self, p: &BindingPattern) {
+        match p {
+            BindingPattern::BindingIdentifier(b) => self.export_sym(b),
+            BindingPattern::AssignmentPattern(a) => self.export_pattern(&a.left),
+            BindingPattern::ObjectPattern(o) => o.properties.iter().for_each(|p| self.export_pattern(&p.value)),
+            BindingPattern::ArrayPattern(a) => {
+                a.elements.iter().filter_map(|e| e.as_binding_pattern()).for_each(|p| self.export_pattern(p))
+            }
+        }
+    }
+}
+
+/// String literals may hold lone surrogates; such names never match anything.
+fn js<'b>(s: &'b oxc_str::JSStr<'_>) -> &'b str {
+    s.as_str().unwrap_or("")
+}
+
+fn key_name(k: &PropertyKey) -> Option<Str> {
+    if let PropertyKey::PrivateIdentifier(p) = k {
+        return Some(format!("#{}", p.name).into());
+    }
+    k.static_name().and_then(|n| n.as_str().map(Into::into))
+}
+
+fn is_fn_like(e: &Expression) -> bool {
+    matches!(e, Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_))
+}
+
+impl<'a> Visit<'a> for X<'_> {
+    // ── Definitions ───────────────────────────────────────────────────────
+
+    fn visit_function(&mut self, f: &Function<'a>, flags: ScopeFlags) {
+        let fx = self.func_at(f.span.start);
+        let is_decl = matches!(f.r#type, FunctionType::FunctionDeclaration | FunctionType::TSDeclareFunction);
+        let mut def = None;
+        if is_decl {
+            let (name, pos, sym) = match &f.id {
+                Some(id) => {
+                    self.export_sym(id);
+                    (id.name.as_str(), id.span.start, Self::sym_ix(id))
+                }
+                None => ("default", f.span.start, None),
+            };
+            let d = self.new_def(name, Kind::Function, pos, f.span, sym);
+            // The first overload carries the public signature; the body wins otherwise.
+            if self.f.defs[d as usize].func.is_none() {
+                self.f.defs[d as usize].func = Some(fx);
+            }
+            def = Some(d);
+        }
+        self.params(fx, &f.params);
+        let ret = f.return_type.as_ref().map(|t| self.lower_ty(&t.type_annotation));
+        let func = &mut self.f.funcs[fx as usize];
+        func.ret = ret;
+        func.is_async = f.r#async;
+        func.is_gen = f.generator;
+        func.has_body = f.body.is_some();
+        self.f.funcs[fx as usize].tparams = self.tparams(&f.type_parameters);
+        // Methods keep the `this` their class or object set up for them.
+        let this = if flags.is_constructor() || flags.is_set_or_get_accessor() || self.kind_at.contains_key(&(f.span.start, u32::MAX)) {
+            self.this
+        } else {
+            ThisCtx::None
+        };
+        let prev_this = std::mem::replace(&mut self.this, this);
+        self.fns.push(fx);
+        self.with_def(def, |x| walk::walk_function(x, f, flags));
+        self.fns.pop();
+        self.this = prev_this;
+    }
+
+    fn visit_arrow_function_expression(&mut self, f: &ArrowFunctionExpression<'a>) {
+        let fx = self.func_at(f.span.start);
+        self.params(fx, &f.params);
+        let ret = f.return_type.as_ref().map(|t| self.lower_ty(&t.type_annotation));
+        let func = &mut self.f.funcs[fx as usize];
+        func.ret = ret;
+        func.is_async = f.r#async;
+        func.has_body = true;
+        self.f.funcs[fx as usize].tparams = self.tparams(&f.type_parameters);
+        self.fns.push(fx);
+        if let Some(e) = f.body.as_expression() {
+            let v = self.lower(e);
+            self.f.funcs[fx as usize].rets.push(v);
+        }
+        self.depth += 1;
+        walk::walk_arrow_function_expression(self, f);
+        self.depth -= 1;
+        self.fns.pop();
+    }
+
+    fn visit_return_statement(&mut self, r: &ReturnStatement<'a>) {
+        if let Some(a) = &r.argument {
+            let v = self.lower(a);
+            if let Some(&fx) = self.fns.last() {
+                self.f.funcs[fx as usize].rets.push(v);
+            }
+        }
+        walk::walk_return_statement(self, r);
+    }
+
+    fn visit_block_statement(&mut self, b: &BlockStatement<'a>) {
+        self.depth += 1;
+        walk::walk_block_statement(self, b);
+        self.depth -= 1;
+    }
+
+    fn visit_class(&mut self, c: &Class<'a>) {
+        if c.is_declaration()
+            && let Some(id) = &c.id
+        {
+            self.export_sym(id);
+        }
+        let d = self.class_def(c, None);
+        let shape = self.f.defs[d as usize].shape.unwrap();
+        for t in &c.implements {
+            let args = self.lower_targs(&t.type_arguments);
+            let b = self.lower_tn(&t.expression, args);
+            self.f.defs[d as usize].bases.push(b);
+        }
+        if let Some(h) = &c.heritage {
+            let e = self.lower(&h.expression);
+            self.f.defs[d as usize].extends = Some(e);
+            self.mark(&h.expression, RefKind::Extends);
+        }
+        // Declare every member first so bodies can refer to later ones.
+        for el in &c.body.body {
+            match el {
+                ClassElement::MethodDefinition(m) => {
+                    let Some(name) = key_name(&m.key) else { continue };
+                    let md = self.member_def(shape, &name, Kind::Method, m.key.span(), m.span);
+                    let fx = self.func_at(m.value.span.start);
+                    if self.f.defs[md as usize].func.is_none() {
+                        self.f.defs[md as usize].func = Some(fx);
+                    }
+                    self.f.shapes[shape as usize].members.push(Member {
+                        name,
+                        is_static: m.r#static,
+                        accessor: matches!(m.kind, MethodDefinitionKind::Get),
+                        def: Some(md),
+                        ty: None,
+                        ex: None,
+                    });
+                    if m.kind.is_constructor() {
+                        self.param_properties(shape, &m.value.params);
+                    }
+                }
+                ClassElement::PropertyDefinition(p) => {
+                    let Some(name) = key_name(&p.key) else { continue };
+                    let prev = std::mem::replace(
+                        &mut self.this,
+                        if p.r#static { ThisCtx::Static(d) } else { ThisCtx::Inst(d) },
+                    );
+                    let ty = p.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation));
+                    let ex = p.value.as_ref().map(|v| self.lower(v));
+                    self.this = prev;
+                    let kind = if p.value.as_ref().is_some_and(is_fn_like) { Kind::Method } else { Kind::Property };
+                    let pd = self.member_def(shape, &name, kind, p.key.span(), p.span);
+                    self.f.defs[pd as usize].ty = ty;
+                    self.f.defs[pd as usize].init = ex;
+                    self.f.shapes[shape as usize].members.push(Member {
+                        name,
+                        is_static: p.r#static,
+                        accessor: false,
+                        def: Some(pd),
+                        ty,
+                        ex,
+                    });
+                }
+                _ => {}
+            }
+        }
+        let prev = std::mem::replace(&mut self.this, ThisCtx::Inst(d));
+        self.with_def(Some(d), |x| walk::walk_class(x, c));
+        self.this = prev;
+    }
+
+    fn visit_method_definition(&mut self, m: &MethodDefinition<'a>) {
+        let ThisCtx::Inst(c) = self.this else { return walk::walk_method_definition(self, m) };
+        let md = key_name(&m.key).and_then(|n| self.find_member(c, &n));
+        let this = if m.r#static { ThisCtx::Static(c) } else { ThisCtx::Inst(c) };
+        let prev = std::mem::replace(&mut self.this, this);
+        self.kind_at.insert((m.value.span.start, u32::MAX), RefKind::Use);
+        self.with_def(md, |x| walk::walk_method_definition(x, m));
+        self.this = prev;
+    }
+
+    fn visit_property_definition(&mut self, p: &PropertyDefinition<'a>) {
+        let ThisCtx::Inst(c) = self.this else { return walk::walk_property_definition(self, p) };
+        let pd = key_name(&p.key).and_then(|n| self.find_member(c, &n));
+        let this = if p.r#static { ThisCtx::Static(c) } else { ThisCtx::Inst(c) };
+        let prev = std::mem::replace(&mut self.this, this);
+        self.with_def(pd, |x| walk::walk_property_definition(x, p));
+        self.this = prev;
+    }
+
+    fn visit_object_expression(&mut self, o: &ObjectExpression<'a>) {
+        let shape = self.shape_at(o.span.start);
+        let owner = self.owner_def(shape);
+        let prev = std::mem::replace(&mut self.this, ThisCtx::Shape(shape));
+        let outer = prev;
+        for p in &o.properties {
+            match p {
+                ObjectPropertyKind::SpreadProperty(s) => {
+                    self.this = outer;
+                    let e = self.lower(&s.argument);
+                    self.f.shapes[shape as usize].spreads.push(e);
+                    self.visit_expression(&s.argument);
+                }
+                ObjectPropertyKind::MethodProperty(m) => {
+                    self.this = ThisCtx::Shape(shape);
+                    let Some(name) = key_name(&m.key) else {
+                        self.visit_function(&m.value, ScopeFlags::Function);
+                        continue;
+                    };
+                    let fx = self.func_at(m.value.span.start);
+                    let ex = self.ex(Ex::Fn(fx));
+                    let d = self.new_def(&name, Kind::Method, m.key.span().start, m.span, None);
+                    self.f.defs[d as usize].owner = owner;
+                    self.f.defs[d as usize].func = Some(fx);
+                    self.f.shapes[shape as usize].members.push(Member {
+                        name,
+                        is_static: false,
+                        accessor: matches!(m.kind, ObjectMethodKind::Get),
+                        def: Some(d),
+                        ty: None,
+                        ex: Some(ex),
+                    });
+                    self.kind_at.insert((m.value.span.start, u32::MAX), RefKind::Use);
+                    self.with_def(Some(d), |x| x.visit_function(&m.value, ScopeFlags::Function));
+                }
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    // Arrow functions and plain values see the outer `this`.
+                    self.this = outer;
+                    let ex = self.lower(&p.value);
+                    let mut def = None;
+                    if let Some(name) = key_name(&p.key) {
+                        if is_fn_like(&p.value) || owner.is_some() {
+                            let kind = if is_fn_like(&p.value) { Kind::Method } else { Kind::Property };
+                            let d = self.new_def(&name, kind, p.key.span().start, p.span, None);
+                            self.f.defs[d as usize].owner = owner;
+                            self.f.defs[d as usize].init = Some(ex);
+                            if let Expression::ObjectExpression(inner) = &p.value {
+                                let s = self.shape_at(inner.span.start);
+                                self.f.shapes[s as usize].owner = Some(d);
+                            }
+                            def = Some(d);
+                        }
+                        self.f.shapes[shape as usize].members.push(Member {
+                            name,
+                            is_static: false,
+                            accessor: false,
+                            def,
+                            ty: None,
+                            ex: Some(ex),
+                        });
+                    }
+                    if p.key.static_name().is_none() {
+                        self.visit_property_key(&p.key);
+                    }
+                    if let Expression::FunctionExpression(f) = &p.value {
+                        self.this = ThisCtx::Shape(shape);
+                        self.kind_at.insert((f.span.start, u32::MAX), RefKind::Use);
+                    }
+                    if def.is_some_and(|d| self.f.defs[d as usize].kind == Kind::Method) {
+                        self.with_def(def, |x| x.visit_expression(&p.value));
+                    } else {
+                        self.visit_expression(&p.value);
+                    }
+                }
+            }
+        }
+        self.this = prev;
+    }
+
+    fn visit_variable_declarator(&mut self, v: &VariableDeclarator<'a>) {
+        if self.exported {
+            self.export_pattern(&v.id);
+        }
+        let ty = v.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation));
+        let mut def = None;
+        if let BindingPattern::BindingIdentifier(b) = &v.id {
+            let sym = Self::sym_ix(b);
+            let is_class = matches!(&v.init, Some(Expression::ClassExpression(_)));
+            let is_fn = v.init.as_ref().is_some_and(is_fn_like);
+            if is_fn || is_class || self.depth == 0 {
+                let d = if let Some(Expression::ClassExpression(c)) = &v.init {
+                    self.class_def(c, Some((b.name.as_str(), b.span.start, sym)))
+                } else {
+                    let kind = if is_fn { Kind::Function } else { Kind::Variable };
+                    self.new_def(b.name.as_str(), kind, b.span.start, v.span, sym)
+                };
+                if let Some(Expression::ObjectExpression(o)) = v.init.as_ref().map(strip) {
+                    let s = self.shape_at(o.span.start);
+                    self.f.shapes[s as usize].owner = Some(d);
+                }
+                def = Some(d);
+            }
+            let init = v.init.as_ref().map(|e| self.lower(e));
+            if let (Some(t), Some(i)) = (ty, init)
+                && let Ex::Fn(fx) = self.f.exs[i as usize]
+            {
+                self.f.funcs[fx as usize].ctx_ty = Some(t);
+            }
+            if let Some(d) = def {
+                self.f.defs[d as usize].ty = ty;
+                self.f.defs[d as usize].init = init;
+            }
+            if let Some(s) = sym {
+                self.f.syms[s as usize].src = match (ty, init) {
+                    (Some(t), _) => SymSrc::Typed(t),
+                    (None, Some(i)) => SymSrc::Init(i),
+                    _ => SymSrc::None,
+                };
+            }
+        } else {
+            let src = match (ty, &v.init) {
+                (Some(t), _) => Some(self.ex(Ex::As(t))),
+                (None, Some(i)) => Some(self.lower(i)),
+                _ => None,
+            };
+            if let Some(src) = src {
+                self.bind_pattern(&v.id, src);
+            }
+        }
+        let is_scope = def.is_some_and(|d| self.f.defs[d as usize].kind != Kind::Variable);
+        if is_scope {
+            self.with_def(def, |x| walk::walk_variable_declarator(x, v));
+        } else if def.is_some() {
+            // Module-level value: attribute references to it, but keep module depth.
+            let prev = std::mem::replace(&mut self.cur, def);
+            let exp = std::mem::replace(&mut self.exported, false);
+            walk::walk_variable_declarator(self, v);
+            self.exported = exp;
+            self.cur = prev;
+        } else {
+            walk::walk_variable_declarator(self, v);
+        }
+    }
+
+    fn visit_for_of_statement(&mut self, f: &ForOfStatement<'a>) {
+        self.depth += 1;
+        walk::walk_for_of_statement(self, f);
+        self.depth -= 1;
+        if let ForStatementLeft::VariableDeclaration(d) = &f.left
+            && let Some(v) = d.declarations.first()
+        {
+            let xs = self.lower(&f.right);
+            let el = self.ex(Ex::Elem(xs));
+            self.bind_pattern(&v.id, el);
+        }
+    }
+
+    fn visit_ts_interface_declaration(&mut self, i: &TSInterfaceDeclaration<'a>) {
+        self.export_sym(&i.id);
+        let d = self.new_def(i.id.name.as_str(), Kind::Interface, i.id.span.start, i.span, Self::sym_ix(&i.id));
+        let shape = match self.f.defs[d as usize].shape {
+            Some(s) => s,
+            None => self.shape_at(i.body.span.start),
+        };
+        self.f.shapes[shape as usize].owner = Some(d);
+        self.f.defs[d as usize].shape = Some(shape);
+        self.f.defs[d as usize].tparams = self.tparams(&i.type_parameters);
+        for h in &i.extends {
+            let args = self.lower_targs(&h.type_arguments);
+            let b = self.lower_tn(&h.type_name, args);
+            self.f.defs[d as usize].bases.push(b);
+        }
+        let prev = std::mem::replace(&mut self.this, ThisCtx::Inst(d));
+        self.with_def(Some(d), |x| {
+            x.signatures(shape, &i.body.body);
+            walk::walk_ts_interface_declaration(x, i)
+        });
+        self.this = prev;
+    }
+
+    fn visit_ts_type_alias_declaration(&mut self, t: &TSTypeAliasDeclaration<'a>) {
+        self.export_sym(&t.id);
+        let d = self.new_def(t.id.name.as_str(), Kind::Type, t.id.span.start, t.span, Self::sym_ix(&t.id));
+        if let TSType::TSTypeLiteral(l) = &t.type_annotation {
+            let s = self.shape_at(l.span.start);
+            self.f.shapes[s as usize].owner = Some(d);
+        }
+        let ty = self.lower_ty(&t.type_annotation);
+        self.f.defs[d as usize].ty = Some(ty);
+        self.f.defs[d as usize].tparams = self.tparams(&t.type_parameters);
+        self.with_def(Some(d), |x| walk::walk_ts_type_alias_declaration(x, t));
+    }
+
+    fn visit_ts_type_literal(&mut self, l: &TSTypeLiteral<'a>) {
+        let s = self.shape_at(l.span.start);
+        self.signatures(s, &l.members);
+        walk::walk_ts_type_literal(self, l);
+    }
+
+    fn visit_ts_type_parameter(&mut self, t: &TSTypeParameter<'a>) {
+        let c = t.constraint.as_ref().map(|c| self.lower_ty(c));
+        if let Some(s) = Self::sym_ix(&t.name) {
+            self.f.syms[s as usize].src = SymSrc::TypeParam(c);
+        }
+        walk::walk_ts_type_parameter(self, t);
+    }
+
+    fn visit_ts_enum_declaration(&mut self, e: &TSEnumDeclaration<'a>) {
+        self.export_sym(&e.id);
+        let d = self.new_def(e.id.name.as_str(), Kind::Enum, e.id.span.start, e.span, Self::sym_ix(&e.id));
+        let shape = self.shape_at(e.body.span.start);
+        self.f.shapes[shape as usize].owner = Some(d);
+        self.f.defs[d as usize].shape = Some(shape);
+        for m in &e.body.members {
+            let name: Str = match &m.id {
+                TSEnumMemberName::Identifier(i) => i.name.as_str().into(),
+                TSEnumMemberName::String(s) | TSEnumMemberName::ComputedString(s) => js(&s.value).into(),
+                TSEnumMemberName::ComputedTemplateString(_) => continue,
+            };
+            let md = self.with_def(Some(d), |x| x.new_def(&name, Kind::Property, m.span.start, m.span, None));
+            self.f.defs[md as usize].owner = Some(d);
+            self.f.shapes[shape as usize].members.push(Member {
+                name,
+                is_static: true,
+                accessor: false,
+                def: Some(md),
+                ty: Some(TY_PRIM),
+                ex: None,
+            });
+        }
+        self.with_def(Some(d), |x| walk::walk_ts_enum_declaration(x, e));
+    }
+
+    // ── Modules ───────────────────────────────────────────────────────────
+
+    fn visit_import_declaration(&mut self, i: &ImportDeclaration<'a>) {
+        let spec = self.spec(js(&i.source.value));
+        for s in i.specifiers.iter().flatten() {
+            let (local, name, pos) = match s {
+                ImportDeclarationSpecifier::ImportSpecifier(s) => {
+                    let n: Str = s.imported.name().as_str().into();
+                    let name = if &*n == "default" { ImportName::Default } else { ImportName::Named(n) };
+                    (&s.local, name, s.imported.span().start)
+                }
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
+                    (&s.local, ImportName::Default, s.span.start)
+                }
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
+                    (&s.local, ImportName::Namespace, s.span.start)
+                }
+            };
+            let refname = match &name {
+                ImportName::Named(n) => Some(n.clone()),
+                ImportName::Default => Some("default".into()),
+                ImportName::Namespace => None,
+            };
+            if let Some(n) = refname {
+                self.f.spec_refs.push((spec.clone(), n));
+                let ix = self.f.spec_refs.len() as u32 - 1;
+                self.push_ref(Target::Spec(ix), RefKind::Import, pos);
+            }
+            if let Some(s) = Self::sym_ix(local) {
+                self.f.syms[s as usize].src = SymSrc::Import(spec.clone(), name);
+            }
+        }
+    }
+
+    fn visit_ts_import_equals_declaration(&mut self, i: &TSImportEqualsDeclaration<'a>) {
+        let Some(s) = Self::sym_ix(&i.id) else { return };
+        match &i.module_reference {
+            TSModuleReference::ExternalModuleReference(m) => {
+                let spec = self.spec(js(&m.expression.value));
+                let e = self.ex(Ex::Module(spec));
+                self.f.syms[s as usize].src = SymSrc::Init(e);
+            }
+            TSModuleReference::IdentifierReference(r) => {
+                let t = match self.sym_of(r) {
+                    Some(s) => self.ty(Ty::Sym(s, Box::new([]))),
+                    None => TY_UNKNOWN,
+                };
+                self.f.syms[s as usize].src = SymSrc::AliasTy(t);
+            }
+            TSModuleReference::QualifiedName(q) => {
+                let l = self.lower_tn(&q.left, Box::new([]));
+                let t = self.ty(Ty::Qual(l, q.right.name.as_str().into()));
+                self.f.syms[s as usize].src = SymSrc::AliasTy(t);
+            }
+        }
+    }
+
+    fn visit_export_declaration(&mut self, e: &ExportDeclaration<'a>) {
+        // `export` inside a namespace is not a module export.
+        if self.depth == 0 {
+            self.exported = true;
+        }
+        walk::walk_export_declaration(self, e);
+        self.exported = false;
+    }
+
+    fn visit_export_named_declaration(&mut self, e: &ExportNamedDeclaration<'a>) {
+        for s in &e.specifiers {
+            if let ModuleExportName::IdentifierReference(r) = &s.local
+                && let Some(sym) = self.sym_of(r)
+            {
+                self.f.exports.push((s.exported.name().as_str().into(), Export::Sym(sym)));
+                let ex = self.ex(Ex::Sym(sym));
+                self.push_ref(Target::Ex(ex), RefKind::Export, r.span.start);
+            }
+        }
+    }
+
+    fn visit_export_from_declaration(&mut self, e: &ExportFromDeclaration<'a>) {
+        let spec = self.spec(js(&e.source.value));
+        for s in &e.specifiers {
+            let local: Str = s.local.name().as_str().into();
+            self.f.exports.push((s.exported.name().as_str().into(), Export::From(spec.clone(), local.clone())));
+            self.f.spec_refs.push((spec.clone(), local));
+            let ix = self.f.spec_refs.len() as u32 - 1;
+            self.push_ref(Target::Spec(ix), RefKind::Export, s.local.span().start);
+        }
+    }
+
+    fn visit_export_all_declaration(&mut self, e: &ExportAllDeclaration<'a>) {
+        let spec = self.spec(js(&e.source.value));
+        match &e.exported {
+            Some(n) => self.f.exports.push((n.name().as_str().into(), Export::Namespace(spec))),
+            None => self.f.stars.push(spec),
+        }
+    }
+
+    fn visit_export_default_declaration(&mut self, e: &ExportDefaultDeclaration<'a>) {
+        let name: Str = "default".into();
+        self.exported = false;
+        match &e.declaration {
+            ExportDefaultDeclarationKind::FunctionDeclaration(f) => {
+                self.visit_function(f, ScopeFlags::Function);
+                let d = match f.id.as_ref().and_then(Self::sym_ix) {
+                    Some(s) => self.f.syms[s as usize].defs.first().copied(),
+                    None => self.f.defs.iter().position(|d| d.name_pos == f.span.start).map(|i| i as u32),
+                };
+                if let Some(d) = d {
+                    self.f.defs[d as usize].exported = true;
+                    self.f.exports.push((name, Export::Def(d)));
+                }
+            }
+            ExportDefaultDeclarationKind::ClassDeclaration(c) => {
+                self.visit_class(c);
+                let d = self.class_memo[&c.span.start];
+                self.f.defs[d as usize].exported = true;
+                self.f.exports.push((name, Export::Def(d)));
+            }
+            ExportDefaultDeclarationKind::TSInterfaceDeclaration(i) => {
+                self.visit_ts_interface_declaration(i);
+                if let Some(s) = Self::sym_ix(&i.id) {
+                    self.f.exports.push((name, Export::Sym(s)));
+                }
+            }
+            k => {
+                if let Some(ex) = k.as_expression() {
+                    let mut def = None;
+                    if is_fn_like(ex) || matches!(strip(ex), Expression::ObjectExpression(_)) {
+                        let kind = if is_fn_like(ex) { Kind::Function } else { Kind::Variable };
+                        let d = self.new_def("default", kind, ex.span().start, e.span, None);
+                        self.f.defs[d as usize].exported = true;
+                        if let Expression::ObjectExpression(o) = strip(ex) {
+                            let s = self.shape_at(o.span.start);
+                            self.f.shapes[s as usize].owner = Some(d);
+                        }
+                        def = Some(d);
+                    }
+                    let v = self.lower(ex);
+                    if let Some(d) = def {
+                        self.f.defs[d as usize].init = Some(v);
+                        self.f.exports.push((name, Export::Def(d)));
+                    } else {
+                        match self.f.exs[v as usize] {
+                            Ex::Sym(s) => self.f.exports.push((name, Export::Sym(s))),
+                            _ => self.f.exports.push((name, Export::Ex(v))),
+                        }
+                    }
+                    self.with_def(def, |x| x.visit_expression(ex));
+                }
+            }
+        }
+    }
+
+    fn visit_ts_export_assignment(&mut self, e: &TSExportAssignment<'a>) {
+        let v = self.lower(&e.expression);
+        self.f.exports.push(("default".into(), Export::Ex(v)));
+        self.f.exports.push(("module.exports".into(), Export::Ex(v)));
+        walk::walk_ts_export_assignment(self, e);
+    }
+
+    fn visit_assignment_expression(&mut self, a: &AssignmentExpression<'a>) {
+        if let AssignmentTarget::StaticMemberExpression(m) = &a.left {
+            match &m.object {
+                // `this.x = value` in a class that never declared `x` (plain JavaScript).
+                Expression::ThisExpression(_) => {
+                    if let ThisCtx::Inst(c) = self.this
+                        && self.find_member(c, m.property.name.as_str()).is_none()
+                        && let Some(shape) = self.f.defs[c as usize].shape
+                    {
+                        let ex = self.lower(&a.right);
+                        let name = m.property.name.as_str();
+                        let d = self.member_def(shape, name, Kind::Property, m.property.span, a.span);
+                        self.f.defs[d as usize].init = Some(ex);
+                        self.f.shapes[shape as usize].members.push(Member {
+                            name: name.into(),
+                            is_static: false,
+                            accessor: false,
+                            def: Some(d),
+                            ty: None,
+                            ex: Some(ex),
+                        });
+                    }
+                }
+                Expression::Identifier(o) if self.sym_of(o).is_none() => {
+                    let prop = m.property.name.as_str();
+                    if o.name == "module" && prop == "exports" {
+                        let v = self.lower(&a.right);
+                        self.f.exports.push(("module.exports".into(), Export::Ex(v)));
+                    } else if o.name == "exports" {
+                        let v = self.lower(&a.right);
+                        self.f.exports.push((prop.into(), Export::Ex(v)));
+                    }
+                }
+                Expression::StaticMemberExpression(mm)
+                    if mm.property.name == "exports"
+                        && matches!(&mm.object, Expression::Identifier(o) if o.name == "module") =>
+                {
+                    let v = self.lower(&a.right);
+                    self.f.exports.push((m.property.name.as_str().into(), Export::Ex(v)));
+                }
+                _ => {}
+            }
+        }
+        walk::walk_assignment_expression(self, a);
+    }
+
+    // ── References ────────────────────────────────────────────────────────
+
+    fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
+        self.mark(&c.callee, RefKind::Call);
+        self.lower_call(c);
+        walk::walk_call_expression(self, c);
+    }
+
+    fn visit_new_expression(&mut self, n: &NewExpression<'a>) {
+        self.mark(&n.callee, RefKind::New);
+        let callee = self.lower(&n.callee);
+        self.lower_args(&n.arguments, callee);
+        walk::walk_new_expression(self, n);
+    }
+
+    fn visit_tagged_template_expression(&mut self, t: &TaggedTemplateExpression<'a>) {
+        self.mark(&t.tag, RefKind::Call);
+        walk::walk_tagged_template_expression(self, t);
+    }
+
+    fn visit_decorator(&mut self, d: &Decorator<'a>) {
+        self.mark(&d.expression, RefKind::Call);
+        walk::walk_decorator(self, d);
+    }
+
+    fn visit_jsx_opening_element(&mut self, j: &JSXOpeningElement<'a>) {
+        if let JSXElementName::IdentifierReference(i) = &j.name {
+            self.kind_at.insert((i.span.start, i.span.end), RefKind::Jsx);
+        }
+        walk::walk_jsx_opening_element(self, j);
+    }
+
+    fn visit_identifier_reference(&mut self, i: &IdentifierReference<'a>) {
+        let Some(s) = self.sym_of(i) else { return };
+        let is_type = i.reference_id.get().is_some_and(|r| {
+            let f = self.sc.get_reference(r).flags();
+            f.is_type() && !f.is_value()
+        });
+        let kind = if is_type { RefKind::Type } else { self.role(i.span) };
+        let ex = self.ex(Ex::Sym(s));
+        self.push_ref(Target::Ex(ex), kind, i.span.start);
+    }
+
+    fn visit_static_member_expression(&mut self, m: &StaticMemberExpression<'a>) {
+        let ex = self.lower_static(m);
+        let kind = self.role(m.span);
+        self.push_ref(Target::Ex(ex), kind, m.property.span.start);
+        walk::walk_static_member_expression(self, m);
+    }
+
+    fn visit_private_field_expression(&mut self, m: &PrivateFieldExpression<'a>) {
+        let o = self.lower(&m.object);
+        let ex = self.ex(Ex::Member(o, format!("#{}", m.field.name).into()));
+        let kind = self.role(m.span);
+        self.push_ref(Target::Ex(ex), kind, m.field.span.start);
+        walk::walk_private_field_expression(self, m);
+    }
+
+    fn visit_computed_member_expression(&mut self, m: &ComputedMemberExpression<'a>) {
+        if let Expression::StringLiteral(s) = &m.expression {
+            let o = self.lower(&m.object);
+            let ex = self.ex(Ex::Member(o, js(&s.value).into()));
+            let kind = self.role(m.span);
+            self.push_ref(Target::Ex(ex), kind, s.span.start);
+        }
+        walk::walk_computed_member_expression(self, m);
+    }
+
+    fn visit_ts_qualified_name(&mut self, q: &TSQualifiedName<'a>) {
+        let l = self.lower_tn(&q.left, Box::new([]));
+        let t = self.ty(Ty::Qual(l, q.right.name.as_str().into()));
+        self.push_ref(Target::Ty(t), RefKind::Type, q.right.span.start);
+        walk::walk_ts_qualified_name(self, q);
+    }
+}
+
+impl X<'_> {
+    fn find_member(&self, class: DefIx, name: &str) -> Option<DefIx> {
+        let s = self.f.defs[class as usize].shape?;
+        self.f.shapes[s as usize].members.iter().find(|m| &*m.name == name).and_then(|m| m.def)
+    }
+
+    /// `constructor(private db: Db)` declares a property.
+    fn param_properties(&mut self, shape: ShapeIx, params: &FormalParameters) {
+        for p in &params.items {
+            if p.accessibility.is_none() && !p.readonly {
+                continue;
+            }
+            let pat = match &p.pattern {
+                BindingPattern::AssignmentPattern(a) => &a.left,
+                o => o,
+            };
+            let BindingPattern::BindingIdentifier(b) = pat else { continue };
+            let ty = p.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation));
+            let ex = p.initializer.as_ref().map(|e| self.lower(e));
+            let d = self.member_def(shape, b.name.as_str(), Kind::Property, b.span, p.span);
+            self.f.defs[d as usize].ty = ty;
+            self.f.shapes[shape as usize].members.push(Member {
+                name: b.name.as_str().into(),
+                is_static: false,
+                accessor: false,
+                def: Some(d),
+                ty,
+                ex,
+            });
+        }
+    }
+}
+
+fn strip<'b, 'a>(e: &'b Expression<'a>) -> &'b Expression<'a> {
+    match e {
+        Expression::TSAsExpression(a) => strip(&a.expression),
+        Expression::TSSatisfiesExpression(a) => strip(&a.expression),
+        Expression::ParenthesizedExpression(a) => strip(&a.expression),
+        e => e,
+    }
+}

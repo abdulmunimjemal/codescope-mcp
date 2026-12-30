@@ -1,0 +1,161 @@
+#!/usr/bin/env node
+// Ground truth from the TypeScript compiler: for every identifier that refers to
+// a definition inside the project, which declaration does it mean?
+//
+// Output (JSON): { files, sites: [{ file, line, col, name, kind, to: ["file:line"] }], untyped }
+//   kind: call | new | jsx | use | type | import
+//   untyped: member names the compiler itself could not resolve (receiver is `any`)
+//
+// Usage: node oracle-edges.mjs <root> <out.json>      (needs `typescript` 5 or 6)
+
+import { writeFileSync, readdirSync, statSync, existsSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+import { createRequire } from "node:module";
+
+const require = createRequire(process.env.TS_FROM ?? import.meta.url);
+const ts = require("typescript");
+
+const root = resolve(process.argv[2]);
+const out = process.argv[3];
+const NOISE = new Set(["node_modules", "dist", "build", "coverage", ".next", "out", "vendor"]);
+const EXT = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+
+function walk(dir, acc = []) {
+  for (const e of readdirSync(dir)) {
+    if (e.startsWith(".") || NOISE.has(e)) continue;
+    const p = join(dir, e);
+    const st = statSync(p, { throwIfNoEntry: false });
+    if (!st) continue;
+    if (st.isDirectory()) walk(p, acc);
+    else if (EXT.test(e)) acc.push(p);
+  }
+  return acc;
+}
+
+const files = walk(root);
+const own = new Set(files);
+
+// Merge `paths` from the nearest tsconfig so aliases resolve as the project intends.
+let extra = {};
+const cfg = ts.findConfigFile(root, ts.sys.fileExists);
+if (cfg && !relative(root, cfg).startsWith("..")) {
+  const raw = ts.parseJsonConfigFileContent(ts.readConfigFile(cfg, ts.sys.readFile).config ?? {}, ts.sys, dirname(cfg));
+  const { paths, baseUrl, jsx, customConditions } = raw.options;
+  extra = { paths, baseUrl, jsx, customConditions, pathsBasePath: raw.options.pathsBasePath };
+}
+const program = ts.createProgram(files, {
+  allowJs: true,
+  target: ts.ScriptTarget.ESNext,
+  module: ts.ModuleKind.ESNext,
+  moduleResolution: ts.ModuleResolutionKind.Bundler,
+  allowImportingTsExtensions: true,
+  noEmit: true,
+  skipLibCheck: true,
+  esModuleInterop: true,
+  strict: true,
+  jsx: ts.JsxEmit.Preserve,
+  ...Object.fromEntries(Object.entries(extra).filter(([, v]) => v !== undefined)),
+});
+const checker = program.getTypeChecker();
+
+const isDeclName = (n) => n.parent && n.parent.name === n && !ts.isPropertyAccessExpression(n.parent)
+  && !ts.isImportSpecifier(n.parent) && !ts.isExportSpecifier(n.parent) && !ts.isImportClause(n.parent)
+  && !ts.isNamespaceImport(n.parent) && !ts.isShorthandPropertyAssignment(n.parent) && !ts.isJsxAttribute(n.parent)
+  && !ts.isMetaProperty(n.parent) && !ts.isBindingElement(n.parent);
+
+function kindOf(n) {
+  let e = n;
+  let p = n.parent;
+  if (ts.isPropertyAccessExpression(p) && p.name === n) { e = p; p = p.parent; }
+  while (p && (ts.isParenthesizedExpression(p) || ts.isNonNullExpression(p))) { e = p; p = p.parent; }
+  if (ts.isCallExpression(p) && p.expression === e) return "call";
+  if (ts.isTaggedTemplateExpression(p) && p.tag === e) return "call";
+  if (ts.isNewExpression(p) && p.expression === e) return "new";
+  if ((ts.isJsxOpeningElement(p) || ts.isJsxSelfClosingElement(p)) && p.tagName === e) return "jsx";
+  for (let q = n.parent; q; q = q.parent) {
+    if (ts.isImportDeclaration(q) || ts.isExportDeclaration(q) || ts.isImportEqualsDeclaration(q)) return "import";
+    if (ts.isTypeNode(q)) return "type";
+    if (ts.isStatement(q)) break;
+  }
+  return "use";
+}
+
+/** Definitions the engine is expected to know about. */
+function isTrackedDecl(d) {
+  if (ts.isFunctionDeclaration(d) || ts.isClassLike(d) || ts.isInterfaceDeclaration(d) || ts.isTypeAliasDeclaration(d)
+    || ts.isEnumDeclaration(d) || ts.isEnumMember(d) || ts.isMethodDeclaration(d) || ts.isMethodSignature(d)
+    || ts.isPropertyDeclaration(d) || ts.isPropertySignature(d) || ts.isAccessor(d)) return true;
+  if (ts.isParameter(d)) return ts.isParameterPropertyDeclaration(d, d.parent);
+  if (ts.isVariableDeclaration(d)) {
+    if (!ts.isIdentifier(d.name)) return false;
+    const i = d.initializer;
+    if (i && (ts.isArrowFunction(i) || ts.isFunctionExpression(i) || ts.isClassExpression(i))) return true;
+    const st = d.parent?.parent;
+    return !!st && ts.isVariableStatement(st) && ts.isSourceFile(st.parent);
+  }
+  if (ts.isPropertyAssignment(d)) return ts.isArrowFunction(d.initializer) || ts.isFunctionExpression(d.initializer);
+  return false;
+}
+
+const at = (sf, pos) => {
+  const { line, character } = sf.getLineAndCharacterOfPosition(pos);
+  return [line + 1, character + 1];
+};
+
+function targets(sym) {
+  if (!sym) return null;
+  if (sym.flags & ts.SymbolFlags.Alias) sym = checker.getAliasedSymbol(sym);
+  const set = new Set();
+  let any = false;
+  // Union/mapped members expose their parts.
+  const parts = sym.links?.containingType || sym.syntheticOrigin ? (checker.getRootSymbols(sym) ?? [sym]) : [sym];
+  for (const s of parts.length ? parts : [sym]) {
+    for (const d of s.declarations ?? []) {
+      any = true;
+      const sf = d.getSourceFile();
+      if (!own.has(sf.fileName) || !isTrackedDecl(d)) continue;
+      const nameNode = d.name ?? d;
+      set.add(`${relative(root, sf.fileName)}:${at(sf, nameNode.getStart(sf))[0]}`);
+    }
+  }
+  return { set, any };
+}
+
+const sites = [];
+const untyped = [];
+for (const sf of program.getSourceFiles()) {
+  if (!own.has(sf.fileName)) continue;
+  const file = relative(root, sf.fileName);
+  const ascii = /^[\x00-\x7f]*$/.test(sf.text);
+  let lastPos = 0, lastByte = 0;
+  const byteAt = (pos) => {
+    if (ascii) return pos;
+    if (pos < lastPos) { lastPos = 0; lastByte = 0; }
+    lastByte += Buffer.byteLength(sf.text.slice(lastPos, pos));
+    lastPos = pos;
+    return lastByte;
+  };
+  const visit = (n) => {
+    if ((ts.isIdentifier(n) || ts.isPrivateIdentifier(n)) && !isDeclName(n)) {
+      let sym;
+      if (ts.isShorthandPropertyAssignment(n.parent) && n.parent.name === n) sym = checker.getShorthandAssignmentValueSymbol(n.parent);
+      else if (ts.isBindingElement(n.parent) && ts.isObjectBindingPattern(n.parent.parent) && (n.parent.propertyName ?? n.parent.name) === n) {
+        const t = checker.getTypeAtLocation(n.parent.parent);
+        sym = checker.getPropertyOfType(t, n.text);
+      } else if (!(ts.isBindingElement(n.parent) && n.parent.name === n)) sym = checker.getSymbolAtLocation(n);
+      const t = targets(sym);
+      const [line, col] = at(sf, n.getStart(sf));
+      const pos = byteAt(n.getStart(sf));
+      if (t?.set.size) sites.push({ file, line, col, pos, name: n.text, kind: kindOf(n), to: [...t.set] });
+      else if (!t?.any && ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) untyped.push({ file, line, col, pos, name: n.text });
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+}
+
+const result = { root, files: files.length, sites, untyped };
+if (out) writeFileSync(out, JSON.stringify(result));
+const by = {};
+for (const s of sites) by[s.kind] = (by[s.kind] ?? 0) + 1;
+console.log(`${relative(process.cwd(), root) || root}: ${files.length} files, ${sites.length} resolved sites`, by, `untyped members: ${untyped.length}`, existsSync(join(root, "node_modules")) ? "" : "(no node_modules)");
