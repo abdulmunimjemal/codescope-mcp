@@ -1,0 +1,47 @@
+@@ img.ts
+export class Base {
+  open() {}
+}
+export class Img extends Base {
+  item = new Item()
+  save(item?: Doc) {
+    this.item.save() //> save=Item.save
+    super.open() //> open=Base.open
+    item?.save() //> save=Doc.save
+    return this
+  }
+  get isB() { return true }
+}
+export class Item { save() {} }
+export class Doc { save() {} slice() {} }
+@@ use.ts
+import { Img, Doc } from './img'
+new Img().save() //> save=Img.save
+export function f(o: unknown, all: Img[], m: Map<string, Doc>, x) {
+  (o as Img).save() //> save=Img.save
+  all[0].save() //> save=Img.save
+  all.forEach(i => i.save()) //> save=Img.save
+  for (const i of all) i.save() //> save=Img.save
+  all.map(i => i.item)[0].save() //> save=Item.save
+  m.get('a')?.save() //> save=Doc.save
+  ;[1, 2].slice(1) //> slice=-
+  if (all[0].isB) return //> isB=Img.isB
+  x.save() //> save=?
+  new Img().save().save().item //> save=Img.save item=Img.item
+}
+@@ client.ts
+class Client { send() {} }
+function makeClient() { return new Client() }
+const client = makeClient()
+export default client
+export const { send: go } = { send: () => 1 }
+@@ main.ts
+import client from './client'
+client.send() //> send=Client.send
+export async function g() {
+  const c = await load()
+  c.send() //> send=Client.send
+  const [a, b] = await Promise.all([load(), 3])
+  a.send() //> send=Client.send
+}
+async function load() { return client }

@@ -1,0 +1,23 @@
+@@ a.ts
+export function load() { return 1 }
+export const skip = 1
+export function util() {}
+@@ b.ts
+import { load, skip } from './a'
+export function one() {
+  const skip = () => 2
+  return skip() //> skip=one.skip
+}
+export function two() {
+  function load() { return 'inner' }
+  return load() //> load=b.ts:two.load
+}
+export function three(load: () => void) {
+  load() //> load=-
+}
+export const four = load() + skip //> load=a.ts:load skip=skip
+@@ c.ts
+export function wait() {
+  return new Promise<void>((resolve, reject) => { reject(1) }) //> reject=-
+}
+export function reject() {}

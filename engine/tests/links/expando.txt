@@ -1,0 +1,13 @@
+@@ menu.js
+const menu = {}
+menu.item = () => 1
+function Old() {}
+Old.prototype.draw = function () { return this.size() } //> size=Old.size
+Old.prototype.size = function () {}
+Old.make = function () { return new Old() }
+module.exports = { menu, Old }
+@@ use.js
+const { menu, Old } = require('./menu')
+menu.item() //> item=menu.item
+new Old().draw() //> draw=Old.draw
+Old.make().size() //> make=Old.make size=Old.size

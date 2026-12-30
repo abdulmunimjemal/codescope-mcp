@@ -26,7 +26,8 @@ impl Project {
     /// Does `(module, name)` in file `f` ask a project file for something it does not export?
     pub fn is_missing(&self, f: u32, (spec, name): &(Str, Name)) -> bool {
         match self.files[f as usize].dests.get(spec) {
-            Some(Dest::File(d)) => !crate::link::exports(&self.files, *d, *name),
+            // Any module can be required whole.
+            Some(Dest::File(d)) => *name != crate::facts::name("module.exports") && !crate::link::exports(&self.files, *d, *name),
             Some(Dest::Missing) => {
                 // What a build will put there is not missing.
                 spec.starts_with('.') && supported_or_bare(spec) && !spec.split('/').any(|p| matches!(p, "dist" | "build" | "lib" | "out" | "generated" | "__generated__" | "types"))

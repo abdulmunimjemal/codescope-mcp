@@ -240,6 +240,8 @@ pub enum ImportName {
     Named(Name),
     Default,
     Namespace,
+    /// `const x = require("m")`: whatever the module's `exports` ends up being.
+    Require,
 }
 
 #[derive(Debug, Clone)]

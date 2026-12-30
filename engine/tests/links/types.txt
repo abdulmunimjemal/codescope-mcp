@@ -1,0 +1,23 @@
+@@ user.ts
+export type User = { id: string; name: string }
+export interface Shape { area(): number }
+export class Sq implements Shape { area() { return 1 } }
+export class Circle implements Shape { area() { return 2 } }
+export enum Color { Red, Blue }
+@@ use.ts
+import type { User as Account, Shape } from './user'
+import { Color } from './user'
+export function rename(a: Account) { //> Account=User
+  return a.name //> name=User.name
+}
+export function total(all: Shape[]) {
+  return all.reduce((n, s) => n + s.area(), 0) //> area=Shape.area
+}
+export const red = Color.Red //> Red=Color.Red
+export type Id = Account['id'] //> id=User.id
+export function gen<T extends Shape>(x: T) { return x.area() } //> area=Shape.area
+export function pick<K extends keyof Account>(a: Account, k: K) { return a[k] }
+export function narrow(x: Account | Shape) {
+  if ('area' in x) return x.area() //> area=Shape.area
+  return x.id //> id=User.id
+}

@@ -1,0 +1,34 @@
+@@ list.tsx
+export function ListRoot() { return null }
+export default function Pill() { return null }
+@@ other.tsx
+export function Root() { return null }
+export function normalize() {}
+@@ ns.ts
+export { ListRoot as Root, default as Pill } from './list'
+@@ index.ts
+export * as List from './ns'
+export * as util from './util'
+export { Pill as Tag } from './ns'
+@@ util.ts
+export function normalize() {}
+@@ use.tsx
+import { List, util, Tag } from './index'
+export const a = <List.Root /> //> Root=list.tsx:ListRoot
+export const b = <Tag /> //> Tag=Pill
+util.normalize() //> normalize=util.ts:normalize
+@@ ext.ts
+import { useForm } from 'form-lib'
+useForm() //> useForm=-
+@@ decoy.ts
+export function useForm() {}
+@@ lazy.ts
+export async function go() {
+  const m = await import('./util')
+  m.normalize() //> normalize=util.ts:normalize
+  const { normalize } = await import('./util') //> normalize=util.ts:normalize
+  normalize()
+}
+@@ cjs.js
+const u = require('./util')
+u.normalize() //> normalize=util.ts:normalize

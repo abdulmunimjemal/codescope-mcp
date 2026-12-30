@@ -383,7 +383,10 @@ enum Key<'a> {
 }
 
 const MAX_DEPTH: u32 = 160;
+/// Work allowed for one reference, and for a file before it gets much less.
 const MAX_STEPS: u32 = 100_000;
+const MAX_FILE_STEPS: u64 = 4_000_000;
+const FEW_STEPS: u32 = 2_000;
 
 struct Eval<'g, 'a> {
     files: &'g [File],
@@ -398,6 +401,7 @@ struct Eval<'g, 'a> {
     local: FxHashMap<Key<'a>, Option<V<'a>>>,
     depth: u32,
     steps: u32,
+    spent: u64,
     tainted: bool,
     limited: bool,
     unknown: V<'a>,
@@ -414,7 +418,7 @@ macro_rules! names {
     ($($id:ident = $s:expr;)*) => { $(const $id: Name = nm($s);)* };
 }
 names! {
-    DEFAULT = "default"; MODULE_EXPORTS = "module.exports"; THEN = "then"; CATCH = "catch"; FINALLY = "finally";
+    DEFAULT = "default"; EXPORTS = "exports"; MODULE = "module"; MODULE_EXPORTS = "module.exports"; THEN = "then"; CATCH = "catch"; FINALLY = "finally";
     N_NAME = "name"; PROTOTYPE = "prototype"; LENGTH = "length"; BIND = "bind"; CALL = "call"; APPLY = "apply"; TO_STRING = "toString";
     FIND = "find"; FIND_LAST = "findLast"; POP = "pop"; SHIFT = "shift"; AT = "at"; FILTER = "filter"; SLICE = "slice";
     REVERSE = "reverse"; SORT = "sort"; TO_SORTED = "toSorted"; TO_REVERSED = "toReversed"; SPLICE = "splice"; VALUES = "values";
@@ -451,6 +455,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             local: FxHashMap::default(),
             depth: 0,
             steps: 0,
+            spent: 0,
             tainted: false,
             limited: false,
             unknown,
@@ -548,6 +553,7 @@ impl<'g, 'a> Eval<'g, 'a> {
     // ── Entry points ──────────────────────────────────────────────────────
 
     fn start(&mut self) {
+        self.spent += self.steps as u64;
         self.steps = 0;
         self.depth = 0;
         self.tainted = false;
@@ -557,6 +563,7 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     fn link_file(&mut self, f: u32, out: &mut Links) {
         let facts = self.facts(f);
+        (self.steps, self.spent) = (0, 0);
         for (i, r) in facts.refs.iter().enumerate() {
             self.start();
             let (defs, unknown) = self.resolve(f, r.target);
@@ -687,6 +694,8 @@ impl<'g, 'a> Eval<'g, 'a> {
                 Export::Sym(s) => self.sym_target_in(f, *s, seen),
                 Export::Ex(e) => match facts.exs[*e as usize] {
                     Ex::Sym(s) => self.sym_target_in(f, s, seen),
+                    Ex::Class(def) => Exported::Defs(vec![Gid { file: f, def }]),
+                    Ex::Module(ref spec) => via(spec).map_or_else(|e| e, |d| self.required_module(d, seen)),
                     _ => Exported::Ex(f, *e),
                 },
                 Export::Namespace(spec) => via(spec).map_or_else(|e| e, Exported::Module),
@@ -707,7 +716,77 @@ impl<'g, 'a> Eval<'g, 'a> {
                 }
             }
         }
-        if external { Exported::External } else { Exported::Missing }
+        if external {
+            return Exported::External;
+        }
+        if name != MODULE_EXPORTS && name != DEFAULT {
+            return self.assigned_export(f, name, seen);
+        }
+        Exported::Missing
+    }
+
+    /// What `require` of file `d` gives.
+    fn required_module(&self, d: u32, seen: &mut Vec<(u32, Name)>) -> Exported {
+        match self.export_in(d, MODULE_EXPORTS, seen) {
+            Exported::Missing => Exported::Module(d),
+            // `module.exports = { load }` is a list of exports, not an object of its own.
+            Exported::Ex(f, e) if f == d && matches!(self.facts(f).exs[e as usize], Ex::Obj(_)) => Exported::Module(d),
+            e => e,
+        }
+    }
+
+    /// `name` as a member of what a CommonJS module assigned to `module.exports`.
+    fn assigned_export(&self, f: u32, name: Name, seen: &mut Vec<(u32, Name)>) -> Exported {
+        let (at, shape, on_type) = match self.export_in(f, MODULE_EXPORTS, seen) {
+            Exported::Ex(at, e) => match &self.facts(at).exs[e as usize] {
+                Ex::Obj(s) => (at, *s, false),
+                Ex::Module(spec) => match self.dest(at, spec) {
+                    Dest::File(d) => return self.export_in(d, name, seen),
+                    Dest::External => return Exported::External,
+                    Dest::Missing => return Exported::Missing,
+                },
+                _ => return Exported::Missing,
+            },
+            Exported::Defs(ds) => {
+                let Some(g) = ds.first() else { return Exported::Missing };
+                let d = self.def(*g);
+                match (d.shape, d.init.map(|e| &self.facts(g.file).exs[e as usize])) {
+                    (Some(s), _) => (g.file, s, true),
+                    (_, Some(Ex::Obj(s))) => (g.file, *s, false),
+                    _ => return Exported::Missing,
+                }
+            }
+            Exported::Module(d) => return self.export_in(d, name, seen),
+            Exported::External => return Exported::External,
+            _ => return Exported::Missing,
+        };
+        let sh = &self.facts(at).shapes[shape as usize];
+        let Some(m) = sh.members.iter().rev().find(|m| m.name == name && m.is_static == on_type) else {
+            // `module.exports = { ...require("./a"), b }`
+            for e in sh.spreads.iter().rev() {
+                let from = match &self.facts(at).exs[*e as usize] {
+                    Ex::Module(spec) => match self.dest(at, spec) {
+                        Dest::File(d) => Exported::Module(d),
+                        _ => continue,
+                    },
+                    Ex::Sym(s) => self.sym_target_in(at, *s, seen),
+                    _ => continue,
+                };
+                if let Exported::Module(d) = from
+                    && let found @ (Exported::Defs(_) | Exported::Ex(..) | Exported::Module(_)) = self.export_in(d, name, seen)
+                {
+                    return found;
+                }
+            }
+            return Exported::Missing;
+        };
+        match (m.ex.map(|e| (e, &self.facts(at).exs[e as usize])), m.def) {
+            // `{ load }` or `{ load: loadAll }`: what matters is what it names.
+            (Some((_, Ex::Sym(s))), _) => self.sym_target_in(at, *s, seen),
+            (_, Some(def)) => Exported::Defs(vec![Gid { file: at, def }]),
+            (Some((e, _)), None) => Exported::Ex(at, e),
+            _ => Exported::Missing,
+        }
     }
 
     fn sym_target(&self, f: u32, s: SymIx) -> Exported {
@@ -732,6 +811,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                     Exported::Missing => self.export_in(d, MODULE_EXPORTS, seen),
                     e => e,
                 },
+                (Dest::File(d), ImportName::Require) => self.required_module(d, seen),
             },
             _ => Exported::Sym(f, s),
         }
@@ -806,7 +886,7 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     fn enter(&mut self) -> bool {
         self.steps += 1;
-        if self.depth >= MAX_DEPTH || self.steps > MAX_STEPS {
+        if self.depth >= MAX_DEPTH || self.steps > (if self.spent > MAX_FILE_STEPS { FEW_STEPS } else { MAX_STEPS }) {
             self.tainted = true;
             self.limited = true;
             return false;
@@ -1149,6 +1229,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         let facts = self.facts(f);
         match &facts.exs[e as usize] {
             Ex::Sym(s) => self.sym_value(f, *s),
+            Ex::Global(EXPORTS) if is_script(&self.files[f as usize].path) => self.v(N::Module(f)),
             Ex::Global(n) => match self.amb.globals.get(n) {
                 Some(ds) => {
                     let v = self.exported_value(Exported::Defs(ds.clone()));
@@ -1171,6 +1252,16 @@ impl<'g, 'a> Eval<'g, 'a> {
             },
             Ex::Member(o, name) => {
                 if let Ex::Global(g) = facts.exs[*o as usize] {
+                    if is_script(&self.files[f as usize].path) {
+                        if (g, *name) == (MODULE, EXPORTS) {
+                            let e = self.required_module(f, &mut vec![]);
+                            return self.exported_value(e);
+                        }
+                        if g == EXPORTS {
+                            let e = self.export(f, *name);
+                            return self.exported_value(e);
+                        }
+                    }
                     return self.global_member(g, *name);
                 }
                 let v = self.ex(f, *o);
@@ -1211,10 +1302,10 @@ impl<'g, 'a> Eval<'g, 'a> {
                 self.union(vs)
             }
             Ex::Module(spec) => match self.dest(f, spec) {
-                Dest::File(d) => match self.export(d, MODULE_EXPORTS) {
-                    Exported::Missing => self.v(N::Module(d)),
-                    e => self.exported_value(e),
-                },
+                Dest::File(d) => {
+                    let e = self.required_module(d, &mut vec![]);
+                    self.exported_value(e)
+                }
                 Dest::External => self.ext,
                 Dest::Missing => self.unknown,
             },
@@ -1271,6 +1362,8 @@ impl<'g, 'a> Eval<'g, 'a> {
                 }
                 self.inst(g, &ta)
             }
+            // A function with members of its own to give: `function Old() { this.x = 1 }`.
+            N::Over(g, _) if self.def(g).shape.is_some() || self.def(g).extends.is_some() => self.inst(g, &[]),
             N::Ext => self.ext,
             _ => self.unknown,
         }
@@ -2089,6 +2182,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                     let args = self.tys(g.file, &d.extends_args, env);
                     self.inst(b, &args)
                 }
+                N::Over(b, _) if d.kind == Kind::Function => self.inst(b, &[]),
                 _ => v,
             });
         }
@@ -2311,6 +2405,12 @@ impl<'g, 'a> Eval<'g, 'a> {
             N::Fn(..) | N::Over(..) => {
                 if name == BIND {
                     out.values.push(v);
+                    return true;
+                }
+                if let N::Over(g, _) = *v.0
+                    && let Some(s) = self.def(g).shape
+                    && self.shape_member(g.file, s, name, true, &[], out, d)
+                {
                     return true;
                 }
                 out.unknown |= !matches!(name, CALL | APPLY | N_NAME | LENGTH | TO_STRING);
