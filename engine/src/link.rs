@@ -53,6 +53,8 @@ pub struct Links {
     pub partial: Vec<(u32, u32)>,
     /// Members of a project class that only its base class from outside could supply.
     pub inherited: Vec<(u32, u32)>,
+    /// Object literals without a member their type requires: (file, literal, member).
+    pub lacking: Vec<(u32, ShapeIx, Gid)>,
     /// member -> the same member on a base class or interface.
     pub overrides: Vec<(Gid, Gid)>,
     /// References whose evaluation hit a safety limit.
@@ -104,6 +106,12 @@ static LIB: std::sync::LazyLock<Lib> = std::sync::LazyLock::new(|| {
             lib.members.insert(s, names);
         }
     }
+    // Iterators and matches are followed as arrays; `string | number` as a string.
+    let more = |l: &mut FxHashSet<Name>, w: &str| l.extend(w.split(' ').map(nm));
+    for s in [Std::Array, Std::Tuple] {
+        more(lib.members.entry(s).or_default(), "next return throw value done toArray drop take groups index input indices");
+    }
+    more(lib.members.entry(Std::Str).or_default(), "toFixed toPrecision toExponential description");
     lib
 });
 
@@ -182,6 +190,7 @@ pub fn link(files: &[File]) -> Links {
         out.absent.extend(p.absent);
         out.partial.extend(p.partial);
         out.inherited.extend(p.inherited);
+        out.lacking.extend(p.lacking);
         out.overrides.extend(p.overrides);
         out.limited += p.limited;
     }
@@ -191,6 +200,7 @@ pub fn link(files: &[File]) -> Links {
     out.absent.sort_unstable();
     out.partial.sort_unstable();
     out.inherited.sort_unstable();
+    out.lacking.sort_unstable();
     out.overrides.sort_unstable();
     out.overrides.dedup();
     out
@@ -564,6 +574,22 @@ impl<'g, 'a> Eval<'g, 'a> {
             } else if self.is_partial(f, r) {
                 out.partial.push((f, i as u32));
             }
+        }
+        for (i, sh) in facts.shapes.iter().enumerate() {
+            let Some(c) = sh.ctx else { continue };
+            if sh.cast || sh.open || is_script(&self.files[f as usize].path) {
+                continue;
+            }
+            self.start();
+            let want = self.expected(f, c);
+            let Some(need) = self.required(want, 0).filter(|n| !n.is_empty()) else { continue };
+            let me = self.v(N::Shape(f, i as u32, &[]));
+            let Some(have) = self.keys(me, 0) else { continue };
+            if self.limited || self.tainted || self.is_choice(f, c) {
+                continue;
+            }
+            let missing = need.into_iter().filter(|(n, _)| have.binary_search(n).is_err());
+            out.lacking.extend(missing.map(|(_, d)| (f, i as u32, d)));
         }
         for (i, d) in facts.defs.iter().enumerate() {
             let me = Gid { file: f, def: i as u32 };
@@ -1756,8 +1782,11 @@ impl<'g, 'a> Eval<'g, 'a> {
                         && self.lib.statics.get(&g).is_some_and(|m| !m.contains(&name));
                 }
                 // A check may have narrowed it to a type that has this, if any does.
-                if self.is_narrowed(f, o) && self.amb.members.contains(&name) {
-                    return false;
+                if self.is_narrowed(f, o) {
+                    let v = self.ex(f, o);
+                    if self.amb.members.contains(&name) || !self.is_ours(v, 0) {
+                        return false;
+                    }
                 }
                 (self.ex(f, o), name)
             }
@@ -1785,6 +1814,71 @@ impl<'g, 'a> Eval<'g, 'a> {
             && self.has_not(v, name)
             && !self.limited
             && !self.tainted
+    }
+
+    /// Does this context come from a call with several signatures? Which one is
+    /// meant is then a guess.
+    fn is_choice(&mut self, f: u32, c: CtxIx) -> bool {
+        let facts = self.facts(f);
+        let up = match facts.ctxs[c as usize] {
+            Ctx::Ty(_) | Ctx::To(_) => return false,
+            Ctx::Elem(up) => Some(up),
+            Ctx::Prop(s, _) => facts.shapes[s as usize].ctx,
+            Ctx::Ret(fx) if facts.funcs[fx as usize].ret.is_some() => return false,
+            Ctx::Ret(fx) => facts.funcs[fx as usize].ctx,
+            Ctx::Arg(call, _) => {
+                let (Ex::Call(callee, ..) | Ex::New(callee, ..)) = facts.exs[call as usize] else { return true };
+                let v = self.ex(f, callee);
+                return match *v.0 {
+                    N::Fn(..) => false,
+                    N::Over(g, _) => self.def(g).funcs.len() != 1,
+                    N::Static(g) => {
+                        let ctor = self.constructor(g);
+                        !matches!(ctor.0, N::Fn(..)) && !matches!(ctor.0, N::Over(g, _) if self.def(*g).funcs.len() == 1)
+                    }
+                    _ => true,
+                };
+            }
+        };
+        up.is_none_or(|c| self.is_choice(f, c))
+    }
+
+    /// Members an object written for `v` cannot leave out.
+    fn required(&mut self, v: V<'a>, d: u32) -> Option<Vec<(Name, Gid)>> {
+        if d > 8 {
+            return None;
+        }
+        let own = |x: &Self, f: u32, s: ShapeIx| {
+            let ms = x.facts(f).shapes[s as usize].members.iter();
+            ms.filter(|m| !m.optional && !m.is_static).filter_map(|m| Some((m.name, Gid { file: f, def: m.def? }))).collect::<Vec<_>>()
+        };
+        match *v.0 {
+            N::Shape(f, s, _) => Some(own(self, f, s)),
+            N::Inst(g, a) if matches!(self.def(g).kind, Kind::Interface | Kind::Type) => {
+                let mut out = vec![];
+                for g in std::iter::once(g).chain(self.amb.adds.get(&g).into_iter().flatten().copied()) {
+                    if let Some(s) = self.def(g).shape {
+                        out.extend(own(self, g.file, s));
+                    }
+                }
+                let env = self.bind(g.file, &self.def(g).tparams, a);
+                for b in self.bases(g, env) {
+                    // A member declared again closer by decides whether it is optional.
+                    let shape = self.def(g).shape.map(|s| &self.facts(g.file).shapes[s as usize].members);
+                    let near = |n: Name| shape.is_some_and(|ms| ms.iter().any(|m| m.name == n));
+                    out.extend(self.required(b, d + 1).unwrap_or_default().into_iter().filter(|(n, _)| !near(*n)));
+                }
+                Some(out)
+            }
+            N::Inter(u) => {
+                let mut out = vec![];
+                for v in u {
+                    out.extend(self.required(*v, d + 1).unwrap_or_default());
+                }
+                Some(out)
+            }
+            _ => None,
+        }
     }
 
     fn is_inherited(&mut self, f: u32, r: &Ref) -> bool {
@@ -1913,7 +2007,8 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn global_ty(&mut self, n: Name, a: &[V<'a>]) -> V<'a> {
-        let at = |i: usize| a.get(i).copied().unwrap_or(self.unknown);
+        let unknown = self.unknown;
+        let at = |i: usize| a.get(i).copied().unwrap_or(unknown);
         let first = at(0);
         match n {
             G_ARRAY | G_READONLY_ARRAY | G_ITERABLE | G_ASYNC_ITERABLE | G_ITERATOR | G_ASYNC_ITERATOR | G_GENERATOR
@@ -1934,7 +2029,28 @@ impl<'g, 'a> Eval<'g, 'a> {
                     all.into_iter().filter(|k| other.contains(k) == (n == EXTRACT)).map(|k| self.v(N::Lit(k))).collect();
                 self.union(vs)
             }
-            PARTIAL | REQUIRED | READONLY | PICK | NON_NULLABLE | EXTRACT | EXCLUDE | THIS_TYPE | NO_INFER => first,
+            EXCLUDE | EXTRACT if matches!(first.0, N::Union(_)) => {
+                let N::Union(u) = *first.0 else { return first };
+                let other = at(1);
+                let callable = |v: V| matches!(v.0, N::Fn(..) | N::Over(..));
+                let fits = |x: &mut Self, v: V<'a>| x.assignable(v, other) == Some(true) || callable(v) && callable(other);
+                let vs = u.iter().copied().filter(|v| fits(self, *v) == (n == EXTRACT)).collect();
+                self.union(vs)
+            }
+            // The same members, not all of them needed.
+            PARTIAL | THIS_TYPE => self.v(N::Omit(first, &[])),
+            PICK => {
+                let names = match (self.keys(first, 0), literals(at(1))) {
+                    (Some(mut all), Some(some)) => {
+                        all.retain(|k| !some.contains(k));
+                        all
+                    }
+                    _ => vec![],
+                };
+                let names = self.arena.alloc_slice_copy(&names);
+                self.v(N::Omit(first, names))
+            }
+            REQUIRED | READONLY | NON_NULLABLE | EXTRACT | EXCLUDE | NO_INFER => first,
             OMIT => {
                 match literals(at(1)) {
                     Some(n) => {
@@ -2470,6 +2586,18 @@ impl<'g, 'a> Eval<'g, 'a> {
                     s.is_none_or(|s| !self.facts(g.file).shapes[s as usize].calls.is_empty()) || !self.def(g).bases.is_empty()
                 }
                 N::Std(..) => false,
+                N::Fn(..) | N::Over(..) => {
+                    // `() => ({ ... })` fits if what it returns does.
+                    if let N::Fn(cf, fx, _) = *a.0
+                        && let [r] = self.facts(cf).funcs[fx as usize].rets[..]
+                        && let Ex::Obj(s) = self.facts(cf).exs[r as usize]
+                    {
+                        let ra = self.v(N::Shape(cf, s, &[]));
+                        let rp = self.returns(p);
+                        return self.fits_in(ra, rp, d + 1, false);
+                    }
+                    true
+                }
                 _ => true,
             },
             (N::Shape(..) | N::Inst(..), _) if callable(p) => false,
@@ -2494,20 +2622,8 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     /// Does `p` require a member that object literal `sh` does not have?
-    fn needs_more(&self, p: V<'a>, sh: &Shape) -> bool {
-        let (f, s) = match *p.0 {
-            N::Shape(f, s, _) => (f, s),
-            N::Inst(g, _) => match self.def(g).shape {
-                Some(s) if self.def(g).kind == Kind::Interface => (g.file, s),
-                _ => return false,
-            },
-            N::Inter(u) => return u.iter().any(|p| self.needs_more(*p, sh)),
-            _ => return false,
-        };
-        self.facts(f).shapes[s as usize]
-            .members
-            .iter()
-            .any(|m| !m.optional && !m.is_static && !sh.members.iter().any(|x| x.name == m.name))
+    fn needs_more(&mut self, p: V<'a>, sh: &Shape) -> bool {
+        self.required(p, 0).is_some_and(|r| r.iter().any(|(n, _)| !sh.members.iter().any(|m| m.name == *n)))
     }
 
     fn any_fits(&mut self, pairs: Vec<(V<'a>, V<'a>)>, d: u32) -> Option<bool> {

@@ -511,6 +511,7 @@ impl<'s> X<'s> {
                     Expression::StringLiteral(s) => self.ex(Ex::Member(o, nm(&js(&s.value)))),
                     Expression::NumericLiteral(n) => self.ex(Ex::Member(o, nm(&n.value.to_string()))),
                     Expression::Identifier(i) => self.ex(Ex::IndexBy(o, nm(&format!("[{}]", i.name)))),
+                    Expression::StaticMemberExpression(m) if root_ident(&m.object) == Some("Symbol") => self.ex(Ex::Unknown),
                     _ => self.ex(Ex::Index(o)),
                 }
             }
@@ -527,6 +528,8 @@ impl<'s> X<'s> {
                     match &m.expression {
                         Expression::StringLiteral(s) => self.ex(Ex::Member(o, nm(js(&s.value)))),
                         Expression::Identifier(i) => self.ex(Ex::IndexBy(o, nm(&format!("[{}]", i.name)))),
+                        // `list[Symbol.iterator]` is not an element.
+                        Expression::StaticMemberExpression(m) if root_ident(&m.object) == Some("Symbol") => self.ex(Ex::Unknown),
                         _ => self.ex(Ex::Index(o)),
                     }
                 }

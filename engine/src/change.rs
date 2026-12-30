@@ -259,8 +259,8 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
 
     let (g, og) = (Graph::new(&now), Graph::new(&old));
     let (mut changed, survives, top_level) = compare(&g, &og, &pairs);
-    let bad_calls = bad_calls(&g, &changed);
-    let lacks = lacks(&g, &changed);
+    let bad_calls = bad_calls(&g, &og, &changed, &pairs);
+    let lacks = lacks(&g, &og, &pairs, &now_ix);
     let (broken, retargeted) = broken(&g, &og, &pairs, &now_ix, &survives, &changed, &bad_calls);
     let (no_member, undeclared) = invented(&g, &og, &pairs, &broken);
     prune(&g, &og, &mut changed);
@@ -667,70 +667,145 @@ pub fn signatures<'p>(g: &Graph<'p>, d: Gid) -> Vec<&'p Func> {
     of(def)
 }
 
-fn bad_calls(g: &Graph, changed: &[Changed]) -> Vec<BadCall> {
-    let mut out = vec![];
+type Takes = (u32, Option<u32>);
+
+/// A call that passes a number of arguments no signature takes.
+fn misfit(g: &Graph, u: (u32, u32)) -> Option<(Gid, u8, Takes)> {
+    let r = g.rf(u);
+    let n = r.argc?;
+    let mut t = g.targets(u.0, u.1);
+    let (Some(to), None) = (t.next(), t.next()) else { return None };
+    let d = g.def(to);
+    // JavaScript lets a call leave arguments out, and `<Component/>` is another kind of call.
+    if is_script(g.path(to.file)) || is_script(g.path(u.0)) || r.kind == RefKind::Jsx || d.ty.is_some() && d.funcs.is_empty() {
+        return None;
+    }
+    let facts = g.facts(to.file);
+    let as_member = d.owner.and_then(|o| facts.defs[o as usize].shape).and_then(|s| {
+        facts.shapes[s as usize].members.iter().find(|m| m.def == Some(to.def))
+    });
+    // The type decides, not the function given; a getter is not what is called.
+    if as_member.is_some_and(|m| m.accessor || m.ty.is_some() && d.funcs.len() < 2 && d.kind == Kind::Property || m.ty.is_some() && m.ex.is_some()) {
+        return None;
+    }
+    // `this` in an object literal is whatever the object is given to.
+    let exs = &g.facts(u.0).exs;
+    if let Target::Ex(e) = r.target
+        && let Ex::Member(o, _) = exs[e as usize]
+        && matches!(exs[o as usize], Ex::This(ThisCtx::Shape(_)))
+    {
+        return None;
+    }
+    let sigs = signatures(g, to);
+    if sigs.is_empty() || sigs.iter().any(|s| n as u32 >= s.required && (s.rest || n as usize <= s.params.len())) {
+        return None;
+    }
+    // `mutate(variables: T)` takes nothing when `T` is `void`.
+    let generic = |t: TyId| matches!(facts.tys[t as usize], Ty::Sym(s, _) if matches!(facts.syms[s as usize].src, SymSrc::TypeParam(..)));
+    if sigs.iter().any(|s| s.params.get(n as usize).is_some_and(|p| p.1.is_some_and(generic))) {
+        return None;
+    }
+    if g.facts(u.0).excused.iter().any(|l| (r.line..r.line + 8).contains(l)) {
+        return None;
+    }
+    let min = sigs.iter().map(|s| s.required).min().unwrap_or(0);
+    let max = if sigs.iter().any(|s| s.rest) { None } else { sigs.iter().map(|s| s.params.len() as u32).max() };
+    Some((to, n, (min, max)))
+}
+
+/// Calls that do not fit: on lines the change wrote, and of functions it changed.
+fn bad_calls(g: &Graph, og: &Graph, changed: &[Changed], pairs: &[Pair]) -> Vec<BadCall> {
+    let mut at: Vec<(u32, u32)> = vec![];
     for c in changed.iter().filter(|c| c.what == What::Signature) {
-        let d = g.def(c.def);
-        // JavaScript lets a call leave arguments out.
-        if is_script(g.path(c.def.file)) {
-            continue;
-        }
-        let to = match (&*d.name, d.owner) {
+        let to = match (&*g.def(c.def).name, g.def(c.def).owner) {
             ("constructor", Some(o)) => Gid { file: c.def.file, def: o },
             _ => c.def,
         };
-        let sigs = signatures(g, to);
-        if sigs.is_empty() || (d.ty.is_some() && d.funcs.is_empty()) {
-            continue;
-        }
-        let min = sigs.iter().map(|s| s.required).min().unwrap_or(0);
-        let max = if sigs.iter().any(|s| s.rest) { None } else { sigs.iter().map(|s| s.params.len() as u32).max() };
-        for u in g.uses(to) {
-            let r = g.rf(u);
-            let Some(n) = r.argc else { continue };
-            let fits = sigs.iter().any(|s| n as u32 >= s.required && (s.rest || n as usize <= s.params.len()));
-            // `<Component/>` and `new` through a subclass are other kinds of call.
-            let excused = g.facts(u.0).excused.iter().any(|l| (r.line..r.line + 8).contains(l));
-            if !fits && !excused && r.kind != RefKind::Jsx && !is_script(g.path(u.0)) && g.targets(u.0, u.1).count() == 1 {
-                out.push(BadCall { at: u, to, passes: n, needs: (min, max) });
-            }
-        }
+        at.extend(g.uses(to));
     }
+    for p in pairs {
+        let Some((f, _)) = p.new else { continue };
+        let refs = g.facts(f).refs.iter().enumerate();
+        at.extend(refs.filter(|(_, r)| r.argc.is_some() && fresh(p.change, r.line)).map(|(i, _)| (f, i as u32)));
+    }
+    at.sort_unstable();
+    at.dedup();
+    // Called like that before, and it worked: something here is not understood.
+    let mut usual: FxHashMap<Gid, bool> = FxHashMap::default();
+    let mut odd = |to: Gid| {
+        *usual.entry(to).or_insert_with(|| {
+            let t = title(g.facts(to.file), to.def);
+            let same = og.p.files.iter().position(|f| f.path == g.path(to.file)).map(|f| f as u32);
+            same.is_some_and(|f| {
+                let d = (0..og.facts(f).defs.len() as u32).find(|d| title(og.facts(f), *d) == t);
+                d.is_some_and(|def| og.uses(Gid { file: f, def }).any(|u| misfit(og, u).is_some()))
+            })
+        })
+    };
+    let mut out: Vec<BadCall> = at
+        .into_iter()
+        .filter_map(|u| misfit(g, u).map(|(to, passes, needs)| BadCall { at: u, to, passes, needs }))
+        .filter(|b| !odd(b.to))
+        .collect();
     out.sort_by_key(|b| (b.at.0, g.rf(b.at).line));
     out
 }
 
-/// Object literals for a type that gained a required member they do not have.
-fn lacks(g: &Graph, changed: &[Changed]) -> Vec<Lacks> {
+fn lacking<'g>(g: &'g Graph) -> impl Iterator<Item = ((u32, u32), Gid)> + 'g {
+    g.p.links.lacking.iter().map(|&(f, s, d)| ((f, g.facts(f).shapes[s as usize].line), d)).filter(|((f, l), _)| {
+        !g.facts(*f).excused.iter().any(|x| (*l..*l + 3).contains(x))
+    })
+}
+
+/// Objects that lack a required member now and did not before.
+fn lacks(g: &Graph, og: &Graph, pairs: &[Pair], now_ix: &FxHashMap<String, u32>) -> Vec<Lacks> {
+    let by_old: FxHashMap<u32, &Pair> = pairs.iter().filter_map(|p| Some((p.old?.0, p))).collect();
+    let mut before: FxHashSet<((u32, u32), String)> = FxHashSet::default();
+    let mut usual: FxHashSet<String> = FxHashSet::default();
+    for ((f, line), d) in lacking(og) {
+        let now = match by_old.get(&f) {
+            Some(p) => p.new.and_then(|n| Some((n.0, moved(&p.change.hunks, line)?))),
+            None => now_ix.get(og.path(f)).map(|n| (*n, line)),
+        };
+        let t = og.title(d);
+        if let Some(n) = now {
+            before.insert((n, t.clone()));
+        }
+        usual.insert(t);
+    }
+    let mut out: Vec<Lacks> = lacking(g)
+        .filter(|(at, d)| {
+            let t = g.title(*d);
+            !usual.contains(&t) && !before.contains(&(*at, t))
+        })
+        .map(|(at, member)| Lacks { at, member })
+        .collect();
+    out.sort_by_key(|l| (l.at, l.member));
+    out.dedup_by_key(|l| (l.at, l.member));
+    out
+}
+
+/// Everything this engine would object to if the whole project were new. In a
+/// project that compiles, each of these is a mistake of the engine.
+pub fn audit(p: &Project) -> Vec<String> {
+    let g = Graph::new(p);
     let mut out = vec![];
-    for c in changed.iter().filter(|c| matches!(c.what, What::Added | What::Signature)) {
-        let facts = g.facts(c.def.file);
-        let d = g.def(c.def);
-        let Some(o) = d.owner else { continue };
-        let owner = &facts.defs[o as usize];
-        if !matches!(owner.kind, Kind::Interface | Kind::Type) {
-            continue;
+    let ok = |f: u32, l: u32| !is_script(g.path(f)) && !g.facts(f).excused.contains(&l);
+    for &u in &p.links.absent {
+        let r = g.rf(u);
+        if ok(u.0, r.line) {
+            let text = std::fs::read_to_string(p.root.join(g.path(u.0))).unwrap_or_default();
+            out.push(format!("member    {}:{} {}", g.path(u.0), r.line, word_at(&text, r.pos)));
         }
-        let Some(shape) = facts.shapes.iter().find(|s| s.owner == Some(o)) else { continue };
-        if shape.members.iter().any(|m| m.def == Some(c.def.def) && m.optional) {
-            continue;
-        }
-        let mut seen: FxHashSet<(u32, ShapeIx)> = FxHashSet::default();
-        for m in shape.members.iter().filter_map(|m| m.def) {
-            for u in g.uses(Gid { file: c.def.file, def: m }) {
-                let Target::Key(s, _) = g.rf(u).target else { continue };
-                if !seen.insert((u.0, s)) {
-                    continue;
-                }
-                let lit = &g.facts(u.0).shapes[s as usize];
-                if lit.spreads.is_empty() && !lit.open && !lit.cast && !lit.members.iter().any(|m| m.name == name(&d.name)) {
-                    out.push(Lacks { at: (u.0, lit.line), member: c.def });
-                }
+    }
+    out.extend(lacking(&g).map(|((f, l), d)| format!("lacks     {}:{l} {}", g.path(f), g.title(d))));
+    for (f, file) in p.files.iter().enumerate() {
+        for i in 0..file.facts.refs.len() as u32 {
+            if let Some((to, n, needs)) = misfit(&g, (f as u32, i)) {
+                out.push(format!("arguments {}:{} {} passes {n} needs {needs:?}", file.path, file.facts.refs[i as usize].line, g.title(to)));
             }
         }
     }
-    out.sort_by_key(|l| l.at);
-    out.dedup_by_key(|l| (l.at, l.member));
     out
 }
 
