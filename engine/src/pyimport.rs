@@ -1,0 +1,127 @@
+//! Which file a Python import means, from the files of one snapshot.
+
+use crate::link::{Dest, File};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::path::Path;
+use std::sync::LazyLock;
+
+static STDLIB: LazyLock<FxHashSet<&str>> = LazyLock::new(|| include_str!("py_stdlib.txt").lines().collect());
+
+pub struct Modules<'f> {
+    files: FxHashMap<&'f str, u32>,
+    /// Folders that packages and scripts are imported from, shallowest first.
+    roots: Vec<String>,
+    /// First part of every importable name, to tell a missing module from a foreign one.
+    tops: FxHashSet<String>,
+}
+
+fn parent(p: &str) -> &str {
+    p.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+fn join(dir: &str, name: &str) -> String {
+    if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }
+}
+
+impl<'f> Modules<'f> {
+    pub fn new(root: &Path, all: &'f [File]) -> Self {
+        let files: FxHashMap<&str, u32> =
+            all.iter().enumerate().filter(|(_, f)| f.facts.py).map(|(i, f)| (f.path.as_str(), i as u32)).collect();
+        let mut m = Modules { files, roots: vec![String::new()], tops: FxHashSet::default() };
+        let mut dirs: FxHashSet<&str> = FxHashSet::default();
+        for p in m.files.keys() {
+            let mut d = parent(p);
+            while dirs.insert(d) && !d.is_empty() {
+                d = parent(d);
+            }
+        }
+        let mut roots: Vec<String> = dirs
+            .iter()
+            .filter(|d| !m.is_package(d))
+            .filter(|d| {
+                let has_package = m.files.keys().any(|p| parent(parent(p)) == **d && p.ends_with("/__init__.py"));
+                has_package || ["pyproject.toml", "setup.py", "setup.cfg"].iter().any(|f| root.join(d).join(f).exists())
+            })
+            .map(|d| d.to_string())
+            .collect();
+        roots.sort_by_key(|r| (r.matches('/').count(), r.clone()));
+        m.roots.extend(roots);
+        m.roots.dedup();
+        for r in &m.roots {
+            for p in m.files.keys() {
+                let rest = if r.is_empty() { Some(*p) } else { p.strip_prefix(r.as_str()).and_then(|x| x.strip_prefix('/')) };
+                if let Some(top) = rest.and_then(|x| x.split('/').next()) {
+                    m.tops.insert(top.trim_end_matches(".py").to_string());
+                }
+            }
+        }
+        m
+    }
+
+    fn is_package(&self, dir: &str) -> bool {
+        !dir.is_empty() && self.files.contains_key(format!("{dir}/__init__.py").as_str())
+    }
+
+    fn at(&self, dir: &str, dotted: &str) -> Option<u32> {
+        let base = if dotted.is_empty() { dir.to_string() } else { join(dir, &dotted.replace('.', "/")) };
+        let package = join(&base, "__init__.py");
+        self.files.get(package.as_str()).or_else(|| self.files.get(format!("{base}.py").as_str())).copied()
+    }
+
+    pub fn resolve(&self, from: &str, spec: &str) -> Dest {
+        let level = spec.bytes().take_while(|b| *b == b'.').count();
+        let dotted = &spec[level..];
+        if level > 0 {
+            let mut dir = parent(from);
+            for _ in 1..level {
+                dir = parent(dir);
+            }
+            return self.at(dir, dotted).map_or(Dest::Missing, Dest::File);
+        }
+        let top = dotted.split('.').next().unwrap_or(dotted);
+        // The folder a script is run from comes first, then the folder above its package.
+        let mut own = parent(from);
+        while self.is_package(own) {
+            own = parent(own);
+        }
+        if let Some(f) = self.at(own, dotted) {
+            return Dest::File(f);
+        }
+        if STDLIB.contains(top) {
+            return Dest::External;
+        }
+        let mut d = own;
+        while !d.is_empty() {
+            d = parent(d);
+            if !self.is_package(d)
+                && let Some(f) = self.at(d, dotted)
+            {
+                return Dest::File(f);
+            }
+        }
+        if let Some(f) = self.roots.iter().find_map(|r| self.at(r, dotted)) {
+            return Dest::File(f);
+        }
+        // A module beside the file, when tests are run with their folder on the path.
+        let mut d = parent(from);
+        while self.is_package(d) {
+            if let Some(f) = self.at(d, dotted) {
+                return Dest::File(f);
+            }
+            d = parent(d);
+        }
+        if self.tops.contains(top) { Dest::Missing } else { Dest::External }
+    }
+
+    /// `(package, submodule name, submodule)` for `package.submodule`.
+    pub fn submodules(files: &[File]) -> FxHashMap<(u32, crate::facts::Name), u32> {
+        let ix: FxHashMap<&str, u32> = files.iter().enumerate().filter(|(_, f)| f.facts.py).map(|(i, f)| (f.path.as_str(), i as u32)).collect();
+        ix.iter()
+            .filter_map(|(p, i)| {
+                let me = p.strip_suffix("/__init__.py").or_else(|| p.strip_suffix(".py"))?;
+                let up = *ix.get(join(parent(me), "__init__.py").as_str())?;
+                (up != *i).then(|| ((up, crate::facts::name(me.rsplit('/').next().unwrap_or(me))), *i))
+            })
+            .collect()
+    }
+}

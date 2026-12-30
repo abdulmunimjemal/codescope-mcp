@@ -11,6 +11,9 @@ use oxc_syntax::scope::ScopeFlags;
 use rustc_hash::FxHashMap;
 
 pub fn extract(path: &str, text: &str) -> FileFacts {
+    if path.ends_with(".py") {
+        return crate::python::extract(path, text);
+    }
     let allocator = Allocator::default();
     let mut st = SourceType::from_path(path).unwrap_or_else(|_| SourceType::tsx());
     if st.is_javascript() {
@@ -1661,7 +1664,7 @@ impl<'a> Visit<'a> for X<'_> {
             let refname = match &name {
                 ImportName::Named(n) => Some(*n),
                 ImportName::Default => Some(nm("default")),
-                ImportName::Namespace | ImportName::Require => None,
+                ImportName::Namespace | ImportName::Require | ImportName::Sub(..) => None,
             };
             if let Some(n) = refname {
                 self.f.spec_refs.push((spec.clone(), n));

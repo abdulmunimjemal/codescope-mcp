@@ -64,6 +64,10 @@ pub struct Links {
 /// Declarations that reach code without an import, and merged interfaces.
 #[derive(Default)]
 struct Ambient {
+    /// pytest fixtures by name.
+    fixtures: FxHashMap<Name, Vec<Gid>>,
+    /// Python: (package, name) -> the module of that name in it.
+    submodules: FxHashMap<(u32, Name), u32>,
     globals: FxHashMap<Name, Vec<Gid>>,
     /// `declare module "x"` for a module outside the project.
     modules: FxHashMap<(Str, Name), Vec<Gid>>,
@@ -154,6 +158,12 @@ fn ambient(files: &[File]) -> Ambient {
             out.outside_members.extend(facts.shapes[s as usize].members.iter().map(|m| m.name));
         }
     }
+    for (i, f) in files.iter().enumerate() {
+        for (n, def) in &f.facts.fixtures {
+            out.fixtures.entry(*n).or_default().push(Gid { file: i as u32, def: *def });
+        }
+    }
+    out.submodules = crate::pyimport::Modules::submodules(files);
     for f in files {
         out.members.extend(f.facts.shapes.iter().flat_map(|s| s.members.iter().map(|m| m.name)));
     }
@@ -298,7 +308,7 @@ fn says_this(f: &FileFacts, t: TyId, d: u32) -> bool {
 
 /// JavaScript, where any object may be given new members anywhere.
 pub fn is_script(path: &str) -> bool {
-    path.rsplit('.').next().is_some_and(|e| matches!(e, "js" | "jsx" | "mjs" | "cjs"))
+    path.rsplit('.').next().is_some_and(|e| matches!(e, "js" | "jsx" | "mjs" | "cjs" | "py"))
 }
 
 /// What a value can be, as far as finding definitions is concerned.
@@ -418,6 +428,8 @@ macro_rules! names {
     ($($id:ident = $s:expr;)*) => { $(const $id: Name = nm($s);)* };
 }
 names! {
+    INIT = "__init__"; ITER = "__iter__"; AITER = "__aiter__"; NEXT = "__next__"; ANEXT = "__anext__"; ENTER = "__enter__"; AENTER = "__aenter__";
+    GETITEM = "__getitem__"; DUNDER_CALL = "__call__"; DUNDER_CLASS = "__class__"; ITEMS = "items"; SETDEFAULT = "setdefault"; COPY = "copy"; SEND = "send";
     DEFAULT = "default"; EXPORTS = "exports"; MODULE = "module"; MODULE_EXPORTS = "module.exports"; THEN = "then"; CATCH = "catch"; FINALLY = "finally";
     N_NAME = "name"; PROTOTYPE = "prototype"; LENGTH = "length"; BIND = "bind"; CALL = "call"; APPLY = "apply"; TO_STRING = "toString";
     FIND = "find"; FIND_LAST = "findLast"; POP = "pop"; SHIFT = "shift"; AT = "at"; FILTER = "filter"; SLICE = "slice";
@@ -619,7 +631,9 @@ impl<'g, 'a> Eval<'g, 'a> {
         match t {
             Target::Ex(e) => match &facts.exs[e as usize] {
                 Ex::Sym(s) => (self.sym_defs(f, *s), false),
+                Ex::Global(n) if facts.py => (self.export_defs(f, *n), false),
                 Ex::Global(n) => (self.amb.globals.get(n).cloned().unwrap_or_default(), false),
+                Ex::Fixture(n) => (self.fixture(f, *n).into_iter().collect(), false),
                 Ex::Member(o, name) => {
                     let v = self.ex(f, *o);
                     self.member_defs(v, *name)
@@ -646,6 +660,15 @@ impl<'g, 'a> Eval<'g, 'a> {
             },
             Target::Prop(c, name) => {
                 let v = self.ex(f, c);
+                if facts.py {
+                    // `Point(x=1)` sets the field, unless a constructor of its own takes it.
+                    let N::Static(g) = *v.0 else { return (vec![], false) };
+                    let me = self.inst(g, &[]);
+                    if !self.member_defs(me, INIT).0.is_empty() {
+                        return (vec![], false);
+                    }
+                    return (self.member_defs(me, name).0, false);
+                }
                 let props = self.param_of(v, 0);
                 (self.member_defs(props, name).0, false)
             }
@@ -803,6 +826,17 @@ impl<'g, 'a> Eval<'g, 'a> {
                 Exported::Defs(self.amb.modules[&(spec.clone(), *n)].clone())
             }
             SymSrc::Import(spec, name) => match (self.dest(f, spec), name) {
+                (d, ImportName::Sub(n, sub)) => {
+                    let found = match d {
+                        Dest::File(d) => self.export_in(d, *n, seen),
+                        Dest::External => Exported::External,
+                        Dest::Missing => Exported::Missing,
+                    };
+                    match (found, self.dest(f, sub)) {
+                        (Exported::Missing | Exported::External, Dest::File(d)) => Exported::Module(d),
+                        (e, _) => e,
+                    }
+                }
                 (Dest::External, _) => Exported::External,
                 (Dest::Missing, _) => Exported::Missing,
                 (Dest::File(d), ImportName::Namespace) => Exported::Module(d),
@@ -1012,7 +1046,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                     Ex::New(c, a, t) => (*c, a, t),
                     _ => return self.unknown,
                 };
-                let is_new = matches!(facts.exs[call as usize], Ex::New(..));
+                let is_new = facts.py || matches!(facts.exs[call as usize], Ex::New(..));
                 let mut v = self.ex(f, callee);
                 if is_new {
                     v = match v.0 {
@@ -1028,6 +1062,10 @@ impl<'g, 'a> Eval<'g, 'a> {
     fn constructor(&mut self, g: Gid) -> V<'a> {
         let v = self.v(N::Static(g));
         let Some(s) = self.def(g).shape else { return v };
+        if self.facts(g.file).py {
+            let me = self.inst(g, &[]);
+            return self.member_value(me, INIT);
+        }
         let ctor = nm("constructor");
         match self.facts(g.file).shapes[s as usize].members.iter().find(|m| m.name == ctor).and_then(|m| m.def) {
             Some(def) => self.v(N::Over(Gid { file: g.file, def }, &[])),
@@ -1229,6 +1267,85 @@ impl<'g, 'a> Eval<'g, 'a> {
         let facts = self.facts(f);
         match &facts.exs[e as usize] {
             Ex::Sym(s) => self.sym_value(f, *s),
+            Ex::Global(n) if facts.py => match self.export(f, *n) {
+                Exported::Missing => self.ext,
+                e => self.exported_value(e),
+            },
+            Ex::Iter(o) => {
+                let v = self.ex(f, *o);
+                self.iter(v)
+            }
+            Ex::Enter(o, is_async) => {
+                let v = self.ex(f, *o);
+                self.enter_with(v, *is_async)
+            }
+            Ex::Item(o, i) => {
+                let v = self.ex(f, *o);
+                match *v.0 {
+                    N::Std(Std::Tuple, a) => {
+                        let i = if *i < 0 { a.len() as i32 + i } else { *i };
+                        a.get(i as usize).copied().unwrap_or(self.unknown)
+                    }
+                    N::Inst(g, a) if *i >= 0 && self.facts(g.file).tuples.contains(&g.def) => {
+                        let d = self.def(g);
+                        let fields = d.shape.map_or(&[][..], |s| &self.facts(g.file).shapes[s as usize].members[..]);
+                        match fields.iter().filter_map(|m| m.ty).nth(*i as usize) {
+                            Some(t) => {
+                                let env = self.bind(g.file, &d.tparams, a);
+                                self.ty(g.file, t, env)
+                            }
+                            None => self.unknown,
+                        }
+                    }
+                    N::Union(u) => {
+                        let vs = u
+                            .iter()
+                            .map(|v| match *v.0 {
+                                N::Std(Std::Tuple, a) if *i >= 0 => a.get(*i as usize).copied().unwrap_or(self.unknown),
+                                _ => self.index(*v),
+                            })
+                            .collect();
+                        self.known(vs)
+                    }
+                    _ => self.index(v),
+                }
+            }
+            Ex::Part(o) => {
+                let v = self.ex(f, *o);
+                match *v.0 {
+                    N::Std(Std::Tuple, _) => {
+                        let e = self.elem(v);
+                        self.array(e)
+                    }
+                    N::Inst(..) => self.index(v),
+                    _ => v,
+                }
+            }
+            Ex::ListOf(e) => {
+                let v = self.ex(f, *e);
+                self.array(v)
+            }
+            Ex::Dict(k, v) => {
+                let kv = [self.ex(f, *k), self.ex(f, *v)];
+                self.std(Std::Map, &kv)
+            }
+            Ex::Op(l, r) => {
+                let v = self.ex(f, *l);
+                if matches!(v.0, N::Prim) { self.ex(f, *r) } else { v }
+            }
+            Ex::Fixture(n) => match self.fixture(f, *n) {
+                Some(g) => {
+                    let fx = self.def(g).funcs.first().map(|fx| &self.facts(g.file).funcs[*fx as usize]);
+                    let v = self.def_value(g, &[]);
+                    let v = self.returns(v);
+                    match fx {
+                        Some(x) if x.is_gen => self.elem(v),
+                        Some(x) if x.is_async => self.awaited(v),
+                        _ => v,
+                    }
+                }
+                None => self.unknown,
+            },
             Ex::Global(EXPORTS) if is_script(&self.files[f as usize].path) => self.v(N::Module(f)),
             Ex::Global(n) => match self.amb.globals.get(n) {
                 Some(ds) => {
@@ -1242,6 +1359,14 @@ impl<'g, 'a> Eval<'g, 'a> {
                 self.param_of(v, *i)
             }
             Ex::This(c) => self.this(f, *c),
+            Ex::Super(ThisCtx::Inst(d)) if facts.py => {
+                let bs = self.bases(Gid { file: f, def: *d }, &[]);
+                match &bs[..] {
+                    [] => self.ext,
+                    [b] => *b,
+                    _ => self.many(bs, true),
+                }
+            }
             Ex::Super(c) => match c {
                 ThisCtx::Inst(d) | ThisCtx::Static(d) => match facts.defs[*d as usize].extends {
                     Some(x) if matches!(c, ThisCtx::Static(_)) => self.ex(f, x),
@@ -1343,6 +1468,11 @@ impl<'g, 'a> Eval<'g, 'a> {
             };
         }
         let v = self.ex(f, c);
+        self.construct_value(v, &ta, f, args)
+    }
+
+    /// `new v(args)`, or in Python `v(args)`.
+    fn construct_value(&mut self, v: V<'a>, ta: &[V<'a>], f: u32, args: &'g [ExId]) -> V<'a> {
         match *v.0 {
             N::Static(g) => {
                 let ps = &self.def(g).tparams;
@@ -1360,7 +1490,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                         return self.inst(g, &a);
                     }
                 }
-                self.inst(g, &ta)
+                self.inst(g, ta)
             }
             // A function with members of its own to give: `function Old() { this.x = 1 }`.
             N::Over(g, _) if self.def(g).shape.is_some() || self.def(g).extends.is_some() => self.inst(g, &[]),
@@ -1439,6 +1569,21 @@ impl<'g, 'a> Eval<'g, 'a> {
                 }
             }
             Ty::Typeof(e) => self.ex(f, *e),
+            Ty::ClassOf(t) => {
+                let v = self.ty(f, *t, env);
+                self.class_of(v)
+            }
+            Ty::InstOf(e, args) => {
+                let v = self.ex(f, *e);
+                match *v.0 {
+                    N::Static(g) => {
+                        let a = self.tys(f, args, env);
+                        self.inst(g, &a)
+                    }
+                    N::Ext => self.ext,
+                    _ => self.unknown,
+                }
+            }
             Ty::Array(t) => {
                 let e = self.ty(f, *t, env);
                 self.array(e)
@@ -1556,6 +1701,15 @@ impl<'g, 'a> Eval<'g, 'a> {
                     }
                 }
                 Kind::Enum => vs.push(self.prim),
+                // `Alias = Item`
+                Kind::Variable if self.facts(g.file).py => {
+                    let v = self.def_value(g, &[]);
+                    match *v.0 {
+                        N::Static(c) => vs.push(self.inst(c, args)),
+                        N::Ext => vs.push(self.ext),
+                        _ => {}
+                    }
+                }
                 _ => {}
             }
         }
@@ -2270,6 +2424,16 @@ impl<'g, 'a> Eval<'g, 'a> {
             N::Inst(g, args) => {
                 let def = self.def(g);
                 let env = self.bind(g.file, &def.tparams, args);
+                if self.facts(g.file).py {
+                    if name == DUNDER_CLASS {
+                        let v = self.v(N::Static(g));
+                        out.values.push(v);
+                        return true;
+                    }
+                    if let Some(b) = self.declared_above(g, name, env, d) {
+                        return self.look(b, name, out, d + 1);
+                    }
+                }
                 if let Some(s) = def.shape
                     && self.shape_member(g.file, s, name, false, env, out, d)
                 {
@@ -2287,7 +2451,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                     }
                 }
                 // `implements` is only a promise the class itself must keep.
-                let is_class = def.kind == Kind::Class;
+                let is_class = def.kind == Kind::Class && !self.facts(g.file).py;
                 let n = def.extends.is_some() as usize;
                 let mut open = false;
                 for (i, b) in self.bases(g, env).into_iter().enumerate() {
@@ -2323,6 +2487,25 @@ impl<'g, 'a> Eval<'g, 'a> {
                 {
                     return true;
                 }
+                if self.facts(g.file).py {
+                    let bs = self.bases(g, &[]);
+                    let mut ext = false;
+                    for b in bs {
+                        let mut one = Look::default();
+                        if self.look(b, name, &mut one, d + 1) {
+                            out.hits.extend(one.hits);
+                            out.values.extend(one.values);
+                            return true;
+                        }
+                        ext |= !one.unknown;
+                    }
+                    if ext {
+                        out.values.push(self.ext);
+                    } else {
+                        out.unknown = true;
+                    }
+                    return false;
+                }
                 match def.extends {
                     Some(e) => {
                         let b = self.ex(g.file, e);
@@ -2349,6 +2532,11 @@ impl<'g, 'a> Eval<'g, 'a> {
             N::Module(f) => {
                 let e = self.export(f, name);
                 if let Exported::Missing = e {
+                    if let Some(d) = self.amb.submodules.get(&(f, name)) {
+                        let v = self.v(N::Module(*d));
+                        out.values.push(v);
+                        return true;
+                    }
                     if matches!(name, THEN | CATCH | FINALLY) {
                         let l = self.list(&[v]);
                         let v = self.v(N::StdFn(Std::Promise, name, l));
@@ -2423,6 +2611,35 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
     }
 
+    /// Python: a base that declares `name` with a type or as a method, when this
+    /// class only assigns to it.
+    fn declared_above(&mut self, g: Gid, name: Name, env: Env<'a>, d: u32) -> Option<V<'a>> {
+        let declares = |x: &Self, g: Gid| -> Option<bool> {
+            let facts = x.facts(g.file);
+            let m = facts.shapes[x.def(g).shape? as usize].members.iter().find(|m| m.name == name)?;
+            let def = &facts.defs[m.def? as usize];
+            Some(def.kind != Kind::Property || m.ty.is_some())
+        };
+        if d > 8 || declares(self, g) != Some(false) {
+            return None;
+        }
+        let mut up = self.bases(g, env);
+        let mut seen = 0;
+        while let Some(b) = up.pop() {
+            seen += 1;
+            if seen > 30 {
+                break;
+            }
+            let N::Inst(bg, a) = *b.0 else { continue };
+            if declares(self, bg) == Some(true) {
+                return Some(b);
+            }
+            let env = self.bind(bg.file, &self.def(bg).tparams, a);
+            up.extend(self.bases(bg, env));
+        }
+        None
+    }
+
     /// Can a record with keys of type `k` have `name`?
     fn key_allowed(&self, k: Option<V<'a>>, name: Name) -> bool {
         match k.map(|k| *k.0) {
@@ -2446,7 +2663,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         let sh = &self.facts(f).shapes[s as usize];
         let mut found: Vec<Option<DefIx>> = vec![];
         for (i, m) in sh.members.iter().enumerate() {
-            if m.name == name && m.is_static == is_static && !(m.def.is_some() && found.contains(&m.def)) {
+            if m.name == name && (m.is_static == is_static || self.facts(f).py) && !(m.def.is_some() && found.contains(&m.def)) {
                 let defs = m.def.map(|def| Gid { file: f, def }).into_iter().collect();
                 out.hits.push((defs, HitSrc::Member(f, s, i, env)));
                 found.push(m.def);
@@ -2503,7 +2720,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                         self.ty(f, t, env)
                     } else if let Some(def) = m.def.filter(|d| {
                         let d = &facts.defs[*d as usize];
-                        !d.funcs.is_empty() || (m.ex.is_none() && d.owner.is_none())
+                        !d.funcs.is_empty() || d.kind == Kind::Class || (m.ex.is_none() && d.owner.is_none())
                     }) {
                         let v = self.def_value(Gid { file: f, def }, env);
                         if m.accessor { self.returns(v) } else { v }
@@ -2537,8 +2754,108 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
     }
 
+    /// `for x in v` in Python.
+    fn iter(&mut self, v: V<'a>) -> V<'a> {
+        match *v.0 {
+            N::Std(Std::Map, a) => a.first().copied().unwrap_or(self.unknown),
+            N::Inst(..) => {
+                for m in [ITER, AITER] {
+                    let f = self.member_value(v, m);
+                    if f != self.unknown && f != self.ext {
+                        let r = self.returns(f);
+                        if r == v {
+                            let n = self.member_value(v, if m == ITER { NEXT } else { ANEXT });
+                            let n = self.returns(n);
+                            return self.awaited(n);
+                        }
+                        return self.elem(r);
+                    }
+                }
+                self.index(v)
+            }
+            N::Union(u) => {
+                let vs: Vec<_> = u.iter().map(|v| self.iter(*v)).collect();
+                self.known(vs)
+            }
+            // `for color in Color`
+            N::Static(g) => self.inst(g, &[]),
+            _ => self.elem(v),
+        }
+    }
+
+    fn enter_with(&mut self, v: V<'a>, is_async: bool) -> V<'a> {
+        match *v.0 {
+            N::Inst(..) => {
+                let f = self.member_value(v, if is_async { AENTER } else { ENTER });
+                if f == self.ext {
+                    // The base from outside nearly always gives back the object itself.
+                    return v;
+                }
+                let r = self.returns(f);
+                if is_async { self.awaited(r) } else { r }
+            }
+            // A generator function made into a context manager.
+            N::Std(Std::Array, _) => self.elem(v),
+            N::Union(u) => {
+                let vs: Vec<_> = u.iter().map(|v| self.enter_with(*v, is_async)).collect();
+                self.known(vs)
+            }
+            N::Ext => self.ext,
+            _ => self.unknown,
+        }
+    }
+
+    fn class_of(&mut self, v: V<'a>) -> V<'a> {
+        match *v.0 {
+            N::Inst(g, _) => self.v(N::Static(g)),
+            N::Union(u) => {
+                let vs = u.iter().map(|v| self.class_of(*v)).collect();
+                self.known(vs)
+            }
+            N::Ext => self.ext,
+            _ => self.unknown,
+        }
+    }
+
+    /// The fixture a test in file `f` gets by that name: its own file's, or the
+    /// nearest `conftest.py`'s.
+    fn fixture(&self, f: u32, name: Name) -> Option<Gid> {
+        let all = self.amb.fixtures.get(&name)?;
+        if let Some(g) = all.iter().rev().find(|g| g.file == f) {
+            return Some(*g);
+        }
+        let mut dir = self.files[f as usize].path.as_str();
+        while let Some((d, _)) = dir.rsplit_once('/') {
+            dir = d;
+            let conf = format!("{d}/conftest.py");
+            if let Some(g) = all.iter().find(|g| self.files[g.file as usize].path == conf) {
+                return Some(*g);
+            }
+        }
+        if let Some(g) = all.iter().find(|g| self.files[g.file as usize].path == "conftest.py") {
+            return Some(*g);
+        }
+        // A plugin or a module of shared fixtures.
+        if let [g] = all[..]
+            && !crate::extract::is_test_path(&self.files[g.file as usize].path)
+        {
+            return Some(g);
+        }
+        match self.export(f, name) {
+            Exported::Defs(d) => d.into_iter().find(|g| all.contains(g)),
+            _ => None,
+        }
+    }
+
     fn index(&mut self, v: V<'a>) -> V<'a> {
         match *v.0 {
+            N::Std(Std::Map, a) => a.get(1).copied().unwrap_or(self.unknown),
+            // `Box[int]`
+            N::Static(_) => v,
+            N::Inst(g, _) if self.facts(g.file).py => {
+                let f = self.member_value(v, GETITEM);
+                self.returns(f)
+            }
             N::Std(Std::Record, a) => a.get(1).copied().unwrap_or(self.unknown),
             N::Mapped(f, t, env) => match self.facts(f).tys[t as usize] {
                 Ty::MapOver(_, _, val) => self.ty(f, val, env),
@@ -2775,6 +3092,14 @@ impl<'g, 'a> Eval<'g, 'a> {
                     None => self.unknown,
                 }
             }
+            N::Static(g) if self.facts(g.file).py => {
+                let ta: Vec<V> = targs.iter().map(|t| self.ty(f, *t, &[])).collect();
+                self.construct_value(callee, &ta, f, args)
+            }
+            N::Inst(g, _) if self.facts(g.file).py => {
+                let v = self.member_value(callee, DUNDER_CALL);
+                self.call(v, f, args, targs)
+            }
             N::Inst(g, a) => {
                 let d = self.def(g);
                 let env = self.bind(g.file, &d.tparams, a);
@@ -2822,7 +3147,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
         let v = self.union(vs);
         if func.is_gen {
-            return self.array(self.unknown);
+            return self.array(if self.facts(cf).py { v } else { self.unknown });
         }
         if func.is_async { self.promise(v) } else { v }
     }
@@ -2905,7 +3230,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         match &self.facts(f).tys[t as usize] {
             Ty::Sym(s, a) => *s == tp || any(a),
             Ty::Global(_, a) => any(a),
-            Ty::Array(e) | Ty::Mapped(e) | Ty::Spread(e) | Ty::MapOver(_, _, e) => any(&[*e]),
+            Ty::ClassOf(e) | Ty::Array(e) | Ty::Mapped(e) | Ty::Spread(e) | Ty::MapOver(_, _, e) => any(&[*e]),
             Ty::Cond(ts) => any(&ts[2..]),
             Ty::Tuple(a) | Ty::Union(a) | Ty::Inter(a) => any(a),
             Ty::Fn(fx) => {
@@ -3015,6 +3340,11 @@ impl<'g, 'a> Eval<'g, 'a> {
                 self.unify(f, *a.get(1)?, tp, v, d + 1)
             }
             Ty::Global(PARTIAL | READONLY | REQUIRED | NO_INFER, a) => self.unify(f, *a.first()?, tp, v, d + 1),
+            Ty::ClassOf(t) => {
+                let N::Static(g) = *v.0 else { return None };
+                let v = self.inst(g, &[]);
+                self.unify(f, *t, tp, v, d + 1)
+            }
             Ty::Shape(s) => self.unify_shape(f, *s, tp, v, d),
             Ty::Union(ts) | Ty::Inter(ts) => ts.iter().find_map(|t| self.unify(f, *t, tp, v, d + 1)),
             _ => None,
@@ -3097,7 +3427,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         match (s, name) {
             (Std::Str, SPLIT | MATCH) => self.array(self.str),
             (Std::Str, _) => self.str,
-            (Std::Array | Std::Tuple, FIND | FIND_LAST | POP | SHIFT | AT) => self.elem(me),
+            (Std::Array | Std::Tuple, FIND | FIND_LAST | POP | SHIFT | AT | SEND | NEXT) => self.elem(me),
             (
                 Std::Array | Std::Tuple,
                 FILTER | SLICE | REVERSE | SORT | TO_SORTED | TO_REVERSED | SPLICE | VALUES | CONCAT | WITH | FILL,
@@ -3128,7 +3458,17 @@ impl<'g, 'a> Eval<'g, 'a> {
                 if args.len() > 1 { self.arg(f, args, 1) } else { self.elem(me) }
             }
             (Std::Array | Std::Tuple, JOIN) => self.str,
-            (Std::Map, GET) => at(1),
+            (Std::Map, GET | SETDEFAULT | POP) => at(1),
+            (Std::Map | Std::Set | Std::Array, COPY) => me,
+            (Std::Tuple, COPY) => {
+                let e = self.elem(me);
+                self.array(e)
+            }
+            (Std::Set, POP) => at(0),
+            (Std::Map, ITEMS) => {
+                let t = self.v(N::Std(Std::Tuple, a));
+                self.array(t)
+            }
             (Std::Map, VALUES) => self.array(at(1)),
             (Std::Map, KEYS) => self.array(at(0)),
             (Std::Map, ENTRIES) => {

@@ -81,6 +81,22 @@ pub enum Ex {
     As(TyId),
     /// `import("x")` or `require("x")`.
     Module(Str),
+    // Python only, from here on.
+    /// What iterating over it gives.
+    Iter(ExId),
+    /// What `with x as y` (or `async with`) binds.
+    Enter(ExId, bool),
+    /// `x[2]`, `x[-1]`
+    Item(ExId, i32),
+    /// `x[1:]`
+    Part(ExId),
+    /// A list, set or generator of such elements.
+    ListOf(ExId),
+    Dict(ExId, ExId),
+    /// An arithmetic operator: usually the kind of value on the left.
+    Op(ExId, ExId),
+    /// What the pytest fixture of that name provides.
+    Fixture(Name),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +140,10 @@ pub enum Ty {
     Mapped(TyId),
     /// A string literal type.
     Lit(Name),
+    /// `type[T]`: the class itself.
+    ClassOf(TyId),
+    /// An instance of the class an expression names, with type arguments.
+    InstOf(ExId, Box<[TyId]>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -245,6 +265,8 @@ pub enum ImportName {
     Namespace,
     /// `const x = require("m")`: whatever the module's `exports` ends up being.
     Require,
+    /// `from a import b`: `b` in `a`, or else the module `a.b`.
+    Sub(Name, Str),
 }
 
 #[derive(Debug, Clone)]
@@ -343,6 +365,13 @@ pub struct FileFacts {
     pub ambient: Vec<(Option<Str>, DefIx)>,
     /// Every module specifier the file mentions.
     pub specs: Vec<Str>,
+    pub py: bool,
+    /// Classes that are also tuples of their fields.
+    pub tuples: Vec<DefIx>,
+    /// pytest fixtures.
+    pub fixtures: Vec<(Name, DefIx)>,
+    /// `(a, b)` of `from a import b` -> `a.b`, which may be a module.
+    pub subs: rustc_hash::FxHashMap<(Str, Name), Str>,
     pub parse_errors: u32,
     /// The parser gave up: this file's facts are incomplete.
     pub panicked: bool,

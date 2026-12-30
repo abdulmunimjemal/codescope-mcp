@@ -32,7 +32,7 @@ pub fn ref_name(f: &FileFacts, r: &Ref) -> Option<Name> {
     match r.target {
         Target::Ex(e) => match &f.exs[e as usize] {
             Ex::Sym(s) => Some(name(&f.syms[*s as usize].name)),
-            Ex::Member(_, n) | Ex::Global(n) | Ex::IndexBy(_, n) => Some(*n),
+            Ex::Member(_, n) | Ex::Global(n) | Ex::IndexBy(_, n) | Ex::Fixture(n) => Some(*n),
             _ => None,
         },
         Target::Ty(t) => match &f.tys[t as usize] {
@@ -291,7 +291,7 @@ impl<'p> Graph<'p> {
             let up = &facts.defs[p as usize];
             let owner_is_class = d.owner.is_some_and(|o| facts.defs[o as usize].kind == Kind::Class);
             let part_of = match up.kind {
-                Kind::Class => owner_is_class && (&*d.name == "constructor" || d.kind == Kind::Property || !used),
+                Kind::Class => owner_is_class && (matches!(&*d.name, "constructor" | "__init__" | "__new__" | "__post_init__") || d.kind == Kind::Property || !used),
                 Kind::Interface | Kind::Type | Kind::Namespace | Kind::Enum => false,
                 _ => d.owner.is_none() || !used,
             };
@@ -335,6 +335,13 @@ impl<'p> Graph<'p> {
 
 pub fn title(f: &FileFacts, d: DefIx) -> String {
     let def = &f.defs[d as usize];
+    // `TestStore::test_save`, as pytest writes it.
+    if f.py && def.kind == Kind::Test {
+        return match def.owner {
+            Some(o) => format!("{}::{}", f.defs[o as usize].name, def.name),
+            None => def.name.to_string(),
+        };
+    }
     let mut parts = vec![&*def.name];
     let mut at = if def.kind == Kind::Test { def.parent } else { def.owner.or(def.parent) };
     while let Some(p) = at {

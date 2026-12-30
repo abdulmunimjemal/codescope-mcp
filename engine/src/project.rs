@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+pub const EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "py"];
 /// Bigger files are bundles or generated data, and are reported as skipped.
 const MAX_BYTES: u64 = 2_000_000;
 
@@ -25,7 +25,17 @@ pub struct Project {
 impl Project {
     /// Does `(module, name)` in file `f` ask a project file for something it does not export?
     pub fn is_missing(&self, f: u32, (spec, name): &(Str, Name)) -> bool {
-        match self.files[f as usize].dests.get(spec) {
+        let file = &self.files[f as usize];
+        if file.facts.py {
+            let sub = file.facts.subs.get(&(spec.clone(), *name)).and_then(|s| file.dests.get(s));
+            return match file.dests.get(spec) {
+                _ if matches!(sub, Some(Dest::File(_))) => false,
+                Some(Dest::File(d)) => *name != crate::facts::WHOLE && !crate::link::exports(&self.files, *d, *name) && !crate::link::exports(&self.files, *d, crate::facts::name("__getattr__")),
+                Some(Dest::Missing) => *name == crate::facts::WHOLE,
+                _ => false,
+            };
+        }
+        match file.dests.get(spec) {
             // Any module can be required whole.
             Some(Dest::File(d)) => ![crate::facts::name("module.exports"), crate::facts::WHOLE].contains(name) && !crate::link::exports(&self.files, *d, *name),
             Some(Dest::Missing) => {
@@ -52,7 +62,7 @@ pub struct Times {
 }
 
 fn is_noise(name: &str) -> bool {
-    matches!(name, "node_modules" | ".git" | ".next" | ".codescope")
+    matches!(name, "node_modules" | ".git" | ".next" | ".codescope" | "__pycache__" | "site-packages" | "venv")
 }
 
 /// Folders that usually hold output. Git ignores them when they do, so what is
@@ -202,9 +212,13 @@ pub fn build(root: &Path, files: Vec<Parsed>, skipped: Vec<String>, mut times: T
         files.iter().enumerate().map(|(i, f)| (root.join(&f.path), i as u32)).collect();
     let packages = workspace_packages(root, &files);
     let res = resolver();
+    let python = files.iter().any(|f| f.facts.py).then(|| crate::pyimport::Modules::new(root, &files));
     let dests: Vec<FxHashMap<Str, Dest>> = files
         .par_iter()
         .map(|f| {
+            if let (true, Some(m)) = (f.facts.py, &python) {
+                return f.facts.specs.iter().map(|s| (s.clone(), m.resolve(&f.path, s))).collect();
+            }
             let abs = root.join(&f.path);
             f.facts.specs.iter().map(|s| (s.clone(), resolve_one(&res, root, &abs, s, &index, &packages))).collect()
         })
