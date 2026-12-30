@@ -162,6 +162,12 @@ pub fn explain(files: &[File], path: &str, line: u32) -> String {
             .map(|g| (ev.files[g.file as usize].path.as_str(), ev.def(*g).line, &*ev.def(*g).name))
             .collect();
         let _ = write!(out, "{:?} @{} unknown={unknown} {at:?}", r.kind, r.pos);
+        if let Target::Key(s, _) = r.target
+            && let Some(c) = facts.shapes[s as usize].ctx
+        {
+            let v = ev.expected(f as u32, c);
+            let _ = write!(out, "\n    wanted by {:?} = {}", facts.ctxs[c as usize], format!("{v:?}").chars().take(1500).collect::<String>());
+        }
         if let Target::Ex(e) = r.target
             && let Ex::Member(o, _) = facts.exs[e as usize]
         {
@@ -321,7 +327,7 @@ names! {
     REVERSE = "reverse"; SORT = "sort"; TO_SORTED = "toSorted"; TO_REVERSED = "toReversed"; SPLICE = "splice"; VALUES = "values";
     CONCAT = "concat"; WITH = "with"; FILL = "fill"; MAP_ = "map"; FLAT_MAP = "flatMap"; FLAT = "flat"; ENTRIES = "entries";
     REDUCE = "reduce"; REDUCE_RIGHT = "reduceRight"; JOIN = "join"; GET = "get"; KEYS = "keys"; SET_ = "set"; ADD = "add";
-    FOR_EACH = "forEach"; SPLIT = "split"; MATCH = "match";
+    FOR_EACH = "forEach"; PUSH = "push"; UNSHIFT = "unshift"; SPLIT = "split"; MATCH = "match";
     G_MAP = "Map"; G_WEAK_MAP = "WeakMap"; G_READONLY_MAP = "ReadonlyMap"; G_SET = "Set"; G_WEAK_SET = "WeakSet"; G_READONLY_SET = "ReadonlySet";
     G_ARRAY = "Array"; G_READONLY_ARRAY = "ReadonlyArray"; G_ITERABLE = "Iterable"; G_ASYNC_ITERABLE = "AsyncIterable"; G_ITERATOR = "Iterator";
     G_ASYNC_ITERATOR = "AsyncIterator"; G_GENERATOR = "Generator"; G_ASYNC_GENERATOR = "AsyncGenerator"; G_ITERABLE_ITERATOR = "IterableIterator";
@@ -497,6 +503,19 @@ impl<'g, 'a> Eval<'g, 'a> {
                 }
                 _ => (vec![], false),
             },
+            // Supplying a member is a fact or nothing: an untyped literal is no clue.
+            Target::Key(s, name) => match facts.shapes[s as usize].ctx {
+                Some(c) => {
+                    let v = self.expected(f, c);
+                    (self.member_defs(v, name).0, false)
+                }
+                None => (vec![], false),
+            },
+            Target::Prop(c, name) => {
+                let v = self.ex(f, c);
+                let props = self.param_of(v, 0);
+                (self.member_defs(props, name).0, false)
+            }
             Target::Spec(i) => {
                 let (spec, name) = &facts.spec_refs[i as usize];
                 if let Some(d) = self.amb.modules.get(&(spec.clone(), *name)) {
@@ -745,6 +764,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         let facts = self.facts(f);
         match facts.ctxs[c as usize] {
             Ctx::Ty(t) => self.ty(f, t, &[]),
+            Ctx::To(e) => self.ex(f, e),
             Ctx::Elem(up) => {
                 let v = self.expected(f, up);
                 self.elem(v)
@@ -793,7 +813,17 @@ impl<'g, 'a> Eval<'g, 'a> {
         let ctor = nm("constructor");
         match self.facts(g.file).shapes[s as usize].members.iter().find(|m| m.name == ctor).and_then(|m| m.def) {
             Some(def) => self.v(N::Over(Gid { file: g.file, def }, &[])),
-            None => self.unknown,
+            None => match self.def(g).extends {
+                Some(e) => match *self.ex(g.file, e).0 {
+                    N::Static(b) if b != g && self.enter() => {
+                        let v = self.constructor(b);
+                        self.depth -= 1;
+                        v
+                    }
+                    _ => self.unknown,
+                },
+                None => self.unknown,
+            },
         }
     }
 
@@ -814,6 +844,9 @@ impl<'g, 'a> Eval<'g, 'a> {
                 None => self.unknown,
             },
             N::Fn(cf, fx, env) => self.fn_arg(cf, fx, env, i, f, args, targs, site),
+            N::StdFn(Std::Array | Std::Tuple, PUSH | UNSHIFT, a) => a.first().copied().unwrap_or(self.unknown),
+            N::StdFn(Std::Set, ADD, a) => a.first().copied().unwrap_or(self.unknown),
+            N::StdFn(Std::Map, SET_, a) => a.get(i as usize).copied().unwrap_or(self.unknown),
             N::StdFn(s, name, a) if i == 0 => self.std_callback(s, name, a),
             N::Shape(sf, s, env) => match self.pick(sf, &self.facts(sf).shapes[s as usize].calls, env, f, args, Some(i as usize)) {
                 Some(fx) => self.fn_arg(sf, fx, env, i, f, args, targs, site),
@@ -2156,10 +2189,28 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// Can a value of type `a` be passed as `p`? `None`: only if an outside type allows it.
     fn fits(&mut self, a: V<'a>, p: V<'a>, d: u32) -> Option<bool> {
+        self.fits_in(a, p, d, false)
+    }
+
+    /// `part`: `p` is one part of an intersection, so it need not cover all of `a`.
+    fn fits_in(&mut self, a: V<'a>, p: V<'a>, d: u32, part: bool) -> Option<bool> {
         if d > 4 {
             return Some(true);
         }
         let callable = |v: V| matches!(v.0, N::Fn(..) | N::Over(..));
+        if let (N::Shape(f, s, _), N::Shape(..) | N::Inst(..) | N::Inter(_) | N::Omit(..)) = (*a.0, *p.0)
+            && !part
+        {
+            let sh = &self.facts(f).shapes[s as usize];
+            // A member it does not know, or one it needs and does not get.
+            if sh.spreads.is_empty()
+                && !sh.members.is_empty()
+                && (self.keys(p, 0).is_some_and(|ks| sh.members.iter().any(|m| !ks.contains(&m.name)))
+                    || self.needs_more(p, sh))
+            {
+                return Some(false);
+            }
+        }
         let ok = match (*a.0, *p.0) {
             (_, N::Unknown) | (N::Unknown | N::Ext | N::Prim, _) => true,
             (_, N::Ext) => return None,
@@ -2170,7 +2221,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             (_, N::Inter(ps)) => {
                 let mut all = Some(true);
                 for p in ps {
-                    all = both(all, self.fits(a, *p, d + 1));
+                    all = both(all, self.fits_in(a, *p, d + 1, true));
                 }
                 return all;
             }
@@ -2204,6 +2255,23 @@ impl<'g, 'a> Eval<'g, 'a> {
             _ => true,
         };
         Some(ok)
+    }
+
+    /// Does `p` require a member that object literal `sh` does not have?
+    fn needs_more(&self, p: V<'a>, sh: &Shape) -> bool {
+        let (f, s) = match *p.0 {
+            N::Shape(f, s, _) => (f, s),
+            N::Inst(g, _) => match self.def(g).shape {
+                Some(s) if self.def(g).kind == Kind::Interface => (g.file, s),
+                _ => return false,
+            },
+            N::Inter(u) => return u.iter().any(|p| self.needs_more(*p, sh)),
+            _ => return false,
+        };
+        self.facts(f).shapes[s as usize]
+            .members
+            .iter()
+            .any(|m| !m.optional && !m.is_static && !sh.members.iter().any(|x| x.name == m.name))
     }
 
     fn any_fits(&mut self, pairs: Vec<(V<'a>, V<'a>)>, d: u32) -> Option<bool> {

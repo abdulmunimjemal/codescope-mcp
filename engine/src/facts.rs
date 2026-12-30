@@ -36,6 +36,8 @@ pub enum Ctx {
     /// Argument `.1` of call or `new` expression `.0`.
     Arg(ExId, u32),
     Ty(TyId),
+    /// Assigned to `.0`.
+    To(ExId),
     /// Returned from function `.0`.
     Ret(FnIx),
     /// Value of a member of object literal `.0`.
@@ -130,6 +132,8 @@ pub enum Kind {
     Variable,
     Property,
     Namespace,
+    /// `test("name", ...)`, named by its title.
+    Test,
 }
 
 impl Kind {
@@ -144,6 +148,7 @@ impl Kind {
             Kind::Variable => "variable",
             Kind::Property => "property",
             Kind::Namespace => "namespace",
+            Kind::Test => "test",
         }
     }
 }
@@ -159,6 +164,8 @@ pub struct Def {
     pub name_pos: u32,
     pub start: u32,
     pub end: u32,
+    /// Where the body starts: everything before it is what callers depend on.
+    pub body: Option<u32>,
     /// Class, interface or object that owns this member.
     pub owner: Option<DefIx>,
     /// Lexically enclosing definition.
@@ -185,6 +192,7 @@ pub struct Member {
     pub name: Name,
     pub is_static: bool,
     pub accessor: bool,
+    pub optional: bool,
     pub def: Option<DefIx>,
     pub ty: Option<TyId>,
     pub ex: Option<ExId>,
@@ -253,6 +261,8 @@ pub enum RefKind {
     Type,
     Import,
     Export,
+    /// A key of an object literal, or a JSX prop, that supplies a declared member.
+    Key,
 }
 
 impl RefKind {
@@ -267,6 +277,10 @@ pub enum Target {
     Ty(TyId),
     /// Name of an import or re-export specifier, by index into `spec_refs`.
     Spec(u32),
+    /// Member `.1` of whatever type object literal `.0` is written for.
+    Key(ShapeIx, Name),
+    /// Prop `.1` of component `.0`.
+    Prop(ExId, Name),
 }
 
 #[derive(Debug, Clone)]
@@ -275,6 +289,8 @@ pub struct Ref {
     pub kind: RefKind,
     pub pos: u32,
     pub line: u32,
+    /// Arguments passed, for a call without spreads.
+    pub argc: Option<u8>,
     /// Enclosing definition; `None` is module top level.
     pub from: Option<DefIx>,
 }

@@ -138,6 +138,7 @@ function targets(sym) {
 
 const sites = [];
 const untyped = [];
+const keys = [];
 for (const sf of program.getSourceFiles()) {
   if (!own.has(sf.fileName)) continue;
   const file = relative(root, sf.fileName);
@@ -164,12 +165,23 @@ for (const sf of program.getSourceFiles()) {
       if (t?.set.size) sites.push({ file, line, col, pos, name: n.text, kind: kindOf(n), to: [...t.set] });
       else if (!t?.any && ts.isPropertyAccessExpression(n.parent) && n.parent.name === n) untyped.push({ file, line, col, pos, name: n.text });
     }
+    // Object keys and JSX props that supply a declared member.
+    let supplied;
+    if ((ts.isPropertyAssignment(n) || ts.isShorthandPropertyAssignment(n) || ts.isMethodDeclaration(n)) && ts.isObjectLiteralExpression(n.parent)
+      && (ts.isIdentifier(n.name) || ts.isStringLiteral(n.name))) supplied = checker.getContextualType(n.parent);
+    else if (ts.isJsxAttribute(n) && ts.isIdentifier(n.name)) supplied = checker.getContextualType(n.parent);
+    if (supplied) {
+      const t = targets(checker.getPropertyOfType(checker.getNonNullableType(supplied), n.name.text));
+      const start = n.name.getStart(sf);
+      const [line, col] = at(sf, start);
+      if (t?.set.size) keys.push({ file, line, col, pos: byteAt(start), name: n.name.text, kind: "key", to: [...t.set] });
+    }
     ts.forEachChild(n, visit);
   };
   visit(sf);
 }
 
-const result = { root, files: files.length, sites, untyped };
+const result = { root, files: files.length, sites, untyped, keys };
 if (out) writeFileSync(out, JSON.stringify(result));
 const by = {};
 for (const s of sites) by[s.kind] = (by[s.kind] ?? 0) + 1;
