@@ -141,11 +141,11 @@ fn debug(a: &[String]) -> Result<String, String> {
         _ => {}
     }
     let t = p.times;
-    let defs: usize = p.files.iter().map(|f| f.facts.defs.len()).sum();
-    let refs: usize = p.files.iter().map(|f| f.facts.refs.len()).sum();
+    let defs: usize = p.own().iter().map(|f| f.facts.defs.len()).sum();
+    let refs: usize = p.own().iter().map(|f| f.facts.refs.len()).sum();
     Ok(format!(
         "files={} defs={defs} refs={refs} proven={} possible={} limited={} | walk {:?} parse {:?} resolve {:?} link {:?}\n",
-        p.files.len(),
+        p.own().len(),
         p.links.edges.len(),
         p.links.possible.len(),
         p.links.limited,
@@ -176,7 +176,7 @@ fn dump(p: &Project) -> String {
             .collect()
     };
     let possible: Vec<_> = p.links.possible.iter().map(|&(f, r)| pos(f, r)).collect();
-    let seen: Vec<_> = (0..p.files.len() as u32)
+    let seen: Vec<_> = (0..p.own().len() as u32)
         .flat_map(|f| (0..p.files[f as usize].facts.refs.len() as u32).map(move |r| (f, r)))
         .map(|(f, r)| pos(f, r))
         .collect();

@@ -51,6 +51,11 @@ impl Modules {
         Modules { mods, dirs, inside }
     }
 
+    /// Where the `go.mod` files are.
+    pub fn folders(&self) -> Vec<String> {
+        self.mods.iter().map(|m| m.1.clone()).collect()
+    }
+
     pub fn resolve(&self, from: &str, spec: &str) -> Dest {
         for (path, dir) in &self.mods {
             let Some(rest) = spec.strip_prefix(path.as_str()).filter(|r| r.is_empty() || r.starts_with('/')) else { continue };

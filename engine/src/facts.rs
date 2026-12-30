@@ -443,6 +443,11 @@ pub struct FileFacts {
     pub specs: Vec<Str>,
     pub py: bool,
     pub go: bool,
+    /// Go: part of a plain build on this machine, and of one with some tags.
+    pub built: bool,
+    pub may_be_built: bool,
+    /// Go: `f(g())`, by position of `f`: the one argument, which may give several values.
+    pub handed_on: rustc_hash::FxHashMap<u32, ExId>,
     /// Go: `package x`.
     pub package: Str,
     /// Go: stand-ins for types of other files that this one declares methods on.

@@ -38,7 +38,7 @@ fn run(file: &Path) -> Vec<String> {
     let g = Graph::new(&p);
     let mut bad = vec![];
     let mut checked = 0;
-    for f in 0..p.files.len() as u32 {
+    for f in 0..p.own().len() as u32 {
         let text = std::fs::read_to_string(dir.join(g.path(f))).unwrap();
         for (i, line) in text.lines().enumerate() {
             let Some((_, wants)) = line.split_once("//> ").or_else(|| line.split_once("#> ")) else {

@@ -388,3 +388,86 @@ fn python_tests_to_run() {
     let t = r.check();
     assert!(t.contains("tests/test_other.py") && t.contains("tests/test_main.py"), "{t}");
 }
+
+// ── Go ────────────────────────────────────────────────────────────────────
+
+const GO: &[(&str, &str)] = &[
+    ("go.mod", "module example.com/app\n\ngo 1.22\n\nrequire example.com/lib v1.0.0\n"),
+    ("vendor/modules.txt", "# example.com/lib v1.0.0\n"),
+    (
+        "vendor/example.com/lib/lib.go",
+        "package lib\n\ntype Client struct{ Host string }\n\nfunc Dial(host string, retries int) (*Client, error) { return nil, nil }\n\nfunc (c *Client) Close() error { return nil }\n",
+    ),
+    (
+        "store/store.go",
+        "package store\n\ntype Store struct{ Size int }\n\nfunc (s *Store) Save(id string) int { return s.Size + len(id) }\n\nfunc Helper(n int) int { return n * 2 }\n\nfunc Alone() {}\n",
+    ),
+    (
+        "store/store_test.go",
+        "package store\n\nimport \"testing\"\n\nfunc TestHelper(t *testing.T) { Helper(1) }\n\nfunc TestSave(t *testing.T) { (&Store{Size: 1}).Save(\"a\") }\n",
+    ),
+    (
+        "main.go",
+        "package main\n\nimport (\n\t\"example.com/app/store\"\n\t\"example.com/lib\"\n)\n\nfunc main() {\n\ts := &store.Store{Size: 1}\n\ts.Save(\"a\")\n\tc, _ := lib.Dial(\"x\", 1)\n\tc.Close()\n}\n",
+    ),
+];
+
+#[test]
+fn go_rename_and_signature() {
+    let r = Repo::with(GO);
+    r.edit("store/store.go", "Save(id string)", "Keep(id string)");
+    let a = r.check();
+    let b = section(&a, "BROKEN");
+    assert!(b.contains("renamed to `Keep`") && b.contains("main.go:10") && b.contains("store/store_test.go:7"), "{a}");
+
+    let r = Repo::with(GO);
+    r.edit("store/store.go", "Save(id string)", "Save(id string, n int)");
+    let a = r.check();
+    let b = section(&a, "CALLS THAT DO NOT FIT");
+    assert!(b.contains("main.go:10") && b.contains("store/store_test.go:7"), "{a}");
+
+    let r = Repo::with(GO);
+    r.edit("store/store.go", "Size int", "Count int");
+    let a = r.check();
+    let b = section(&a, "BROKEN");
+    assert!(b.contains("main.go:9") && b.contains("store/store.go:5") && b.contains("store/store_test.go:7"), "{a}");
+}
+
+#[test]
+fn go_invented_things() {
+    let r = Repo::with(GO);
+    let new = "\tlib.Connect(\"x\")\n\tc.Shutdown()\n\tlib.Dial(\"x\")\n\tstore.Halper(2)\n\ts.Szie = 3\n\tvar err error\n\terr.Message()\n\tundeclared()\n}\n";
+    r.edit("main.go", "\tc.Close()\n}\n", &format!("\tc.Close()\n{new}"));
+    let a = r.check();
+    let m = section(&a, "NO SUCH MEMBER");
+    for l in [13, 14, 16, 17, 19] {
+        assert!(m.contains(&format!("main.go:{l}")), "line {l}\n{a}");
+    }
+    assert!(section(&a, "CALLS THAT DO NOT FIT").contains("main.go:15"), "{a}");
+    assert!(section(&a, "UNDECLARED NAMES").contains("undeclared"), "{a}");
+}
+
+#[test]
+fn go_harmless_edits() {
+    let r = Repo::with(GO);
+    r.edit("store/store.go", "func Alone() {}\n", "// Alone does nothing.\nfunc Alone() {}\n\nfunc other() (int, error) { return 1, nil }\n\nfunc take(n int, err error) {}\n\nfunc use() { take(other()) }\n");
+    quiet(&r.check());
+    // The other half of a build pair keeps the name.
+    let r = Repo::with(GO);
+    r.write("store/a_fast.go", "//go:build fast\n\npackage store\n\nfunc Quick() int { return 1 }\n");
+    r.write("store/a_slow.go", "//go:build !fast\n\npackage store\n\nfunc Quick() int { return 2 }\n\nvar _ = Quick()\n");
+    r.commit();
+    r.edit("store/a_fast.go", "return 1", "return 3");
+    quiet(&r.check());
+    r.edit("store/a_slow.go", "func Quick()", "func Slow()");
+    assert!(section(&r.check(), "BROKEN").contains("store/a_slow.go:7"), "{}", r.check());
+}
+
+#[test]
+fn go_tests_to_run() {
+    let r = Repo::with(GO);
+    r.edit("store/store.go", "n * 2", "n * 3");
+    let a = r.check();
+    assert!(a.contains("go test ./store -run '^TestHelper$'") || a.contains("go test ./store -run '^(TestHelper)$'"), "{a}");
+    assert!(!a.contains("TestSave"), "{a}");
+}

@@ -99,6 +99,12 @@ func check(all []*packages.Package, file string, tree *ast.File) map[at]string {
 		}), Error: func(err error) {
 			e := err.(types.Error)
 			q := fset.PositionFor(e.Pos, false)
+			// The compiler points at the closing bracket; a reader looks for the name.
+			if strings.Contains(e.Msg, "arguments in call to") {
+				if p := calledAt(files, e.Pos); p.IsValid() {
+					q = fset.PositionFor(p, false)
+				}
+			}
 			if !strings.HasPrefix(e.Msg, "\t") {
 				k := at{rel(q.Filename), q.Line}
 				if _, ok := out[k]; !ok {
@@ -117,6 +123,31 @@ func check(all []*packages.Package, file string, tree *ast.File) map[at]string {
 		one(p)
 	}
 	return out
+}
+
+// The name of the innermost call around `pos`.
+func calledAt(files []*ast.File, pos token.Pos) token.Pos {
+	found := token.NoPos
+	for _, f := range files {
+		if pos < f.FileStart || pos > f.FileEnd {
+			continue
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if n == nil || pos < n.Pos() || pos > n.End() {
+				return false
+			}
+			if c, ok := n.(*ast.CallExpr); ok && pos >= c.Lparen && pos <= c.Rparen {
+				switch x := ast.Unparen(c.Fun).(type) {
+				case *ast.SelectorExpr:
+					found = x.Sel.Pos()
+				case *ast.Ident:
+					found = x.Pos()
+				}
+			}
+			return true
+		})
+	}
+	return found
 }
 
 func main() {
@@ -151,6 +182,10 @@ func main() {
 		names = append(names, k)
 	}
 	sort.Strings(names)
+	seen, unseen := map[string]bool{}, 0
+	for n := range texts {
+		seen[rel(n)] = true
+	}
 	base := check(all, "", nil)
 	score := map[string]map[string]int{}
 	var detail []string
@@ -203,6 +238,11 @@ func main() {
 		got, soft := map[at]string{}, map[at]bool{}
 		for _, p := range r.Problems {
 			soft[at{p.File, p.Line}] = true
+			// Files of other systems and modules are not in this build: nobody to ask.
+			if !seen[p.File] {
+				unseen++
+				continue
+			}
 			if p.Problem != "follows" {
 				got[at{p.File, p.Line}] = p.Problem
 			}
@@ -272,6 +312,7 @@ func main() {
 	show("ALL", total)
 	b, _ := json.Marshal(total)
 	fmt.Println("JSON", string(b))
+	fmt.Println("reported in files outside this build:", unseen)
 	sort.Strings(detail)
 	fmt.Println(strings.Join(detail, "\n"))
 }

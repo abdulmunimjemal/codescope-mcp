@@ -16,13 +16,20 @@ const MAX_BYTES: u64 = 2_000_000;
 
 pub struct Project {
     pub root: PathBuf,
+    /// The project's own files, then those of installed packages it uses.
     pub files: Vec<File>,
+    /// How many are its own.
+    pub own: usize,
     pub links: Links,
     pub skipped: Vec<String>,
     pub times: Times,
 }
 
 impl Project {
+    pub fn own(&self) -> &[File] {
+        &self.files[..self.own]
+    }
+
     /// Does `(module, name)` in file `f` ask a project file for something it does not export?
     pub fn is_missing(&self, f: u32, (spec, name): &(Str, Name)) -> bool {
         let file = &self.files[f as usize];
@@ -166,7 +173,10 @@ fn stamp(m: &std::fs::Metadata) -> Option<Stamp> {
 /// Facts by path, for a process that answers more than once. Facts depend only
 /// on a file's own text, so reusing them can never make an answer stale.
 #[derive(Default)]
-pub struct Cache(Mutex<FxHashMap<PathBuf, (Stamp, Arc<FileFacts>)>>);
+pub struct Cache {
+    own: Mutex<FxHashMap<PathBuf, (Stamp, Arc<FileFacts>)>>,
+    installed: crate::outside::Installed,
+}
 
 /// Every source file under `root`, parsed, and the files left out.
 pub fn read(root: &Path, cache: Option<&Cache>, times: &mut Times) -> (Vec<Parsed>, Vec<String>) {
@@ -180,7 +190,7 @@ pub fn read(root: &Path, cache: Option<&Cache>, times: &mut Times) -> (Vec<Parse
             let path = rel(root, p);
             let st = cache.and_then(|_| stamp(&std::fs::metadata(p).ok()?));
             if let (Some(c), Some(st)) = (cache, st)
-                && let Some((old, facts)) = c.0.lock().expect("cache").get(p)
+                && let Some((old, facts)) = c.own.lock().expect("cache").get(p)
                 && *old == st
             {
                 return Ok(Parsed { path, facts: facts.clone() });
@@ -195,7 +205,7 @@ pub fn read(root: &Path, cache: Option<&Cache>, times: &mut Times) -> (Vec<Parse
             };
             let facts = Arc::new(facts);
             if let (Some(c), Some(st)) = (cache, st) {
-                c.0.lock().expect("cache").insert(p.clone(), (st, facts.clone()));
+                c.own.lock().expect("cache").insert(p.clone(), (st, facts.clone()));
             }
             Ok(Parsed { path, facts })
         })
@@ -220,7 +230,7 @@ pub fn supported(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(_, e)| EXTS.contains(&e))
 }
 
-pub fn build(root: &Path, files: Vec<Parsed>, skipped: Vec<String>, mut times: Times) -> Project {
+pub fn build(root: &Path, files: Vec<Parsed>, skipped: Vec<String>, mut times: Times, cache: &Cache) -> Project {
     let t = Instant::now();
     let mut files: Vec<File> = files.into_iter().map(|p| File { path: p.path, facts: p.facts, dests: FxHashMap::default() }).collect();
     let index: FxHashMap<PathBuf, u32> = files.iter().enumerate().map(|(i, f)| (root.join(&f.path), i as u32)).collect();
@@ -244,19 +254,23 @@ pub fn build(root: &Path, files: Vec<Parsed>, skipped: Vec<String>, mut times: T
     for (f, d) in files.iter_mut().zip(dests) {
         f.dests = d;
     }
+    let own = files.len();
+    if let Some(m) = &golang {
+        crate::outside::Go::new(root, &m.folders()).add(&mut files, &cache.installed);
+    }
     times.resolve = t.elapsed();
 
     let t = Instant::now();
-    let links = link(&files);
+    let links = link(&files, own);
     times.link = t.elapsed();
-    Project { root: root.to_path_buf(), files, links, skipped, times }
+    Project { root: root.to_path_buf(), files, own, links, skipped, times }
 }
 
 pub fn load(root: &Path, cache: Option<&Cache>) -> Project {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut times = Times::default();
     let (files, skipped) = read(&root, cache, &mut times);
-    build(&root, files, skipped, times)
+    build(&root, files, skipped, times, cache.unwrap_or(&Cache::default()))
 }
 
 /// Workspace packages by name, so `@scope/pkg` works before `npm install` ran.

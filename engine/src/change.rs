@@ -203,6 +203,8 @@ struct Pair<'a> {
 }
 
 pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<Check, String> {
+    let fresh = Cache::default();
+    let cache = cache.unwrap_or(&fresh);
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     if !git::has_head(&root) {
         return Err("no git commit here to compare with".into());
@@ -226,7 +228,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
             Ok::<_, String>(c)
         });
         let mut times = Times::default();
-        let (files, skipped) = read(&root, cache, &mut times);
+        let (files, skipped) = read(&root, Some(cache), &mut times);
         (((files, skipped), times), c.join().expect("git thread"))
     });
     let mut changes = changes?;
@@ -260,8 +262,9 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     old_files.extend(old_texts.iter().map(|(p, t)| parse_text(p, t)));
     old_files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
 
-    let (now, old) = rayon::join(|| build(&root, files, skipped, times), || build(&root, old_files, vec![], Times::default()));
-    let ix = |p: &Project| -> FxHashMap<String, u32> { p.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i as u32)).collect() };
+    let (now, old) =
+        rayon::join(|| build(&root, files, skipped, times, cache), || build(&root, old_files, vec![], Times::default(), cache));
+    let ix = |p: &Project| -> FxHashMap<String, u32> { p.own().iter().enumerate().map(|(i, f)| (f.path.clone(), i as u32)).collect() };
     let (now_ix, old_ix) = (ix(&now), ix(&old));
     let pairs: Vec<Pair> = changes
         .iter()
@@ -558,6 +561,14 @@ fn broken(
                 continue;
             }
             let was: Vec<Gid> = og.targets(of, or).filter_map(today).collect();
+            // What is left is only for other systems.
+            let built = |g: &Graph, d: Gid| g.facts(d.file).built;
+            if g.facts(nf).built && built(og, e.to) && !g.targets(nf, nr).any(|t| built(g, t)) {
+                if seen.insert((nf, nr)) {
+                    out.push(Broken { at: (nf, nr), was: e.to, now, unsure: false, echo: false });
+                }
+                continue;
+            }
             if r.kind != RefKind::Key
                 && r.kind != RefKind::Type
                 && was.len() == og.targets(of, or).count()
@@ -763,7 +774,7 @@ fn bad_calls(g: &Graph, og: &Graph, changed: &[Changed], pairs: &[Pair]) -> Vec<
     let mut odd = |to: Gid| {
         *usual.entry(to).or_insert_with(|| {
             let t = title(g.facts(to.file), to.def);
-            let same = og.p.files.iter().position(|f| f.path == g.path(to.file)).map(|f| f as u32);
+            let same = og.p.own().iter().position(|f| f.path == g.path(to.file)).map(|f| f as u32);
             same.is_some_and(|f| {
                 let d = (0..og.facts(f).defs.len() as u32).find(|d| title(og.facts(f), *d) == t);
                 d.is_some_and(|def| og.uses(Gid { file: f, def }).any(|u| misfit(og, u).is_some()))
@@ -786,7 +797,7 @@ fn python_calls(g: &Graph, og: &Graph, pairs: &[Pair]) -> Vec<BadCall> {
         return vec![];
     }
     let by_old: FxHashMap<u32, &Pair> = pairs.iter().filter_map(|p| Some((p.old?.0, p))).collect();
-    let now_ix: FxHashMap<&str, u32> = g.p.files.iter().enumerate().map(|(i, f)| (f.path.as_str(), i as u32)).collect();
+    let now_ix: FxHashMap<&str, u32> = g.p.own().iter().enumerate().map(|(i, f)| (f.path.as_str(), i as u32)).collect();
     let mut before: FxHashSet<(u32, u32, String)> = FxHashSet::default();
     let mut often: FxHashMap<String, (usize, usize)> = FxHashMap::default();
     for m in &og.p.links.misfits {
@@ -894,7 +905,7 @@ pub fn audit(p: &Project) -> Vec<String> {
             out.push(format!("arguments {}:{} {}: {}", g.path(m.at.0), m.line.unwrap_or(r.line), g.title(m.to), m.why));
         }
     }
-    for (f, file) in p.files.iter().enumerate().filter(|(_, f)| f.facts.py || f.facts.go) {
+    for (f, file) in p.own().iter().enumerate().filter(|(_, f)| f.facts.py || f.facts.go) {
         let f = f as u32;
         let text = std::fs::read_to_string(p.root.join(&file.path)).unwrap_or_default();
         for (i, r) in file.facts.refs.iter().enumerate() {
@@ -923,7 +934,7 @@ pub fn audit(p: &Project) -> Vec<String> {
         }
     }
     out.extend(lacking(&g).map(|((f, l), d)| format!("lacks     {}:{l} {}", g.path(f), g.title(d))));
-    for (f, file) in p.files.iter().enumerate() {
+    for (f, file) in p.own().iter().enumerate() {
         for i in 0..file.facts.refs.len() as u32 {
             if let Some((to, n, needs)) = misfit(&g, (f as u32, i)) {
                 out.push(format!(
@@ -960,8 +971,8 @@ fn bad_imports(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> Vec<
     }
     // Files nobody touched, whose module went away.
     let touched: FxHashSet<u32> = pairs.iter().filter_map(|p| Some(p.new?.0)).collect();
-    let old_ix: FxHashMap<&str, u32> = og.p.files.iter().enumerate().map(|(i, f)| (f.path.as_str(), i as u32)).collect();
-    for (f, file) in g.p.files.iter().enumerate().filter(|(f, _)| !touched.contains(&(*f as u32))) {
+    let old_ix: FxHashMap<&str, u32> = og.p.own().iter().enumerate().map(|(i, f)| (f.path.as_str(), i as u32)).collect();
+    for (f, file) in g.p.own().iter().enumerate().filter(|(f, _)| !touched.contains(&(*f as u32))) {
         for (i, r) in file.facts.refs.iter().enumerate() {
             let Target::Spec(s) = r.target else { continue };
             let what = &file.facts.spec_refs[s as usize];
@@ -1001,12 +1012,13 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
         let had: FxHashSet<&str> = p.old.map_or(FxHashSet::default(), |o| og.facts(o.0).syms.iter().map(|s| &*s.name).collect());
         for (i, r) in facts.refs.iter().enumerate() {
             let at = (f, i as u32);
-            let Some(n) = global(facts, r) else { continue };
+            let key = || map_key(facts, r).filter(|_| g.p.links.absent.binary_search(&at).is_ok());
+            let Some(n) = global(facts, r).or_else(key) else { continue };
             if told.contains(&at) || g.targets(f, i as u32).next().is_some() {
                 continue;
             }
             let known = ambient
-                .get_or_insert_with(|| og.p.files.iter().flat_map(|f| f.facts.refs.iter().filter_map(|r| global(&f.facts, r))).collect());
+                .get_or_insert_with(|| og.p.own().iter().flat_map(|f| f.facts.refs.iter().filter_map(|r| global(&f.facts, r))).collect());
             // In Python a name belongs to its file; elsewhere it may be anyone's.
             let before = || p.old.is_some_and(|o| og.facts(o.0).refs.iter().any(|r| global(og.facts(o.0), r) == Some(n)));
             if if facts.py || facts.go { before() } else { known.contains(&n) } {
@@ -1029,6 +1041,13 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
     (no_members(g, og, pairs, broken, |l| &l.absent), names)
 }
 
+/// Go: the name that is a key of a map literal.
+fn map_key(f: &FileFacts, r: &Ref) -> Option<Name> {
+    let Target::Ex(e) = r.target else { return None };
+    let Ex::MapKey(_, key, _) = f.exs[e as usize] else { return None };
+    if let Ex::Global(n) = f.exs[key as usize] { Some(n) } else { None }
+}
+
 fn no_members(
     g: &Graph,
     og: &Graph,
@@ -1049,6 +1068,7 @@ fn no_members(
                 && strict(g, f)
                 && !g.facts(f).excused.contains(&line)
                 && !told.contains(u)
+                && map_key(g.facts(f), g.rf(*u)).is_none()
                 && named(g, u).is_some_and(|n| !usual.contains(&n))
             {
                 out.push((*u, word_at(text, g.rf(*u).pos).to_string()));
@@ -1145,7 +1165,7 @@ pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestH
     from.sort_unstable();
     from.dedup();
     let mut loading: Vec<u32> = g.loaders(&from).into_iter().collect();
-    loading.extend((0..g.p.files.len() as u32).filter(|f| beside(*f)));
+    loading.extend((0..g.p.own().len() as u32).filter(|f| beside(*f)));
     loading.retain(|f| g.is_test(*f) && has_tests(g, *f) && !sure.contains(f));
     loading.sort_unstable();
     loading.dedup();

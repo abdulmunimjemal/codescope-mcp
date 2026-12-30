@@ -140,7 +140,7 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// Does `{name: ..}` after a value of this type name a field?
     pub(super) fn go_has_fields(&mut self, v: V<'a>) -> bool {
-        !matches!(self.under(v).0, N::Std(..) | N::Unknown | N::Ext | N::Prim | N::Str)
+        !matches!(self.under(v).0, N::Std(..) | N::Unknown | N::Ext | N::Prim | N::Str | N::GoError)
     }
 
     /// Are `Name` keys in a literal of this type values, not fields? An outside type
@@ -241,30 +241,57 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     /// Is this call given the right number of arguments? Go allows no other.
-    pub(super) fn go_misfit(&mut self, f: u32, e: ExId, argc: u8) -> Option<(Gid, Why)> {
+    pub(super) fn go_misfit(&mut self, f: u32, e: ExId, r: &Ref) -> Option<(Gid, Why)> {
+        let argc = match (r.argc, self.facts(f).handed_on.get(&r.pos)) {
+            (Some(n), _) => n as usize,
+            (None, Some(x)) => match *self.ex(f, *x).0 {
+                N::Std(Std::Tuple, vs) => vs.len(),
+                N::Unknown | N::Ext => return None,
+                _ => 1,
+            },
+            _ => return None,
+        };
+        let facts = self.facts(f);
         let v = self.ex(f, e);
-        let N::Over(g, _) = *v.0 else { return None };
-        let fun = &self.facts(g.file).funcs[*self.def(g).funcs.first()? as usize];
+        let v = self.under(v);
+        let mut called = String::new();
+        let (g, fun) = match *v.0 {
+            N::Over(g, _) => (g, &self.facts(g.file).funcs[*self.def(g).funcs.first()? as usize]),
+            // A field, parameter or variable that holds a function.
+            N::Fn(cf, fx, _) => {
+                let fun = &self.facts(cf).funcs[fx as usize];
+                match (self.resolve(f, r.target).0.first(), &facts.exs[e as usize], r.from) {
+                    (Some(g), ..) => (*g, fun),
+                    (None, Ex::Sym(s), Some(def)) => {
+                        called = format!(" to `{}`", facts.syms[*s as usize].name);
+                        (Gid { file: f, def }, fun)
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
         // `T.Method(x, ..)` takes the receiver first.
         let on_type = match self.facts(f).exs[e as usize] {
             Ex::Member(o, _) => matches!(self.ex(f, o).0, N::Static(_)),
             _ => false,
         };
-        let (n, need) = (argc as usize, fun.required as usize + on_type as usize);
+        let (n, need) = (argc, fun.required as usize + on_type as usize);
         let wrong = n < need || n > need && !fun.rest;
-        wrong.then(|| (g, (format!("passes {n}, takes {need}{}", if fun.rest { " or more" } else { "" }), None)))
+        let elsewhere = !facts.built && g.file as usize >= self.amb.own;
+        (wrong && !elsewhere).then(|| (g, (format!("passes {n}{called}, takes {need}{}", if fun.rest { " or more" } else { "" }), None)))
     }
 }
 
 /// Method of a type -> the method it stands behind in every interface it satisfies.
-pub(super) fn implementations(files: &[File], amb: &Ambient) -> Vec<(Gid, Gid)> {
-    if !files.iter().any(|f| f.facts.go) {
+pub(super) fn implementations(files: &[File], own: usize, amb: &Ambient) -> Vec<(Gid, Gid)> {
+    if !files[..own].iter().any(|f| f.facts.go) {
         return vec![];
     }
     let arena = Bump::new();
     let mut ev = Eval::new(files, amb, &arena);
     let (mut faces, mut types) = (vec![], vec![]);
-    for (i, f) in files.iter().enumerate().filter(|(_, f)| f.facts.go) {
+    for (i, f) in files[..own].iter().enumerate().filter(|(_, f)| f.facts.go) {
         let made_here = |d: &u32| !f.facts.parts.iter().any(|p| p.1 == *d) && !f.facts.aliases.contains(d);
         for def in (0..f.facts.defs.len() as u32).filter(made_here) {
             let g = Gid { file: i as u32, def };
@@ -312,7 +339,7 @@ pub(super) fn implementations(files: &[File], amb: &Ambient) -> Vec<(Gid, Gid)> 
             let pairs: Vec<(Gid, Gid)> =
                 want.iter().filter_map(|(n, w)| have.iter().find(|h| h.0 == *n && takes(h.1) == takes(*w)).map(|h| (h.1, *w))).collect();
             if pairs.len() == want.len() {
-                out.extend(pairs.into_iter().filter(|(a, b)| a != b));
+                out.extend(pairs.into_iter().filter(|(a, b)| a != b && (a.file.max(b.file) as usize) < own));
             }
         }
     }
@@ -333,6 +360,10 @@ pub fn undeclared(files: &[File], f: u32, r: &Ref) -> bool {
     let name = match r.target {
         Target::Ex(e) => match facts.exs[e as usize] {
             Ex::Global(n) => n,
+            Ex::MapKey(_, key, _) => match facts.exs[key as usize] {
+                Ex::Global(n) => n,
+                _ => return false,
+            },
             _ => return false,
         },
         Target::Ty(t) => match facts.tys[t as usize] {

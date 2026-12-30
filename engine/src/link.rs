@@ -88,6 +88,8 @@ struct Ambient {
     /// Every member name of every type and object here.
     members: FxHashSet<Name>,
     go: go::Packages,
+    /// How many files are the project's own.
+    own: usize,
 }
 
 /// What JavaScript's own types and globals offer.
@@ -155,11 +157,11 @@ static LIB: std::sync::LazyLock<Lib> = std::sync::LazyLock::new(|| {
     lib
 });
 
-fn ambient(files: &[File]) -> Ambient {
+fn ambient(files: &[File], own: usize) -> Ambient {
     let arena = Bump::new();
     let empty = Ambient::default();
     let ev = Eval::new(files, &empty, &arena);
-    let mut out = Ambient::default();
+    let mut out = Ambient { own, ..Ambient::default() };
     for (i, f) in files.iter().enumerate() {
         for (spec, def) in &f.facts.ambient {
             let g = Gid { file: i as u32, def: *def };
@@ -201,21 +203,22 @@ fn ambient(files: &[File]) -> Ambient {
     }
     out.submodules = crate::pyimport::Modules::submodules(files);
     out.go = go::packages(files, &mut out.adds);
-    for f in files {
+    for f in &files[..own] {
         out.stored.extend(&f.facts.stored);
         out.members.extend(f.facts.shapes.iter().flat_map(|s| s.members.iter().map(|m| m.name)));
     }
     out
 }
 
-pub fn link(files: &[File]) -> Links {
-    let amb = ambient(files);
+/// Links the first `own` files; the others are only there to be used.
+pub fn link(files: &[File], own: usize) -> Links {
+    let amb = ambient(files, own);
     let amb = &amb;
     // Big files first, so no thread is left holding one at the end.
-    let mut order: Vec<u32> = (0..files.len() as u32).collect();
+    let mut order: Vec<u32> = (0..own as u32).collect();
     order.sort_by_key(|&f| std::cmp::Reverse(files[f as usize].facts.refs.len()));
     let next = AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(files.len().max(1));
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(own.max(1));
     let parts: Vec<Links> = std::thread::scope(|s| {
         let work = || {
             let arena = Bump::new();
@@ -232,7 +235,7 @@ pub fn link(files: &[File]) -> Links {
     });
     let mut out = Links::default();
     for p in parts {
-        out.edges.extend(p.edges);
+        out.edges.extend(p.edges.into_iter().filter(|e| (e.to.file as usize) < own));
         out.possible.extend(p.possible);
         out.absent.extend(p.absent);
         out.doubtful.extend(p.doubtful);
@@ -240,11 +243,11 @@ pub fn link(files: &[File]) -> Links {
         out.partial.extend(p.partial);
         out.inherited.extend(p.inherited);
         out.lacking.extend(p.lacking);
-        out.overrides.extend(p.overrides);
+        out.overrides.extend(p.overrides.into_iter().filter(|o| (o.1.file as usize) < own));
         out.limited += p.limited;
     }
-    out.overrides.extend(go::implementations(files, amb));
-    for (t, ps) in amb.adds.iter().filter(|(t, _)| files[t.file as usize].facts.go) {
+    out.overrides.extend(go::implementations(files, own, amb));
+    for (t, ps) in amb.adds.iter().filter(|(t, _)| (t.file as usize) < own && files[t.file as usize].facts.go) {
         out.parts.extend(ps.iter().map(|p| (*p, *t)));
     }
     out.edges.sort_unstable_by_key(|e| (e.to, e.file, e.rf));
@@ -273,7 +276,7 @@ pub fn exports(files: &[File], f: u32, name: Name) -> bool {
 /// What the engine believes about every reference on a line. For debugging.
 pub fn explain(files: &[File], path: &str, line: u32) -> String {
     use std::fmt::Write;
-    let (amb, arena) = (ambient(files), Bump::new());
+    let (amb, arena) = (ambient(files, files.len()), Bump::new());
     let mut ev = Eval::new(files, &amb, &arena);
     let mut out = String::new();
     let Some(f) = files.iter().position(|f| f.path == path) else {
@@ -544,6 +547,8 @@ enum N<'a> {
     Omit(V<'a>, &'a [Name]),
     /// Python's `super()` inside this class.
     Super(Gid),
+    /// Go's `error`.
+    GoError,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -652,7 +657,7 @@ macro_rules! names {
     ($($id:ident = $s:expr;)*) => { $(const $id: Name = nm($s);)* };
 }
 names! {
-    GO_STRING = "string"; GO_ANY = "any"; INIT = "__init__"; DUNDER_NEW = "__new__"; GETATTR = "__getattr__"; GETATTRIBUTE = "__getattribute__"; DUNDER_GET = "__get__"; ITER = "__iter__"; AITER = "__aiter__"; NEXT = "__next__"; ANEXT = "__anext__"; ENTER = "__enter__"; AENTER = "__aenter__";
+    GO_STRING = "string"; GO_ANY = "any"; GO_ERROR = "error"; GO_ERROR_METHOD = "Error"; GO_TRUE = "true"; GO_FALSE = "false"; GO_NIL = "nil"; GO_IOTA = "iota"; INIT = "__init__"; DUNDER_NEW = "__new__"; GETATTR = "__getattr__"; GETATTRIBUTE = "__getattribute__"; DUNDER_GET = "__get__"; ITER = "__iter__"; AITER = "__aiter__"; NEXT = "__next__"; ANEXT = "__anext__"; ENTER = "__enter__"; AENTER = "__aenter__";
     GETITEM = "__getitem__"; DUNDER_CALL = "__call__"; DUNDER_CLASS = "__class__"; ITEMS = "items"; SETDEFAULT = "setdefault"; COPY = "copy"; SEND = "send";
     DEFAULT = "default"; EXPORTS = "exports"; MODULE = "module"; MODULE_EXPORTS = "module.exports"; THEN = "then"; CATCH = "catch"; FINALLY = "finally";
     N_NAME = "name"; PROTOTYPE = "prototype"; LENGTH = "length"; BIND = "bind"; CALL = "call"; APPLY = "apply"; TO_STRING = "toString";
@@ -840,10 +845,11 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             if facts.go
                 && r.kind == RefKind::Call
-                && let (Target::Ex(e), Some(n)) = (r.target, r.argc)
+                && let Target::Ex(e) = r.target
+                && (r.argc.is_some() || facts.handed_on.contains_key(&r.pos))
             {
                 self.start();
-                if let Some((to, (why, line))) = self.go_misfit(f, e, n)
+                if let Some((to, (why, line))) = self.go_misfit(f, e, r)
                     && !self.limited
                     && !self.tainted
                 {
@@ -1166,7 +1172,11 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     fn exported_value(&mut self, e: Exported) -> V<'a> {
         match e {
-            Exported::Defs(ds) => {
+            Exported::Defs(mut ds) => {
+                // Variants for other systems have the same name.
+                if ds.len() > 1 && ds.iter().any(|g| self.facts(g.file).built) {
+                    ds.retain(|g| self.facts(g.file).built);
+                }
                 let vs: Vec<_> = ds.into_iter().filter_map(|g| self.is_value(g).then(|| self.def_value(g, &[]))).collect();
                 if vs.is_empty() { self.unknown } else { self.union(vs) }
             }
@@ -1899,6 +1909,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                     return match *n {
                         GO_STRING => self.str,
                         GO_ANY => self.unknown,
+                        GO_ERROR => self.v(N::GoError),
                         _ if *basic => self.prim,
                         _ => self.ext,
                     };
@@ -2543,10 +2554,24 @@ impl<'g, 'a> Eval<'g, 'a> {
     fn is_absent(&mut self, f: u32, r: &Ref) -> bool {
         let facts = self.facts(f);
         let (v, name) = match r.target {
+            // Of several variants of a type, this file may see another one.
+            Target::Ex(e)
+                if facts.go
+                    && !facts.built
+                    && matches!(facts.exs[e as usize], Ex::Member(_, n) | Ex::Field(_, n) if self.amb.members.contains(&n)) =>
+            {
+                return false;
+            }
             Target::Ex(e) => {
                 if let Ex::Field(on, name) = facts.exs[e as usize] {
                     let v = self.ex(f, on);
                     return self.go_has_fields(v) && self.has_not(v, name) && !self.limited && !self.tainted;
+                }
+                // `map[string]int{Nmae: 1}`
+                if let Ex::MapKey(on, key, _) = facts.exs[e as usize] {
+                    let v = self.ex(f, on);
+                    let named = matches!(facts.exs[key as usize], Ex::Global(n) if !matches!(n, GO_TRUE | GO_FALSE | GO_NIL | GO_IOTA));
+                    return named && matches!(self.under(v).0, N::Std(..)) && go::undeclared(self.files, f, r);
                 }
                 let Ex::Member(o, name) = facts.exs[e as usize] else {
                     return false;
@@ -2590,7 +2615,12 @@ impl<'g, 'a> Eval<'g, 'a> {
                         return false;
                     }
                 }
-                (self.ex(f, o), name)
+                let v = self.ex(f, o);
+                // Installed packages are read as this system sees them.
+                if facts.go && !facts.built && matches!(*v.0, N::Inst(g, _) | N::Static(g) if g.file as usize >= self.amb.own) {
+                    return false;
+                }
+                (v, name)
             }
             Target::Key(s, name) => {
                 let sh = &facts.shapes[s as usize];
@@ -2752,6 +2782,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             N::Shape(..) | N::Inst(..) | N::Inter(..) | N::Omit(..) => {
                 self.keys(v, 0).is_some_and(|k| !k.is_empty() && k.binary_search(&name).is_err())
             }
+            N::GoError => name != GO_ERROR_METHOD,
             N::Std(..) | N::Str | N::Lit(_) if self.go => false,
             N::Static(g) if self.facts(g.file).go => {
                 let v = self.inst(g, &[]);
@@ -2824,6 +2855,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                 literals(c)?
             }
             N::Std(Std::Record, a) => literals(*a.first()?)?,
+            N::GoError => vec![GO_ERROR_METHOD],
             _ => return None,
         };
         out.sort_unstable();
@@ -2975,6 +3007,14 @@ impl<'g, 'a> Eval<'g, 'a> {
             N::Ext | N::Prim => {
                 out.values.push(self.ext);
                 false
+            }
+            N::GoError => {
+                if name == GO_ERROR_METHOD {
+                    out.values.push(self.ext);
+                } else {
+                    out.unknown = true;
+                }
+                name == GO_ERROR_METHOD
             }
             _ if self.py && self.builtin_lacks(v, name) == Some(true) => {
                 out.unknown = true;

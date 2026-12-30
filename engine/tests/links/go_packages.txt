@@ -1,0 +1,95 @@
+@@ go.mod
+module example.com/app
+
+go 1.22
+@@ store/store.go
+package store
+
+type Base struct{ ID string }
+
+func (b *Base) Name() string { return b.ID } //> ID=Base.ID
+
+type Store struct {
+	Base
+	items map[string]*Item
+	hooks []func(*Item)
+}
+
+type Item struct{ Size int }
+
+type Saver interface{ Save(it *Item) error } //> Item=store/store.go:Item
+
+const Max = 3
+
+func New() *Store { return &Store{items: map[string]*Item{}} } //> items=Store.items
+@@ store/more.go
+package store
+
+import "errors"
+
+var ErrFull = errors.New("full")
+
+func (s *Store) Save(it *Item) error { //> Store=store/store.go:Store
+	if len(s.items) > Max { //> items=Store.items Max=Max
+		return ErrFull //> ErrFull=store/more.go:ErrFull
+	}
+	for _, h := range s.hooks { //> hooks=Store.hooks
+		h(it)
+	}
+	s.items[it.keyed()] = it //> keyed=Item.keyed
+	return nil
+}
+
+func (it *Item) keyed() string { return "k" }
+
+func First[T any](xs []T) T { return xs[0] }
+@@ store/store_test.go
+package store_test
+
+import (
+	"testing"
+
+	st "example.com/app/store"
+)
+
+func TestSave(t *testing.T) {
+	s := st.New() //> New=New
+	if err := s.Save(&st.Item{Size: 1}); err != nil { //> Save=Store.Save Item=Item Size=Item.Size
+		t.Fatal(err) //> Fatal=-
+	}
+	_ = s.Name() //> Name=Base.Name
+}
+@@ main.go
+package main
+
+import (
+	"fmt"
+
+	"example.com/app/store"
+)
+
+type Shop struct {
+	*store.Store //> Store=store/store.go:Store
+	saver store.Saver
+	item  func() *store.Item
+}
+
+func main() {
+	s := Shop{Store: store.New()} //> Store=Shop.Store New=New
+	s.Save(&store.Item{Size: store.Max}) //> Save=Store.Save Max=Max
+	s.saver.Save(nil) //> Save=Saver.Save
+	fmt.Println(s.ID, s.item().Size) //> ID=Base.ID item=Shop.item Size=Item.Size
+	xs := []*store.Item{{Size: 2}} //> Size=Item.Size
+	fmt.Println(store.First(xs).Size) //> Size=Item.Size First=First
+	store := struct{ Save int }{1}
+	fmt.Println(store.Save) //> Save=main.Save
+	for i, x := range xs {
+		fmt.Println(i, x.Size) //> Size=Item.Size
+	}
+	switch v := any(xs).(type) {
+	case *Shop:
+		v.Name() //> Name=Base.Name
+	case fmt.Stringer:
+		v.String() //> String=-
+	}
+}

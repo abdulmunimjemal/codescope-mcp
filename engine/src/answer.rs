@@ -112,7 +112,7 @@ fn list(out: &mut String, g: &Graph, t: &Texts, refs: &[(u32, u32)], limit: usiz
 
 /// What could make an answer incomplete, in one line, or nothing.
 fn blind_spots(p: &Project) -> String {
-    let bad: Vec<&str> = p.files.iter().filter(|f| f.facts.panicked).map(|f| f.path.as_str()).collect();
+    let bad: Vec<&str> = p.own().iter().filter(|f| f.facts.panicked).map(|f| f.path.as_str()).collect();
     let mut s = String::new();
     if !bad.is_empty() {
         let _ = writeln!(s, "Not read, syntax errors: {}", some(&bad, 5));
@@ -134,7 +134,7 @@ fn some(v: &[&str], n: usize) -> String {
 
 fn not_found(g: &Graph, what: &str) -> String {
     let near = g.similar(what);
-    let mut s = format!("Nothing named `{what}` is defined in the {} read.", plural(g.p.files.len(), "file"));
+    let mut s = format!("Nothing named `{what}` is defined in the {} read.", plural(g.p.own().len(), "file"));
     if !near.is_empty() {
         let _ = write!(s, " Close: {}.", near.join(", "));
     }

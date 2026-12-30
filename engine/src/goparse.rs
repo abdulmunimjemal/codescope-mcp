@@ -261,7 +261,7 @@ fn keyword(s: &str) -> T {
 }
 
 /// Text to tokens, with the semicolons Go puts at line ends.
-fn lex(text: &str, comments: &mut Vec<(u32, u32)>, errors: &mut u32) -> Vec<Tok> {
+fn lex(text: &str, comments: &mut Vec<(u32, u32)>, errors: &mut u32, surface: bool) -> Vec<Tok> {
     let b = text.as_bytes();
     let mut out: Vec<Tok> = Vec::with_capacity(b.len() / 4);
     let mut i = 0;
@@ -284,9 +284,28 @@ fn lex(text: &str, comments: &mut Vec<(u32, u32)>, errors: &mut u32) -> Vec<Tok>
         })
     };
     let semi = |out: &mut Vec<Tok>, at: usize| out.push(Tok { t: T::Semi, pos: at as u32, end: at as u32 });
+    // In the head of a top-level function, and how many brackets are open there.
+    let (mut head, mut open) = (false, 0i32);
     while i < b.len() {
         let s = i;
         let c = b[i];
+        if surface {
+            match c {
+                b'f' if i == 0 || b[i - 1] == b'\n' => (head, open) = (b[i..].starts_with(b"func "), 0),
+                b'(' | b'[' => open += 1,
+                b')' | b']' | b'}' => open -= 1,
+                b'{' if head && open == 0 && !out.last().is_some_and(|t| matches!(t.t, T::Struct | T::Interface)) => {
+                    let n = body(&b[i..]);
+                    out.push(Tok { t: T::LBrace, pos: i as u32, end: i as u32 + 1 });
+                    out.push(Tok { t: T::RBrace, pos: (i + n - 1) as u32, end: (i + n) as u32 });
+                    head = false;
+                    i += n;
+                    continue;
+                }
+                b'{' => open += 1,
+                _ => {}
+            }
+        }
         let next = b.get(i + 1).copied().unwrap_or(0);
         let mut one = |t: T, n: usize| {
             out.push(Tok { t, pos: s as u32, end: (s + n) as u32 });
@@ -384,6 +403,40 @@ fn lex(text: &str, comments: &mut Vec<(u32, u32)>, errors: &mut u32) -> Vec<Tok>
     out
 }
 
+/// The length of a `{..}`, whatever is in it.
+fn body(b: &[u8]) -> usize {
+    let (mut i, mut open) = (0, 0);
+    while i < b.len() {
+        match b[i] {
+            b'{' => open += 1,
+            b'}' => {
+                open -= 1;
+                if open == 0 {
+                    return i + 1;
+                }
+            }
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q && b[i] != b'\n' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'`' => i += 1 + memchr(b'`', &b[i + 1..]).unwrap_or(b.len()),
+            b'/' if b.get(i + 1) == Some(&b'/') => i += memchr(b'\n', &b[i..]).unwrap_or(b.len()),
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < b.len() && !b[i..].starts_with(b"*/") {
+                    i += 1;
+                }
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    b.len()
+}
+
 fn memchr(c: u8, b: &[u8]) -> Option<usize> {
     b.iter().position(|x| *x == c)
 }
@@ -411,16 +464,27 @@ struct P<'s> {
     lev: i32,
     depth: u32,
     errors: u32,
+    /// Function bodies are passed over.
+    surface: bool,
 }
 
 /// Deeper nesting than any person writes.
 const MAX_DEPTH: u32 = 400;
 
 pub fn parse(text: &str) -> File<'_> {
+    parse_as(text, false)
+}
+
+/// Without the bodies of functions.
+pub fn parse_surface(text: &str) -> File<'_> {
+    parse_as(text, true)
+}
+
+fn parse_as(text: &str, surface: bool) -> File<'_> {
     let mut f = File::default();
     let mut errors = 0;
-    let toks = lex(text, &mut f.comments, &mut errors);
-    let mut p = P { text, toks, i: 0, lev: 0, depth: 0, errors };
+    let toks = lex(text, &mut f.comments, &mut errors, surface);
+    let mut p = P { text, toks, i: 0, lev: 0, depth: 0, errors, surface };
     p.file(&mut f);
     f.errors = p.errors;
     f
@@ -671,7 +735,7 @@ impl<'s> P<'s> {
         let sig = self.sig();
         let at = (self.t() == T::LBrace).then(|| self.pos());
         self.lev = 0;
-        let body = at.is_some().then(|| self.block());
+        let body = at.is_some().then(|| if self.surface { self.skip_block() } else { self.block() });
         Some(FuncDecl { name, recv, tparams, sig, body, start, at, end: self.end() })
     }
 
@@ -1118,6 +1182,23 @@ impl<'s> P<'s> {
     }
 
     // ── Statements ────────────────────────────────────────────────────────
+
+    fn skip_block(&mut self) -> Vec<S<'s>> {
+        let mut open = 0;
+        loop {
+            match self.t() {
+                T::LBrace => open += 1,
+                T::RBrace => open -= 1,
+                T::Eof => break,
+                _ => {}
+            }
+            self.next();
+            if open == 0 {
+                break;
+            }
+        }
+        vec![]
+    }
 
     fn block(&mut self) -> Vec<S<'s>> {
         if !self.want(T::LBrace) {

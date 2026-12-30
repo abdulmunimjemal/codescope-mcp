@@ -168,7 +168,7 @@ impl<'p> Graph<'p> {
         let file_ok = |f: u32| file.is_none_or(|w| path_matches(self.path(f), w));
         if let (Some(_), Ok(line)) = (file, rest.parse::<u32>()) {
             // The innermost definition on that line.
-            return (0..self.p.files.len() as u32).filter(|f| file_ok(*f)).filter_map(|f| self.at_line(f, line)).collect();
+            return (0..self.p.own().len() as u32).filter(|f| file_ok(*f)).filter_map(|f| self.at_line(f, line)).collect();
         }
         let parts: Vec<&str> = rest.split(['.', '#']).filter(|s| !s.is_empty()).collect();
         let Some(last) = parts.last() else {
@@ -176,7 +176,7 @@ impl<'p> Graph<'p> {
         };
         let mut best: Vec<Gid> = vec![];
         for fold in [false, true] {
-            for (f, file) in self.p.files.iter().enumerate() {
+            for (f, file) in self.p.own().iter().enumerate() {
                 if !file_ok(f as u32) {
                     continue;
                 }
@@ -202,7 +202,7 @@ impl<'p> Graph<'p> {
 
     /// The one module-level thing exported under this name, if there is one.
     pub fn find_exported(&self, n: &str) -> Option<Gid> {
-        let mut found = self.p.files.iter().enumerate().filter(|(f, _)| !self.is_test(*f as u32)).flat_map(|(f, file)| {
+        let mut found = self.p.own().iter().enumerate().filter(|(f, _)| !self.is_test(*f as u32)).flat_map(|(f, file)| {
             let hit = move |(_, d): &(usize, &Def)| d.exported && d.parent.is_none() && *d.name == *n;
             file.facts.defs.iter().enumerate().filter(hit).map(move |(i, _)| Gid { file: f as u32, def: i as u32 })
         });
@@ -225,7 +225,7 @@ impl<'p> Graph<'p> {
 
     /// Files whose path is, or ends with, `what`.
     pub fn find_files(&self, what: &str) -> Vec<u32> {
-        (0..self.p.files.len() as u32).filter(|f| path_matches(self.path(*f), what)).collect()
+        (0..self.p.own().len() as u32).filter(|f| path_matches(self.path(*f), what)).collect()
     }
 
     /// Names close to one that was not found.
@@ -233,7 +233,7 @@ impl<'p> Graph<'p> {
         let w = what.rsplit(['.', ':', '#']).next().unwrap_or(what).to_lowercase();
         let mut seen: FxHashSet<&str> = FxHashSet::default();
         let mut out: Vec<(usize, String)> = vec![];
-        for f in &self.p.files {
+        for f in self.p.own() {
             for d in &f.facts.defs {
                 if d.kind == Kind::Test || !seen.insert(&d.name) {
                     continue;
@@ -326,7 +326,7 @@ impl<'p> Graph<'p> {
     /// Files that load `f`, directly or not.
     pub fn loaders(&self, from: &[u32]) -> FxHashSet<u32> {
         let mut back: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-        for (i, f) in self.p.files.iter().enumerate() {
+        for (i, f) in self.p.own().iter().enumerate() {
             for d in f.dests.values() {
                 if let crate::link::Dest::File(t) = d {
                     back.entry(*t).or_default().push(i as u32);
@@ -336,7 +336,7 @@ impl<'p> Graph<'p> {
         // A Go package loads as a whole.
         let dir = |f: u32| self.path(f).rsplit_once('/').map_or("", |(d, _)| d);
         let mut beside: FxHashMap<&str, Vec<u32>> = FxHashMap::default();
-        for f in (0..self.p.files.len() as u32).filter(|f| self.facts(*f).go) {
+        for f in (0..self.p.own().len() as u32).filter(|f| self.facts(*f).go) {
             beside.entry(dir(f)).or_default().push(f);
         }
         let mut seen: FxHashSet<u32> = from.iter().copied().collect();

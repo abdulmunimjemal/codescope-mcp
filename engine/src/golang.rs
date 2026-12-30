@@ -6,6 +6,7 @@
 
 use crate::extract::is_test_path;
 use crate::facts::{name as nm, *};
+use crate::gobuild;
 use crate::goparse::{self, *};
 use rustc_hash::FxHashMap;
 
@@ -26,13 +27,107 @@ struct G<'s> {
 }
 
 pub fn extract(path: &str, text: &str) -> FileFacts {
-    let mut file = goparse::parse(text);
+    let mut f = lower(is_test_path(path), text, goparse::parse(text));
+    f.built = gobuild::is_built(path, text);
+    f.may_be_built = f.built || gobuild::may_be_built(path, text);
+    f
+}
+
+/// Only what other code can use of a file outside the project; `None` when no
+/// build on this machine includes it.
+pub fn declarations(path: &str, text: &str) -> Option<FileFacts> {
+    if !gobuild::may_be_built(path, text) {
+        return None;
+    }
+    let mut file = goparse::parse_surface(text);
+    keep_public(&mut file.decls);
+    let mut f = lower(false, text, file);
+    (f.built, f.may_be_built) = (true, true);
+    f.refs = vec![];
+    f.quiet = vec![];
+    f.spec_refs = vec![];
+    // An import that only function bodies needed leads nowhere.
+    let named = f.tys.iter().filter_map(|t| if let Ty::Sym(s, _) = t { Some(*s) } else { None });
+    let used = f.exs.iter().filter_map(|e| if let Ex::Sym(s) = e { Some(*s) } else { None });
+    let mut specs: Vec<Str> = f.stars.clone();
+    for s in named.chain(used) {
+        if let SymSrc::Import(spec, _) = &f.syms[s as usize].src
+            && !specs.contains(spec)
+        {
+            specs.push(spec.clone());
+        }
+    }
+    f.specs = specs;
+    Some(f)
+}
+
+fn is_public(n: &Id) -> bool {
+    n.s.starts_with(char::is_uppercase)
+}
+
+/// Drops what other packages cannot reach, and where it would lead: values that a
+/// public variable is not made from, private functions, and types of private fields.
+fn keep_public(decls: &mut Vec<Decl>) {
+    fn made_from<'s>(e: &E<'s>, out: &mut Vec<&'s str>) {
+        match e {
+            E::Name(n) => out.push(n.s),
+            E::Paren(x) | E::Same(x) | E::Star(x) | E::Sel(x, _) => made_from(x, out),
+            E::Call(c) => made_from(&c.f, out),
+            _ => {}
+        }
+    }
+    let mut used: Vec<&str> = vec![];
+    // A public one can be made from a private one, and that from another.
+    for _ in 0..3 {
+        for d in decls.iter() {
+            let (Decl::Var(v) | Decl::Const(v)) = d else { continue };
+            for s in v {
+                if s.names.iter().any(|n| is_public(n) || used.contains(&n.s)) {
+                    s.values.iter().for_each(|x| made_from(x, &mut used));
+                }
+            }
+        }
+    }
+    for d in decls.iter_mut() {
+        match d {
+            // Constants stay: each takes its type from the ones before.
+            Decl::Var(v) => {
+                v.retain(|s| s.names.iter().any(|n| is_public(n) || used.contains(&n.s)));
+                for s in v.iter_mut() {
+                    for x in &mut s.values {
+                        match if let E::Same(x) = x { &mut **x } else { x } {
+                            E::Lit(_, inside) => inside.clear(),
+                            E::Func(_, inside) => inside.clear(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Decl::Type(v) => {
+                for t in v {
+                    let E::StructT(fields) = &mut t.ty else { continue };
+                    for f in fields.iter_mut().filter(|f| !f.names.is_empty() && !f.names.iter().any(is_public)) {
+                        f.ty = E::Bad;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    decls.retain(|d| match d {
+        Decl::Func(f) => is_public(&f.name) || f.recv.is_none() && used.contains(&f.name.s),
+        Decl::Var(v) => !v.is_empty(),
+        _ => true,
+    });
+}
+
+fn lower(is_test: bool, text: &str, mut file: goparse::File) -> FileFacts {
     let mut lines = vec![0];
     lines.extend(text.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i as u32 + 1));
     let mut g = G {
         f: FileFacts { go: true, parse_errors: file.errors, ..FileFacts::default() },
         lines,
-        is_test: is_test_path(path),
+        is_test,
         scopes: vec![FxHashMap::default()],
         cur: None,
         types: FxHashMap::default(),
@@ -881,7 +976,7 @@ impl<'s> G<'s> {
             let g = self.ex(Ex::Global(nm(n.s)));
             self.refer(Target::Ex(g), RefKind::Call, n.pos);
             let at = self.f.refs.len() - 1;
-            self.count(at, c);
+            self.count(at, c, None);
             let mut xs = vec![];
             let mut made = None;
             for (i, a) in c.args.iter().enumerate() {
@@ -904,6 +999,7 @@ impl<'s> G<'s> {
             return self.ex(Ex::Known(call, otherwise));
         }
         let callee = self.value(&c.f, RefKind::Call);
+        let mut called = None;
         // The callee's own reference is the last one before its type arguments.
         let named = match f {
             E::Index(x, _) => plain(x),
@@ -912,15 +1008,22 @@ impl<'s> G<'s> {
         if let E::Name(n) | E::Sel(_, n) = named
             && let Some(at) = self.f.refs.iter().rposition(|r| r.pos == n.pos)
         {
-            self.count(at, c);
+            called = Some(at);
         }
         let xs = self.es(&c.args);
+        if let Some(at) = called {
+            self.count(at, c, xs.first().copied());
+        }
         self.ex(Ex::Call(callee, xs.into(), Box::new([])))
     }
 
-    fn count(&mut self, at: usize, c: &Call<'s>) {
+    fn count(&mut self, at: usize, c: &Call<'s>, first: Option<ExId>) {
         // `f(g())` may pass several values, `f(xs...)` any number.
-        let open = c.spread || c.args.len() == 1 && matches!(plain(&c.args[0]), E::Call(_));
+        let one = c.args.len() == 1 && matches!(plain(&c.args[0]), E::Call(_));
+        let open = c.spread || one;
+        if let (true, false, Some(x)) = (one, c.spread, first) {
+            self.f.handed_on.insert(self.f.refs[at].pos, x);
+        }
         self.f.refs[at].argc = if open { None } else { u8::try_from(c.args.len()).ok() };
     }
 

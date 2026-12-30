@@ -1,0 +1,349 @@
+//! Code a project uses but did not write, read from where it is installed: Go's
+//! standard library and the modules in the download cache. Only declarations are
+//! read, and only of the packages that types can lead to. What is not installed
+//! stays unknown.
+
+use crate::facts::*;
+use crate::link::{Dest, File};
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+type Slot<T> = Arc<OnceLock<T>>;
+
+/// Installed files do not change while a process runs, so each is read once.
+#[derive(Default)]
+pub struct Installed {
+    files: Mutex<FxHashMap<PathBuf, Slot<Option<Arc<FileFacts>>>>>,
+    dirs: Mutex<FxHashMap<PathBuf, Slot<Vec<PathBuf>>>>,
+}
+
+fn once<K: std::hash::Hash + Eq + Clone, T: Clone>(m: &Mutex<FxHashMap<K, Slot<T>>>, k: &K, make: impl FnOnce() -> T) -> T {
+    let slot = m.lock().expect("installed files").entry(k.clone()).or_default().clone();
+    slot.get_or_init(make).clone()
+}
+
+impl Installed {
+    /// The files that make up the package in `dir`.
+    fn list(&self, dir: &PathBuf) -> Vec<PathBuf> {
+        once(&self.dirs, dir, || {
+            let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
+            let mut out: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("_");
+                    n.ends_with(".go") && !n.ends_with("_test.go") && !n.starts_with(['_', '.']) && crate::gobuild::may_be_built(n, "")
+                })
+                .collect();
+            out.sort_unstable();
+            out
+        })
+    }
+
+    fn facts(&self, p: &PathBuf) -> Option<Arc<FileFacts>> {
+        once(&self.files, p, || {
+            let text = std::fs::read(p).ok()?;
+            let text = String::from_utf8_lossy(&text);
+            let path = p.to_string_lossy();
+            std::panic::catch_unwind(|| crate::golang::declarations(&path, &text)).ok()?.map(Arc::new)
+        })
+    }
+}
+
+/// `1.25.7` as numbers that compare; `1.26rc1` comes before `1.26.0`.
+fn version(v: &str) -> (Vec<u64>, bool, Vec<Result<u64, String>>) {
+    let v = v.trim_start_matches(['v', 'g', 'o']);
+    let v = v.split('+').next().unwrap_or(v);
+    let cut = v.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(v.len());
+    let (nums, pre) = v.split_at(cut);
+    let mut nums: Vec<u64> = nums.split('.').filter_map(|n| n.parse().ok()).collect();
+    nums.resize(3, 0);
+    let pre = pre.trim_start_matches('-');
+    (nums, pre.is_empty(), pre.split('.').map(|p| p.parse().map_err(|_| p.to_string())).collect())
+}
+
+/// What one `go.mod` (or a workspace of them) says about modules outside the project.
+#[derive(Default)]
+struct Requires {
+    /// Module path -> version, longest path first.
+    modules: Vec<(String, String)>,
+    replaced: FxHashMap<String, PathBuf>,
+    /// `vendor/`, when there is one.
+    vendor: Option<PathBuf>,
+}
+
+/// The lines of a `go.mod`, blocks taken apart: `require a v1`.
+fn directives(text: &str) -> Vec<Vec<&str>> {
+    let mut block: Option<&str> = None;
+    let mut out = vec![];
+    for l in text.lines() {
+        let l = l.split("//").next().unwrap_or("").trim();
+        let mut w: Vec<&str> = l.split_whitespace().map(|w| w.trim_matches('"')).collect();
+        match (w.as_slice(), block) {
+            ([], _) => {}
+            ([")"], _) => block = None,
+            ([d, "("], None) => block = Some(d),
+            (_, Some(d)) => {
+                w.insert(0, d);
+                out.push(w);
+            }
+            _ => out.push(w),
+        }
+    }
+    out
+}
+
+pub struct Go {
+    /// `GOROOT/src`, if it is as new as the project asks for.
+    std: Option<PathBuf>,
+    cache: Option<PathBuf>,
+    /// Folder of each `go.mod` in the project, deepest first.
+    mods: Vec<(String, Requires)>,
+}
+
+/// Which list of modules an outside file's own imports are looked up in.
+type Scope = Option<usize>;
+const STD: Scope = None;
+
+impl Go {
+    pub fn new(root: &Path, dirs: &[String]) -> Self {
+        let mut wanted = String::from("1.0");
+        let newer = |a: &str, b: &str| version(a) > version(b);
+        let mut mods: Vec<(String, Requires)> = vec![];
+        let read = |dir: &Path, text: &str, wanted: &mut String| {
+            let mut r = Requires::default();
+            for d in directives(text) {
+                match d.as_slice() {
+                    ["require", m, v, ..] => r.modules.push((m.to_string(), v.to_string())),
+                    ["go", v] | ["toolchain", v] => {
+                        let v = v.trim_start_matches("go");
+                        if v != "default" && newer(v, wanted) {
+                            *wanted = v.to_string();
+                        }
+                    }
+                    ["replace", m, rest @ ..] => {
+                        let Some(i) = rest.iter().position(|w| *w == "=>") else { continue };
+                        match rest[i + 1..] {
+                            [to] => {
+                                r.replaced.insert(m.to_string(), dir.join(to));
+                            }
+                            [to, v] => {
+                                r.replaced.insert(m.to_string(), PathBuf::from(format!("{}@{v}", escaped(to))));
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            r
+        };
+        for d in dirs {
+            let at = root.join(d);
+            let Ok(text) = std::fs::read_to_string(at.join("go.mod")) else { continue };
+            let mut r = read(&at, &text, &mut wanted);
+            r.vendor = Some(at.join("vendor")).filter(|v| v.join("modules.txt").exists());
+            mods.push((d.clone(), r));
+        }
+        // A workspace uses one version of everything: the newest any member asks for.
+        if let Ok(text) = std::fs::read_to_string(root.join("go.work")) {
+            let mut best: FxHashMap<String, String> = FxHashMap::default();
+            let mut replaced = read(root, &text, &mut wanted).replaced;
+            for (_, r) in &mods {
+                for (m, v) in &r.modules {
+                    let b = best.entry(m.clone()).or_insert_with(|| v.clone());
+                    if newer(v, b) {
+                        *b = v.clone();
+                    }
+                }
+                for (m, p) in &r.replaced {
+                    replaced.entry(m.clone()).or_insert_with(|| p.clone());
+                }
+            }
+            for (_, r) in &mut mods {
+                r.modules = best.iter().map(|(m, v)| (m.clone(), v.clone())).collect();
+                r.replaced = replaced.clone();
+            }
+        }
+        for (_, r) in &mut mods {
+            r.modules.sort_by_key(|m| (std::cmp::Reverse(m.0.len()), m.0.clone()));
+        }
+        mods.sort_by_key(|m| (std::cmp::Reverse(m.0.len()), m.0.clone()));
+        let cache = module_cache();
+        Go { std: goroot(&wanted, cache.as_deref()), cache, mods }
+    }
+
+    /// The `go.mod` a project file is under.
+    fn scope(&self, path: &str) -> Scope {
+        self.mods.iter().position(|(d, _)| d.is_empty() || path.strip_prefix(d.as_str()).is_some_and(|r| r.starts_with('/')))
+    }
+
+    /// The folder of package `spec`, and where the imports in it are looked up.
+    fn find(&self, from: Scope, spec: &str) -> Option<(PathBuf, Scope)> {
+        if matches!(spec, "C" | "unsafe" | "") {
+            return None;
+        }
+        if !spec.split('/').next().is_some_and(|w| w.contains('.')) {
+            return Some((self.std.as_ref()?.join(spec), STD));
+        }
+        let Some(at) = from else { return Some((self.std.as_ref()?.join("vendor").join(spec), STD)) };
+        let r = &self.mods[at].1;
+        if let Some(v) = &r.vendor {
+            return Some((v.join(spec), from));
+        }
+        r.modules.iter().find_map(|(m, v)| {
+            let sub = spec.strip_prefix(m.as_str()).filter(|r| r.is_empty() || r.starts_with('/'))?.trim_start_matches('/');
+            let at = match r.replaced.get(m) {
+                Some(p) if p.is_absolute() => p.clone(),
+                Some(p) => self.cache.as_ref()?.join(p),
+                None => self.cache.as_ref()?.join(format!("{}@{v}", escaped(m))),
+            };
+            let at = if sub.is_empty() { at } else { at.join(sub) };
+            at.is_dir().then_some((at, from))
+        })
+    }
+
+    /// Adds to `files` every outside package the project's types can lead to, and
+    /// points the imports at them.
+    pub fn add(&self, files: &mut Vec<File>, installed: &Installed) {
+        let own = files.len();
+        let mut at: FxHashMap<PathBuf, Option<u32>> = FxHashMap::default();
+        let mut scopes: Vec<Scope> = files.iter().map(|f| self.scope(&f.path)).collect();
+        let mut from = 0;
+        while from < files.len() {
+            // What the files of the last round import.
+            let asks: Vec<(u32, Str, PathBuf, Scope)> = (from..files.len())
+                .into_par_iter()
+                // A file for another system sees packages that are not read here.
+                .filter(|i| files[*i].facts.may_be_built && !(*i < own && scopes[*i].is_none()))
+                .flat_map_iter(|i| {
+                    let f = &files[i];
+                    let open = f.facts.specs.iter().filter(|s| i >= own || f.dests.get(*s) == Some(&Dest::External));
+                    open.filter_map(|s| self.find(scopes[i], s).map(|(d, sc)| (i as u32, s.clone(), d, sc))).collect::<Vec<_>>()
+                })
+                .collect();
+            let mut new: Vec<(PathBuf, Scope)> = vec![];
+            for (_, _, d, sc) in &asks {
+                if !at.contains_key(d) {
+                    at.insert(d.clone(), None);
+                    new.push((d.clone(), *sc));
+                }
+            }
+            let listed: Vec<(PathBuf, usize)> =
+                new.par_iter().enumerate().flat_map_iter(|(i, (d, _))| installed.list(d).into_iter().map(move |p| (p, i))).collect();
+            let read: Vec<Option<Arc<FileFacts>>> = listed.par_iter().map(|(p, _)| installed.facts(p)).collect();
+            from = files.len();
+            for ((p, i), facts) in listed.into_iter().zip(read) {
+                let Some(facts) = facts else { continue };
+                let (dir, scope) = &new[i];
+                let ix = files.len() as u32;
+                let first = at.get_mut(dir).expect("just added");
+                // `package main` beside a library is a tool that is run by hand.
+                if &*facts.package != "main" && &*facts.package != "documentation" {
+                    first.get_or_insert(ix);
+                }
+                files.push(File { path: p.to_string_lossy().into_owned(), facts, dests: FxHashMap::default() });
+                scopes.push(*scope);
+            }
+            for (f, spec, dir, _) in asks {
+                if let Some(Some(d)) = at.get(&dir) {
+                    files[f as usize].dests.insert(spec, Dest::File(*d));
+                }
+            }
+        }
+        for f in &mut files[own..] {
+            for s in &f.facts.specs {
+                f.dests.entry(s.clone()).or_insert(Dest::External);
+            }
+        }
+    }
+}
+
+/// In the download cache, `A` is written `!a`.
+fn escaped(m: &str) -> String {
+    m.chars().flat_map(|c| if c.is_ascii_uppercase() { vec!['!', c.to_ascii_lowercase()] } else { vec![c] }).collect()
+}
+
+/// A setting of the `go` command: from the environment, else from its own file.
+fn setting(name: &str) -> Option<String> {
+    if let Some(v) = std::env::var(name).ok().filter(|v| !v.is_empty()) {
+        return Some(v);
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?);
+    let base = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else if cfg!(windows) {
+        PathBuf::from(std::env::var_os("APPDATA")?)
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME").map_or(home.join(".config"), PathBuf::from)
+    };
+    let text = std::fs::read_to_string(base.join("go/env")).ok()?;
+    text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix('=').map(|v| v.trim().to_string())).filter(|v| !v.is_empty())
+}
+
+fn module_cache() -> Option<PathBuf> {
+    if let Some(c) = setting("GOMODCACHE") {
+        return Some(c.into());
+    }
+    let path = setting("GOPATH").and_then(|p| std::env::split_paths(&p).next()).or_else(|| {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+        Some(PathBuf::from(home).join("go"))
+    })?;
+    Some(path.join("pkg/mod"))
+}
+
+/// The standard library's source: the installed one, or a newer one that the `go`
+/// command has downloaded because the project asks for it.
+fn goroot(wanted: &str, cache: Option<&Path>) -> Option<PathBuf> {
+    let exe = if cfg!(windows) { "go.exe" } else { "go" };
+    let on_path = || {
+        let p = std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(exe)).find(|p| p.is_file())?;
+        Some(p.canonicalize().ok()?.parent()?.parent()?.to_path_buf())
+    };
+    let usual = ["/usr/local/go", "/opt/homebrew/opt/go/libexec", "/usr/lib/go", "C:\\Program Files\\Go"].map(PathBuf::from);
+    let mut roots = setting("GOROOT").map(PathBuf::from).into_iter().chain(on_path()).chain(usual);
+    let root = roots.find(|r| r.join("src/fmt").is_dir());
+    if let Some(r) = &root {
+        let v = std::fs::read_to_string(r.join("VERSION")).unwrap_or_default();
+        if version(v.split_whitespace().next().unwrap_or("")) >= version(wanted) {
+            return Some(r.join("src"));
+        }
+    }
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        o => o,
+    };
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        a => a,
+    };
+    let named = |v: &str| Some(cache?.join(format!("golang.org/toolchain@v0.0.1-go{v}.{os}-{arch}/src"))).filter(|p| p.is_dir());
+    named(wanted).or_else(|| named(&format!("{wanted}.0")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_compare() {
+        assert!(version("v1.10.0") > version("v1.9.3"));
+        assert!(version("v1.2.0") > version("v1.2.0-rc.1"));
+        assert!(version("v0.0.0-20240102000000-abc") > version("v0.0.0-20230102000000-def"));
+        assert!(version("go1.25.7") >= version("1.25"));
+        assert!(version("1.26rc1") < version("1.26.0"));
+    }
+
+    #[test]
+    fn go_mod_is_read() {
+        let d =
+            directives("module a.b/c\ngo 1.22\nrequire x.y/z v1.0.0 // indirect\nrequire (\n\tq.r/S v2.0.0\n)\nreplace q.r/S => ../s\n");
+        assert_eq!(d[2], ["require", "x.y/z", "v1.0.0"]);
+        assert_eq!(d[3], ["require", "q.r/S", "v2.0.0"]);
+        assert_eq!(d[4], ["replace", "q.r/S", "=>", "../s"]);
+        assert_eq!(escaped("github.com/BurntSushi/toml"), "github.com/!burnt!sushi/toml");
+    }
+}
