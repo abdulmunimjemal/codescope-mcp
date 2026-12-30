@@ -46,7 +46,9 @@ fn args() -> Result<Args, String> {
             "--json" => a.json = true,
             "--help" | "-h" => a.words.insert(0, "help".into()),
             "--version" | "-V" => a.words.insert(0, "version".into()),
-            _ if x.starts_with("--") && a.words.first().is_none_or(|w| w != "debug") => return Err(format!("unknown option {x}")),
+            _ if x.starts_with("--") && a.words.first().is_none_or(|w| w != "debug") => {
+                return Err(format!("unknown option {x}"));
+            }
             _ => a.words.push(x),
         }
     }
@@ -62,7 +64,9 @@ fn run() -> Result<String, String> {
     let a = args()?;
     let root = root(&a.root);
     let rest = a.words.get(1..).unwrap_or(&[]).join(" ");
-    let need = |s: &str| if rest.is_empty() { Err(format!("{s} what? Try `codescope {s} NAME`")) } else { Ok(()) };
+    let need = |s: &str| {
+        if rest.is_empty() { Err(format!("{s} what? Try `codescope {s} NAME`")) } else { Ok(()) }
+    };
     match a.words.first().map_or("help", |s| s.as_str()) {
         "check" if a.json => Ok(answer::check_json(&change::check(&root, a.base.as_deref(), None)?)),
         "check" => Ok(answer::check(&change::check(&root, a.base.as_deref(), None)?, a.all)),
@@ -130,7 +134,9 @@ fn debug(a: &[String]) -> Result<String, String> {
             let (path, line) = at.rsplit_once(':').ok_or("FILE:LINE")?;
             return Ok(link::explain(&p.files, path, line.parse().map_err(|_| "FILE:LINE")?));
         }
-        (Some("--audit"), _) => return Ok(change::audit(&p).iter().map(|l| format!("{l}\n")).collect()),
+        (Some("--audit"), _) => {
+            return Ok(change::audit(&p).iter().map(|l| format!("{l}\n")).collect());
+        }
         (Some("--dump"), Some(file)) => std::fs::write(file, dump(&p)).map_err(|e| e.to_string())?,
         _ => {}
     }
@@ -139,7 +145,14 @@ fn debug(a: &[String]) -> Result<String, String> {
     let refs: usize = p.files.iter().map(|f| f.facts.refs.len()).sum();
     Ok(format!(
         "files={} defs={defs} refs={refs} proven={} possible={} limited={} | walk {:?} parse {:?} resolve {:?} link {:?}\n",
-        p.files.len(), p.links.edges.len(), p.links.possible.len(), p.links.limited, t.walk, t.parse, t.resolve, t.link
+        p.files.len(),
+        p.links.edges.len(),
+        p.links.possible.len(),
+        p.links.limited,
+        t.walk,
+        t.parse,
+        t.resolve,
+        t.link
     ))
 }
 

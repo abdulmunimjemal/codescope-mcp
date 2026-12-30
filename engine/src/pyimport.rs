@@ -115,7 +115,8 @@ impl<'f> Modules<'f> {
 
     /// `(package, submodule name, submodule)` for `package.submodule`.
     pub fn submodules(files: &[File]) -> FxHashMap<(u32, crate::facts::Name), u32> {
-        let ix: FxHashMap<&str, u32> = files.iter().enumerate().filter(|(_, f)| f.facts.py).map(|(i, f)| (f.path.as_str(), i as u32)).collect();
+        let ix: FxHashMap<&str, u32> =
+            files.iter().enumerate().filter(|(_, f)| f.facts.py).map(|(i, f)| (f.path.as_str(), i as u32)).collect();
         ix.iter()
             .filter_map(|(p, i)| {
                 let me = p.strip_suffix("/__init__.py").or_else(|| p.strip_suffix(".py"))?;

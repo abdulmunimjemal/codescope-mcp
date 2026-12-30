@@ -187,7 +187,10 @@ fn new_required_member() {
 #[test]
 fn invented_things_in_new_code() {
     let r = Repo::new();
-    r.write("src/extra.ts", "import { Store, missing } from './store'\nexport const f = (s: Store) => s.explode()\nexport const g = () => undeclaredThing()\n");
+    r.write(
+        "src/extra.ts",
+        "import { Store, missing } from './store'\nexport const f = (s: Store) => s.explode()\nexport const g = () => undeclaredThing()\n",
+    );
     let t = r.check();
     assert!(section(&t, "NO SUCH").contains("src/extra.ts:2"), "{t}");
     assert!(section(&t, "UNDECLARED").contains("src/extra.ts:3"), "{t}");
@@ -228,7 +231,8 @@ fn the_hook_speaks_once_and_only_when_needed() {
     let session = format!("test-{}", std::process::id());
     let event = |name: &str, file: &str| {
         hook::run(
-            &serde_json::json!({ "session_id": session, "cwd": r.0, "hook_event_name": name, "tool_input": { "file_path": file } }).to_string(),
+            &serde_json::json!({ "session_id": session, "cwd": r.0, "hook_event_name": name, "tool_input": { "file_path": file } })
+                .to_string(),
         )
     };
     assert_eq!(event("Stop", ""), None, "no edit was seen yet");

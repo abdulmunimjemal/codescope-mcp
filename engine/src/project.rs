@@ -30,17 +30,25 @@ impl Project {
             let sub = file.facts.subs.get(&(spec.clone(), *name)).and_then(|s| file.dests.get(s));
             return match file.dests.get(spec) {
                 _ if matches!(sub, Some(Dest::File(_))) => false,
-                Some(Dest::File(d)) => *name != crate::facts::WHOLE && !crate::link::exports(&self.files, *d, *name) && !crate::link::exports(&self.files, *d, crate::facts::name("__getattr__")),
+                Some(Dest::File(d)) => {
+                    *name != crate::facts::WHOLE
+                        && !crate::link::exports(&self.files, *d, *name)
+                        && !crate::link::exports(&self.files, *d, crate::facts::name("__getattr__"))
+                }
                 Some(Dest::Missing) => *name == crate::facts::WHOLE,
                 _ => false,
             };
         }
         match file.dests.get(spec) {
             // Any module can be required whole.
-            Some(Dest::File(d)) => ![crate::facts::name("module.exports"), crate::facts::WHOLE].contains(name) && !crate::link::exports(&self.files, *d, *name),
+            Some(Dest::File(d)) => {
+                ![crate::facts::name("module.exports"), crate::facts::WHOLE].contains(name) && !crate::link::exports(&self.files, *d, *name)
+            }
             Some(Dest::Missing) => {
                 // What a build will put there is not missing.
-                spec.starts_with('.') && supported_or_bare(spec) && !spec.split('/').any(|p| matches!(p, "dist" | "build" | "lib" | "out" | "generated" | "__generated__" | "types"))
+                spec.starts_with('.')
+                    && supported_or_bare(spec)
+                    && !spec.split('/').any(|p| matches!(p, "dist" | "build" | "lib" | "out" | "generated" | "__generated__" | "types"))
             }
             _ => false,
         }
@@ -173,10 +181,14 @@ pub fn read(root: &Path, cache: Option<&Cache>, times: &mut Times) -> (Vec<Parse
             {
                 return Ok(Parsed { path, facts: facts.clone() });
             }
-            let Ok(b) = std::fs::read(p) else { return Err(path) };
+            let Ok(b) = std::fs::read(p) else {
+                return Err(path);
+            };
             // One file that trips the parser must not take the others down.
             let text = String::from_utf8_lossy(&b);
-            let Ok(facts) = std::panic::catch_unwind(|| extract(&path, &text)) else { return Err(path) };
+            let Ok(facts) = std::panic::catch_unwind(|| extract(&path, &text)) else {
+                return Err(path);
+            };
             let facts = Arc::new(facts);
             if let (Some(c), Some(st)) = (cache, st) {
                 c.0.lock().expect("cache").insert(p.clone(), (st, facts.clone()));
@@ -206,10 +218,8 @@ pub fn supported(path: &str) -> bool {
 
 pub fn build(root: &Path, files: Vec<Parsed>, skipped: Vec<String>, mut times: Times) -> Project {
     let t = Instant::now();
-    let mut files: Vec<File> =
-        files.into_iter().map(|p| File { path: p.path, facts: p.facts, dests: FxHashMap::default() }).collect();
-    let index: FxHashMap<PathBuf, u32> =
-        files.iter().enumerate().map(|(i, f)| (root.join(&f.path), i as u32)).collect();
+    let mut files: Vec<File> = files.into_iter().map(|p| File { path: p.path, facts: p.facts, dests: FxHashMap::default() }).collect();
+    let index: FxHashMap<PathBuf, u32> = files.iter().enumerate().map(|(i, f)| (root.join(&f.path), i as u32)).collect();
     let packages = workspace_packages(root, &files);
     let res = resolver();
     let python = files.iter().any(|f| f.facts.py).then(|| crate::pyimport::Modules::new(root, &files));
@@ -243,10 +253,8 @@ pub fn load(root: &Path, cache: Option<&Cache>) -> Project {
 
 /// Workspace packages by name, so `@scope/pkg` works before `npm install` ran.
 fn workspace_packages(root: &Path, files: &[File]) -> FxHashMap<String, PathBuf> {
-    let mut dirs: Vec<PathBuf> = files
-        .iter()
-        .flat_map(|f| Path::new(&f.path).ancestors().skip(1).map(|a| root.join(a)).collect::<Vec<_>>())
-        .collect();
+    let mut dirs: Vec<PathBuf> =
+        files.iter().flat_map(|f| Path::new(&f.path).ancestors().skip(1).map(|a| root.join(a)).collect::<Vec<_>>()).collect();
     dirs.sort_unstable();
     dirs.dedup();
     dirs.par_iter()
@@ -284,7 +292,9 @@ fn relative(from: &Path, spec: &str, index: &FxHashMap<PathBuf, u32>) -> Option<
     }
     // TypeScript sources are imported by the name of their output.
     let s = base.to_string_lossy();
-    for (js, ts) in [(".js", &[".ts", ".tsx", ".d.ts"][..]), (".jsx", &[".tsx"]), (".mjs", &[".mts", ".d.mts"]), (".cjs", &[".cts", ".d.cts"])] {
+    for (js, ts) in
+        [(".js", &[".ts", ".tsx", ".d.ts"][..]), (".jsx", &[".tsx"]), (".mjs", &[".mts", ".d.mts"]), (".cjs", &[".cts", ".d.cts"])]
+    {
         if let Some(stem) = s.strip_suffix(js)
             && let Some(i) = ts.iter().find_map(|e| index.get(Path::new(&format!("{stem}{e}"))))
         {
@@ -319,9 +329,9 @@ fn resolve_one(
             return Dest::External;
         }
     }
-    if let Some((name, dir)) = packages.iter().find(|(n, _)| {
-        spec.strip_prefix(n.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('/'))
-    }) {
+    if let Some((name, dir)) =
+        packages.iter().find(|(n, _)| spec.strip_prefix(n.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('/')))
+    {
         let sub = spec[name.len()..].trim_start_matches('/');
         for base in [dir.join("src").join(sub), dir.join(sub)] {
             if let Some(i) = probe(&base, index) {

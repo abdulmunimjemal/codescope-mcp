@@ -41,7 +41,9 @@ fn run(file: &Path) -> Vec<String> {
     for f in 0..p.files.len() as u32 {
         let text = std::fs::read_to_string(dir.join(g.path(f))).unwrap();
         for (i, line) in text.lines().enumerate() {
-            let Some((_, wants)) = line.split_once("//> ").or_else(|| line.split_once("#> ")) else { continue };
+            let Some((_, wants)) = line.split_once("//> ").or_else(|| line.split_once("#> ")) else {
+                continue;
+            };
             for want in wants.split_whitespace() {
                 checked += 1;
                 let (n, to) = want.split_once('=').expect("name=target");
@@ -64,7 +66,12 @@ fn run(file: &Path) -> Vec<String> {
                 let mut to: Vec<&str> = to.split(',').filter(|t| *t != "-").collect();
                 to.sort();
                 if got != to {
-                    bad.push(format!("{stem} {}:{} `{n}` should be {to:?}, is {got:?}{}", g.path(f), i + 1, if refs.is_empty() { " (no such reference seen)" } else { "" }));
+                    bad.push(format!(
+                        "{stem} {}:{} `{n}` should be {to:?}, is {got:?}{}",
+                        g.path(f),
+                        i + 1,
+                        if refs.is_empty() { " (no such reference seen)" } else { "" }
+                    ));
                 }
             }
         }
@@ -77,7 +84,8 @@ fn run(file: &Path) -> Vec<String> {
 #[test]
 fn fixtures() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/links");
-    let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "txt")).collect();
+    let mut files: Vec<_> =
+        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "txt")).collect();
     files.sort();
     let bad: Vec<String> = files.iter().flat_map(|f| run(f)).collect();
     assert!(bad.is_empty(), "{} wrong:\n{}", bad.len(), bad.join("\n"));

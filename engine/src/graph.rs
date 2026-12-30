@@ -160,13 +160,12 @@ impl<'p> Graph<'p> {
         let file_ok = |f: u32| file.is_none_or(|w| path_matches(self.path(f), w));
         if let (Some(_), Ok(line)) = (file, rest.parse::<u32>()) {
             // The innermost definition on that line.
-            return (0..self.p.files.len() as u32)
-                .filter(|f| file_ok(*f))
-                .filter_map(|f| self.at_line(f, line))
-                .collect();
+            return (0..self.p.files.len() as u32).filter(|f| file_ok(*f)).filter_map(|f| self.at_line(f, line)).collect();
         }
         let parts: Vec<&str> = rest.split(['.', '#']).filter(|s| !s.is_empty()).collect();
-        let Some(last) = parts.last() else { return vec![] };
+        let Some(last) = parts.last() else {
+            return vec![];
+        };
         let mut best: Vec<Gid> = vec![];
         for fold in [false, true] {
             for (f, file) in self.p.files.iter().enumerate() {
@@ -291,7 +290,12 @@ impl<'p> Graph<'p> {
             let up = &facts.defs[p as usize];
             let owner_is_class = d.owner.is_some_and(|o| facts.defs[o as usize].kind == Kind::Class);
             let part_of = match up.kind {
-                Kind::Class => owner_is_class && (matches!(&*d.name, "constructor" | "__init__" | "__new__" | "__post_init__") || d.kind == Kind::Property || !used),
+                Kind::Class => {
+                    owner_is_class
+                        && (matches!(&*d.name, "constructor" | "__init__" | "__new__" | "__post_init__")
+                            || d.kind == Kind::Property
+                            || !used)
+                }
                 Kind::Interface | Kind::Type | Kind::Namespace | Kind::Enum => false,
                 _ => d.owner.is_none() || !used,
             };

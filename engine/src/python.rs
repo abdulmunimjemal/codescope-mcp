@@ -91,6 +91,11 @@ struct P<'t> {
     sent: Vec<TyId>,
     in_type: bool,
     dead: bool,
+    /// `x.a.b` that a check or an assignment said something about, by its text.
+    paths: FxHashMap<String, SymIx>,
+    path_syms: FxHashMap<SymIx, String>,
+    /// Inside `except`, where a failed import gets its replacement.
+    handler: bool,
 }
 
 /// Names a block binds, without going into nested functions and classes.
@@ -99,6 +104,8 @@ struct Binder<'a> {
     names: Vec<&'a str>,
     fixed: Vec<&'a str>,
     outer: Vec<(&'a str, bool)>,
+    /// Attributes assigned to: `a` of `x.a = 1`.
+    attrs: Vec<&'a str>,
     yields: bool,
 }
 
@@ -137,6 +144,10 @@ impl<'a> Visitor<'a> for Binder<'a> {
         match e {
             Expr::Name(n) if n.ctx != ExprContext::Load => self.names.push(n.id.as_str()),
             Expr::Lambda(_) => {}
+            Expr::Attribute(a) if a.ctx != ExprContext::Load => {
+                self.attrs.push(a.attr.as_str());
+                self.visit_expr(&a.value);
+            }
             Expr::Yield(_) | Expr::YieldFrom(_) => {
                 self.yields = true;
                 visitor::walk_expr(self, e);
@@ -175,14 +186,29 @@ struct Marks {
 }
 
 fn is_typing(module: &str) -> bool {
-    matches!(module, "builtins" | "typing" | "typing_extensions" | "collections" | "collections.abc" | "abc" | "types" | "contextlib" | "re" | "contextvars" | "queue")
+    matches!(
+        module,
+        "builtins"
+            | "typing"
+            | "typing_extensions"
+            | "collections"
+            | "collections.abc"
+            | "abc"
+            | "types"
+            | "contextlib"
+            | "re"
+            | "contextvars"
+            | "queue"
+    )
 }
 
 fn ends(body: &[Stmt]) -> bool {
     match body.last() {
         Some(Stmt::Return(_) | Stmt::Raise(_) | Stmt::Continue(_) | Stmt::Break(_)) => true,
         Some(Stmt::If(i)) => {
-            ends(&i.body) && i.elif_else_clauses.iter().all(|c| ends(&c.body)) && i.elif_else_clauses.last().is_some_and(|c| c.test.is_none())
+            ends(&i.body)
+                && i.elif_else_clauses.iter().all(|c| ends(&c.body))
+                && i.elif_else_clauses.last().is_some_and(|c| c.test.is_none())
         }
         Some(Stmt::With(w)) => ends(&w.body),
         _ => false,
@@ -277,8 +303,13 @@ impl<'t> P<'t> {
             if matches!(s.kind, ScopeKind::Class(_)) && i + 1 != self.scopes.len() {
                 continue;
             }
-            if let Some(s) = s.names.get(&key) {
-                return Some((*s, same));
+            if let Some(&ix) = s.names.get(&key) {
+                // `Conn = Conn` in a class: until it is assigned there, the outer one.
+                let sym = &self.f.syms[ix as usize];
+                let waits = matches!(s.kind, ScopeKind::Class(_)) && sym.defs.is_empty() && matches!(sym.src, SymSrc::None);
+                if !waits {
+                    return Some((ix, same));
+                }
             }
             same &= s.kind == ScopeKind::Comp;
         }
@@ -293,6 +324,38 @@ impl<'t> P<'t> {
     /// Is this a plain local, whose value is followed through the code?
     fn is_local(&self, s: SymIx) -> bool {
         !self.fixed.contains(&s) && self.scopes.last().is_some_and(|x| x.kind == ScopeKind::Func && x.names.values().any(|v| *v == s))
+    }
+
+    /// `x.a.b`, when `x` is a name of this function: a text that says which.
+    fn path_of(&self, e: &Expr) -> Option<String> {
+        match e {
+            Expr::Name(n) => self.find(n.id.as_str()).filter(|(_, same)| *same).map(|(s, _)| s.to_string()),
+            Expr::Attribute(a) => Some(format!("{}.{}", self.path_of(&a.value)?, a.attr)),
+            _ => None,
+        }
+    }
+
+    /// The variable or attribute path `e`, as something with versions.
+    fn place(&mut self, e: &Expr) -> Option<SymIx> {
+        if let Expr::Name(n) = e {
+            return self.find(n.id.as_str()).and_then(|(s, same)| (same && self.is_local(s) && !self.selfs.contains_key(&s)).then_some(s));
+        }
+        let p = self.path_of(e)?;
+        if let Some(s) = self.paths.get(&p) {
+            return Some(*s);
+        }
+        let s = self.new_sym(&p, SymSrc::None);
+        self.paths.insert(p.clone(), s);
+        self.path_syms.insert(s, p);
+        Some(s)
+    }
+
+    /// Something below `prefix` may have changed.
+    fn forget(&mut self, prefix: &str) {
+        if !self.paths.is_empty() {
+            let syms = &self.path_syms;
+            self.ver.retain(|s, _| !syms.get(s).is_some_and(|p| p.starts_with(prefix)));
+        }
     }
 
     fn new_version(&mut self, s: SymIx, src: SymSrc) {
@@ -320,6 +383,10 @@ impl<'t> P<'t> {
         keys.sort_unstable();
         keys.dedup();
         for k in keys {
+            if self.path_syms.contains_key(&k) && ways.iter().any(|w| !w.contains_key(&k)) {
+                out.remove(&k);
+                continue;
+            }
             let mut vs: Vec<SymIx> = ways.iter().filter_map(|w| w.get(&k).copied()).collect();
             vs.sort_unstable();
             vs.dedup();
@@ -442,7 +509,9 @@ impl<'t> P<'t> {
                 },
             },
             Expr::Attribute(a) => {
-                let Expr::Name(n) = &*a.value else { return None };
+                let Expr::Name(n) = &*a.value else {
+                    return None;
+                };
                 let (s, _) = self.find(n.id.as_str())?;
                 match self.origin.get(&s) {
                     Some((m, None)) => Some((m.clone(), a.attr.to_string())),
@@ -487,7 +556,9 @@ impl<'t> P<'t> {
 
     fn lower(&mut self, e: &Expr) -> ExId {
         match e {
-            Expr::NumberLiteral(_) | Expr::BooleanLiteral(_) | Expr::NoneLiteral(_) | Expr::EllipsisLiteral(_) | Expr::Compare(_) => return PRIM,
+            Expr::NumberLiteral(_) | Expr::BooleanLiteral(_) | Expr::NoneLiteral(_) | Expr::EllipsisLiteral(_) | Expr::Compare(_) => {
+                return PRIM;
+            }
             Expr::StringLiteral(_) | Expr::FString(_) | Expr::BytesLiteral(_) => return STR,
             Expr::Starred(s) => return self.lower(&s.value),
             _ => {}
@@ -519,8 +590,14 @@ impl<'t> P<'t> {
                     let s = self.spec(&path);
                     return self.ex(Ex::Module(s));
                 }
-                let o = self.lower(&a.value);
-                self.ex(Ex::Member(o, nm(a.attr.as_str())))
+                if !self.ver.is_empty()
+                    && !self.paths.is_empty()
+                    && let Some(v) = self.path_of(e).and_then(|p| self.paths.get(&p)).and_then(|s| self.ver.get(s))
+                {
+                    let v = *v;
+                    return self.ex(Ex::Sym(v));
+                }
+                self.attribute(a)
             }
             Expr::Call(c) => self.lower_call(c),
             Expr::Subscript(s) => {
@@ -637,6 +714,11 @@ impl<'t> P<'t> {
         }
     }
 
+    fn attribute(&mut self, a: &ast::ExprAttribute) -> ExId {
+        let o = self.lower(&a.value);
+        self.ex(Ex::Member(o, nm(a.attr.as_str())))
+    }
+
     /// An element of a list: `*xs` stands for the elements of `xs`.
     fn element(&mut self, e: &Expr) -> ExId {
         match e {
@@ -740,15 +822,30 @@ impl<'t> P<'t> {
                     return UNKNOWN;
                 }
                 ("builtins", "str" | "repr" | "format", _) => return STR,
-                ("builtins", "int" | "float" | "bool" | "len" | "isinstance" | "hasattr" | "id" | "hash" | "abs" | "sum" | "print", _) => return PRIM,
+                ("builtins", "int" | "float" | "bool" | "len" | "isinstance" | "hasattr" | "id" | "hash" | "abs" | "sum" | "print", _) => {
+                    return PRIM;
+                }
                 ("typing" | "typing_extensions", "cast", Some(t)) => {
                     let t = self.lower_ty(t);
                     return self.ex(Ex::As(t));
+                }
+                ("builtins", "staticmethod" | "classmethod", Some(a)) => return self.lower(a),
+                ("collections", "deque", Some(a)) => {
+                    let v = self.lower(a);
+                    let v = self.ex(Ex::Iter(v));
+                    return self.ex(Ex::ListOf(v));
                 }
                 ("functools", "partial", Some(a)) => return self.lower(a),
                 ("copy", "copy" | "deepcopy", Some(a)) => return self.lower(a),
                 _ => {}
             }
+        }
+        // `object.__new__(cls)`
+        if let (Expr::Attribute(a), [of]) = (&*c.func, &args[..])
+            && a.attr.as_str() == "__new__"
+        {
+            let v = self.lower(of);
+            return self.ex(Ex::Call(v, [].into(), [].into()));
         }
         let callee = self.lower(&c.func);
         let call = self.ex(Ex::Unknown);
@@ -769,7 +866,9 @@ impl<'t> P<'t> {
     // ── Types ─────────────────────────────────────────────────────────────
 
     fn quoted<R: Default>(&mut self, s: &ast::ExprStringLiteral, f: impl FnOnce(&mut Self, &Expr) -> R) -> R {
-        let Some(one) = s.value.iter().next().filter(|_| s.value.iter().count() == 1) else { return R::default() };
+        let Some(one) = s.value.iter().next().filter(|_| s.value.iter().count() == 1) else {
+            return R::default();
+        };
         match ruff_python_parser::parse_string_annotation(self.text, one) {
             Ok(p) => f(self, &p.syntax().body),
             Err(_) => R::default(),
@@ -804,9 +903,32 @@ impl<'t> P<'t> {
                 "str" | "bytes" | "AnyStr" | "LiteralString" => STR,
                 "int" | "float" | "bool" | "complex" | "None" | "Literal" | "NoReturn" | "Never" | "slice" | "range" => PRIM,
                 "Any" | "object" => UNKNOWN,
-                "list" | "List" | "Sequence" | "MutableSequence" | "Iterable" | "Iterator" | "Collection" | "AsyncIterator" | "AsyncIterable"
-                | "Generator" | "AsyncGenerator" | "deque" | "Deque" | "Reversible" | "set" | "Set" | "frozenset" | "FrozenSet" | "AbstractSet"
-                | "MutableSet" | "KeysView" | "ValuesView" | "ContextManager" | "AsyncContextManager" | "AbstractContextManager" | "AbstractAsyncContextManager" => {
+                "list"
+                | "List"
+                | "Sequence"
+                | "MutableSequence"
+                | "Iterable"
+                | "Iterator"
+                | "Collection"
+                | "AsyncIterator"
+                | "AsyncIterable"
+                | "Generator"
+                | "AsyncGenerator"
+                | "deque"
+                | "Deque"
+                | "Reversible"
+                | "set"
+                | "Set"
+                | "frozenset"
+                | "FrozenSet"
+                | "AbstractSet"
+                | "MutableSet"
+                | "KeysView"
+                | "ValuesView"
+                | "ContextManager"
+                | "AsyncContextManager"
+                | "AbstractContextManager"
+                | "AbstractAsyncContextManager" => {
                     let t = first(self);
                     self.ty(Ty::Array(t))
                 }
@@ -818,7 +940,8 @@ impl<'t> P<'t> {
                     let ts: Vec<TyId> = args.iter().map(|a| self.lower_ty(a)).collect();
                     self.ty(Ty::Tuple(ts.into()))
                 }
-                "dict" | "Dict" | "Mapping" | "MutableMapping" | "defaultdict" | "DefaultDict" | "OrderedDict" | "Counter" | "ChainMap" | "ItemsView" => {
+                "dict" | "Dict" | "Mapping" | "MutableMapping" | "defaultdict" | "DefaultDict" | "OrderedDict" | "Counter" | "ChainMap"
+                | "ItemsView" => {
                     let kv = [first(self), last(self)];
                     self.ty(Ty::Global(nm("Map"), kv.into()))
                 }
@@ -834,7 +957,9 @@ impl<'t> P<'t> {
                     self.ty(Ty::Union(ts.into()))
                 }
                 "type" | "Type" => {
-                    let Some(a) = args.first() else { return UNKNOWN };
+                    let Some(a) = args.first() else {
+                        return UNKNOWN;
+                    };
                     let t = self.lower_ty(a);
                     self.ty(Ty::ClassOf(t))
                 }
@@ -974,7 +1099,9 @@ impl<'t> P<'t> {
                 m.setter = true;
                 continue;
             }
-            let Some((from, n)) = self.origin_of(e) else { continue };
+            let Some((from, n)) = self.origin_of(e) else {
+                continue;
+            };
             match (from.as_str(), n.as_str()) {
                 (_, "property" | "cached_property" | "abstractproperty") => m.property = true,
                 ("builtins", "staticmethod") => m.is_static = true,
@@ -982,10 +1109,14 @@ impl<'t> P<'t> {
                 ("typing" | "typing_extensions", "overload") => m.overload = true,
                 ("pytest" | "pytest_asyncio", "fixture") => {
                     let given = match e {
-                        Expr::Call(c) => c.arguments.keywords.iter().find(|k| k.arg.as_ref().is_some_and(|a| a.as_str() == "name")).and_then(|k| match &k.value {
-                            Expr::StringLiteral(s) => Some(s.value.to_str().to_string()),
-                            _ => None,
-                        }),
+                        Expr::Call(c) => {
+                            c.arguments.keywords.iter().find(|k| k.arg.as_ref().is_some_and(|a| a.as_str() == "name")).and_then(
+                                |k| match &k.value {
+                                    Expr::StringLiteral(s) => Some(s.value.to_str().to_string()),
+                                    _ => None,
+                                },
+                            )
+                        }
                         _ => None,
                     };
                     m.fixture = Some(given.unwrap_or_default());
@@ -1038,7 +1169,9 @@ impl<'t> P<'t> {
         for p in f.parameters.iter_non_variadic_params() {
             p.default.iter().for_each(|e| self.visit_expr(e));
         }
-        let me = owner.filter(|_| !marks.is_static).map(|c| if marks.is_class || n == "__new__" || n == "__init_subclass__" { ThisCtx::Static(c) } else { ThisCtx::Inst(c) });
+        let me = owner
+            .filter(|_| !marks.is_static)
+            .map(|c| if marks.is_class || n == "__new__" || n == "__init_subclass__" { ThisCtx::Static(c) } else { ThisCtx::Inst(c) });
         let cur = std::mem::replace(&mut self.cur, Some(d));
         let ver = std::mem::take(&mut self.ver);
         let seen = std::mem::take(&mut self.typevars);
@@ -1154,6 +1287,9 @@ impl<'t> P<'t> {
             if self.known(head).as_deref() == Some("NamedTuple") {
                 self.f.tuples.push(d);
             }
+            if self.known(head).as_deref() == Some("Protocol") {
+                self.f.protocols.push(d);
+            }
             if self.known(head).is_some_and(|n| matches!(n.as_str(), "Generic" | "Protocol")) {
                 for a in args.into_iter().flat_map(|a| if let Expr::Tuple(t) = a { t.elts.iter().collect() } else { vec![a] }) {
                     self.lower_ty(a);
@@ -1195,7 +1331,11 @@ impl<'t> P<'t> {
         match t {
             Expr::Name(n) => {
                 let pos = n.range.start().to_u32();
-                let s = self.find(n.id.as_str()).map_or_else(|| self.bind(n.id.as_str()), |s| s.0);
+                let s = match self.scopes.last().map(|s| s.kind) {
+                    Some(ScopeKind::Class(_)) => self.bind(n.id.as_str()),
+                    _ => self.find(n.id.as_str()).map_or_else(|| self.bind(n.id.as_str()), |s| s.0),
+                };
+                self.forget(&format!("{s}."));
                 match self.scopes.last().map(|s| s.kind) {
                     Some(ScopeKind::Class(c)) => {
                         let (d, i) = self.member(c, n.id.as_str(), Kind::Property, pos, span);
@@ -1208,8 +1348,9 @@ impl<'t> P<'t> {
                     }
                     _ if self.scopes[0].names.get(&nm(n.id.as_str())) == Some(&s) => {
                         // A function or import that is replaced stays what it was.
-                        if !self.f.syms[s as usize].defs.is_empty() && self.f.defs[self.f.syms[s as usize].defs[0] as usize].kind != Kind::Variable
-                            || matches!(self.f.syms[s as usize].src, SymSrc::Import(..))
+                        if !self.f.syms[s as usize].defs.is_empty()
+                            && self.f.defs[self.f.syms[s as usize].defs[0] as usize].kind != Kind::Variable
+                            || matches!(self.f.syms[s as usize].src, SymSrc::Import(..)) && !self.handler
                         {
                             return None;
                         }
@@ -1230,27 +1371,19 @@ impl<'t> P<'t> {
             }
             Expr::Attribute(a) => {
                 let o = self.lower(&a.value);
-                if let Ex::This(ThisCtx::Inst(c) | ThisCtx::Static(c)) = self.f.exs[o as usize] {
-                    let pos = a.attr.range.start().to_u32();
-                    let shape = self.shape_of(c);
-                    let old = self.f.shapes[shape as usize].members.iter().position(|m| m.name == nm(a.attr.as_str()));
-                    let is_new = old.is_none_or(|i| {
-                        let d = self.f.shapes[shape as usize].members[i].def.expect("members have definitions");
-                        self.f.defs[d as usize].kind == Kind::Property
-                    });
-                    if is_new {
-                        if old.is_some() {
-                            // The first assignment declares it; the others use it.
-                            let m = self.lower(t);
-                            self.push_ref(Target::Ex(m), RefKind::Use, pos);
-                        }
-                        let (_, i) = self.member(c, a.attr.as_str(), Kind::Property, pos, span);
-                        self.give_member(c, i, None, Some(v));
-                        self.visit_expr(&a.value);
-                        return None;
-                    }
+                if let Some(p) = self.path_of(t) {
+                    self.forget(&p);
                 }
-                self.visit_expr(t);
+                let raw = self.attribute(a);
+                self.store_attribute(t, a, o, v, span);
+                // From here on it is what it was just given, if that is known.
+                if matches!(self.f.exs[v as usize], Ex::Call(..) | Ex::Sym(_) | Ex::Member(..) | Ex::ListOf(_) | Ex::Dict(..))
+                    && self.funcs.last().is_some()
+                    && let Some(s) = self.place(t)
+                {
+                    let e = self.ex(Ex::Known(v, raw));
+                    self.new_version(s, SymSrc::Init(e));
+                }
                 None
             }
             Expr::Tuple(ast::ExprTuple { elts, .. }) | Expr::List(ast::ExprList { elts, .. }) => {
@@ -1273,6 +1406,30 @@ impl<'t> P<'t> {
         }
     }
 
+    fn store_attribute(&mut self, t: &Expr, a: &ast::ExprAttribute, o: ExId, v: ExId, span: TextRange) {
+        if let Ex::This(ThisCtx::Inst(c) | ThisCtx::Static(c)) = self.f.exs[o as usize] {
+            let pos = a.attr.range.start().to_u32();
+            let shape = self.shape_of(c);
+            let old = self.f.shapes[shape as usize].members.iter().position(|m| m.name == nm(a.attr.as_str()));
+            let is_new = old.is_none_or(|i| {
+                let d = self.f.shapes[shape as usize].members[i].def.expect("members have definitions");
+                self.f.defs[d as usize].kind == Kind::Property
+            });
+            if is_new {
+                if old.is_some() {
+                    // The first assignment declares it; the others use it.
+                    let m = self.lower(t);
+                    self.push_ref(Target::Ex(m), RefKind::Use, pos);
+                }
+                let (_, i) = self.member(c, a.attr.as_str(), Kind::Property, pos, span);
+                self.give_member(c, i, None, Some(v));
+                self.visit_expr(&a.value);
+                return;
+            }
+        }
+        self.visit_expr(t);
+    }
+
     fn annotation(&mut self, e: &Expr) {
         let was = std::mem::replace(&mut self.in_type, true);
         self.visit_expr(e);
@@ -1283,8 +1440,10 @@ impl<'t> P<'t> {
     fn is_type_expr(&self, e: &Expr) -> bool {
         match e {
             Expr::Subscript(s) => self.known(&s.value).is_some_and(|n| {
-                matches!(n.as_str(), "Union" | "Optional" | "Callable" | "Literal" | "Annotated" | "Type" | "type" | "Awaitable" | "Iterable" | "Iterator")
-                    || n.starts_with(char::is_uppercase)
+                matches!(
+                    n.as_str(),
+                    "Union" | "Optional" | "Callable" | "Literal" | "Annotated" | "Type" | "type" | "Awaitable" | "Iterable" | "Iterator"
+                ) || n.starts_with(char::is_uppercase)
                     || matches!(n.as_str(), "list" | "dict" | "set" | "tuple" | "frozenset")
             }),
             Expr::BinOp(b) => b.op == ast::Operator::BitOr && (self.is_type_part(&b.left) && self.is_type_part(&b.right)),
@@ -1295,7 +1454,10 @@ impl<'t> P<'t> {
     fn is_type_part(&self, e: &Expr) -> bool {
         match e {
             Expr::NoneLiteral(_) => true,
-            Expr::Name(n) => n.id.starts_with(char::is_uppercase) || self.known(e).is_some_and(|n| matches!(n.as_str(), "str" | "int" | "float" | "bool" | "bytes" | "dict" | "list")),
+            Expr::Name(n) => {
+                n.id.starts_with(char::is_uppercase)
+                    || self.known(e).is_some_and(|n| matches!(n.as_str(), "str" | "int" | "float" | "bool" | "bytes" | "dict" | "list"))
+            }
             Expr::Attribute(a) => a.attr.starts_with(char::is_uppercase),
             e => self.is_type_expr(e),
         }
@@ -1352,6 +1514,23 @@ impl<'t> P<'t> {
     }
 
     fn annotated(&mut self, a: &ast::StmtAnnAssign) {
+        // `X: Final = value` leaves the type to the value.
+        if let Some(value) = &a.value
+            && matches!(&*a.annotation, Expr::Name(_) | Expr::Attribute(_))
+            && matches!(self.known(&a.annotation).as_deref(), Some("Final" | "ClassVar"))
+        {
+            self.annotation(&a.annotation);
+            let v = self.lower(value);
+            let def = self.store(&a.target, v, a.range);
+            let cur = self.cur;
+            self.cur = def.or(cur);
+            self.visit_expr(value);
+            self.cur = cur;
+            if let Some(d) = def {
+                self.f.defs[d as usize].body = Some(value.range().start().to_u32());
+            }
+            return;
+        }
         self.annotation(&a.annotation);
         let t = self.lower_ty(&a.annotation);
         let v = a.value.as_ref().map(|v| self.lower(v));
@@ -1475,6 +1654,15 @@ impl<'t> P<'t> {
         }
     }
 
+    /// What `isinstance(x, ..)` narrows: a variable that is not `self`, or `x.a`.
+    fn narrowed(&mut self, x: &Expr) -> Option<SymIx> {
+        match x {
+            Expr::Name(n) => self.find(n.id.as_str()).filter(|(s, same)| *same && !self.selfs.contains_key(s)).map(|s| s.0),
+            Expr::Attribute(_) => self.place(x),
+            _ => None,
+        }
+    }
+
     /// What a condition says about variables when it holds, and when it does not.
     #[allow(clippy::type_complexity)]
     fn narrowings(&mut self, test: &Expr) -> (Vec<(SymIx, TyId)>, Vec<(SymIx, TyId)>) {
@@ -1482,9 +1670,8 @@ impl<'t> P<'t> {
             Expr::Call(c) => {
                 if let Some((m, n)) = self.origin_of(&c.func)
                     && (m.as_str(), n.as_str()) == ("builtins", "isinstance")
-                    && let [Expr::Name(x), ty] = &c.arguments.args[..]
-                    && let Some((s, true)) = self.find(x.id.as_str())
-                    && !self.selfs.contains_key(&s)
+                    && let [x, ty] = &c.arguments.args[..]
+                    && let Some(s) = self.narrowed(x)
                 {
                     let ts: Vec<TyId> = match ty {
                         Expr::Tuple(t) => t.elts.iter().map(|e| self.lower_ty(e)).collect(),
@@ -1513,7 +1700,7 @@ impl<'t> P<'t> {
 
     fn narrow(&mut self, to: Vec<(SymIx, TyId)>) {
         for (s, t) in to {
-            if self.is_local(s) {
+            if self.is_local(s) || self.path_syms.contains_key(&s) {
                 self.new_version(s, SymSrc::Typed(t));
             }
         }
@@ -1535,7 +1722,11 @@ impl<'t> P<'t> {
             Some((c, more)) => match &c.test {
                 Some(t) => {
                     self.if_statement(t, &c.body, more);
-                    if !(ends(&c.body) && !more.is_empty() && more.iter().all(|c| ends(&c.body)) && more.last().is_some_and(|c| c.test.is_none())) {
+                    if !(ends(&c.body)
+                        && !more.is_empty()
+                        && more.iter().all(|c| ends(&c.body))
+                        && more.last().is_some_and(|c| c.test.is_none()))
+                    {
                         ways.push(std::mem::take(&mut self.ver));
                     }
                 }
@@ -1553,7 +1744,9 @@ impl<'t> P<'t> {
 
     /// Reads a condition; each part of `a and b` knows what the parts before it say.
     fn condition(&mut self, test: &Expr) {
-        let Expr::BoolOp(b) = test else { return self.visit_expr(test) };
+        let Expr::BoolOp(b) = test else {
+            return self.visit_expr(test);
+        };
         let before = self.ver.clone();
         for v in &b.values {
             self.condition(v);
@@ -1567,14 +1760,26 @@ impl<'t> P<'t> {
     fn loop_body(&mut self, body: &[Stmt], first: impl FnOnce(&mut Self)) {
         let mut b = Binder::default();
         body.iter().for_each(|s| b.visit_stmt(s));
+        for a in &b.attrs {
+            let (part, last) = (format!(".{a}."), format!(".{a}"));
+            let syms = &self.path_syms;
+            self.ver.retain(|s, _| !syms.get(s).is_some_and(|p| p.contains(&part) || p.ends_with(&last)));
+        }
         let before = self.ver.clone();
         let mut open = vec![];
         for n in b.names {
-            let Some((s, true)) = self.find(n) else { continue };
+            if let Some((s, true)) = self.find(n) {
+                self.forget(&format!("{s}."));
+            }
+            let Some((s, true)) = self.find(n) else {
+                continue;
+            };
             if !self.is_local(s) || open.iter().any(|(k, _)| *k == s) {
                 continue;
             }
-            let Some(old) = self.ver.get(&s).copied() else { continue };
+            let Some(old) = self.ver.get(&s).copied() else {
+                continue;
+            };
             let name = self.f.syms[s as usize].name.clone();
             let v = self.new_sym(&name, SymSrc::Init(UNKNOWN));
             self.ver.insert(s, v);
@@ -1667,7 +1872,9 @@ impl<'t> P<'t> {
     /// Reads a comprehension or lambda inside the scope `lower` made for it.
     fn inside(&mut self, e: &Expr, f: impl FnOnce(&mut Self)) {
         self.lower(e);
-        let Some(s) = self.kept.get(&e.range()).cloned() else { return };
+        let Some(s) = self.kept.get(&e.range()).cloned() else {
+            return;
+        };
         self.scopes.push(s);
         f(self);
         self.scopes.pop();
@@ -1815,7 +2022,9 @@ impl<'a> Visitor<'a> for P<'_> {
                             }
                         }
                     }
+                    let handler = std::mem::replace(&mut self.handler, true);
                     self.block(&h.body);
+                    self.handler = handler;
                     if !ends(&h.body) {
                         ways.push(std::mem::take(&mut self.ver));
                     }
@@ -1869,7 +2078,10 @@ impl<'a> Visitor<'a> for P<'_> {
                 }
             }
             Expr::Attribute(a) => {
-                let v = self.lower(e);
+                let mut v = self.lower(e);
+                if matches!(self.f.exs[v as usize], Ex::Sym(_)) {
+                    v = self.attribute(a);
+                }
                 let k = self.role(e);
                 self.push_ref(Target::Ex(v), k, a.attr.range.start().to_u32());
                 self.visit_expr(&a.value);

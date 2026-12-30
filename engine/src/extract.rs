@@ -190,10 +190,7 @@ impl<'s> X<'s> {
     fn new_def(&mut self, name: &str, kind: Kind, name_pos: u32, span: Span, sym: Option<SymIx>) -> DefIx {
         // Overloads and merged declarations share one symbol: keep one definition.
         if let Some(s) = sym
-            && let Some(&d) = self.f.syms[s as usize]
-                .defs
-                .iter()
-                .find(|&&d| self.f.defs[d as usize].kind == kind)
+            && let Some(&d) = self.f.syms[s as usize].defs.iter().find(|&&d| self.f.defs[d as usize].kind == kind)
         {
             let end_line = self.line(span.end.saturating_sub(1));
             let line = self.line(name_pos);
@@ -247,12 +244,10 @@ impl<'s> X<'s> {
                 s => s.as_declaration().filter(|_| all),
             };
             match decl {
-                Some(Declaration::VariableDeclaration(v)) => {
-                    ids.extend(v.declarations.iter().filter_map(|v| match &v.id {
-                        BindingPattern::BindingIdentifier(b) => Some(&**b),
-                        _ => None,
-                    }))
-                }
+                Some(Declaration::VariableDeclaration(v)) => ids.extend(v.declarations.iter().filter_map(|v| match &v.id {
+                    BindingPattern::BindingIdentifier(b) => Some(&**b),
+                    _ => None,
+                })),
                 Some(Declaration::FunctionDeclaration(f)) => ids.extend(f.id.as_ref()),
                 Some(Declaration::ClassDeclaration(c)) => ids.extend(c.id.as_ref()),
                 Some(Declaration::TSTypeAliasDeclaration(t)) => ids.push(&t.id),
@@ -349,7 +344,9 @@ impl<'s> X<'s> {
 
     /// The module in `require("m")`.
     fn required(&mut self, e: &Expression) -> Option<Str> {
-        let Expression::CallExpression(c) = strip(e) else { return None };
+        let Expression::CallExpression(c) = strip(e) else {
+            return None;
+        };
         let v = self.lower_call(c);
         if let Ex::Module(s) = &self.f.exs[v as usize] { Some(s.clone()) } else { None }
     }
@@ -357,7 +354,9 @@ impl<'s> X<'s> {
     /// `const x = require("m")`, `const x = require("m").y` and
     /// `const { x, y: z } = require("m")` are imports. False if `v` is something else.
     fn bind_require(&mut self, v: &VariableDeclarator) -> bool {
-        let Some(init) = v.init.as_ref().map(strip) else { return false };
+        let Some(init) = v.init.as_ref().map(strip) else {
+            return false;
+        };
         if v.type_annotation.is_some() || self.exported {
             return false;
         }
@@ -366,11 +365,15 @@ impl<'s> X<'s> {
             BindingPattern::BindingIdentifier(b) => {
                 let (spec, name, pos) = match init {
                     Expression::StaticMemberExpression(m) => {
-                        let Some(spec) = self.required(&m.object) else { return false };
+                        let Some(spec) = self.required(&m.object) else {
+                            return false;
+                        };
                         (spec, ImportName::Named(nm(m.property.name.as_str())), m.property.span.start)
                     }
                     e => {
-                        let Some(spec) = self.required(e) else { return false };
+                        let Some(spec) = self.required(e) else {
+                            return false;
+                        };
                         (spec, ImportName::Require, b.span.start)
                     }
                 };
@@ -385,9 +388,13 @@ impl<'s> X<'s> {
                 if o.rest.is_some() || !o.properties.iter().all(plain) {
                     return false;
                 }
-                let Some(spec) = self.required(init) else { return false };
+                let Some(spec) = self.required(init) else {
+                    return false;
+                };
                 for p in &o.properties {
-                    let (BindingPattern::BindingIdentifier(b), Some(key)) = (&p.value, key_name(&p.key)) else { continue };
+                    let (BindingPattern::BindingIdentifier(b), Some(key)) = (&p.value, key_name(&p.key)) else {
+                        continue;
+                    };
                     self.import_ref(&spec, nm(&key), p.key.span().start);
                     if let Some(s) = Self::sym_ix(b) {
                         self.f.syms[s as usize].src = SymSrc::Import(spec.clone(), ImportName::Named(nm(&key)));
@@ -423,7 +430,9 @@ impl<'s> X<'s> {
             BindingPattern::AssignmentPattern(a) => self.bind_pattern(&a.left, src),
             BindingPattern::ObjectPattern(o) => {
                 for p in &o.properties {
-                    let Some(key) = key_name(&p.key) else { continue };
+                    let Some(key) = key_name(&p.key) else {
+                        continue;
+                    };
                     let m = self.ex(Ex::Member(src, nm(&key)));
                     self.push_ref(Target::Ex(m), RefKind::Use, p.key.span().start);
                     self.bind_pattern(&p.value, m);
@@ -492,7 +501,9 @@ impl<'s> X<'s> {
         args.iter()
             .enumerate()
             .map(|(i, a)| {
-                let Some(e) = a.as_expression() else { return EX_UNKNOWN };
+                let Some(e) = a.as_expression() else {
+                    return EX_UNKNOWN;
+                };
                 let id = self.lower(e);
                 self.give(id, Ctx::Arg(call, i as u32));
                 id
@@ -784,16 +795,12 @@ impl<'s> X<'s> {
                         TSTupleElement::TSOptionalType(o) => self.lower_ty(&o.type_annotation),
                         TSTupleElement::TSRestType(r) => {
                             let t = match &r.type_annotation {
-                                TSType::TSNamedTupleMember(n) => {
-                                    n.element_type.as_ts_type().map_or(TY_UNKNOWN, |t| self.lower_ty(t))
-                                }
+                                TSType::TSNamedTupleMember(n) => n.element_type.as_ts_type().map_or(TY_UNKNOWN, |t| self.lower_ty(t)),
                                 t => self.lower_ty(t),
                             };
                             self.ty(Ty::Spread(t))
                         }
-                        TSTupleElement::TSNamedTupleMember(n) => {
-                            n.element_type.as_ts_type().map_or(TY_UNKNOWN, |t| self.lower_ty(t))
-                        }
+                        TSTupleElement::TSNamedTupleMember(n) => n.element_type.as_ts_type().map_or(TY_UNKNOWN, |t| self.lower_ty(t)),
                         e => e.as_ts_type().map_or(TY_UNKNOWN, |t| self.lower_ty(t)),
                     })
                     .collect();
@@ -955,7 +962,9 @@ impl<'s> X<'s> {
         for s in sigs {
             match s {
                 TSSignature::TSPropertySignature(p) => {
-                    let Some(name) = self.key(shape, &p.key) else { continue };
+                    let Some(name) = self.key(shape, &p.key) else {
+                        continue;
+                    };
                     let ty = p.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation));
                     let kind = match p.type_annotation.as_ref().map(|t| &t.type_annotation) {
                         Some(TSType::TSFunctionType(_)) => Kind::Method,
@@ -963,7 +972,8 @@ impl<'s> X<'s> {
                     };
                     let d = self.member_def(shape, &name, kind, p.key.span(), p.span);
                     self.f.defs[d as usize].ty = ty;
-                    self.f.shapes[shape as usize].members.push(Member { name: nm(&name),
+                    self.f.shapes[shape as usize].members.push(Member {
+                        name: nm(&name),
                         is_static: false,
                         accessor: false,
                         optional: p.optional,
@@ -973,7 +983,9 @@ impl<'s> X<'s> {
                     });
                 }
                 TSSignature::TSMethodSignature(m) => {
-                    let Some(name) = self.key(shape, &m.key) else { continue };
+                    let Some(name) = self.key(shape, &m.key) else {
+                        continue;
+                    };
                     let d = self.member_def(shape, &name, Kind::Method, m.key.span(), m.span);
                     let fx = self.func_at(m.span.start);
                     self.params(fx, &m.params);
@@ -981,7 +993,8 @@ impl<'s> X<'s> {
                     self.f.funcs[fx as usize].ret = ret;
                     self.f.funcs[fx as usize].tparams = self.tparams(&m.type_parameters);
                     self.add_func(d, fx, false);
-                    self.f.shapes[shape as usize].members.push(Member { name: nm(&name),
+                    self.f.shapes[shape as usize].members.push(Member {
+                        name: nm(&name),
                         is_static: false,
                         accessor: m.kind == TSMethodSignatureKind::Get,
                         optional: m.optional,
@@ -1074,12 +1087,7 @@ impl<'s> X<'s> {
             _ => true,
         });
         // `export { local }` marks the definition as exported.
-        let named: Vec<SymIx> = self
-            .f
-            .exports
-            .iter()
-            .filter_map(|(_, e)| if let Export::Sym(s) = e { Some(*s) } else { None })
-            .collect();
+        let named: Vec<SymIx> = self.f.exports.iter().filter_map(|(_, e)| if let Export::Sym(s) = e { Some(*s) } else { None }).collect();
         for s in named {
             for d in self.f.syms[s as usize].defs.clone() {
                 self.f.defs[d as usize].exported = true;
@@ -1138,8 +1146,14 @@ fn value_body(e: &Expression) -> u32 {
 pub fn is_test_path(p: &str) -> bool {
     let file = p.rsplit('/').next().unwrap_or(p);
     let dirs = &p[..p.len() - file.len()];
-    file.contains(".test.") || file.contains(".spec.") || file.contains("-test.") || file.contains(".cy.")
-        || file.starts_with("test_") || file.ends_with("_test.go") || file.ends_with("_test.py") || file == "conftest.py"
+    file.contains(".test.")
+        || file.contains(".spec.")
+        || file.contains("-test.")
+        || file.contains(".cy.")
+        || file.starts_with("test_")
+        || file.ends_with("_test.go")
+        || file.ends_with("_test.py")
+        || file == "conftest.py"
         || dirs.split('/').any(|d| matches!(d, "test" | "tests" | "__tests__" | "e2e" | "spec" | "testing"))
 }
 
@@ -1158,8 +1172,12 @@ fn base_of<'b, 'a>(e: &'b Expression<'a>) -> Option<&'b Expression<'a>> {
     match strip(e) {
         Expression::NewExpression(n) => Some(&n.callee),
         Expression::CallExpression(c) => {
-            let Expression::StaticMemberExpression(f) = &c.callee else { return None };
-            let Some(Expression::StaticMemberExpression(p)) = c.arguments.first().and_then(|a| a.as_expression()) else { return None };
+            let Expression::StaticMemberExpression(f) = &c.callee else {
+                return None;
+            };
+            let Some(Expression::StaticMemberExpression(p)) = c.arguments.first().and_then(|a| a.as_expression()) else {
+                return None;
+            };
             (f.property.name == "create" && p.property.name == "prototype").then_some(&p.object)
         }
         _ => None,
@@ -1281,7 +1299,9 @@ impl<'a> Visit<'a> for X<'_> {
         for el in &c.body.body {
             match el {
                 ClassElement::MethodDefinition(m) => {
-                    let Some(name) = self.key(shape, &m.key) else { continue };
+                    let Some(name) = self.key(shape, &m.key) else {
+                        continue;
+                    };
                     let md = self.member_def(shape, &name, Kind::Method, m.key.span(), m.span);
                     if let Some(b) = &m.value.body {
                         self.f.defs[md as usize].body = Some(b.span.start);
@@ -1290,7 +1310,8 @@ impl<'a> Visit<'a> for X<'_> {
                     if !matches!(m.kind, MethodDefinitionKind::Set) {
                         self.add_func(md, fx, m.value.body.is_some());
                     }
-                    self.f.shapes[shape as usize].members.push(Member { name: nm(&name),
+                    self.f.shapes[shape as usize].members.push(Member {
+                        name: nm(&name),
                         is_static: m.r#static,
                         accessor: matches!(m.kind, MethodDefinitionKind::Get),
                         optional: false,
@@ -1303,11 +1324,10 @@ impl<'a> Visit<'a> for X<'_> {
                     }
                 }
                 ClassElement::PropertyDefinition(p) => {
-                    let Some(name) = self.key(shape, &p.key) else { continue };
-                    let prev = std::mem::replace(
-                        &mut self.this,
-                        if p.r#static { ThisCtx::Static(d) } else { ThisCtx::Inst(d) },
-                    );
+                    let Some(name) = self.key(shape, &p.key) else {
+                        continue;
+                    };
+                    let prev = std::mem::replace(&mut self.this, if p.r#static { ThisCtx::Static(d) } else { ThisCtx::Inst(d) });
                     let ty = p.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation));
                     let ex = p.value.as_ref().map(|v| self.lower(v));
                     self.this = prev;
@@ -1319,7 +1339,8 @@ impl<'a> Visit<'a> for X<'_> {
                     self.f.defs[pd as usize].ty = ty;
                     self.f.defs[pd as usize].init = ex;
                     self.f.defs[pd as usize].body = p.value.as_ref().map(value_body);
-                    self.f.shapes[shape as usize].members.push(Member { name: nm(&name),
+                    self.f.shapes[shape as usize].members.push(Member {
+                        name: nm(&name),
                         is_static: p.r#static,
                         accessor: false,
                         optional: false,
@@ -1337,7 +1358,9 @@ impl<'a> Visit<'a> for X<'_> {
     }
 
     fn visit_method_definition(&mut self, m: &MethodDefinition<'a>) {
-        let ThisCtx::Inst(c) = self.this else { return walk::walk_method_definition(self, m) };
+        let ThisCtx::Inst(c) = self.this else {
+            return walk::walk_method_definition(self, m);
+        };
         let md = key_name(&m.key).and_then(|n| self.find_member(c, &n));
         let this = if m.r#static { ThisCtx::Static(c) } else { ThisCtx::Inst(c) };
         let prev = std::mem::replace(&mut self.this, this);
@@ -1347,7 +1370,9 @@ impl<'a> Visit<'a> for X<'_> {
     }
 
     fn visit_property_definition(&mut self, p: &PropertyDefinition<'a>) {
-        let ThisCtx::Inst(c) = self.this else { return walk::walk_property_definition(self, p) };
+        let ThisCtx::Inst(c) = self.this else {
+            return walk::walk_property_definition(self, p);
+        };
         let pd = key_name(&p.key).and_then(|n| self.find_member(c, &n));
         let this = if p.r#static { ThisCtx::Static(c) } else { ThisCtx::Inst(c) };
         let prev = std::mem::replace(&mut self.this, this);
@@ -1382,7 +1407,8 @@ impl<'a> Visit<'a> for X<'_> {
                     self.f.defs[d as usize].owner = owner;
                     self.f.defs[d as usize].funcs = vec![fx];
                     self.f.defs[d as usize].body = m.value.body.as_ref().map(|b| b.span.start);
-                    self.f.shapes[shape as usize].members.push(Member { name: nm(&name),
+                    self.f.shapes[shape as usize].members.push(Member {
+                        name: nm(&name),
                         is_static: false,
                         accessor: matches!(m.kind, ObjectMethodKind::Get),
                         optional: false,
@@ -1413,7 +1439,8 @@ impl<'a> Visit<'a> for X<'_> {
                             }
                             def = Some(d);
                         }
-                        self.f.shapes[shape as usize].members.push(Member { name: nm(&name),
+                        self.f.shapes[shape as usize].members.push(Member {
+                            name: nm(&name),
                             is_static: false,
                             accessor: false,
                             optional: false,
@@ -1571,7 +1598,9 @@ impl<'a> Visit<'a> for X<'_> {
         self.f.shapes[shape as usize].owner = Some(d);
         self.f.defs[d as usize].shape = Some(shape);
         self.with_def(Some(d), |x| walk::walk_ts_namespace_declaration(x, n));
-        let TSNamespaceDeclarationBody::TSModuleBlock(b) = &n.body else { return };
+        let TSNamespaceDeclarationBody::TSModuleBlock(b) = &n.body else {
+            return;
+        };
         for (name, def) in self.block_defs(&b.body, n.declare) {
             self.f.shapes[shape as usize].members.push(Member {
                 name,
@@ -1630,7 +1659,8 @@ impl<'a> Visit<'a> for X<'_> {
             };
             let md = self.with_def(Some(d), |x| x.new_def(&name, Kind::Property, m.span.start, m.span, None));
             self.f.defs[md as usize].owner = Some(d);
-            self.f.shapes[shape as usize].members.push(Member { name: nm(&name),
+            self.f.shapes[shape as usize].members.push(Member {
+                name: nm(&name),
                 is_static: true,
                 accessor: false,
                 optional: false,
@@ -1654,12 +1684,8 @@ impl<'a> Visit<'a> for X<'_> {
                     let name = if n == "default" { ImportName::Default } else { ImportName::Named(nm(&n)) };
                     (&s.local, name, s.imported.span().start)
                 }
-                ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => {
-                    (&s.local, ImportName::Default, s.span.start)
-                }
-                ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
-                    (&s.local, ImportName::Namespace, s.span.start)
-                }
+                ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => (&s.local, ImportName::Default, s.span.start),
+                ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => (&s.local, ImportName::Namespace, s.span.start),
             };
             let refname = match &name {
                 ImportName::Named(n) => Some(*n),
@@ -2097,7 +2123,9 @@ impl X<'_> {
 
     /// The function an expression names: `Old`, not a class or anything else.
     fn function_of(&self, e: &Expression) -> Option<DefIx> {
-        let Expression::Identifier(i) = strip(e) else { return None };
+        let Expression::Identifier(i) = strip(e) else {
+            return None;
+        };
         let s = self.sym_of(i)?;
         self.f.syms[s as usize].defs.iter().copied().find(|d| self.f.defs[*d as usize].kind == Kind::Function)
     }
@@ -2118,7 +2146,9 @@ impl X<'_> {
             }
             return Some((self.def_shape(c), true, ThisCtx::Static(c)));
         }
-        let Expression::Identifier(i) = strip(o) else { return None };
+        let Expression::Identifier(i) = strip(o) else {
+            return None;
+        };
         let s = self.sym_of(i)?;
         let d = *self.f.syms[s as usize].defs.first()?;
         let def = &self.f.defs[d as usize];
@@ -2238,7 +2268,9 @@ impl X<'_> {
                 BindingPattern::AssignmentPattern(a) => &a.left,
                 o => o,
             };
-            let BindingPattern::BindingIdentifier(b) = pat else { continue };
+            let BindingPattern::BindingIdentifier(b) = pat else {
+                continue;
+            };
             let ty = p.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation));
             let ex = p.initializer.as_ref().map(|e| self.lower(e));
             let d = self.member_def(shape, b.name.as_str(), Kind::Property, b.span, p.span);
@@ -2248,7 +2280,8 @@ impl X<'_> {
                 self.f.syms[s as usize].defs.push(d);
             }
             self.f.defs[d as usize].ty = ty;
-            self.f.shapes[shape as usize].members.push(Member { name: nm(&b.name),
+            self.f.shapes[shape as usize].members.push(Member {
+                name: nm(&b.name),
                 is_static: false,
                 accessor: false,
                 optional: false,

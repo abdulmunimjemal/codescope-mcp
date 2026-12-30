@@ -104,9 +104,7 @@ pub struct Check {
 /// The definitions of a file, matched between before and now: by title on a line
 /// that only moved, then by title in order.
 fn matched(of: &FileFacts, nf: &FileFacts, hunks: &[git::Hunk]) -> Vec<(DefIx, DefIx)> {
-    let key = |f: &FileFacts, i: DefIx| {
-        (title(f, i), matches!(f.defs[i as usize].kind, Kind::Interface | Kind::Type | Kind::Namespace))
-    };
+    let key = |f: &FileFacts, i: DefIx| (title(f, i), matches!(f.defs[i as usize].kind, Kind::Interface | Kind::Type | Kind::Namespace));
     let mut new: FxHashMap<(String, bool), Vec<DefIx>> = FxHashMap::default();
     for i in 0..nf.defs.len() as u32 {
         new.entry(key(nf, i)).or_default().push(i);
@@ -164,7 +162,7 @@ fn words(s: &str, own: &str) -> String {
 /// The identifier that starts at `pos`.
 pub fn word_at(text: &str, pos: u32) -> &str {
     let s = text.get(pos as usize..).unwrap_or("");
-    
+
     let end = s.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '#'))).unwrap_or(s.len());
     &s[..end]
 }
@@ -223,11 +221,8 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     changes.retain(|c| c.new.as_deref().is_none_or(|p| known.contains(p)));
 
     let old_paths: Vec<&str> = changes.iter().filter_map(|c| c.old.as_deref()).collect();
-    let old_texts: FxHashMap<&str, String> = old_paths
-        .iter()
-        .zip(git::show(&root, &commit, &old_paths)?)
-        .filter_map(|(p, t)| Some((*p, t?)))
-        .collect();
+    let old_texts: FxHashMap<&str, String> =
+        old_paths.iter().zip(git::show(&root, &commit, &old_paths)?).filter_map(|(p, t)| Some((*p, t?))).collect();
     let new_texts: FxHashMap<&str, String> = changes
         .iter()
         .filter_map(|c| c.new.as_deref())
@@ -240,13 +235,8 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     old_files.extend(old_texts.iter().map(|(p, t)| parse_text(p, t)));
     old_files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
 
-    let (now, old) = rayon::join(
-        || build(&root, files, skipped, times),
-        || build(&root, old_files, vec![], Times::default()),
-    );
-    let ix = |p: &Project| -> FxHashMap<String, u32> {
-        p.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i as u32)).collect()
-    };
+    let (now, old) = rayon::join(|| build(&root, files, skipped, times), || build(&root, old_files, vec![], Times::default()));
+    let ix = |p: &Project| -> FxHashMap<String, u32> { p.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i as u32)).collect() };
     let (now_ix, old_ix) = (ix(&now), ix(&old));
     let pairs: Vec<Pair> = changes
         .iter()
@@ -281,14 +271,9 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
             (!at.is_empty()).then_some((c.def, at))
         })
         .collect();
-    let syntax =
-        pairs.iter().filter_map(|p| p.new).map(|n| n.0).filter(|f| g.facts(*f).parse_errors > 0).collect();
+    let syntax = pairs.iter().filter_map(|p| p.new).map(|n| n.0).filter(|f| g.facts(*f).parse_errors > 0).collect();
     let files_changed = changes.len();
-    let moved_files = changes
-        .iter()
-        .filter_map(|c| Some((c.old.clone()?, c.new.clone()?)))
-        .filter(|(a, b)| a != b)
-        .collect();
+    let moved_files = changes.iter().filter_map(|c| Some((c.old.clone()?, c.new.clone()?))).filter(|(a, b)| a != b).collect();
     drop(pairs);
     Ok(Check {
         base: label,
@@ -364,7 +349,10 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
     let bare = |t: &str, d: &Def| words(slice(t, d.start, d.end), &d.name);
     for c in out.iter_mut().filter(|c| c.what == What::Removed) {
         let d = og.def(c.def);
-        let same_file = |a: &Gid| og.path(c.def.file) == g.path(a.file) || pairs.iter().any(|p| p.old.map(|o| o.0) == Some(c.def.file) && p.new.map(|n| n.0) == Some(a.file));
+        let same_file = |a: &Gid| {
+            og.path(c.def.file) == g.path(a.file)
+                || pairs.iter().any(|p| p.old.map(|o| o.0) == Some(c.def.file) && p.new.map(|n| n.0) == Some(a.file))
+        };
         let mut by_name = added.iter().filter(|a| {
             let n = g.def(**a);
             n.name == d.name && n.kind == d.kind && !same_file(a)
@@ -394,7 +382,9 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
     }
     let gone_to: FxHashSet<Gid> = out.iter().filter_map(|c| c.moved_to).collect();
     out.retain(|c| c.what != What::Added || !gone_to.contains(&c.def));
-    let path = |c: &Changed| if c.what == What::Removed { og.at(c.def) } else { g.at(c.def) };
+    let path = |c: &Changed| {
+        if c.what == What::Removed { og.at(c.def) } else { g.at(c.def) }
+    };
     out.sort_by_cached_key(|c| (c.what, path(c)));
     (out, survives, top_level)
 }
@@ -444,9 +434,8 @@ fn only_comments(c: &FileChange, old: &str, new: &str) -> bool {
         let l = l.trim();
         l.is_empty() || l.starts_with("//") || l.starts_with("/*") || l.starts_with("* ") || l == "*" || l == "*/"
     };
-    let part = |t: &[&str], at: u32, n: u32| {
-        n == 0 || t.get(at as usize - 1..(at + n - 1) as usize).is_some_and(|s| s.iter().all(|l| blank(l)))
-    };
+    let part =
+        |t: &[&str], at: u32, n: u32| n == 0 || t.get(at as usize - 1..(at + n - 1) as usize).is_some_and(|s| s.iter().all(|l| blank(l)));
     let (o, n) = (lines(old), lines(new));
     c.hunks.iter().all(|h| part(&o, h.old, h.old_len) && part(&n, h.new, h.new_len))
 }
@@ -456,9 +445,15 @@ fn top_level_changed(c: &FileChange, of: &FileFacts, nf: &FileFacts, ot: &str, n
     let loose = |f: &FileFacts, text: &[&str], at: u32, n: u32| {
         (at..at + n).any(|l| {
             let s = text.get(l as usize - 1).map_or("", |s| s.trim());
-            let plain = s.is_empty() || s.starts_with("//") || s.starts_with('*') || s.starts_with("/*")
-                || s.starts_with("import ") || s.starts_with("export {") || s.starts_with("export *")
-                || s.starts_with('}') || s.starts_with("from ");
+            let plain = s.is_empty()
+                || s.starts_with("//")
+                || s.starts_with('*')
+                || s.starts_with("/*")
+                || s.starts_with("import ")
+                || s.starts_with("export {")
+                || s.starts_with("export *")
+                || s.starts_with('}')
+                || s.starts_with("from ");
             !plain
                 && !f.defs.iter().any(|d| d.line <= l && l <= d.end_line)
                 && f.refs.iter().any(|r| r.line == l && !matches!(r.kind, RefKind::Import | RefKind::Export))
@@ -508,18 +503,26 @@ fn broken(
         let facts = og.facts(of);
         let (nf, nr) = match by_old.get(&of) {
             None => {
-                let Some(&nf) = now_ix.get(og.path(of)) else { continue };
+                let Some(&nf) = now_ix.get(og.path(of)) else {
+                    continue;
+                };
                 (nf, or)
             }
             // The same place on the same line, if the line was not touched.
             Some(p) => {
                 let Some((nf, _)) = p.new else { continue };
                 let r = &facts.refs[or as usize];
-                let Some(line) = moved(&p.change.hunks, r.line) else { continue };
+                let Some(line) = moved(&p.change.hunks, r.line) else {
+                    continue;
+                };
                 let olds = old_lines.entry(of).or_insert_with(|| by_line(facts));
-                let Some(nth) = olds[&r.line].iter().position(|i| *i == or) else { continue };
+                let Some(nth) = olds[&r.line].iter().position(|i| *i == or) else {
+                    continue;
+                };
                 let news = new_lines.entry(nf).or_insert_with(|| by_line(g.facts(nf)));
-                let Some(&nr) = news.get(&line).and_then(|v| v.get(nth)) else { continue };
+                let Some(&nr) = news.get(&line).and_then(|v| v.get(nth)) else {
+                    continue;
+                };
                 (nf, nr)
             }
         };
@@ -572,10 +575,8 @@ fn broken(
 
     // A use after a broken import, or an import of a broken re-export, is fixed by fixing that.
     let edge = |b: &Broken| matches!(g.rf(b.at).kind, RefKind::Import | RefKind::Export);
-    let imports: FxHashSet<(u32, Gid)> =
-        out.iter().filter(|b| g.rf(b.at).kind == RefKind::Import).map(|b| (b.at.0, b.was)).collect();
-    let exports: FxHashSet<(u32, Gid)> =
-        out.iter().filter(|b| g.rf(b.at).kind == RefKind::Export).map(|b| (b.at.0, b.was)).collect();
+    let imports: FxHashSet<(u32, Gid)> = out.iter().filter(|b| g.rf(b.at).kind == RefKind::Import).map(|b| (b.at.0, b.was)).collect();
+    let exports: FxHashSet<(u32, Gid)> = out.iter().filter(|b| g.rf(b.at).kind == RefKind::Export).map(|b| (b.at.0, b.was)).collect();
     for b in &mut out {
         b.echo = if edge(b) {
             let from = match g.rf(b.at).target {
@@ -626,7 +627,9 @@ fn lost(g: &Graph, at: (u32, u32), word: &str) -> Lost {
             Lost::No
         }
     };
-    let global = || if is_builtin(word) { Lost::No } else { Lost::Yes };
+    let global = || {
+        if is_builtin(word) { Lost::No } else { Lost::Yes }
+    };
     match r.target {
         Target::Spec(s) => match g.p.is_missing(f, &facts.spec_refs[s as usize]) {
             true => Lost::Yes,
@@ -677,18 +680,23 @@ fn misfit(g: &Graph, u: (u32, u32)) -> Option<(Gid, u8, Takes)> {
     let r = g.rf(u);
     let n = r.argc?;
     let mut t = g.targets(u.0, u.1);
-    let (Some(to), None) = (t.next(), t.next()) else { return None };
+    let (Some(to), None) = (t.next(), t.next()) else {
+        return None;
+    };
     let d = g.def(to);
     // JavaScript lets a call leave arguments out, and `<Component/>` is another kind of call.
     if is_script(g.path(to.file)) || is_script(g.path(u.0)) || r.kind == RefKind::Jsx || d.ty.is_some() && d.funcs.is_empty() {
         return None;
     }
     let facts = g.facts(to.file);
-    let as_member = d.owner.and_then(|o| facts.defs[o as usize].shape).and_then(|s| {
-        facts.shapes[s as usize].members.iter().find(|m| m.def == Some(to.def))
-    });
+    let as_member = d
+        .owner
+        .and_then(|o| facts.defs[o as usize].shape)
+        .and_then(|s| facts.shapes[s as usize].members.iter().find(|m| m.def == Some(to.def)));
     // The type decides, not the function given; a getter is not what is called.
-    if as_member.is_some_and(|m| m.accessor || m.ty.is_some() && d.funcs.len() < 2 && d.kind == Kind::Property || m.ty.is_some() && m.ex.is_some()) {
+    if as_member
+        .is_some_and(|m| m.accessor || m.ty.is_some() && d.funcs.len() < 2 && d.kind == Kind::Property || m.ty.is_some() && m.ex.is_some())
+    {
         return None;
     }
     // `this` in an object literal is whatever the object is given to.
@@ -755,9 +763,11 @@ fn bad_calls(g: &Graph, og: &Graph, changed: &[Changed], pairs: &[Pair]) -> Vec<
 }
 
 fn lacking<'g>(g: &'g Graph) -> impl Iterator<Item = ((u32, u32), Gid)> + 'g {
-    g.p.links.lacking.iter().map(|&(f, s, d)| ((f, g.facts(f).shapes[s as usize].line), d)).filter(|((f, l), _)| {
-        !g.facts(*f).excused.iter().any(|x| (*l..*l + 3).contains(x))
-    })
+    g.p.links
+        .lacking
+        .iter()
+        .map(|&(f, s, d)| ((f, g.facts(f).shapes[s as usize].line), d))
+        .filter(|((f, l), _)| !g.facts(*f).excused.iter().any(|x| (*l..*l + 3).contains(x)))
 }
 
 /// Objects that lack a required member now and did not before.
@@ -805,7 +815,12 @@ pub fn audit(p: &Project) -> Vec<String> {
     for (f, file) in p.files.iter().enumerate() {
         for i in 0..file.facts.refs.len() as u32 {
             if let Some((to, n, needs)) = misfit(&g, (f as u32, i)) {
-                out.push(format!("arguments {}:{} {} passes {n} needs {needs:?}", file.path, file.facts.refs[i as usize].line, g.title(to)));
+                out.push(format!(
+                    "arguments {}:{} {} passes {n} needs {needs:?}",
+                    file.path,
+                    file.facts.refs[i as usize].line,
+                    g.title(to)
+                ));
             }
         }
     }
@@ -889,7 +904,12 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
         let from = g.p.links.absent.partition_point(|u| u.0 < f);
         for u in g.p.links.absent[from..].iter().take_while(|u| u.0 == f) {
             let line = g.rf(*u).line;
-            if fresh(p.change, line) && !is_script(g.path(f)) && !facts.excused.contains(&line) && !told.contains(u) && named(g, u).is_some_and(|n| !usual.contains(&n)) {
+            if fresh(p.change, line)
+                && !is_script(g.path(f))
+                && !facts.excused.contains(&line)
+                && !told.contains(u)
+                && named(g, u).is_some_and(|n| !usual.contains(&n))
+            {
                 members.push((*u, word_at(text, g.rf(*u).pos).to_string()));
             }
         }
@@ -900,9 +920,8 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
             if told.contains(&at) || g.targets(f, i as u32).next().is_some() {
                 continue;
             }
-            let known = ambient.get_or_insert_with(|| {
-                og.p.files.iter().flat_map(|f| f.facts.refs.iter().filter_map(|r| global(&f.facts, r))).collect()
-            });
+            let known = ambient
+                .get_or_insert_with(|| og.p.files.iter().flat_map(|f| f.facts.refs.iter().filter_map(|r| global(&f.facts, r))).collect());
             if known.contains(&n) {
                 continue;
             }
@@ -926,8 +945,7 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
 
 /// Names the language, a browser, Node or a test runner supplies.
 fn is_builtin(n: &str) -> bool {
-    static NAMES: std::sync::LazyLock<FxHashSet<&str>> =
-        std::sync::LazyLock::new(|| include_str!("globals.txt").lines().collect());
+    static NAMES: std::sync::LazyLock<FxHashSet<&str>> = std::sync::LazyLock::new(|| include_str!("globals.txt").lines().collect());
     NAMES.contains(n)
 }
 
@@ -988,8 +1006,7 @@ pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestH
     let mut from: Vec<u32> = start.iter().map(|d| d.file).chain(ran).collect();
     from.sort_unstable();
     from.dedup();
-    let mut loading: Vec<u32> =
-        g.loaders(&from).into_iter().filter(|f| g.is_test(*f) && has_tests(g, *f) && !sure.contains(f)).collect();
+    let mut loading: Vec<u32> = g.loaders(&from).into_iter().filter(|f| g.is_test(*f) && has_tests(g, *f) && !sure.contains(f)).collect();
     loading.sort_unstable();
     (out, loading)
 }

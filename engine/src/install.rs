@@ -90,7 +90,11 @@ fn hooks(path: &Path, command: &str, add: bool) -> Result<String, String> {
             if !add && !all.contains_key(event) {
                 continue;
             }
-            let list = all.entry(event).or_insert_with(|| json!([])).as_array_mut().ok_or(format!("`hooks.{event}` is not a list, so nothing was changed"))?;
+            let list = all
+                .entry(event)
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .ok_or(format!("`hooks.{event}` is not a list, so nothing was changed"))?;
             let mut group = json!({ "hooks": [{ "type": "command", "command": command, "timeout": 20 }] });
             if let Some(x) = matcher {
                 group["matcher"] = x.into();

@@ -20,14 +20,14 @@ fn tool() -> Value {
         "name": "codescope",
         "title": "CodeScope",
         "description": "Follows code by meaning, not text: real imports, scopes and types (TypeScript and JavaScript). \
-Always reads the current files.\n\
-- check: compare the working tree with git and report what your edits broke (renamed or removed things still in use, \
-wrong imports, members that do not exist, wrong argument counts), what they affect, and which tests to run. Use after editing.\n\
-- uses: everything that uses a function, method, type, field or constant, with the code of each line. \
-Use before changing it, instead of grep.\n\
-- show: source of one or more definitions with what they use and who uses them; or the outline of a file.\n\
-- tests: the test files that reach a definition, nearest first.\n\
-Answers say when something could not be determined.",
+    Always reads the current files.\n\
+    - check: compare the working tree with git and report what your edits broke (renamed or removed things still in use, \
+    wrong imports, members that do not exist, wrong argument counts), what they affect, and which tests to run. Use after editing.\n\
+    - uses: everything that uses a function, method, type, field or constant, with the code of each line. \
+    Use before changing it, instead of grep.\n\
+    - show: source of one or more definitions with what they use and who uses them; or the outline of a file.\n\
+    - tests: the test files that reach a definition, nearest first.\n\
+    Answers say when something could not be determined.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -135,7 +135,9 @@ pub fn serve(dir: PathBuf) {
             }
             Ok(msg) => {
                 // No id: a notification, which gets no reply. No method: a reply to us.
-                let Some(id) = msg.get("id").filter(|_| msg.get("method").is_some()) else { continue };
+                let Some(id) = msg.get("id").filter(|_| msg.get("method").is_some()) else {
+                    continue;
+                };
                 let mut r = answer_to(&msg, &dir, &cache);
                 r["id"] = id.clone();
                 r

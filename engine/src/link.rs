@@ -188,9 +188,8 @@ pub fn link(files: &[File]) -> Links {
             }
             out
         };
-        let hs: Vec<_> = (0..threads)
-            .map(|_| std::thread::Builder::new().stack_size(32 << 20).spawn_scoped(s, work).expect("spawn"))
-            .collect();
+        let hs: Vec<_> =
+            (0..threads).map(|_| std::thread::Builder::new().stack_size(32 << 20).spawn_scoped(s, work).expect("spawn")).collect();
         hs.into_iter().map(|h| h.join().expect("linker thread")).collect()
     });
     let mut out = Links::default();
@@ -231,21 +230,21 @@ pub fn explain(files: &[File], path: &str, line: u32) -> String {
     let (amb, arena) = (ambient(files), Bump::new());
     let mut ev = Eval::new(files, &amb, &arena);
     let mut out = String::new();
-    let Some(f) = files.iter().position(|f| f.path == path) else { return format!("no file {path}") };
+    let Some(f) = files.iter().position(|f| f.path == path) else {
+        return format!("no file {path}");
+    };
     let facts = &files[f].facts;
     for r in facts.refs.iter().filter(|r| r.line == line) {
         ev.start();
         let (defs, unknown) = ev.resolve(f as u32, r.target);
-        let at: Vec<_> = defs
-            .iter()
-            .map(|g| (ev.files[g.file as usize].path.as_str(), ev.def(*g).line, &*ev.def(*g).name))
-            .collect();
+        let at: Vec<_> = defs.iter().map(|g| (ev.files[g.file as usize].path.as_str(), ev.def(*g).line, &*ev.def(*g).name)).collect();
         let _ = write!(out, "{:?} @{} unknown={unknown} {at:?}", r.kind, r.pos);
         if let Target::Key(s, _) = r.target
             && let Some(c) = facts.shapes[s as usize].ctx
         {
             let v = ev.expected(f as u32, c);
-            let _ = write!(out, "\n    wanted by {:?} = {}", facts.ctxs[c as usize], format!("{v:?}").chars().take(1500).collect::<String>());
+            let _ =
+                write!(out, "\n    wanted by {:?} = {}", facts.ctxs[c as usize], format!("{v:?}").chars().take(1500).collect::<String>());
         }
         if let Target::Ex(e) = r.target
             && let Ex::Member(o, _) = facts.exs[e as usize]
@@ -293,6 +292,26 @@ enum Std {
     Str,
 }
 
+/// Is this value the object a method was called on, or in a class method a new one
+/// of the class it was called on: `return cls()`?
+fn gives_this(f: &FileFacts, e: ExId) -> bool {
+    let mut e = e;
+    for _ in 0..4 {
+        e = match &f.exs[e as usize] {
+            Ex::This(ThisCtx::Inst(_)) => return true,
+            Ex::Call(c, ..) => {
+                return f.py && matches!(f.exs[*c as usize], Ex::This(ThisCtx::Static(_)));
+            }
+            Ex::Sym(s) if f.py => match f.syms[*s as usize].src {
+                SymSrc::Init(e) => e,
+                _ => return false,
+            },
+            _ => return false,
+        };
+    }
+    false
+}
+
 /// Does this type mention `this`, itself or as an argument?
 fn says_this(f: &FileFacts, t: TyId, d: u32) -> bool {
     d < 4
@@ -338,6 +357,8 @@ enum N<'a> {
     Inter(&'a [V<'a>]),
     /// Everything on `.0` except the listed names.
     Omit(V<'a>, &'a [Name]),
+    /// Python's `super()` inside this class.
+    Super(Gid),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -392,6 +413,14 @@ enum Key<'a> {
     Ctx(u32, CtxIx),
 }
 
+/// What an entry in a class's order of lookup is: the class, or something from outside.
+fn same_class(a: V, b: V) -> bool {
+    match (a.0, b.0) {
+        (N::Inst(a, _), N::Inst(b, _)) => a == b,
+        _ => a == b,
+    }
+}
+
 const MAX_DEPTH: u32 = 160;
 /// Work allowed for one reference, and for a file before it gets much less.
 const MAX_STEPS: u32 = 100_000;
@@ -420,6 +449,8 @@ struct Eval<'g, 'a> {
     str: V<'a>,
     lib: &'static Lib,
     digits: FxHashMap<Name, usize>,
+    /// Python: the classes a lookup goes through, in order.
+    orders: FxHashMap<V<'a>, &'a [V<'a>]>,
     /// Members of `Object.prototype`.
     on_any_object: FxHashSet<Name>,
 }
@@ -428,11 +459,11 @@ macro_rules! names {
     ($($id:ident = $s:expr;)*) => { $(const $id: Name = nm($s);)* };
 }
 names! {
-    INIT = "__init__"; ITER = "__iter__"; AITER = "__aiter__"; NEXT = "__next__"; ANEXT = "__anext__"; ENTER = "__enter__"; AENTER = "__aenter__";
+    INIT = "__init__"; DUNDER_GET = "__get__"; ITER = "__iter__"; AITER = "__aiter__"; NEXT = "__next__"; ANEXT = "__anext__"; ENTER = "__enter__"; AENTER = "__aenter__";
     GETITEM = "__getitem__"; DUNDER_CALL = "__call__"; DUNDER_CLASS = "__class__"; ITEMS = "items"; SETDEFAULT = "setdefault"; COPY = "copy"; SEND = "send";
     DEFAULT = "default"; EXPORTS = "exports"; MODULE = "module"; MODULE_EXPORTS = "module.exports"; THEN = "then"; CATCH = "catch"; FINALLY = "finally";
     N_NAME = "name"; PROTOTYPE = "prototype"; LENGTH = "length"; BIND = "bind"; CALL = "call"; APPLY = "apply"; TO_STRING = "toString";
-    FIND = "find"; FIND_LAST = "findLast"; POP = "pop"; SHIFT = "shift"; AT = "at"; FILTER = "filter"; SLICE = "slice";
+    POP_LEFT = "popleft"; FIND = "find"; FIND_LAST = "findLast"; POP = "pop"; SHIFT = "shift"; AT = "at"; FILTER = "filter"; SLICE = "slice";
     REVERSE = "reverse"; SORT = "sort"; TO_SORTED = "toSorted"; TO_REVERSED = "toReversed"; SPLICE = "splice"; VALUES = "values";
     CONCAT = "concat"; WITH = "with"; FILL = "fill"; MAP_ = "map"; FLAT_MAP = "flatMap"; FLAT = "flat"; ENTRIES = "entries";
     REDUCE = "reduce"; REDUCE_RIGHT = "reduceRight"; JOIN = "join"; GET = "get"; KEYS = "keys"; SET_ = "set"; ADD = "add";
@@ -475,10 +506,17 @@ impl<'g, 'a> Eval<'g, 'a> {
             prim,
             str,
             lib: &LIB,
+            orders: FxHashMap::default(),
             digits: (0..32).map(|i| (nm(&i.to_string()), i)).collect(),
             on_any_object: [
-                "constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "toString",
-                "valueOf", "__proto__",
+                "constructor",
+                "hasOwnProperty",
+                "isPrototypeOf",
+                "propertyIsEnumerable",
+                "toLocaleString",
+                "toString",
+                "valueOf",
+                "__proto__",
             ]
             .map(nm)
             .into_iter()
@@ -601,9 +639,13 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             self.start();
             let want = self.expected(f, c);
-            let Some(need) = self.required(want, 0).filter(|n| !n.is_empty()) else { continue };
+            let Some(need) = self.required(want, 0).filter(|n| !n.is_empty()) else {
+                continue;
+            };
             let me = self.v(N::Shape(f, i as u32, &[]));
-            let Some(have) = self.keys(me, 0) else { continue };
+            let Some(have) = self.keys(me, 0) else {
+                continue;
+            };
             if self.limited || self.tainted || self.is_choice(f, c) {
                 continue;
             }
@@ -662,7 +704,9 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let v = self.ex(f, c);
                 if facts.py {
                     // `Point(x=1)` sets the field, unless a constructor of its own takes it.
-                    let N::Static(g) = *v.0 else { return (vec![], false) };
+                    let N::Static(g) = *v.0 else {
+                        return (vec![], false);
+                    };
                     let me = self.inst(g, &[]);
                     if !self.member_defs(me, INIT).0.is_empty() {
                         return (vec![], false);
@@ -771,7 +815,9 @@ impl<'g, 'a> Eval<'g, 'a> {
                 _ => return Exported::Missing,
             },
             Exported::Defs(ds) => {
-                let Some(g) = ds.first() else { return Exported::Missing };
+                let Some(g) = ds.first() else {
+                    return Exported::Missing;
+                };
                 let d = self.def(*g);
                 match (d.shape, d.init.map(|e| &self.facts(g.file).exs[e as usize])) {
                     (Some(s), _) => (g.file, s, true),
@@ -818,10 +864,11 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     fn sym_target_in(&self, f: u32, s: SymIx, seen: &mut Vec<(u32, Name)>) -> Exported {
         let sym = &self.facts(f).syms[s as usize];
-        if !sym.defs.is_empty() {
-            return Exported::Defs(sym.defs.iter().map(|&def| Gid { file: f, def }).collect());
+        let mine = || sym.defs.iter().map(|&def| Gid { file: f, def });
+        if !sym.defs.is_empty() && !matches!(sym.src, SymSrc::Import(..)) {
+            return Exported::Defs(mine().collect());
         }
-        match &sym.src {
+        let found = match &sym.src {
             SymSrc::Import(spec, ImportName::Named(n)) if self.amb.modules.contains_key(&(spec.clone(), *n)) => {
                 Exported::Defs(self.amb.modules[&(spec.clone(), *n)].clone())
             }
@@ -848,6 +895,13 @@ impl<'g, 'a> Eval<'g, 'a> {
                 (Dest::File(d), ImportName::Require) => self.required_module(d, seen),
             },
             _ => Exported::Sym(f, s),
+        };
+        // `try: from fast import f` and `except ImportError: def f()`: either one.
+        match found {
+            Exported::Defs(ds) if !sym.defs.is_empty() && self.facts(f).py => Exported::Defs(ds.into_iter().chain(mine()).collect()),
+            Exported::Module(_) if self.facts(f).py => found,
+            _ if !sym.defs.is_empty() => Exported::Defs(mine().collect()),
+            _ => found,
         }
     }
 
@@ -868,8 +922,7 @@ impl<'g, 'a> Eval<'g, 'a> {
     fn exported_value(&mut self, e: Exported) -> V<'a> {
         match e {
             Exported::Defs(ds) => {
-                let vs: Vec<_> =
-                    ds.into_iter().filter_map(|g| self.is_value(g).then(|| self.def_value(g, &[]))).collect();
+                let vs: Vec<_> = ds.into_iter().filter_map(|g| self.is_value(g).then(|| self.def_value(g, &[]))).collect();
                 if vs.is_empty() { self.unknown } else { self.union(vs) }
             }
             Exported::Sym(f, s) => self.sym_value(f, s),
@@ -1085,15 +1138,7 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// Type of parameter `i` of `callee`, given the call it is made with.
     #[allow(clippy::too_many_arguments)]
-    fn arg_type(
-        &mut self,
-        callee: V<'a>,
-        i: u32,
-        f: u32,
-        args: &'g [ExId],
-        targs: &'g [TyId],
-        site: Option<ExId>,
-    ) -> V<'a> {
+    fn arg_type(&mut self, callee: V<'a>, i: u32, f: u32, args: &'g [ExId], targs: &'g [TyId], site: Option<ExId>) -> V<'a> {
         match *callee.0 {
             N::Over(g, env) => match self.pick(g.file, &self.def(g).funcs, env, f, args, Some(i as usize)) {
                 Some(fx) => self.fn_arg(g.file, fx, env, i, f, args, targs, site),
@@ -1112,8 +1157,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let d = self.def(g);
                 let env = self.bind(g.file, &d.tparams, a);
                 if let Some(s) = d.shape
-                    && let Some(fx) =
-                        self.pick(g.file, &self.facts(g.file).shapes[s as usize].calls, env, f, args, Some(i as usize))
+                    && let Some(fx) = self.pick(g.file, &self.facts(g.file).shapes[s as usize].calls, env, f, args, Some(i as usize))
                 {
                     return self.fn_arg(g.file, fx, env, i, f, args, targs, site);
                 }
@@ -1139,7 +1183,17 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fn_arg(&mut self, cf: u32, fx: FnIx, env: Env<'a>, i: u32, f: u32, args: &'g [ExId], targs: &'g [TyId], site: Option<ExId>) -> V<'a> {
+    fn fn_arg(
+        &mut self,
+        cf: u32,
+        fx: FnIx,
+        env: Env<'a>,
+        i: u32,
+        f: u32,
+        args: &'g [ExId],
+        targs: &'g [TyId],
+        site: Option<ExId>,
+    ) -> V<'a> {
         let func = &self.facts(cf).funcs[fx as usize];
         let env = self.infer(cf, func, env, f, args, targs, Some(i as usize), site);
         let v = self.v(N::Fn(cf, fx, env));
@@ -1182,7 +1236,9 @@ impl<'g, 'a> Eval<'g, 'a> {
             N::Fn(f, fx, env) => {
                 let func = &self.facts(f).funcs[fx as usize];
                 if func.rest && i + 1 >= func.params.len() {
-                    let Some((_, Some(t))) = func.params.last() else { return self.unknown };
+                    let Some((_, Some(t))) = func.params.last() else {
+                        return self.unknown;
+                    };
                     let r = self.ty(f, *t, env);
                     return self.item(r, i + 1 - func.params.len());
                 }
@@ -1360,12 +1416,10 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             Ex::This(c) => self.this(f, *c),
             Ex::Super(ThisCtx::Inst(d)) if facts.py => {
-                let bs = self.bases(Gid { file: f, def: *d }, &[]);
-                match &bs[..] {
-                    [] => self.ext,
-                    [b] => *b,
-                    _ => self.many(bs, true),
+                if facts.defs[*d as usize].bases.is_empty() {
+                    return self.ext;
                 }
+                self.v(N::Super(Gid { file: f, def: *d }))
             }
             Ex::Super(c) => match c {
                 ThisCtx::Inst(d) | ThisCtx::Static(d) => match facts.defs[*d as usize].extends {
@@ -1434,6 +1488,10 @@ impl<'g, 'a> Eval<'g, 'a> {
                 Dest::External => self.ext,
                 Dest::Missing => self.unknown,
             },
+            Ex::Known(v, or) => {
+                let v = self.ex(f, *v);
+                if v == self.unknown || v == self.ext || v == self.prim { self.ex(f, *or) } else { v }
+            }
             _ => self.unknown,
         }
     }
@@ -1483,10 +1541,8 @@ impl<'g, 'a> Eval<'g, 'a> {
                         && let Some(fx) = self.pick(cg.file, &self.def(cg).funcs, &[], f, args, None)
                     {
                         let func = &self.facts(cg.file).funcs[fx as usize];
-                        let a: Vec<V> = ps
-                            .iter()
-                            .map(|tp| self.infer_one(cg.file, func, *tp, f, args, None).unwrap_or(self.unknown))
-                            .collect();
+                        let a: Vec<V> =
+                            ps.iter().map(|tp| self.infer_one(cg.file, func, *tp, f, args, None).unwrap_or(self.unknown)).collect();
                         return self.inst(g, &a);
                     }
                 }
@@ -1731,7 +1787,9 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// `T = Default`
     fn default_of(&mut self, f: u32, p: SymIx, env: &[((u32, SymIx), V<'a>)]) -> Option<V<'a>> {
-        let SymSrc::TypeParam(_, Some(d)) = self.facts(f).syms[p as usize].src else { return None };
+        let SymSrc::TypeParam(_, Some(d)) = self.facts(f).syms[p as usize].src else {
+            return None;
+        };
         let env = self.arena.alloc_slice_copy(env);
         Some(self.ty(f, d, env))
     }
@@ -1754,15 +1812,7 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     /// Does `v` match type `t`, and what do its `infer`s stand for?
-    fn matches(
-        &mut self,
-        v: V<'a>,
-        f: u32,
-        t: TyId,
-        env: Env<'a>,
-        out: &mut Vec<((u32, SymIx), V<'a>)>,
-        d: u32,
-    ) -> Option<bool> {
+    fn matches(&mut self, v: V<'a>, f: u32, t: TyId, env: Env<'a>, out: &mut Vec<((u32, SymIx), V<'a>)>, d: u32) -> Option<bool> {
         if d > 8 {
             return None;
         }
@@ -1776,7 +1826,13 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             Ty::Unknown => Some(true),
             Ty::Prim => miss,
-            Ty::Str => if matches!(v.0, N::Str | N::Lit(_)) { Some(true) } else { miss },
+            Ty::Str => {
+                if matches!(v.0, N::Str | N::Lit(_)) {
+                    Some(true)
+                } else {
+                    miss
+                }
+            }
             Ty::Tuple(ts) => {
                 let N::Std(Std::Tuple, a) = *v.0 else {
                     return if matches!(v.0, N::Std(Std::Array, _)) { None } else { miss };
@@ -1816,8 +1872,18 @@ impl<'g, 'a> Eval<'g, 'a> {
                 _ => miss,
             },
             Ty::Global(
-                G_ARRAY | G_READONLY_ARRAY | G_ITERABLE | G_ASYNC_ITERABLE | G_SET | G_ITERATOR | G_ASYNC_ITERATOR | G_GENERATOR
-                | G_ASYNC_GENERATOR | G_ITERABLE_ITERATOR | G_ASYNC_ITERABLE_ITERATOR | G_READONLY_SET,
+                G_ARRAY
+                | G_READONLY_ARRAY
+                | G_ITERABLE
+                | G_ASYNC_ITERABLE
+                | G_SET
+                | G_ITERATOR
+                | G_ASYNC_ITERATOR
+                | G_GENERATOR
+                | G_ASYNC_GENERATOR
+                | G_ITERABLE_ITERATOR
+                | G_ASYNC_ITERABLE_ITERATOR
+                | G_READONLY_SET,
                 a,
             ) if !a.is_empty() => match *v.0 {
                 N::Std(Std::Tuple | Std::Array | Std::Set, _) => {
@@ -1867,7 +1933,9 @@ impl<'g, 'a> Eval<'g, 'a> {
                 all
             }
             Ty::Sym(s, args) if args.iter().any(|a| matches!(facts.tys[*a as usize], Ty::Infer(_))) => {
-                let Exported::Defs(ds) = self.sym_target(f, *s) else { return None };
+                let Exported::Defs(ds) = self.sym_target(f, *s) else {
+                    return None;
+                };
                 let g = *ds.first()?;
                 let mut all = Some(true);
                 for (i, a) in args.iter().enumerate() {
@@ -1920,23 +1988,11 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     /// Single signature `v` against function type `fx`.
-    fn matches_fn(
-        &mut self,
-        v: V<'a>,
-        f: u32,
-        fx: FnIx,
-        env: Env<'a>,
-        out: &mut Vec<((u32, SymIx), V<'a>)>,
-        d: u32,
-    ) -> Option<bool> {
+    fn matches_fn(&mut self, v: V<'a>, f: u32, fx: FnIx, env: Env<'a>, out: &mut Vec<((u32, SymIx), V<'a>)>, d: u32) -> Option<bool> {
         let func = &self.facts(f).funcs[fx as usize];
         for (i, (_, t)) in func.params.iter().enumerate() {
             let Some(t) = t else { continue };
-            let p = if func.rest && i + 1 == func.params.len() {
-                self.params_from(v, i)
-            } else {
-                self.param_of(v, i as u32)
-            };
+            let p = if func.rest && i + 1 == func.params.len() { self.params_from(v, i) } else { self.param_of(v, i as u32) };
             self.matches(p, f, *t, env, out, d + 1);
         }
         match func.ret {
@@ -1950,7 +2006,9 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// A function's parameters from `i` on, as a tuple.
     fn params_from(&mut self, v: V<'a>, i: usize) -> V<'a> {
-        let N::Fn(f, fx, env) = *v.0 else { return self.unknown };
+        let N::Fn(f, fx, env) = *v.0 else {
+            return self.unknown;
+        };
         let func = &self.facts(f).funcs[fx as usize];
         let fixed = func.params.len() - func.rest as usize;
         let mut vs: Vec<V> = (i..fixed).map(|i| self.param_of(v, i as u32)).collect();
@@ -2017,7 +2075,9 @@ impl<'g, 'a> Eval<'g, 'a> {
         let facts = self.facts(f);
         let (v, name) = match r.target {
             Target::Ex(e) => {
-                let Ex::Member(o, name) = facts.exs[e as usize] else { return false };
+                let Ex::Member(o, name) = facts.exs[e as usize] else {
+                    return false;
+                };
                 // `this` in an object literal is whatever the object is given to.
                 if matches!(facts.exs[o as usize], Ex::This(ThisCtx::Shape(_) | ThisCtx::None)) {
                     return false;
@@ -2051,7 +2111,9 @@ impl<'g, 'a> Eval<'g, 'a> {
                 (v, name)
             }
             Target::Ty(t) => {
-                let Ty::Qual(q, name, _) = facts.tys[t as usize] else { return false };
+                let Ty::Qual(q, name, _) = facts.tys[t as usize] else {
+                    return false;
+                };
                 return matches!(self.qualified(f, q, name), Exported::Missing);
             }
             _ => return false,
@@ -2074,7 +2136,9 @@ impl<'g, 'a> Eval<'g, 'a> {
             Ctx::Ret(fx) if facts.funcs[fx as usize].ret.is_some() => return false,
             Ctx::Ret(fx) => facts.funcs[fx as usize].ctx,
             Ctx::Arg(call, _) => {
-                let (Ex::Call(callee, ..) | Ex::New(callee, ..)) = facts.exs[call as usize] else { return true };
+                let (Ex::Call(callee, ..) | Ex::New(callee, ..)) = facts.exs[call as usize] else {
+                    return true;
+                };
                 let v = self.ex(f, callee);
                 return match *v.0 {
                     N::Fn(..) => false,
@@ -2129,8 +2193,12 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn is_inherited(&mut self, f: u32, r: &Ref) -> bool {
-        let Target::Ex(e) = r.target else { return false };
-        let Ex::Member(o, _) = self.facts(f).exs[e as usize] else { return false };
+        let Target::Ex(e) = r.target else {
+            return false;
+        };
+        let Ex::Member(o, _) = self.facts(f).exs[e as usize] else {
+            return false;
+        };
         let v = self.ex(f, o);
         match *v.0 {
             N::Inst(g, _) | N::Static(g) => self.def(g).kind == Kind::Class && !self.amb.outside.contains(&g),
@@ -2139,8 +2207,12 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn is_partial(&mut self, f: u32, r: &Ref) -> bool {
-        let Target::Ex(e) = r.target else { return false };
-        let Ex::Member(o, name) = self.facts(f).exs[e as usize] else { return false };
+        let Target::Ex(e) = r.target else {
+            return false;
+        };
+        let Ex::Member(o, name) = self.facts(f).exs[e as usize] else {
+            return false;
+        };
         let v = self.ex(f, o);
         let N::Union(u) = *v.0 else { return false };
         u.iter().any(|v| self.has_not(*v, name)) && !self.is_narrowed(f, o) && !self.limited && !self.tainted
@@ -2216,7 +2288,9 @@ impl<'g, 'a> Eval<'g, 'a> {
                 ks
             }
             N::Mapped(f, t, env) => {
-                let Ty::MapOver(_, c, _) = self.facts(f).tys[t as usize] else { return None };
+                let Ty::MapOver(_, c, _) = self.facts(f).tys[t as usize] else {
+                    return None;
+                };
                 let c = self.ty(f, c, env);
                 literals(c)?
             }
@@ -2258,8 +2332,17 @@ impl<'g, 'a> Eval<'g, 'a> {
         let at = |i: usize| a.get(i).copied().unwrap_or(unknown);
         let first = at(0);
         match n {
-            G_ARRAY | G_READONLY_ARRAY | G_ITERABLE | G_ASYNC_ITERABLE | G_ITERATOR | G_ASYNC_ITERATOR | G_GENERATOR
-            | G_ASYNC_GENERATOR | G_ITERABLE_ITERATOR | G_ASYNC_ITERABLE_ITERATOR | G_ARRAY_LIKE => self.array(first),
+            G_ARRAY
+            | G_READONLY_ARRAY
+            | G_ITERABLE
+            | G_ASYNC_ITERABLE
+            | G_ITERATOR
+            | G_ASYNC_ITERATOR
+            | G_GENERATOR
+            | G_ASYNC_GENERATOR
+            | G_ITERABLE_ITERATOR
+            | G_ASYNC_ITERABLE_ITERATOR
+            | G_ARRAY_LIKE => self.array(first),
             G_MAP | G_READONLY_MAP | G_WEAK_MAP => {
                 let kv = [first, at(1)];
                 self.std(Std::Map, &kv)
@@ -2272,8 +2355,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             EXCLUDE | EXTRACT if literals(first).is_some() && literals(at(1)).is_some() => {
                 let (all, other) = (literals(first).unwrap_or_default(), literals(at(1)).unwrap_or_default());
-                let vs: Vec<V> =
-                    all.into_iter().filter(|k| other.contains(k) == (n == EXTRACT)).map(|k| self.v(N::Lit(k))).collect();
+                let vs: Vec<V> = all.into_iter().filter(|k| other.contains(k) == (n == EXTRACT)).map(|k| self.v(N::Lit(k))).collect();
                 self.union(vs)
             }
             EXCLUDE | EXTRACT if matches!(first.0, N::Union(_)) => {
@@ -2298,15 +2380,13 @@ impl<'g, 'a> Eval<'g, 'a> {
                 self.v(N::Omit(first, names))
             }
             REQUIRED | READONLY | NON_NULLABLE | EXTRACT | EXCLUDE | NO_INFER => first,
-            OMIT => {
-                match literals(at(1)) {
-                    Some(n) => {
-                        let n = self.arena.alloc_slice_copy(&n);
-                        self.v(N::Omit(first, n))
-                    }
-                    None => first,
+            OMIT => match literals(at(1)) {
+                Some(n) => {
+                    let n = self.arena.alloc_slice_copy(&n);
+                    self.v(N::Omit(first, n))
                 }
-            }
+                None => first,
+            },
             AWAITED => self.awaited(first),
             RETURN_TYPE => self.returns(first),
             PARAMETERS => {
@@ -2430,9 +2510,9 @@ impl<'g, 'a> Eval<'g, 'a> {
                         out.values.push(v);
                         return true;
                     }
-                    if let Some(b) = self.declared_above(g, name, env, d) {
-                        return self.look(b, name, out, d + 1);
-                    }
+                    let order = self.order(v, 0);
+                    let at = self.declared_in(order, name).unwrap_or(0);
+                    return self.look_along(&order[at..], name, out, d);
                 }
                 if let Some(s) = def.shape
                     && self.shape_member(g.file, s, name, false, env, out, d)
@@ -2451,7 +2531,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                     }
                 }
                 // `implements` is only a promise the class itself must keep.
-                let is_class = def.kind == Kind::Class && !self.facts(g.file).py;
+                let is_class = def.kind == Kind::Class;
                 let n = def.extends.is_some() as usize;
                 let mut open = false;
                 for (i, b) in self.bases(g, env).into_iter().enumerate() {
@@ -2480,31 +2560,23 @@ impl<'g, 'a> Eval<'g, 'a> {
                 }
                 false
             }
+            N::Static(g) if self.facts(g.file).py => {
+                let v = self.inst(g, &[]);
+                let order = self.order(v, 0);
+                let at = self.declared_in(order, name).unwrap_or(0);
+                self.look_along(&order[at..], name, out, d)
+            }
+            N::Super(g) => {
+                let v = self.inst(g, &[]);
+                let order = self.order(v, 0);
+                self.look_along(&order[1..], name, out, d)
+            }
             N::Static(g) => {
                 let def = self.def(g);
                 if let Some(s) = def.shape
                     && self.shape_member(g.file, s, name, true, &[], out, d)
                 {
                     return true;
-                }
-                if self.facts(g.file).py {
-                    let bs = self.bases(g, &[]);
-                    let mut ext = false;
-                    for b in bs {
-                        let mut one = Look::default();
-                        if self.look(b, name, &mut one, d + 1) {
-                            out.hits.extend(one.hits);
-                            out.values.extend(one.values);
-                            return true;
-                        }
-                        ext |= !one.unknown;
-                    }
-                    if ext {
-                        out.values.push(self.ext);
-                    } else {
-                        out.unknown = true;
-                    }
-                    return false;
                 }
                 match def.extends {
                     Some(e) => {
@@ -2551,7 +2623,9 @@ impl<'g, 'a> Eval<'g, 'a> {
                 true
             }
             N::Mapped(f, t, env) => {
-                let Ty::MapOver(k, c, val) = self.facts(f).tys[t as usize] else { return false };
+                let Ty::MapOver(k, c, val) = self.facts(f).tys[t as usize] else {
+                    return false;
+                };
                 let mut e = env.to_vec();
                 e.push(((f, k), self.v(N::Lit(name))));
                 let e: Env<'a> = self.arena.alloc_slice_copy(&e);
@@ -2611,33 +2685,116 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
     }
 
-    /// Python: a base that declares `name` with a type or as a method, when this
-    /// class only assigns to it.
-    fn declared_above(&mut self, g: Gid, name: Name, env: Env<'a>, d: u32) -> Option<V<'a>> {
-        let declares = |x: &Self, g: Gid| -> Option<bool> {
-            let facts = x.facts(g.file);
-            let m = facts.shapes[x.def(g).shape? as usize].members.iter().find(|m| m.name == name)?;
+    /// Python: the classes a lookup on an instance goes through, itself first
+    /// (the order Python calls `__mro__`), with what comes from outside.
+    fn order(&mut self, v: V<'a>, d: u32) -> &'a [V<'a>] {
+        if let Some(o) = self.orders.get(&v) {
+            return o;
+        }
+        let N::Inst(g, args) = *v.0 else {
+            return self.list(&[v]);
+        };
+        if d > 24 || !self.facts(g.file).py {
+            return self.list(&[v]);
+        }
+        let env = self.bind(g.file, &self.def(g).tparams, args);
+        let bases = self.bases(g, env);
+        let mut lists: Vec<Vec<V<'a>>> = bases.iter().map(|b| self.order(*b, d + 1).to_vec()).collect();
+        lists.push(bases);
+        let mut out = vec![v];
+        loop {
+            lists.retain(|l| !l.is_empty());
+            let Some(first) = lists.first().map(|l| l[0]) else {
+                break;
+            };
+            // The first class that no other class still has to come before.
+            let next =
+                lists.iter().map(|l| l[0]).find(|c| !lists.iter().any(|l| l[1..].iter().any(|x| same_class(*x, *c)))).unwrap_or(first);
+            out.push(next);
+            lists.iter_mut().for_each(|l| l.retain(|x| !same_class(*x, next)));
+        }
+        let out = self.list(&out);
+        // An answer cut short by a cycle or the work limit is not kept.
+        if d == 0 && !self.tainted {
+            self.orders.insert(v, out);
+        }
+        out
+    }
+
+    /// Where along `order` the class is that declares `name` with a type or as a
+    /// method, when the first class only assigns to it.
+    fn declared_in(&self, order: &[V<'a>], name: Name) -> Option<usize> {
+        let declares = |v: &V<'a>| -> Option<bool> {
+            let N::Inst(g, _) = *v.0 else { return None };
+            let facts = self.facts(g.file);
+            let m = facts.shapes[self.def(g).shape? as usize].members.iter().find(|m| m.name == name)?;
             let def = &facts.defs[m.def? as usize];
             Some(def.kind != Kind::Property || m.ty.is_some())
         };
-        if d > 8 || declares(self, g) != Some(false) {
+        if order.iter().find_map(declares) != Some(false) {
             return None;
         }
-        let mut up = self.bases(g, env);
-        let mut seen = 0;
-        while let Some(b) = up.pop() {
-            seen += 1;
-            if seen > 30 {
-                break;
+        order.iter().position(|v| declares(v) == Some(true))
+    }
+
+    fn look_along(&mut self, order: &[V<'a>], name: Name, out: &mut Look<'a>, d: u32) -> bool {
+        let mut open = false;
+        for v in order {
+            let N::Inst(g, args) = *v.0 else {
+                let mut one = Look::default();
+                if self.look(*v, name, &mut one, d + 1) {
+                    out.hits.extend(one.hits);
+                    out.values.extend(one.values);
+                    return true;
+                }
+                open |= !one.unknown;
+                continue;
+            };
+            let def = self.def(g);
+            let env = self.bind(g.file, &def.tparams, args);
+            if let Some(s) = def.shape
+                && self.shape_member(g.file, s, name, false, env, out, d)
+            {
+                return true;
             }
-            let N::Inst(bg, a) = *b.0 else { continue };
-            if declares(self, bg) == Some(true) {
-                return Some(b);
-            }
-            let env = self.bind(bg.file, &self.def(bg).tparams, a);
-            up.extend(self.bases(bg, env));
         }
-        None
+        if open {
+            out.values.push(self.ext);
+        } else {
+            out.unknown = true;
+        }
+        false
+    }
+
+    /// Python: reading `x.a` where `a` is an object with `__get__` gives what that returns.
+    fn got(&mut self, v: V<'a>, on: V<'a>) -> V<'a> {
+        let N::Inst(..) = *v.0 else { return v };
+        let l = self.lookup(v, DUNDER_GET);
+        let Some((defs, HitSrc::Member(f, _, _, env))) = l.hits.first() else {
+            return v;
+        };
+        let (Some(g), f, env) = (defs.first().copied(), *f, *env) else {
+            return v;
+        };
+        let facts = self.facts(f);
+        // `instance: None` is the signature for reading it from the class.
+        let on_class = matches!(on.0, N::Static(_));
+        let fs = &self.def(g).funcs;
+        let of_class = |fx: &&FnIx| {
+            facts.funcs[**fx as usize].params.first().is_some_and(|p| p.1.is_some_and(|t| matches!(facts.tys[t as usize], Ty::Prim)))
+        };
+        let Some(fx) = fs.iter().find(|fx| of_class(fx) == on_class).or(fs.first()) else {
+            return v;
+        };
+        let got = self.call_fn(f, *fx, env, f, &[], &[]);
+        match *got.0 {
+            // `if instance is None: return self`
+            N::Union(u) if !on_class => {
+                let vs: Vec<V> = u.iter().copied().filter(|x| *x != v).collect();
+                self.union(vs)
+            }
+            _ => got,
+        }
     }
 
     /// Can a record with keys of type `k` have `name`?
@@ -2650,16 +2807,7 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn shape_member(
-        &mut self,
-        f: u32,
-        s: ShapeIx,
-        name: Name,
-        is_static: bool,
-        env: Env<'a>,
-        out: &mut Look<'a>,
-        d: u32,
-    ) -> bool {
+    fn shape_member(&mut self, f: u32, s: ShapeIx, name: Name, is_static: bool, env: Env<'a>, out: &mut Look<'a>, d: u32) -> bool {
         let sh = &self.facts(f).shapes[s as usize];
         let mut found: Vec<Option<DefIx>> = vec![];
         for (i, m) in sh.members.iter().enumerate() {
@@ -2702,21 +2850,25 @@ impl<'g, 'a> Eval<'g, 'a> {
                     let facts = self.facts(f);
                     let m = &facts.shapes[s as usize].members[i];
                     // A method that returns `this` returns what it was called on.
-                    let env = if matches!(v.0, N::Inst(..) | N::Inter(..))
+                    let me = match *v.0 {
+                        N::Inst(..) | N::Inter(..) => Some(v),
+                        N::Static(g) | N::Super(g) if facts.py => Some(self.inst(g, &[])),
+                        _ => None,
+                    };
+                    let env = if let Some(me) = me
                         && m.def.is_some_and(|d| {
                             facts.defs[d as usize].funcs.iter().any(|fx| {
                                 let fx = &facts.funcs[*fx as usize];
-                                fx.ret.is_some_and(|t| says_this(facts, t, 0))
-                                    || fx.rets.iter().any(|e| matches!(facts.exs[*e as usize], Ex::This(ThisCtx::Inst(_))))
+                                fx.ret.is_some_and(|t| says_this(facts, t, 0)) || fx.rets.iter().any(|e| gives_this(facts, *e))
                             })
                         }) {
                         let mut e = env.to_vec();
-                        e.push((THIS, v));
+                        e.push((THIS, me));
                         self.arena.alloc_slice_copy(&e)
                     } else {
                         env
                     };
-                    if let Some(t) = m.ty {
+                    let got = if let Some(t) = m.ty {
                         self.ty(f, t, env)
                     } else if let Some(def) = m.def.filter(|d| {
                         let d = &facts.defs[*d as usize];
@@ -2728,7 +2880,8 @@ impl<'g, 'a> Eval<'g, 'a> {
                         self.ex(f, e)
                     } else {
                         self.unknown
-                    }
+                    };
+                    if facts.py { self.got(got, v) } else { got }
                 }
             };
             vs.push(v);
@@ -2768,8 +2921,18 @@ impl<'g, 'a> Eval<'g, 'a> {
                             let n = self.returns(n);
                             return self.awaited(n);
                         }
+                        if let N::Inst(..) = *r.0 {
+                            // An iterator of its own.
+                            let n = self.member_value(r, if m == ITER { NEXT } else { ANEXT });
+                            let n = self.returns(n);
+                            return self.awaited(n);
+                        }
                         return self.elem(r);
                     }
+                }
+                let n = self.member_value(v, NEXT);
+                if n != self.unknown && n != self.ext {
+                    return self.returns(n);
                 }
                 self.index(v)
             }
@@ -2931,7 +3094,9 @@ impl<'g, 'a> Eval<'g, 'a> {
             let fixed = fun.params.len() - fun.rest as usize;
             let mut ok = Some(true);
             for (i, a) in args.iter().take(fixed).enumerate() {
-                let Some((_, Some(t))) = fun.params.get(i) else { continue };
+                let Some((_, Some(t))) = fun.params.get(i) else {
+                    continue;
+                };
                 let p = self.ty(cf, *t, env);
                 // Its own shape is known even while its parameters are not.
                 let literal = matches!(self.facts(f).exs[*a as usize], Ex::Fn(_) | Ex::Obj(_));
@@ -2974,8 +3139,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             // A member it does not know, or one it needs and does not get.
             if sh.spreads.is_empty()
                 && !sh.members.is_empty()
-                && (self.keys(p, 0).is_some_and(|ks| sh.members.iter().any(|m| !ks.contains(&m.name)))
-                    || self.needs_more(p, sh))
+                && (self.keys(p, 0).is_some_and(|ks| sh.members.iter().any(|m| !ks.contains(&m.name))) || self.needs_more(p, sh))
             {
                 return Some(false);
             }
@@ -2996,6 +3160,9 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             (N::Str | N::Lit(_), _) => false,
             (_, N::Str | N::Lit(_) | N::Prim) => false,
+            (N::Inst(g, _) | N::Static(g), N::Inst(..) | N::Static(_)) if self.facts(g.file).py => {
+                return self.fits_class(a, p);
+            }
             _ if callable(a) => match *p.0 {
                 N::Shape(f, s, _) => !self.facts(f).shapes[s as usize].calls.is_empty(),
                 N::Inst(g, _) => {
@@ -3036,6 +3203,33 @@ impl<'g, 'a> Eval<'g, 'a> {
             _ => true,
         };
         Some(ok)
+    }
+
+    /// Python: is `a` an instance (or a subclass) of what `p` asks for?
+    fn fits_class(&mut self, a: V<'a>, p: V<'a>) -> Option<bool> {
+        let (N::Inst(want, _) | N::Static(want)) = *p.0 else {
+            return Some(true);
+        };
+        if self.facts(want.file).protocols.contains(&want.def) {
+            let Some(s) = self.def(want).shape else {
+                return Some(true);
+            };
+            let has = self.facts(want.file).shapes[s as usize].members.iter().all(|m| {
+                let l = self.lookup(a, m.name);
+                !l.hits.is_empty() || !l.values.is_empty()
+            });
+            return Some(has);
+        }
+        let of = match (*a.0, *p.0) {
+            (N::Inst(..), N::Inst(..)) => a,
+            (N::Static(g), N::Static(_)) => self.inst(g, &[]),
+            _ => return Some(false),
+        };
+        let order = self.order(of, 0);
+        if order.iter().any(|v| matches!(v.0, N::Inst(g, _) if *g == want)) {
+            return Some(true);
+        }
+        if order.iter().any(|v| !matches!(v.0, N::Inst(..))) { None } else { Some(false) }
     }
 
     /// Does `p` require a member that object literal `sh` does not have?
@@ -3140,7 +3334,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         let mut vs = self.exs(cf, &func.rets);
         if let Some((_, this)) = env.iter().find(|(k, _)| *k == THIS) {
             for (v, e) in vs.iter_mut().zip(&func.rets) {
-                if matches!(self.facts(cf).exs[*e as usize], Ex::This(ThisCtx::Inst(_))) {
+                if gives_this(self.facts(cf), *e) {
                     *v = *this;
                 }
             }
@@ -3173,7 +3367,8 @@ impl<'g, 'a> Eval<'g, 'a> {
         for (i, &tp) in func.tparams.iter().enumerate() {
             let v = match targs.get(i) {
                 Some(t) => Some(self.ty(f, *t, &[])),
-                None => self.infer_one(cf, func, tp, f, args, skip)
+                None => self
+                    .infer_one(cf, func, tp, f, args, skip)
                     .or_else(|| {
                         // `const s: Store<User> = make(x => ...)`: read it off what is wanted.
                         let c = *self.facts(f).call_ctx.get(&site?)?;
@@ -3192,15 +3387,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         self.arena.alloc_slice_copy(&out)
     }
 
-    fn infer_one(
-        &mut self,
-        cf: u32,
-        func: &'g Func,
-        tp: SymIx,
-        f: u32,
-        args: &'g [ExId],
-        skip: Option<usize>,
-    ) -> Option<V<'a>> {
+    fn infer_one(&mut self, cf: u32, func: &'g Func, tp: SymIx, f: u32, args: &'g [ExId], skip: Option<usize>) -> Option<V<'a>> {
         for (pi, (_, pt)) in func.params.iter().enumerate() {
             let Some(pt) = pt else { continue };
             if pi >= args.len() || skip == Some(pi) || !self.mentions(cf, *pt, tp, 0) {
@@ -3237,9 +3424,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let func = &self.facts(f).funcs[*fx as usize];
                 func.params.iter().filter_map(|p| p.1).chain(func.ret).any(|t| any(&[t]))
             }
-            Ty::Shape(s) => {
-                self.facts(f).shapes[*s as usize].members.iter().any(|m| m.ty.is_some_and(|t| any(&[t])))
-            }
+            Ty::Shape(s) => self.facts(f).shapes[*s as usize].members.iter().any(|m| m.ty.is_some_and(|t| any(&[t]))),
             _ => false,
         }
     }
@@ -3254,10 +3439,14 @@ impl<'g, 'a> Eval<'g, 'a> {
             Ty::Sym(s, _) if *s == tp => Some(v),
             Ty::Sym(s, a) => {
                 let i = a.iter().position(|t| self.mentions(f, *t, tp, 0))?;
-                let Exported::Defs(ds) = self.sym_target(f, *s) else { return None };
+                let Exported::Defs(ds) = self.sym_target(f, *s) else {
+                    return None;
+                };
                 for g in ds {
                     let def = self.def(g);
-                    let Some(&p) = def.tparams.get(i) else { continue };
+                    let Some(&p) = def.tparams.get(i) else {
+                        continue;
+                    };
                     // A value made from this very alias remembers its arguments.
                     if def.kind == Kind::Type
                         && let Some(iv) = self.alias_arg(v, g.file, p)
@@ -3285,7 +3474,9 @@ impl<'g, 'a> Eval<'g, 'a> {
             Ty::Tuple(ts) => ts.iter().enumerate().find_map(|(i, t)| {
                 if let Ty::Spread(t) = facts.tys[*t as usize] {
                     let tail = ts.len() - i - 1;
-                    let N::Std(Std::Tuple, a) = *v.0 else { return None };
+                    let N::Std(Std::Tuple, a) = *v.0 else {
+                        return None;
+                    };
                     let mid = self.std(Std::Tuple, a.get(i..a.len().saturating_sub(tail))?);
                     return self.unify(f, t, tp, mid, d + 1);
                 }
@@ -3351,15 +3542,33 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
     }
 
-    fn unify_shape(&mut self, f: u32, s: ShapeIx, tp: SymIx, v: V<'a>, d: u32) -> Option<V<'a>> {
+    fn unify_shape(&mut self, f: u32, s: ShapeIx, tp: SymIx, v: V<'a>, depth: u32) -> Option<V<'a>> {
         for m in &self.facts(f).shapes[s as usize].members {
-            let Some(t) = m.ty else { continue };
+            let Some(t) = m.ty else {
+                // Python: a protocol's method.
+                let facts = self.facts(f);
+                if facts.py
+                    && let Some(d) = m.def
+                    && let Some(fx) = facts.defs[d as usize].funcs.first()
+                    && let Some(r) = facts.funcs[*fx as usize].ret
+                    && self.mentions(f, r, tp, 0)
+                {
+                    let mv = self.member_value(v, m.name);
+                    let mv = self.returns(mv);
+                    if mv != self.unknown
+                        && let Some(v) = self.unify(f, r, tp, mv, depth + 1)
+                    {
+                        return Some(v);
+                    }
+                }
+                continue;
+            };
             if !self.mentions(f, t, tp, 0) {
                 continue;
             }
             let mv = self.member_value(v, m.name);
             if mv != self.unknown
-                && let Some(v) = self.unify(f, t, tp, mv, d + 1)
+                && let Some(v) = self.unify(f, t, tp, mv, depth + 1)
             {
                 return Some(v);
             }
@@ -3427,7 +3636,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         match (s, name) {
             (Std::Str, SPLIT | MATCH) => self.array(self.str),
             (Std::Str, _) => self.str,
-            (Std::Array | Std::Tuple, FIND | FIND_LAST | POP | SHIFT | AT | SEND | NEXT) => self.elem(me),
+            (Std::Array | Std::Tuple, FIND | FIND_LAST | POP | POP_LEFT | SHIFT | AT | SEND | NEXT) => self.elem(me),
             (
                 Std::Array | Std::Tuple,
                 FILTER | SLICE | REVERSE | SORT | TO_SORTED | TO_REVERSED | SPLICE | VALUES | CONCAT | WITH | FILL,
@@ -3455,7 +3664,11 @@ impl<'g, 'a> Eval<'g, 'a> {
                 self.array(t)
             }
             (Std::Array | Std::Tuple, REDUCE | REDUCE_RIGHT) => {
-                if args.len() > 1 { self.arg(f, args, 1) } else { self.elem(me) }
+                if args.len() > 1 {
+                    self.arg(f, args, 1)
+                } else {
+                    self.elem(me)
+                }
             }
             (Std::Array | Std::Tuple, JOIN) => self.str,
             (Std::Map, GET | SETDEFAULT | POP) => at(1),

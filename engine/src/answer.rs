@@ -66,8 +66,7 @@ struct Uses {
 
 /// Proven uses, without imports and re-exports, one per line of code.
 fn uses(g: &Graph, d: Gid) -> Uses {
-    let mut all: Vec<_> =
-        g.uses(d).filter(|u| !matches!(g.rf(*u).kind, RefKind::Import | RefKind::Export)).collect();
+    let mut all: Vec<_> = g.uses(d).filter(|u| !matches!(g.rf(*u).kind, RefKind::Import | RefKind::Export)).collect();
     all.sort_by_key(|u| (g.is_test(u.0), u.0, g.rf(*u).pos));
     all.dedup_by_key(|u| (u.0, g.rf(*u).line));
     let mut files: Vec<u32> = all.iter().map(|u| u.0).collect();
@@ -162,7 +161,9 @@ fn mentions(p: &Project, word: &str, skip: Option<(&str, u32)>) -> Vec<String> {
         if path.ends_with(".lock") || path.ends_with("lock.json") || path.ends_with("-lock.yaml") {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
+        let Ok(text) = std::fs::read_to_string(e.path()) else {
+            continue;
+        };
         for (i, l) in text.lines().enumerate() {
             let hit = l.match_indices(word).any(|(at, _)| {
                 let edge = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '$');
@@ -220,12 +221,8 @@ pub fn uses_of(p: &Project, what: &str, all: bool) -> String {
         let maybe = g.possible(*d);
         if !maybe.is_empty() && !maybe_shown {
             maybe_shown = true;
-            let _ = writeln!(
-                out,
-                "Possible: {} of `.{}` on a value whose type could not be worked out",
-                plural(maybe.len(), "use"),
-                def.name
-            );
+            let _ =
+                writeln!(out, "Possible: {} of `.{}` on a value whose type could not be worked out", plural(maybe.len(), "use"), def.name);
             let mut m = maybe.to_vec();
             m.sort_by_key(|u| (g.is_test(u.0), u.0, g.rf(*u).pos));
             list(&mut out, &g, &t, &m, if all { usize::MAX } else { 10 });
@@ -445,9 +442,13 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
     for b in c.broken.iter().filter(|b| !b.unsure && !b.echo) {
         let name = &og.def(b.was).name;
         let now = match b.now {
-            Some(n) if g.def(n).name != *name => format!("renamed to `{}`, {}", g.def(n).name, g.at(n)),
+            Some(n) if g.def(n).name != *name => {
+                format!("renamed to `{}`, {}", g.def(n).name, g.at(n))
+            }
             Some(n) if g.path(n.file) != og.path(b.was.file) => format!("now in {}", g.at(n)),
-            Some(n) if g.def(n).exported != og.def(b.was).exported => format!("no longer exported from {}", g.at(n)),
+            Some(n) if g.def(n).exported != og.def(b.was).exported => {
+                format!("no longer exported from {}", g.at(n))
+            }
             Some(n) => format!("still at {}, but not reachable from here any more", g.at(n)),
             None => "removed".into(),
         };
@@ -520,11 +521,7 @@ pub fn check(c: &Check, all: bool) -> String {
     }
     let mut other = Section { g: &g, t: &t, limit, groups: vec![] };
     for r in &c.retargeted {
-        other.add(
-            format!("{}, was {} ({})", describe(&g, r.now), og.title(r.was), og.at(r.was)),
-            r.at,
-            String::new(),
-        );
+        other.add(format!("{}, was {} ({})", describe(&g, r.now), og.title(r.was), og.at(r.was)), r.at, String::new());
     }
     other.write(&mut out, "SAME CODE, NEW MEANING: these lines were not edited but now point at");
     let edited = !c.changed.is_empty() || !c.moved_files.is_empty() || !c.top_level.is_empty();
@@ -601,7 +598,11 @@ pub fn check(c: &Check, all: bool) -> String {
                 g.path(b.at.0),
                 t.line(b.at.0, line, 80),
                 og.title(b.was),
-                if g.rf(b.at).kind == RefKind::Key { "the object no longer matches that type" } else { "its type can no longer be worked out" }
+                if g.rf(b.at).kind == RefKind::Key {
+                    "the object no longer matches that type"
+                } else {
+                    "its type can no longer be worked out"
+                }
             );
         }
         if v.len() > 8 {
@@ -651,7 +652,9 @@ pub fn tests(c: &Check, g: &Graph, all: bool) -> String {
         };
         return format!("\nTESTS: {why}\n") + &loading(g, &c.loading_tests, all);
     }
-    format!("\nTESTS TO RUN: {}, nearest first\n", plural(c.tests.len(), "file")) + &test_list(g, &c.tests, all) + &loading(g, &c.loading_tests, all)
+    format!("\nTESTS TO RUN: {}, nearest first\n", plural(c.tests.len(), "file"))
+        + &test_list(g, &c.tests, all)
+        + &loading(g, &c.loading_tests, all)
 }
 
 fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
@@ -706,7 +709,11 @@ pub fn tests_of(p: &Project, what: &str, all: bool) -> String {
     let mut out = String::new();
     for d in found.iter().take(5) {
         let (tests, loaded) = crate::change::tests_reaching(&g, &[*d], &[]);
-        let n = if tests.is_empty() { "no test reaches it through calls this tool can follow".into() } else { plural(tests.len(), "test file") };
+        let n = if tests.is_empty() {
+            "no test reaches it through calls this tool can follow".into()
+        } else {
+            plural(tests.len(), "test file")
+        };
         let _ = writeln!(out, "{}: {n}", describe(&g, *d));
         out += &test_list(&g, &tests, all);
         out += &loading(&g, &loaded, all);
@@ -825,8 +832,7 @@ pub fn check_json(c: &Check) -> String {
             v
         })
         .collect();
-    let tests: Vec<_> =
-        c.tests.iter().map(|t| json!({"file": g.path(t.file), "distance": t.distance, "names": t.names})).collect();
+    let tests: Vec<_> = c.tests.iter().map(|t| json!({"file": g.path(t.file), "distance": t.distance, "names": t.names})).collect();
     json!({
         "base": c.base,
         "problems": problems,

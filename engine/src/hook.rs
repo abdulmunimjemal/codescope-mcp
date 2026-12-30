@@ -40,8 +40,7 @@ pub fn run(input: &str) -> Option<String> {
     let root = git::toplevel(&dir)?;
     let c = change::check(&root, Some("HEAD"), None).ok()?;
     let told: BTreeSet<String> = answer::problem_keys(&c);
-    let before: BTreeSet<String> =
-        store.as_ref().and_then(|p| serde_json::from_slice(&std::fs::read(p).ok()?).ok()).unwrap_or_default();
+    let before: BTreeSet<String> = store.as_ref().and_then(|p| serde_json::from_slice(&std::fs::read(p).ok()?).ok()).unwrap_or_default();
     if let Some(p) = &store
         && (told != before || !p.exists())
     {

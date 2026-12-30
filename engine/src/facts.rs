@@ -97,6 +97,8 @@ pub enum Ex {
     Op(ExId, ExId),
     /// What the pytest fixture of that name provides.
     Fixture(Name),
+    /// `.0` if anything is known about it, else `.1`.
+    Known(ExId, ExId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,6 +370,8 @@ pub struct FileFacts {
     pub py: bool,
     /// Classes that are also tuples of their fields.
     pub tuples: Vec<DefIx>,
+    /// Classes anything with the same members fits.
+    pub protocols: Vec<DefIx>,
     /// pytest fixtures.
     pub fixtures: Vec<(Name, DefIx)>,
     /// `(a, b)` of `from a import b` -> `a.b`, which may be a module.

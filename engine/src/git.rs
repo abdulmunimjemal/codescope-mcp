@@ -31,11 +31,7 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         .stderr(Stdio::piped())
         .output()
         .map_err(|e| format!("cannot run git: {e}"))?;
-    if out.status.success() {
-        Ok(out.stdout)
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-    }
+    if out.status.success() { Ok(out.stdout) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
 }
 
 fn line(root: &Path, args: &[&str]) -> Option<String> {
@@ -75,10 +71,8 @@ pub fn has_head(root: &Path) -> bool {
 /// Every difference between `commit` and the working tree, untracked files included.
 /// Paths are relative to `root`.
 pub fn changes(root: &Path, commit: &str) -> Result<Vec<FileChange>, String> {
-    let diff = git(
-        root,
-        &["diff", "--relative", "-U0", "-M", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", commit, "--"],
-    )?;
+    let diff =
+        git(root, &["diff", "--relative", "-U0", "-M", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", commit, "--"])?;
     let mut out = parse_diff(&String::from_utf8_lossy(&diff));
     let new = git(root, &["ls-files", "-z", "--others", "--exclude-standard"])?;
     for p in String::from_utf8_lossy(&new).split('\0').filter(|p| !p.is_empty()) {
@@ -103,11 +97,7 @@ fn parse_diff(text: &str) -> Vec<FileChange> {
             let half = rest.len() / 2;
             let (a, b) = (&rest[..half], rest.get(half + 1..).unwrap_or(""));
             let same = a.strip_prefix("a/").is_some() && a.get(2..) == b.get(2..);
-            out.push(FileChange {
-                old: same.then(|| a[2..].to_string()),
-                new: same.then(|| b[2..].to_string()),
-                hunks: vec![],
-            });
+            out.push(FileChange { old: same.then(|| a[2..].to_string()), new: same.then(|| b[2..].to_string()), hunks: vec![] });
             continue;
         }
         let Some(c) = out.last_mut() else { continue };
@@ -167,7 +157,9 @@ pub fn show(root: &Path, commit: &str, paths: &[&str]) -> Result<Vec<Option<Stri
     let mut at = 0;
     let mut res = vec![];
     for _ in paths {
-        let Some(nl) = out[at..].iter().position(|b| *b == b'\n') else { return Err("git gave a short answer".into()) };
+        let Some(nl) = out[at..].iter().position(|b| *b == b'\n') else {
+            return Err("git gave a short answer".into());
+        };
         let head = String::from_utf8_lossy(&out[at..at + nl]).to_string();
         at += nl + 1;
         match head.rsplit(' ').next().and_then(|n| n.parse::<usize>().ok()) {
