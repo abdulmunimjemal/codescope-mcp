@@ -27,7 +27,10 @@ impl Project {
     pub fn is_missing(&self, f: u32, (spec, name): &(Str, Name)) -> bool {
         match self.files[f as usize].dests.get(spec) {
             Some(Dest::File(d)) => !crate::link::exports(&self.files, *d, *name),
-            Some(Dest::Missing) => spec.starts_with('.') && supported_or_bare(spec),
+            Some(Dest::Missing) => {
+                // What a build will put there is not missing.
+                spec.starts_with('.') && supported_or_bare(spec) && !spec.split('/').any(|p| matches!(p, "dist" | "build" | "lib" | "out" | "generated" | "__generated__" | "types"))
+            }
             _ => false,
         }
     }
@@ -48,7 +51,18 @@ pub struct Times {
 }
 
 fn is_noise(name: &str) -> bool {
-    matches!(name, "node_modules" | "dist" | "build" | "coverage" | ".git" | ".next" | "out" | "vendor" | ".codescope")
+    matches!(name, "node_modules" | ".git" | ".next" | ".codescope")
+}
+
+/// Folders that usually hold output. Git ignores them when they do, so what is
+/// left is taken seriously if it is TypeScript.
+fn is_output(p: &Path) -> bool {
+    p.components().any(|c| matches!(c.as_os_str().to_str(), Some("dist" | "build" | "coverage" | "out" | "vendor")))
+}
+
+fn is_typescript(p: &Path) -> bool {
+    let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| n.ends_with(e)) && ![".d.ts", ".d.mts", ".d.cts"].iter().any(|e| n.ends_with(e))
 }
 
 fn walk(root: &Path) -> (Vec<PathBuf>, Vec<String>) {
@@ -64,6 +78,7 @@ fn walk(root: &Path) -> (Vec<PathBuf>, Vec<String>) {
                 if let Ok(e) = e
                     && e.file_type().is_some_and(|t| t.is_file())
                     && e.path().extension().and_then(|x| x.to_str()).is_some_and(|x| EXTS.contains(&x))
+                    && !(is_output(e.path().strip_prefix(root).unwrap_or(e.path())) && !is_typescript(e.path()))
                 {
                     let big = e.metadata().is_ok_and(|m| m.len() > MAX_BYTES);
                     let _ = tx.send((e.into_path(), big));

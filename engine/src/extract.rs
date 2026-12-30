@@ -31,7 +31,7 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
             panicked: program.is_empty() && !ret.diagnostics.is_empty(),
             syms: scoping
                 .symbol_ids()
-                .map(|s| Sym { name: scoping.symbol_name(s).into(), src: SymSrc::None, defs: vec![] })
+                .map(|s| Sym { name: scoping.symbol_name(s).into(), src: SymSrc::None, defs: vec![], narrowed: false })
                 .collect(),
             ..Default::default()
         },
@@ -54,6 +54,13 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
     x.f.exs.push(Ex::Prim);
     x.f.tys.push(Ty::Unknown);
     x.f.tys.push(Ty::Prim);
+    for c in &program.comments {
+        let t = &text[c.span.start as usize..c.span.end as usize];
+        if t.contains("@ts-expect-error") || t.contains("@ts-ignore") {
+            let l = x.line(c.span.end) + 1;
+            x.f.excused.push(l);
+        }
+    }
     x.visit_program(program);
     if path.ends_with(".d.ts") && x.f.exports.is_empty() && x.f.stars.is_empty() && x.f.specs.is_empty() {
         for (_, d) in x.block_defs(&program.body, true) {
@@ -117,6 +124,39 @@ impl<'s> X<'s> {
     fn ty(&mut self, t: Ty) -> TyId {
         self.f.tys.push(t);
         self.f.tys.len() as u32 - 1
+    }
+
+    /// Values whose type a condition narrows: `isFoo(x)`, `x instanceof Foo`, `"a" in x`.
+    fn guards(&mut self, e: &Expression) {
+        match strip(e) {
+            Expression::LogicalExpression(l) => {
+                self.guards(&l.left);
+                self.guards(&l.right);
+            }
+            Expression::UnaryExpression(u) => self.guards(&u.argument),
+            Expression::AwaitExpression(u) => self.guards(&u.argument),
+            Expression::CallExpression(c) => {
+                for a in c.arguments.iter().filter_map(|a| a.as_expression()) {
+                    self.narrow(a);
+                }
+            }
+            Expression::BinaryExpression(b) if b.operator == BinaryOperator::Instanceof => self.narrow(&b.left),
+            Expression::BinaryExpression(b) if b.operator == BinaryOperator::In => self.narrow(&b.right),
+            _ => {}
+        }
+    }
+
+    fn narrow(&mut self, e: &Expression) {
+        match strip(e) {
+            Expression::Identifier(i) => {
+                if let Some(s) = self.sym_of(i) {
+                    self.f.syms[s as usize].narrowed = true;
+                }
+            }
+            Expression::StaticMemberExpression(m) => self.narrow(&m.object),
+            Expression::ComputedMemberExpression(m) => self.narrow(&m.object),
+            _ => {}
+        }
     }
 
     fn sym_of(&self, r: &IdentifierReference) -> Option<SymIx> {
@@ -555,12 +595,18 @@ impl<'s> X<'s> {
                 let t = self.lower_ty(&a.type_annotation);
                 let v = self.lower(&a.expression);
                 self.give(v, Ctx::Ty(t));
+                if let Ex::Obj(s) = self.f.exs[v as usize] {
+                    self.f.shapes[s as usize].cast = true;
+                }
                 self.ex(Ex::As(t))
             }
             Expression::TSTypeAssertion(a) => {
                 let t = self.lower_ty(&a.type_annotation);
                 let v = self.lower(&a.expression);
                 self.give(v, Ctx::Ty(t));
+                if let Ex::Obj(s) = self.f.exs[v as usize] {
+                    self.f.shapes[s as usize].cast = true;
+                }
                 self.ex(Ex::As(t))
             }
             Expression::TSSatisfiesExpression(a) => {
@@ -599,7 +645,8 @@ impl<'s> X<'s> {
             return s;
         }
         let ix = self.f.shapes.len() as u32;
-        self.f.shapes.push(Shape::default());
+        let line = self.line(start);
+        self.f.shapes.push(Shape { line, ..Shape::default() });
         self.shape_memo.insert(start, ix);
         ix
     }
@@ -1722,6 +1769,34 @@ impl<'a> Visit<'a> for X<'_> {
     }
 
     // ── References ────────────────────────────────────────────────────────
+
+    fn visit_if_statement(&mut self, s: &IfStatement<'a>) {
+        self.guards(&s.test);
+        walk::walk_if_statement(self, s);
+    }
+
+    fn visit_conditional_expression(&mut self, e: &ConditionalExpression<'a>) {
+        self.guards(&e.test);
+        walk::walk_conditional_expression(self, e);
+    }
+
+    fn visit_logical_expression(&mut self, e: &LogicalExpression<'a>) {
+        self.guards(&e.left);
+        walk::walk_logical_expression(self, e);
+    }
+
+    fn visit_while_statement(&mut self, s: &WhileStatement<'a>) {
+        self.guards(&s.test);
+        walk::walk_while_statement(self, s);
+    }
+
+    fn visit_expression_statement(&mut self, s: &ExpressionStatement<'a>) {
+        // `assertIsFoo(x);`
+        if let Expression::CallExpression(_) = &s.expression {
+            self.guards(&s.expression);
+        }
+        walk::walk_expression_statement(self, s);
+    }
 
     fn visit_call_expression(&mut self, c: &CallExpression<'a>) {
         self.mark(&c.callee, RefKind::Call);

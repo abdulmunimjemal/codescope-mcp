@@ -213,6 +213,10 @@ pub struct Shape {
     pub calls: Vec<FnIx>,
     /// Some member's name is only known when the code runs.
     pub open: bool,
+    /// Line of the opening brace of an object literal.
+    pub line: u32,
+    /// `{...} as T`: allowed to lack members of `T`.
+    pub cast: bool,
     pub ctx: Option<CtxIx>,
 }
 
@@ -255,6 +259,8 @@ pub struct Sym {
     pub name: Str,
     pub src: SymSrc,
     pub defs: Vec<DefIx>,
+    /// Some check in this file narrows its type.
+    pub narrowed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -312,6 +318,8 @@ pub enum Export {
 
 #[derive(Debug, Clone, Default)]
 pub struct FileFacts {
+    /// Lines the author marked as errors on purpose: `@ts-expect-error`.
+    pub excused: Vec<u32>,
     pub exs: Vec<Ex>,
     pub tys: Vec<Ty>,
     pub defs: Vec<Def>,

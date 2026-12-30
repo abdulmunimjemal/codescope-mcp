@@ -17,6 +17,7 @@ codescope: what does a change to this code really affect?
 
 NAME can be `name`, `Owner.name`, `file:name` or `file:line`.
   --all        never shorten a list
+  --json       with check: the same answer for programs
   --root DIR   project to read (default: the git repository around the current directory)
 ";
 
@@ -25,10 +26,11 @@ struct Args {
     root: Option<PathBuf>,
     base: Option<String>,
     all: bool,
+    json: bool,
 }
 
 fn args() -> Result<Args, String> {
-    let mut a = Args { words: vec![], root: None, base: None, all: false };
+    let mut a = Args { words: vec![], root: None, base: None, all: false, json: false };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         let mut value = |n: &str| it.next().ok_or(format!("{n} needs a value"));
@@ -36,6 +38,7 @@ fn args() -> Result<Args, String> {
             "--root" => a.root = Some(value("--root")?.into()),
             "--base" => a.base = Some(value("--base")?),
             "--all" => a.all = true,
+            "--json" => a.json = true,
             "--help" | "-h" => a.words.insert(0, "help".into()),
             "--version" | "-V" => a.words.insert(0, "version".into()),
             _ if x.starts_with("--") && a.words.first().is_none_or(|w| w != "debug") => return Err(format!("unknown option {x}")),
@@ -56,6 +59,7 @@ fn run() -> Result<String, String> {
     let rest = a.words.get(1..).unwrap_or(&[]).join(" ");
     let need = |s: &str| if rest.is_empty() { Err(format!("{s} what? Try `codescope {s} NAME`")) } else { Ok(()) };
     match a.words.first().map_or("help", |s| s.as_str()) {
+        "check" if a.json => Ok(answer::check_json(&change::check(&root, a.base.as_deref(), None)?)),
         "check" => Ok(answer::check(&change::check(&root, a.base.as_deref(), None)?, a.all)),
         "tests" => {
             let c = change::check(&root, a.base.as_deref(), None)?;
@@ -103,9 +107,14 @@ fn debug(a: &[String]) -> Result<String, String> {
                 .links
                 .absent
                 .iter()
+                .filter(|(f, r)| {
+                    let f = &p.files[*f as usize];
+                    !link::is_script(&f.path) && !f.facts.excused.contains(&f.facts.refs[*r as usize].line)
+                })
                 .map(|(f, r)| {
                     let (f, r) = (&p.files[*f as usize], &p.files[*f as usize].facts.refs[*r as usize]);
-                    let n = codescope::graph::ref_name(&f.facts, r).map(|n| n.to_string()).unwrap_or_default();
+                    let text = std::fs::read_to_string(p.root.join(&f.path)).unwrap_or_default();
+                    let n = change::word_at(&text, r.pos);
                     format!("{}:{}: .{n} | {}\n", f.path, r.line, line(f, r.line))
                 })
                 .collect());

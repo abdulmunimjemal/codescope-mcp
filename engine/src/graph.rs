@@ -121,6 +121,10 @@ impl<'p> Graph<'p> {
         self.p.links.possible.binary_search(&(f, r)).is_ok()
     }
 
+    pub fn is_partial(&self, u: (u32, u32)) -> bool {
+        self.p.links.partial.binary_search(&u).is_ok()
+    }
+
     /// The same member on base classes and interfaces.
     pub fn bases(&self, g: Gid) -> &[Gid] {
         self.bases.get(&g).map_or(&[], |v| v)
@@ -187,6 +191,15 @@ impl<'p> Graph<'p> {
         // Module-level and exported things first, tests last.
         best.sort_by_key(|g| (self.is_test(g.file), !self.def(*g).exported, self.def(*g).parent.is_some(), *g));
         best
+    }
+
+    /// The one module-level thing exported under this name, if there is one.
+    pub fn find_exported(&self, n: &str) -> Option<Gid> {
+        let mut found = self.p.files.iter().enumerate().filter(|(f, _)| !self.is_test(*f as u32)).flat_map(|(f, file)| {
+            let hit = move |(_, d): &(usize, &Def)| d.exported && d.parent.is_none() && *d.name == *n;
+            file.facts.defs.iter().enumerate().filter(hit).map(move |(i, _)| Gid { file: f as u32, def: i as u32 })
+        });
+        found.next()
     }
 
     pub fn at_line(&self, f: u32, line: u32) -> Option<Gid> {

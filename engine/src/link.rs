@@ -49,6 +49,10 @@ pub struct Links {
     pub possible: Vec<(u32, u32)>,
     /// References to a member that their fully known type does not have.
     pub absent: Vec<(u32, u32)>,
+    /// References to a member that one half of a union does not have.
+    pub partial: Vec<(u32, u32)>,
+    /// Members of a project class that only its base class from outside could supply.
+    pub inherited: Vec<(u32, u32)>,
     /// member -> the same member on a base class or interface.
     pub overrides: Vec<(Gid, Gid)>,
     /// References whose evaluation hit a safety limit.
@@ -67,7 +71,41 @@ struct Ambient {
     outside: FxHashSet<Gid>,
     /// Members those add, by name.
     outside_members: FxHashSet<Name>,
+    /// Every member name of every type and object here.
+    members: FxHashSet<Name>,
 }
+
+/// What JavaScript's own types and globals offer.
+struct Lib {
+    members: FxHashMap<Std, FxHashSet<Name>>,
+    statics: FxHashMap<Name, FxHashSet<Name>>,
+}
+
+static LIB: std::sync::LazyLock<Lib> = std::sync::LazyLock::new(|| {
+    let mut lib = Lib { members: FxHashMap::default(), statics: FxHashMap::default() };
+    for l in include_str!("lib_members.txt").lines() {
+        let mut w = l.split(' ');
+        let head = w.next().unwrap_or("");
+        let names = w.map(nm).collect();
+        if let Some(g) = head.strip_prefix("s_") {
+            // These get additions from the runtime.
+            if !matches!(g, "Error" | "Symbol" | "Atomics" | "Intl" | "URL" | "RegExp") {
+                lib.statics.insert(nm(g), names);
+            }
+        } else if let Some(s) = head.strip_prefix("i_") {
+            let s = match s {
+                "Array" => Std::Array,
+                "Tuple" => Std::Tuple,
+                "Str" => Std::Str,
+                "Map" => Std::Map,
+                "Set" => Std::Set,
+                _ => Std::Promise,
+            };
+            lib.members.insert(s, names);
+        }
+    }
+    lib
+});
 
 fn ambient(files: &[File]) -> Ambient {
     let arena = Bump::new();
@@ -108,6 +146,9 @@ fn ambient(files: &[File]) -> Ambient {
             out.outside_members.extend(facts.shapes[s as usize].members.iter().map(|m| m.name));
         }
     }
+    for f in files {
+        out.members.extend(f.facts.shapes.iter().flat_map(|s| s.members.iter().map(|m| m.name)));
+    }
     out
 }
 
@@ -139,6 +180,8 @@ pub fn link(files: &[File]) -> Links {
         out.edges.extend(p.edges);
         out.possible.extend(p.possible);
         out.absent.extend(p.absent);
+        out.partial.extend(p.partial);
+        out.inherited.extend(p.inherited);
         out.overrides.extend(p.overrides);
         out.limited += p.limited;
     }
@@ -146,6 +189,8 @@ pub fn link(files: &[File]) -> Links {
     out.edges.dedup_by_key(|e| (e.to, e.file, e.rf));
     out.possible.sort_unstable();
     out.absent.sort_unstable();
+    out.partial.sort_unstable();
+    out.inherited.sort_unstable();
     out.overrides.sort_unstable();
     out.overrides.dedup();
     out
@@ -157,7 +202,7 @@ pub fn exports(files: &[File], f: u32, name: Name) -> bool {
     let ev = Eval::new(files, &empty, &arena);
     !matches!(ev.export(f, name), Exported::Missing)
         || !matches!(ev.export(f, MODULE_EXPORTS), Exported::Missing)
-        || files[f as usize].facts.exports.is_empty() && files[f as usize].facts.stars.is_empty()
+        || is_script(&files[f as usize].path) && files[f as usize].facts.exports.is_empty() && files[f as usize].facts.stars.is_empty()
 }
 
 /// What the engine believes about every reference on a line. For debugging.
@@ -228,8 +273,21 @@ enum Std {
     Str,
 }
 
+/// Does this type mention `this`, itself or as an argument?
+fn says_this(f: &FileFacts, t: TyId, d: u32) -> bool {
+    d < 4
+        && match &f.tys[t as usize] {
+            Ty::This(ThisCtx::Inst(_)) => true,
+            Ty::Sym(_, a) | Ty::Global(_, a) | Ty::Qual(_, _, a) | Ty::Union(a) | Ty::Inter(a) | Ty::Tuple(a) => {
+                a.iter().any(|t| says_this(f, *t, d + 1))
+            }
+            Ty::Array(t) => says_this(f, *t, d + 1),
+            _ => false,
+        }
+}
+
 /// JavaScript, where any object may be given new members anywhere.
-fn is_script(path: &str) -> bool {
+pub fn is_script(path: &str) -> bool {
     path.rsplit('.').next().is_some_and(|e| matches!(e, "js" | "jsx" | "mjs" | "cjs"))
 }
 
@@ -279,6 +337,9 @@ impl Hash for V<'_> {
 
 /// Values of generic parameters in scope.
 type Env<'a> = &'a [((u32, SymIx), V<'a>)];
+
+/// Stands in an `Env` for the value a method was called on.
+const THIS: (u32, SymIx) = (u32::MAX, 0);
 
 #[derive(Clone, Copy)]
 enum HitSrc<'a> {
@@ -333,6 +394,7 @@ struct Eval<'g, 'a> {
     ext: V<'a>,
     prim: V<'a>,
     str: V<'a>,
+    lib: &'static Lib,
     digits: FxHashMap<Name, usize>,
     /// Members of `Object.prototype`.
     on_any_object: FxHashSet<Name>,
@@ -385,6 +447,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             ext,
             prim,
             str,
+            lib: &LIB,
             digits: (0..32).map(|i| (nm(&i.to_string()), i)).collect(),
             on_any_object: [
                 "constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "toString",
@@ -489,11 +552,17 @@ impl<'g, 'a> Eval<'g, 'a> {
             let (defs, unknown) = self.resolve(f, r.target);
             out.limited += self.limited as u32;
             out.edges.extend(defs.iter().map(|&to| Edge { file: f, rf: i as u32, to }));
-            if defs.is_empty() && unknown {
-                out.possible.push((f, i as u32));
+            if defs.is_empty() {
+                if unknown {
+                    out.possible.push((f, i as u32));
+                }
                 if !self.limited && !self.tainted && self.is_absent(f, r) {
                     out.absent.push((f, i as u32));
+                } else if !unknown && self.is_inherited(f, r) {
+                    out.inherited.push((f, i as u32));
                 }
+            } else if self.is_partial(f, r) {
+                out.partial.push((f, i as u32));
             }
         }
         for (i, d) in facts.defs.iter().enumerate() {
@@ -1330,7 +1399,10 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let v = self.ty(f, *t, env);
                 self.std(Std::Record, &[self.str, v])
             }
-            Ty::This(c) => self.this(f, *c),
+            Ty::This(c) => match env.iter().find(|(k, _)| *k == THIS) {
+                Some((_, v)) if matches!(c, ThisCtx::Inst(_)) => *v,
+                _ => self.this(f, *c),
+            },
             Ty::Index(o, k) => {
                 let v = self.ty(f, *o, env);
                 match k {
@@ -1669,28 +1741,91 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// Is this a member that cannot be there? Only when the whole type is known.
     fn is_absent(&mut self, f: u32, r: &Ref) -> bool {
+        let facts = self.facts(f);
+        let (v, name) = match r.target {
+            Target::Ex(e) => {
+                let Ex::Member(o, name) = facts.exs[e as usize] else { return false };
+                // `this` in an object literal is whatever the object is given to.
+                if matches!(facts.exs[o as usize], Ex::This(ThisCtx::Shape(_) | ThisCtx::None)) {
+                    return false;
+                }
+                if let Ex::Global(g) = facts.exs[o as usize] {
+                    return !self.amb.globals.contains_key(&g)
+                        && !self.on_any_object.contains(&name)
+                        && !matches!(name, N_NAME | PROTOTYPE | LENGTH | BIND | CALL | APPLY)
+                        && self.lib.statics.get(&g).is_some_and(|m| !m.contains(&name));
+                }
+                // A check may have narrowed it to a type that has this, if any does.
+                if self.is_narrowed(f, o) && self.amb.members.contains(&name) {
+                    return false;
+                }
+                (self.ex(f, o), name)
+            }
+            Target::Key(s, name) => {
+                let sh = &facts.shapes[s as usize];
+                let Some(c) = sh.ctx else { return false };
+                if sh.cast || sh.open {
+                    return false;
+                }
+                let v = self.expected(f, c);
+                // Another key has to fit, or the type is only a generic's lower bound.
+                if !sh.members.iter().any(|m| m.name != name && !self.member_defs(v, m.name).0.is_empty()) {
+                    return false;
+                }
+                (v, name)
+            }
+            Target::Ty(t) => {
+                let Ty::Qual(q, name, _) = facts.tys[t as usize] else { return false };
+                return matches!(self.qualified(f, q, name), Exported::Missing);
+            }
+            _ => return false,
+        };
+        !self.amb.outside_members.contains(&name)
+            && !self.on_any_object.contains(&name)
+            && self.has_not(v, name)
+            && !self.limited
+            && !self.tainted
+    }
+
+    fn is_inherited(&mut self, f: u32, r: &Ref) -> bool {
+        let Target::Ex(e) = r.target else { return false };
+        let Ex::Member(o, _) = self.facts(f).exs[e as usize] else { return false };
+        let v = self.ex(f, o);
+        match *v.0 {
+            N::Inst(g, _) | N::Static(g) => self.def(g).kind == Kind::Class && !self.amb.outside.contains(&g),
+            _ => false,
+        }
+    }
+
+    fn is_partial(&mut self, f: u32, r: &Ref) -> bool {
         let Target::Ex(e) = r.target else { return false };
         let Ex::Member(o, name) = self.facts(f).exs[e as usize] else { return false };
-        if is_script(&self.files[f as usize].path) || self.amb.outside_members.contains(&name) || self.on_any_object.contains(&name) {
-            return false;
-        }
-        // `this` in an object literal is whatever the object is given to.
-        if matches!(self.facts(f).exs[o as usize], Ex::This(ThisCtx::Shape(_) | ThisCtx::None)) {
-            return false;
-        }
         let v = self.ex(f, o);
-        self.has_not(v, name) && !self.limited && !self.tainted
+        let N::Union(u) = *v.0 else { return false };
+        u.iter().any(|v| self.has_not(*v, name)) && !self.is_narrowed(f, o) && !self.limited && !self.tainted
+    }
+
+    fn is_narrowed(&self, f: u32, e: ExId) -> bool {
+        let facts = self.facts(f);
+        match &facts.exs[e as usize] {
+            Ex::Sym(s) => facts.syms[*s as usize].narrowed,
+            Ex::Member(o, _) => self.is_narrowed(f, *o),
+            _ => false,
+        }
     }
 
     fn has_not(&mut self, v: V<'a>, name: Name) -> bool {
         match *v.0 {
             N::Union(u) => u.iter().all(|v| self.has_not(*v, name)),
-            N::Module(f) => matches!(self.export(f, name), Exported::Missing) && !matches!(name, THEN | CATCH | FINALLY) && !is_script(&self.files[f as usize].path),
-            N::Shape(f, ..) if is_script(&self.files[f as usize].path) => false,
-            N::Inst(g, _) if is_script(&self.files[g.file as usize].path) || self.amb.outside.contains(&g) => false,
+            N::Module(f) => matches!(self.export(f, name), Exported::Missing) && !matches!(name, THEN | CATCH | FINALLY),
+            N::Inst(g, _) if self.amb.outside.contains(&g) => false,
             N::Shape(..) | N::Inst(..) | N::Inter(..) | N::Omit(..) => {
                 self.keys(v, 0).is_some_and(|k| !k.is_empty() && k.binary_search(&name).is_err())
             }
+            N::Std(s, _) if s != Std::Record => {
+                !matches!(self.digits.get(&name), Some(_)) && self.lib.members.get(&s).is_some_and(|m| !m.contains(&name))
+            }
+            N::Str | N::Lit(_) => self.lib.members.get(&Std::Str).is_some_and(|m| !m.contains(&name)),
             _ => false,
         }
     }
@@ -1700,10 +1835,17 @@ impl<'g, 'a> Eval<'g, 'a> {
         if d > 8 {
             return None;
         }
-        let own = |x: &Self, f: u32, s: ShapeIx| {
+        let own = |x: &mut Self, f: u32, s: ShapeIx| {
             let sh = &x.facts(f).shapes[s as usize];
-            (sh.index.is_none() && sh.spreads.is_empty() && !sh.open)
-                .then(|| sh.members.iter().filter(|m| !m.is_static).map(|m| m.name).collect::<Vec<_>>())
+            if sh.index.is_some() || sh.open {
+                return None;
+            }
+            let mut ks: Vec<Name> = sh.members.iter().filter(|m| !m.is_static).map(|m| m.name).collect();
+            for e in &sh.spreads {
+                let v = x.ex(f, *e);
+                ks.extend(x.keys(v, d + 1)?);
+            }
+            Some(ks)
         };
         let mut out = match *v.0 {
             N::Shape(f, s, _) => own(self, f, s)?,
@@ -2126,6 +2268,21 @@ impl<'g, 'a> Eval<'g, 'a> {
                 HitSrc::Member(f, s, i, env) => {
                     let facts = self.facts(f);
                     let m = &facts.shapes[s as usize].members[i];
+                    // A method that returns `this` returns what it was called on.
+                    let env = if matches!(v.0, N::Inst(..) | N::Inter(..))
+                        && m.def.is_some_and(|d| {
+                            facts.defs[d as usize].funcs.iter().any(|fx| {
+                                let fx = &facts.funcs[*fx as usize];
+                                fx.ret.is_some_and(|t| says_this(facts, t, 0))
+                                    || fx.rets.iter().any(|e| matches!(facts.exs[*e as usize], Ex::This(ThisCtx::Inst(_))))
+                            })
+                        }) {
+                        let mut e = env.to_vec();
+                        e.push((THIS, v));
+                        self.arena.alloc_slice_copy(&e)
+                    } else {
+                        env
+                    };
                     if let Some(t) = m.ty {
                         self.ty(f, t, env)
                     } else if let Some(def) = m.def.filter(|d| {
@@ -2439,7 +2596,14 @@ impl<'g, 'a> Eval<'g, 'a> {
         if !func.has_body {
             return self.unknown;
         }
-        let vs = self.exs(cf, &func.rets);
+        let mut vs = self.exs(cf, &func.rets);
+        if let Some((_, this)) = env.iter().find(|(k, _)| *k == THIS) {
+            for (v, e) in vs.iter_mut().zip(&func.rets) {
+                if matches!(self.facts(cf).exs[*e as usize], Ex::This(ThisCtx::Inst(_))) {
+                    *v = *this;
+                }
+            }
+        }
         let v = self.union(vs);
         if func.is_gen {
             return self.array(self.unknown);

@@ -391,11 +391,16 @@ struct Section<'a, 'p> {
     g: &'a Graph<'p>,
     t: &'a Texts<'p>,
     limit: usize,
+    /// Heading, then (file, line) and a note.
     groups: Vec<(String, Vec<((u32, u32), String)>)>,
 }
 
 impl Section<'_, '_> {
-    fn add(&mut self, head: String, at: (u32, u32), note: String) {
+    fn add(&mut self, head: String, u: (u32, u32), note: String) {
+        self.add_line(head, (u.0, self.g.rf(u).line), note);
+    }
+
+    fn add_line(&mut self, head: String, at: (u32, u32), note: String) {
         match self.groups.iter_mut().find(|g| g.0 == head) {
             Some(g) => g.1.push((at, note)),
             None => self.groups.push((head, vec![(at, note)])),
@@ -417,9 +422,8 @@ impl Section<'_, '_> {
         let shown = if self.limit == usize::MAX { usize::MAX } else { 30 };
         for (head, at) in self.groups.iter().take(shown) {
             let _ = writeln!(out, "  {head}");
-            for ((f, r), note) in at.iter().take(share) {
-                let line = self.g.rf((*f, *r)).line;
-                let _ = writeln!(out, "    {}:{line}: {}{note}", self.g.path(*f), self.t.line(*f, line, 100));
+            for ((f, line), note) in at.iter().take(share) {
+                let _ = writeln!(out, "    {}:{line}: {}{note}", self.g.path(*f), self.t.line(*f, *line, 100));
             }
             if at.len() > share {
                 let mut files: Vec<u32> = at[share..].iter().map(|x| x.0.0).collect();
@@ -459,17 +463,31 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
     for u in &c.bad_imports {
         imports.add("the module does not export this".into(), *u, String::new());
     }
+    let mut names = section();
+    for (at, n, there) in &c.undeclared {
+        let why = match there {
+            Some(d) => format!("`{n}` is not imported; it is in {}", g.at(*d)),
+            None => format!("`{n}` is not declared or imported here any more"),
+        };
+        names.add(why, *at, String::new());
+    }
+    let mut members = section();
+    for (u, n) in &c.no_member {
+        members.add(format!("nothing called `{n}` on this type"), *u, String::new());
+    }
     let mut calls = section();
     for b in &c.bad_calls {
         calls.add(format!("{} {} ({})", g.title(b.to), needs(b.needs), g.at(b.to)), b.at, format!("  passes {}", b.passes));
     }
     let mut lacks = section();
     for l in &c.lacks {
-        lacks.add(format!("`{}` is now required ({})", g.title(l.member), g.at(l.member)), l.at, String::new());
+        lacks.add_line(format!("`{}` is now required ({})", g.title(l.member), g.at(l.member)), l.at, String::new());
     }
     vec![
         ("BROKEN", gone),
         ("BROKEN IMPORTS", imports),
+        ("UNDECLARED NAMES", names),
+        ("NO SUCH MEMBER", members),
         ("WRONG NUMBER OF ARGUMENTS", calls),
         ("OBJECTS MISSING A MEMBER", lacks),
     ]
@@ -513,7 +531,7 @@ pub fn check(c: &Check, all: bool) -> String {
             out,
             "\n{}",
             if edited {
-                "Nothing broken in names, imports, argument counts or required members. (Types and behaviour: not checked.)"
+                "Nothing broken in names, members, imports or argument counts. (Types and behaviour: not checked.)"
             } else {
                 "Only comments, formatting or imports changed. Nothing broken, nothing to test."
             }
@@ -551,7 +569,7 @@ pub fn check(c: &Check, all: bool) -> String {
             let _ = writeln!(out, "  {}: {word}, {used}", describe(graph, x.def));
             // Who depends on the shape that changed, unless they are listed as broken already.
             if x.what == What::Signature {
-                let told = |s: &(u32, u32)| c.bad_calls.iter().any(|b| b.at == *s) || c.lacks.iter().any(|b| b.at == *s);
+                let told = |s: &(u32, u32)| c.bad_calls.iter().any(|b| b.at == *s);
                 let shown: Vec<_> = u.all.iter().filter(|u| !g.is_test(u.0) && !told(u)).copied().collect();
                 for s in shown.iter().take(4) {
                     let line = g.rf(*s).line;
@@ -720,4 +738,55 @@ pub fn urgent(c: &Check) -> Option<String> {
         s.write(&mut out, title);
     }
     (!out.is_empty()).then(|| out.trim_start().to_string())
+}
+
+/// The same answer for programs.
+pub fn check_json(c: &Check) -> String {
+    use serde_json::json;
+    let (g, og) = (Graph::new(&c.now), Graph::new(&c.old));
+    let at = |u: (u32, u32)| json!({"file": g.path(u.0), "line": g.rf(u).line});
+    let lacks: Vec<_> = c.lacks.iter().map(|l| json!({"file": g.path(l.at.0), "line": l.at.1, "problem": "lacks"})).collect();
+    let def = |g: &Graph, d: Gid| json!({"name": g.title(d), "kind": g.def(d).kind.label(), "file": g.path(d.file), "line": g.def(d).line});
+    let mut problems = vec![];
+    let mut add = |kind: &str, u: (u32, u32), about: serde_json::Value| {
+        let mut v = at(u);
+        v["problem"] = kind.into();
+        v["about"] = about;
+        problems.push(v);
+    };
+    for b in c.broken.iter().filter(|b| !b.unsure) {
+        add(if b.echo { "follows" } else { "broken" }, b.at, def(&og, b.was));
+    }
+    c.bad_imports.iter().for_each(|u| add("import", *u, json!(null)));
+    c.undeclared.iter().for_each(|(u, n, _)| add("undeclared", *u, json!(n)));
+    c.no_member.iter().for_each(|(u, n)| add("member", *u, json!(n)));
+    c.bad_calls.iter().for_each(|b| add("arguments", b.at, def(&g, b.to)));
+    problems.extend(lacks);
+    let changed: Vec<_> = c
+        .changed
+        .iter()
+        .map(|x| {
+            let old = x.what == What::Removed;
+            let mut v = def(if old { &og } else { &g }, x.def);
+            v["change"] = format!("{:?}", x.what).to_lowercase().into();
+            if let Some(m) = x.moved_to {
+                v["now"] = def(&g, m);
+            }
+            v
+        })
+        .collect();
+    let tests: Vec<_> =
+        c.tests.iter().map(|t| json!({"file": g.path(t.file), "distance": t.distance, "names": t.names})).collect();
+    json!({
+        "base": c.base,
+        "problems": problems,
+        "changed": changed,
+        "unsure": c.broken.iter().filter(|b| b.unsure).map(|b| at(b.at)).collect::<Vec<_>>(),
+        "tests": tests,
+        "loading_tests": c.loading_tests.iter().map(|f| g.path(*f)).collect::<Vec<_>>(),
+        "syntax_errors": c.syntax.iter().map(|f| g.path(*f)).collect::<Vec<_>>(),
+        "not_analysed": c.unread,
+    })
+    .to_string()
+        + "\n"
 }

@@ -4,8 +4,8 @@
 
 use crate::facts::*;
 use crate::git::{self, FileChange, moved};
-use crate::graph::{Graph, Node, title};
-use crate::link::Gid;
+use crate::graph::{Graph, Node, ref_name, title};
+use crate::link::{Gid, is_script};
 use crate::project::{Cache, Parsed, Project, Times, build, parse_text, read, supported};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::Path;
@@ -54,6 +54,7 @@ pub struct BadCall {
 
 /// An object written for an interface that now requires more.
 pub struct Lacks {
+    /// File and line.
     pub at: (u32, u32),
     pub member: Gid,
 }
@@ -80,6 +81,10 @@ pub struct Check {
     pub lacks: Vec<Lacks>,
     /// Imports of names a project file does not export, in changed files.
     pub bad_imports: Vec<(u32, u32)>,
+    /// Edited lines that ask a fully known type for a member it does not have.
+    pub no_member: Vec<((u32, u32), String)>,
+    /// Names used without being declared or imported, and where the project has them.
+    pub undeclared: Vec<Undeclared>,
     pub tests: Vec<TestHit>,
     /// Test files that load changed code without a provable call into it.
     pub loading_tests: Vec<u32>,
@@ -96,19 +101,38 @@ pub struct Check {
     pub top_level: Vec<u32>,
 }
 
-type Key = (String, bool, u32);
-
-/// Definitions by a name that survives edits: title, whether it is a type, and
-/// which of several with that title.
-fn keyed(f: &FileFacts) -> FxHashMap<Key, DefIx> {
-    let mut n: FxHashMap<(String, bool), u32> = FxHashMap::default();
-    let mut out = FxHashMap::default();
-    for i in 0..f.defs.len() as u32 {
-        let k = (title(f, i), matches!(f.defs[i as usize].kind, Kind::Interface | Kind::Type | Kind::Namespace));
-        let c = n.entry(k.clone()).or_default();
-        out.insert((k.0, k.1, *c), i);
-        *c += 1;
+/// The definitions of a file, matched between before and now: by title on a line
+/// that only moved, then by title in order.
+fn matched(of: &FileFacts, nf: &FileFacts, hunks: &[git::Hunk]) -> Vec<(DefIx, DefIx)> {
+    let key = |f: &FileFacts, i: DefIx| {
+        (title(f, i), matches!(f.defs[i as usize].kind, Kind::Interface | Kind::Type | Kind::Namespace))
+    };
+    let mut new: FxHashMap<(String, bool), Vec<DefIx>> = FxHashMap::default();
+    for i in 0..nf.defs.len() as u32 {
+        new.entry(key(nf, i)).or_default().push(i);
     }
+    let mut out = vec![];
+    let mut left = vec![];
+    for i in 0..of.defs.len() as u32 {
+        let k = key(of, i);
+        let line = moved(hunks, of.defs[i as usize].line);
+        let same = new.get_mut(&k).and_then(|v| {
+            let at = v.iter().position(|n| Some(nf.defs[*n as usize].line) == line)?;
+            Some(v.remove(at))
+        });
+        match same {
+            Some(n) => out.push((i, n)),
+            None => left.push((i, k)),
+        }
+    }
+    for (i, k) in left {
+        if let Some(v) = new.get_mut(&k)
+            && !v.is_empty()
+        {
+            out.push((i, v.remove(0)));
+        }
+    }
+    out.sort_unstable();
     out
 }
 
@@ -135,6 +159,14 @@ fn words(s: &str, own: &str) -> String {
         }
     }
     out
+}
+
+/// The identifier that starts at `pos`.
+pub fn word_at(text: &str, pos: u32) -> &str {
+    let s = text.get(pos as usize..).unwrap_or("");
+    
+    let end = s.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '#'))).unwrap_or(s.len());
+    &s[..end]
 }
 
 fn slice(text: &str, a: u32, b: u32) -> &str {
@@ -226,10 +258,12 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         .collect();
 
     let (g, og) = (Graph::new(&now), Graph::new(&old));
-    let (changed, survives, top_level) = compare(&g, &og, &pairs);
+    let (mut changed, survives, top_level) = compare(&g, &og, &pairs);
     let bad_calls = bad_calls(&g, &changed);
     let lacks = lacks(&g, &changed);
     let (broken, retargeted) = broken(&g, &og, &pairs, &now_ix, &survives, &changed, &bad_calls);
+    let (no_member, undeclared) = invented(&g, &og, &pairs, &broken);
+    prune(&g, &og, &mut changed);
     let bad_imports = bad_imports(&g, &og, &pairs, &broken);
     let (tests, loading_tests) = tests(&g, &og, &changed, &broken, &top_level);
     let unsure = changed
@@ -264,6 +298,8 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         bad_calls,
         lacks,
         bad_imports,
+        no_member,
+        undeclared,
         tests,
         loading_tests,
         unsure,
@@ -285,12 +321,13 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
     let mut survives = Survives::default();
     let mut top_level = vec![];
     for p in pairs {
-        let old = p.old.map(|(f, t)| (f, t, og.facts(f), keyed(og.facts(f))));
-        let new = p.new.map(|(f, t)| (f, t, g.facts(f), keyed(g.facts(f))));
-        if let (Some((of, ot, off, ok)), Some((nf, nt, nff, nk))) = (&old, &new) {
+        let old = p.old.map(|(f, t)| (f, t, og.facts(f)));
+        let new = p.new.map(|(f, t)| (f, t, g.facts(f)));
+        let mut pairs: Vec<(DefIx, DefIx)> = vec![];
+        if let (Some((of, ot, off)), Some((nf, nt, nff))) = (&old, &new) {
             let trivial = only_comments(p.change, ot, nt);
-            for (k, &od) in ok {
-                let Some(&nd) = nk.get(k) else { continue };
+            pairs = matched(off, nff, &p.change.hunks);
+            for &(od, nd) in &pairs {
                 survives.insert(Gid { file: *of, def: od }, Gid { file: *nf, def: nd });
                 if trivial {
                     continue;
@@ -311,16 +348,14 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
                 top_level.push(*nf);
             }
         }
-        for (side, other, what) in [(&old, &new, What::Removed), (&new, &old, What::Added)] {
-            let Some((f, _, _, keys)) = side else { continue };
-            for (k, &d) in keys {
-                if other.as_ref().is_none_or(|o| !o.3.contains_key(k)) {
-                    out.push(Changed { what, def: Gid { file: *f, def: d }, moved_to: None });
-                }
+        let (was, is): (FxHashSet<DefIx>, FxHashSet<DefIx>) = pairs.iter().copied().unzip();
+        for (side, known, what) in [(&old, was, What::Removed), (&new, is, What::Added)] {
+            let Some((f, _, facts)) = side else { continue };
+            for def in (0..facts.defs.len() as u32).filter(|d| !known.contains(d)) {
+                out.push(Changed { what, def: Gid { file: *f, def }, moved_to: None });
             }
         }
     }
-    prune(g, og, &mut out);
     // Removed here and added there under the same name is a move; added with the
     // same text under another name is a rename.
     let mut added: Vec<Gid> = out.iter().filter(|c| c.what == What::Added).map(|c| c.def).collect();
@@ -490,12 +525,25 @@ fn broken(
         };
         let now = today(e.to);
         let r = g.rf((nf, nr));
+        if g.facts(nf).excused.contains(&r.line) {
+            continue;
+        }
         if let Some(first) = g.targets(nf, nr).next() {
-            // Several old meanings: it only changed if none of them is left.
-            let same = |d: Gid| g.targets(nf, nr).any(|t| t == d);
+            // It only means something else if every old meaning is still there and none is meant.
+            let member = |d: Gid| g.def(d).owner.is_some();
+            // One half of a union lost it.
+            if now.is_none_or(|n| g.def(n).name != og.def(e.to).name) && g.is_partial((nf, nr)) && !og.is_partial((of, or)) {
+                if seen.insert((nf, nr)) {
+                    out.push(Broken { at: (nf, nr), was: e.to, now, unsure: false, echo: false });
+                }
+                continue;
+            }
+            let was: Vec<Gid> = og.targets(of, or).filter_map(today).collect();
             if r.kind != RefKind::Key
-                && !og.targets(of, or).filter_map(today).any(same)
-                && !og.targets(of, or).any(|d| today(d).is_none() && g.def(first).name == og.def(d).name && replaced(g, og, first, d))
+                && r.kind != RefKind::Type
+                && was.len() == og.targets(of, or).count()
+                && !g.targets(nf, nr).any(|t| was.contains(&t) || was.iter().any(|w| g.def(*w).name != g.def(t).name))
+                && (!member(first) || g.def(first).kind == Kind::Method)
                 && seen.insert((nf, nr))
             {
                 other.push(Retargeted { at: (nf, nr), was: e.to, now: first });
@@ -506,13 +554,16 @@ fn broken(
             continue;
         }
         let kept = now.is_some_and(|n| g.def(n).name == og.def(e.to).name);
-        let mut unsure = g.is_possible(nf, nr) && kept;
-        if r.kind == RefKind::Key && kept {
+        let unsure = match lost(g, (nf, nr), &og.def(e.to).name) {
+            Lost::No => continue,
+            Lost::Maybe => true,
+            Lost::Yes => false,
+        };
+        if r.kind == RefKind::Key && kept && unsure
             // The member is still there; what the object is for changed.
-            if bad_calls.iter().any(|b| b.at.0 == nf && (g.rf(b.at).line..g.rf(b.at).line + 6).contains(&r.line)) {
-                continue;
-            }
-            unsure = true;
+            && bad_calls.iter().any(|b| b.at.0 == nf && (g.rf(b.at).line..g.rf(b.at).line + 6).contains(&r.line))
+        {
+            continue;
         }
         out.push(Broken { at: (nf, nr), was: e.to, now, unsure, echo: false });
     }
@@ -537,14 +588,59 @@ fn broken(
             imports.contains(&(b.at.0, b.was))
         };
     }
+    let imported: FxHashSet<(u32, Gid)> =
+        other.iter().filter(|b| matches!(g.rf(b.at).kind, RefKind::Import | RefKind::Export)).map(|b| (b.at.0, b.was)).collect();
+    other.retain(|b| matches!(g.rf(b.at).kind, RefKind::Import | RefKind::Export) || !imported.contains(&(b.at.0, b.was)));
     other.sort_by_key(|b| (b.was, b.at.0, g.rf(b.at).pos));
     other.dedup_by(|a, b| a.at.0 == b.at.0 && g.rf(a.at).line == g.rf(b.at).line && a.was == b.was);
     (out, other)
 }
 
-/// Is `new` simply what took the place of `old`: same name, same file?
-fn replaced(g: &Graph, og: &Graph, new: Gid, old: Gid) -> bool {
-    g.path(new.file) == og.path(old.file) && title(g.facts(new.file), new.def) == title(og.facts(old.file), old.def)
+enum Lost {
+    Yes,
+    Maybe,
+    No,
+}
+
+/// A reference no longer points into the project. Is that wrong, or does it now
+/// mean something from outside, or can nobody tell?
+fn lost(g: &Graph, at: (u32, u32), word: &str) -> Lost {
+    let (f, facts, r) = (at.0, g.facts(at.0), g.rf(at));
+    let sym = |s: SymIx| match &facts.syms[s as usize].src {
+        SymSrc::Import(spec, ImportName::Named(n)) if g.p.is_missing(f, &(spec.clone(), *n)) => Lost::Yes,
+        SymSrc::Import(spec, ImportName::Default) if g.p.is_missing(f, &(spec.clone(), name("default"))) => Lost::Yes,
+        _ => Lost::No,
+    };
+    let member = || {
+        if g.p.links.absent.binary_search(&at).is_ok() {
+            Lost::Yes
+        } else if g.p.links.inherited.binary_search(&at).is_ok() {
+            // The class had it; its base from outside is unlikely to.
+            Lost::Yes
+        } else if g.is_possible(at.0, at.1) || r.kind == RefKind::Key {
+            Lost::Maybe
+        } else {
+            Lost::No
+        }
+    };
+    let global = || if is_builtin(word) { Lost::No } else { Lost::Yes };
+    match r.target {
+        Target::Spec(s) => match g.p.is_missing(f, &facts.spec_refs[s as usize]) {
+            true => Lost::Yes,
+            false => Lost::No,
+        },
+        Target::Ex(e) => match facts.exs[e as usize] {
+            Ex::Sym(s) => sym(s),
+            Ex::Global(_) => global(),
+            _ => member(),
+        },
+        Target::Ty(t) => match facts.tys[t as usize] {
+            Ty::Sym(s, _) => sym(s),
+            Ty::Global(..) => global(),
+            _ => member(),
+        },
+        _ => member(),
+    }
 }
 
 /// Signatures of a definition, or of a class's constructor.
@@ -576,7 +672,7 @@ fn bad_calls(g: &Graph, changed: &[Changed]) -> Vec<BadCall> {
     for c in changed.iter().filter(|c| c.what == What::Signature) {
         let d = g.def(c.def);
         // JavaScript lets a call leave arguments out.
-        if g.path(c.def.file).rsplit('.').next().is_some_and(|e| matches!(e, "js" | "jsx" | "mjs" | "cjs")) {
+        if is_script(g.path(c.def.file)) {
             continue;
         }
         let to = match (&*d.name, d.owner) {
@@ -594,7 +690,8 @@ fn bad_calls(g: &Graph, changed: &[Changed]) -> Vec<BadCall> {
             let Some(n) = r.argc else { continue };
             let fits = sigs.iter().any(|s| n as u32 >= s.required && (s.rest || n as usize <= s.params.len()));
             // `<Component/>` and `new` through a subclass are other kinds of call.
-            if !fits && r.kind != RefKind::Jsx && g.targets(u.0, u.1).count() == 1 {
+            let excused = g.facts(u.0).excused.iter().any(|l| (r.line..r.line + 8).contains(l));
+            if !fits && !excused && r.kind != RefKind::Jsx && !is_script(g.path(u.0)) && g.targets(u.0, u.1).count() == 1 {
                 out.push(BadCall { at: u, to, passes: n, needs: (min, max) });
             }
         }
@@ -626,13 +723,14 @@ fn lacks(g: &Graph, changed: &[Changed]) -> Vec<Lacks> {
                     continue;
                 }
                 let lit = &g.facts(u.0).shapes[s as usize];
-                if lit.spreads.is_empty() && !lit.members.iter().any(|m| m.name == name(&d.name)) {
-                    out.push(Lacks { at: u, member: c.def });
+                if lit.spreads.is_empty() && !lit.open && !lit.cast && !lit.members.iter().any(|m| m.name == name(&d.name)) {
+                    out.push(Lacks { at: (u.0, lit.line), member: c.def });
                 }
             }
         }
     }
-    out.sort_by_key(|l| (l.at.0, g.rf(l.at).line));
+    out.sort_by_key(|l| l.at);
+    out.dedup_by_key(|l| (l.at, l.member));
     out
 }
 
@@ -647,6 +745,7 @@ fn bad_imports(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> Vec<
             // It was already so before the change.
             let before = |o: u32| og.facts(o).spec_refs.iter().any(|w| w == what) && og.p.is_missing(o, what);
             if g.targets(f, i as u32).next().is_none()
+                && !g.facts(f).excused.contains(&r.line)
                 && g.p.is_missing(f, what)
                 && !known.contains(&(f, i as u32))
                 && !p.old.is_some_and(|o| before(o.0))
@@ -657,6 +756,79 @@ fn bad_imports(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> Vec<
     }
     out.dedup_by_key(|u| (u.0, g.rf(*u).line));
     out
+}
+
+/// Was this line written by the change?
+fn fresh(c: &FileChange, line: u32) -> bool {
+    c.old.is_none() || c.hunks.iter().any(|h| h.new <= line && line < h.new + h.new_len)
+}
+
+pub type Undeclared = ((u32, u32), String, Option<Gid>);
+
+/// Members and names that do not exist, on lines the change wrote. A name that
+/// already looked missing before the change is one this engine cannot follow.
+fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((u32, u32), String)>, Vec<Undeclared>) {
+    let told: FxHashSet<(u32, u32)> = broken.iter().map(|b| b.at).collect();
+    let named = |g: &Graph, u: &(u32, u32)| ref_name(g.facts(u.0), g.rf(*u));
+    let usual: FxHashSet<Name> = og.p.links.absent.iter().filter_map(|u| named(og, u)).collect();
+    let global = |f: &FileFacts, r: &Ref| match r.target {
+        Target::Ex(e) => match f.exs[e as usize] {
+            Ex::Global(n) => Some(n),
+            _ => None,
+        },
+        Target::Ty(t) => match f.tys[t as usize] {
+            Ty::Global(n, _) => Some(n),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut members = vec![];
+    let mut names: Vec<Undeclared> = vec![];
+    let mut ambient: Option<FxHashSet<Name>> = None;
+    for p in pairs {
+        let Some((f, text)) = p.new else { continue };
+        let facts = g.facts(f);
+        let from = g.p.links.absent.partition_point(|u| u.0 < f);
+        for u in g.p.links.absent[from..].iter().take_while(|u| u.0 == f) {
+            let line = g.rf(*u).line;
+            if fresh(p.change, line) && !is_script(g.path(f)) && !facts.excused.contains(&line) && !told.contains(u) && named(g, u).is_some_and(|n| !usual.contains(&n)) {
+                members.push((*u, word_at(text, g.rf(*u).pos).to_string()));
+            }
+        }
+        let had: FxHashSet<&str> = p.old.map_or(FxHashSet::default(), |o| og.facts(o.0).syms.iter().map(|s| &*s.name).collect());
+        for (i, r) in facts.refs.iter().enumerate() {
+            let at = (f, i as u32);
+            let Some(n) = global(facts, r) else { continue };
+            if told.contains(&at) || g.targets(f, i as u32).next().is_some() {
+                continue;
+            }
+            let known = ambient.get_or_insert_with(|| {
+                og.p.files.iter().flat_map(|f| f.facts.refs.iter().filter_map(|r| global(&f.facts, r))).collect()
+            });
+            if known.contains(&n) {
+                continue;
+            }
+            let word = word_at(text, r.pos);
+            if is_builtin(word) {
+                continue;
+            }
+            // Exported somewhere here, or declared in this file until now.
+            let there = fresh(p.change, r.line).then(|| g.find_exported(word)).flatten();
+            if there.is_some() || had.contains(word) {
+                names.push((at, word.to_string(), there));
+            }
+        }
+    }
+    members.dedup_by_key(|u| (u.0.0, g.rf(u.0).line));
+    names.dedup_by(|a, b| (a.0.0, &a.1) == (b.0.0, &b.1));
+    (members, names)
+}
+
+/// Names the language, a browser, Node or a test runner supplies.
+fn is_builtin(n: &str) -> bool {
+    static NAMES: std::sync::LazyLock<FxHashSet<&str>> =
+        std::sync::LazyLock::new(|| include_str!("globals.txt").lines().collect());
+    NAMES.contains(n)
 }
 
 fn tests(g: &Graph, og: &Graph, changed: &[Changed], broken: &[Broken], top_level: &[u32]) -> (Vec<TestHit>, Vec<u32>) {
