@@ -461,13 +461,15 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
     }
     let mut imports = section();
     for u in &c.bad_imports {
-        imports.add("the module does not export this".into(), *u, String::new());
+        let f = g.facts(u.0);
+        let gone = matches!(g.rf(*u).target, crate::facts::Target::Spec(s) if matches!(g.p.files[u.0 as usize].dests.get(&f.spec_refs[s as usize].0), Some(crate::link::Dest::Missing)));
+        imports.add(if gone { "there is no such file" } else { "the module does not export this" }.into(), *u, String::new());
     }
     let mut names = section();
     for (at, n, there) in &c.undeclared {
         let why = match there {
             Some(d) => format!("`{n}` is not imported; it is in {}", g.at(*d)),
-            None => format!("`{n}` is not declared or imported here any more"),
+            None => format!("`{n}` is not declared or imported"),
         };
         names.add(why, *at, String::new());
     }
@@ -657,7 +659,7 @@ fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
     let limit = if all { usize::MAX } else { SHORT };
     for h in tests.iter().take(limit) {
         let how = match (h.distance, h.via) {
-            (0, _) => "changed itself".to_string(),
+            (0, _) => "changed, or uses something broken".to_string(),
             (d, Some(v)) => format!("through {}, {}", g.title(v), plural(d as usize, "step")),
             (d, None) => plural(d as usize, "step"),
         };

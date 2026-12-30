@@ -29,6 +29,9 @@ pub const fn name(s: &str) -> Name {
     h ^ (h >> 32)
 }
 
+/// Stands for a whole module where a name in it is expected.
+pub const WHOLE: Name = name("*");
+
 /// Where a function or object literal is written, which is what gives its
 /// untyped parameters and members their types.
 #[derive(Debug, Clone, Copy)]

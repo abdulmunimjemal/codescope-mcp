@@ -588,6 +588,9 @@ fn broken(
             imports.contains(&(b.at.0, b.was))
         };
     }
+    // Where an import is broken, everything after it is in doubt for that reason.
+    let hurt: FxHashSet<u32> = out.iter().filter(|b| !b.unsure && edge(b)).map(|b| b.at.0).collect();
+    out.retain(|b| !b.unsure || !hurt.contains(&b.at.0));
     let imported: FxHashSet<(u32, Gid)> =
         other.iter().filter(|b| matches!(g.rf(b.at).kind, RefKind::Import | RefKind::Export)).map(|b| (b.at.0, b.was)).collect();
     other.retain(|b| matches!(g.rf(b.at).kind, RefKind::Import | RefKind::Export) || !imported.contains(&(b.at.0, b.was)));
@@ -829,6 +832,26 @@ fn bad_imports(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> Vec<
             }
         }
     }
+    // Files nobody touched, whose module went away.
+    let touched: FxHashSet<u32> = pairs.iter().filter_map(|p| Some(p.new?.0)).collect();
+    let old_ix: FxHashMap<&str, u32> = og.p.files.iter().enumerate().map(|(i, f)| (f.path.as_str(), i as u32)).collect();
+    for (f, file) in g.p.files.iter().enumerate().filter(|(f, _)| !touched.contains(&(*f as u32))) {
+        for (i, r) in file.facts.refs.iter().enumerate() {
+            let Target::Spec(s) = r.target else { continue };
+            let what = &file.facts.spec_refs[s as usize];
+            if what.1 == WHOLE
+                && matches!(file.dests.get(&what.0), Some(crate::link::Dest::Missing))
+                && let Some(o) = old_ix.get(file.path.as_str())
+                && matches!(og.p.files[*o as usize].dests.get(&what.0), Some(crate::link::Dest::File(_)))
+            {
+                out.push((f as u32, i as u32));
+            }
+        }
+    }
+    // An import already reported by name.
+    let named: FxHashSet<(u32, u32)> = broken.iter().filter(|b| !b.unsure).map(|b| (b.at.0, g.rf(b.at).line)).collect();
+    out.retain(|u| !named.contains(&(u.0, g.rf(*u).line)));
+    out.sort_unstable();
     out.dedup_by_key(|u| (u.0, g.rf(*u).line));
     out
 }
@@ -889,7 +912,9 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
             }
             // Exported somewhere here, or declared in this file until now.
             let there = fresh(p.change, r.line).then(|| g.find_exported(word)).flatten();
-            if there.is_some() || had.contains(word) {
+            // In TypeScript a name nobody declares and nobody used before is a mistake.
+            let new = fresh(p.change, r.line) && !is_script(g.path(f)) && !facts.excused.contains(&r.line);
+            if there.is_some() || had.contains(word) || new {
                 names.push((at, word.to_string(), there));
             }
         }

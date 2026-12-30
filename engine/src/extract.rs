@@ -396,6 +396,13 @@ impl<'s> X<'s> {
         }
     }
 
+    /// The file itself: noticed when it is no longer there.
+    fn whole(&mut self, spec: &Str, kind: RefKind, pos: u32) {
+        self.f.spec_refs.push((spec.clone(), crate::facts::WHOLE));
+        let ix = self.f.spec_refs.len() as u32 - 1;
+        self.push_ref(Target::Spec(ix), kind, pos);
+    }
+
     fn import_ref(&mut self, spec: &Str, name: Name, pos: u32) {
         self.f.spec_refs.push((spec.clone(), name));
         let ix = self.f.spec_refs.len() as u32 - 1;
@@ -925,7 +932,10 @@ impl<'s> X<'s> {
             return d;
         }
         let d = self.new_def(name, kind, key.start, span, None);
-        self.f.defs[d as usize].owner = self.owner_def(shape);
+        let owner = self.owner_def(shape);
+        let def = &mut self.f.defs[d as usize];
+        def.owner = owner;
+        def.parent = owner.or(def.parent);
         d
     }
 
@@ -1633,6 +1643,7 @@ impl<'a> Visit<'a> for X<'_> {
 
     fn visit_import_declaration(&mut self, i: &ImportDeclaration<'a>) {
         let spec = self.spec(js(&i.source.value));
+        self.whole(&spec, RefKind::Import, i.source.span.start);
         for s in i.specifiers.iter().flatten() {
             let (local, name, pos) = match s {
                 ImportDeclarationSpecifier::ImportSpecifier(s) => {
@@ -1715,6 +1726,7 @@ impl<'a> Visit<'a> for X<'_> {
 
     fn visit_export_from_declaration(&mut self, e: &ExportFromDeclaration<'a>) {
         let spec = self.spec(js(&e.source.value));
+        self.whole(&spec, RefKind::Export, e.source.span.start);
         for s in &e.specifiers {
             let local = nm(&s.local.name());
             self.f.exports.push((nm(&s.exported.name()), Export::From(spec.clone(), local)));
@@ -1730,9 +1742,10 @@ impl<'a> Visit<'a> for X<'_> {
     fn visit_export_all_declaration(&mut self, e: &ExportAllDeclaration<'a>) {
         let spec = self.spec(js(&e.source.value));
         match &e.exported {
-            Some(n) => self.f.exports.push((nm(&n.name()), Export::Namespace(spec))),
-            None => self.f.stars.push(spec),
+            Some(n) => self.f.exports.push((nm(&n.name()), Export::Namespace(spec.clone()))),
+            None => self.f.stars.push(spec.clone()),
         }
+        self.whole(&spec, RefKind::Export, e.source.span.start);
     }
 
     fn visit_export_default_declaration(&mut self, e: &ExportDefaultDeclaration<'a>) {
