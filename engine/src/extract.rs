@@ -51,6 +51,11 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
     x.f.tys.push(Ty::Unknown);
     x.f.tys.push(Ty::Prim);
     x.visit_program(program);
+    if path.ends_with(".d.ts") && x.f.exports.is_empty() && x.f.stars.is_empty() && x.f.specs.is_empty() {
+        for (_, d) in x.block_defs(&program.body, true) {
+            x.f.ambient.push((None, d));
+        }
+    }
     x.finish()
 }
 
@@ -170,6 +175,38 @@ impl<'s> X<'s> {
             self.f.syms[s as usize].defs.push(ix);
         }
         ix
+    }
+
+    /// Definitions made directly in a namespace, ambient module or script body.
+    fn block_defs(&self, body: &[Statement], all: bool) -> Vec<(Name, DefIx)> {
+        let mut out = vec![];
+        for s in body {
+            let mut ids: Vec<&BindingIdentifier> = vec![];
+            let decl = match s {
+                Statement::ExportDeclaration(e) => Some(&e.declaration),
+                s => s.as_declaration().filter(|_| all),
+            };
+            match decl {
+                Some(Declaration::VariableDeclaration(v)) => {
+                    ids.extend(v.declarations.iter().filter_map(|v| match &v.id {
+                        BindingPattern::BindingIdentifier(b) => Some(&**b),
+                        _ => None,
+                    }))
+                }
+                Some(Declaration::FunctionDeclaration(f)) => ids.extend(f.id.as_ref()),
+                Some(Declaration::ClassDeclaration(c)) => ids.extend(c.id.as_ref()),
+                Some(Declaration::TSTypeAliasDeclaration(t)) => ids.push(&t.id),
+                Some(Declaration::TSInterfaceDeclaration(t)) => ids.push(&t.id),
+                Some(Declaration::TSEnumDeclaration(t)) => ids.push(&t.id),
+                Some(Declaration::TSNamespaceDeclaration(t)) => ids.push(&t.id),
+                _ => {}
+            }
+            for id in ids {
+                let Some(s) = Self::sym_ix(id) else { continue };
+                out.extend(self.f.syms[s as usize].defs.iter().map(|d| (nm(&id.name), *d)));
+            }
+        }
+        out
     }
 
     // ── Functions ─────────────────────────────────────────────────────────
@@ -431,6 +468,10 @@ impl<'s> X<'s> {
             }
             Expression::AssignmentExpression(a) => self.lower(&a.right),
             Expression::SequenceExpression(s) => s.expressions.last().map_or(EX_UNKNOWN, |e| self.lower(e)),
+            Expression::ImportMeta(_) => {
+                let t = self.ty(Ty::Global(nm("ImportMeta"), Box::new([])));
+                self.ex(Ex::As(t))
+            }
             Expression::ConditionalExpression(c) => {
                 let v = Box::new([self.lower(&c.consequent), self.lower(&c.alternate)]);
                 self.ex(Ex::OneOf(v))
@@ -585,7 +626,18 @@ impl<'s> X<'s> {
                     .iter()
                     .map(|e| match e {
                         TSTupleElement::TSOptionalType(o) => self.lower_ty(&o.type_annotation),
-                        TSTupleElement::TSRestType(_) => TY_UNKNOWN,
+                        TSTupleElement::TSRestType(r) => {
+                            let t = match &r.type_annotation {
+                                TSType::TSNamedTupleMember(n) => {
+                                    n.element_type.as_ts_type().map_or(TY_UNKNOWN, |t| self.lower_ty(t))
+                                }
+                                t => self.lower_ty(t),
+                            };
+                            self.ty(Ty::Spread(t))
+                        }
+                        TSTupleElement::TSNamedTupleMember(n) => {
+                            n.element_type.as_ts_type().map_or(TY_UNKNOWN, |t| self.lower_ty(t))
+                        }
                         e => e.as_ts_type().map_or(TY_UNKNOWN, |t| self.lower_ty(t)),
                     })
                     .collect();
@@ -600,8 +652,8 @@ impl<'s> X<'s> {
                 self.ty(Ty::Inter(v))
             }
             TSType::TSConditionalType(c) => {
-                let v = Box::new([self.lower_ty(&c.true_type), self.lower_ty(&c.false_type)]);
-                self.ty(Ty::Union(v))
+                let v = [&c.check_type, &c.extends_type, &c.true_type, &c.false_type].map(|t| self.lower_ty(t));
+                self.ty(Ty::Cond(v))
             }
             TSType::TSMappedType(m) => {
                 // `{ [K in keyof T]: ... T[K] ... }` has the members of `T`.
@@ -609,17 +661,28 @@ impl<'s> X<'s> {
                     Some(t) => self.lower_ty(t),
                     None => TY_UNKNOWN,
                 };
-                if let TSType::TSTypeOperatorType(o) = &m.constraint
-                    && let TSTypeOperatorOperator::Keyof = o.operator
-                    && let Ty::Index(obj, None) = self.f.tys[v as usize]
-                {
-                    return obj;
+                let c = self.lower_ty(&m.constraint);
+                match (Self::sym_ix(&m.key), &m.name_type) {
+                    (Some(k), None) => {
+                        self.f.syms[k as usize].src = SymSrc::TypeParam(Some(c), None);
+                        if let Ty::Keyof(_) = self.f.tys[c as usize]
+                            && let Ty::IndexTy(obj, key) = self.f.tys[v as usize]
+                            && matches!(self.f.tys[key as usize], Ty::Sym(s, _) if s == k)
+                        {
+                            return obj;
+                        }
+                        self.ty(Ty::MapOver(k, c, v))
+                    }
+                    _ => self.ty(Ty::Mapped(v)),
                 }
-                self.ty(Ty::Mapped(v))
             }
             TSType::TSParenthesizedType(p) => self.lower_ty(&p.type_annotation),
             TSType::TSTypeOperatorType(o) => match o.operator {
                 TSTypeOperatorOperator::Readonly => self.lower_ty(&o.type_annotation),
+                TSTypeOperatorOperator::Keyof => {
+                    let t = self.lower_ty(&o.type_annotation);
+                    self.ty(Ty::Keyof(t))
+                }
                 _ => TY_PRIM,
             },
             TSType::TSThisType(_) => self.ty(Ty::This(self.this)),
@@ -650,32 +713,36 @@ impl<'s> X<'s> {
             }
             TSType::TSIndexedAccessType(i) => {
                 let o = self.lower_ty(&i.object_type);
-                let key = match &i.index_type {
+                match &i.index_type {
                     TSType::TSLiteralType(l) => match &l.literal {
-                        TSLiteral::StringLiteral(s) => Some(nm(js(&s.value))),
-                        _ => None,
+                        TSLiteral::StringLiteral(s) => self.ty(Ty::Index(o, Some(nm(js(&s.value))))),
+                        TSLiteral::NumericLiteral(n) => self.ty(Ty::Index(o, Some(nm(&n.value.to_string())))),
+                        _ => self.ty(Ty::Index(o, None)),
                     },
-                    _ => None,
-                };
-                self.ty(Ty::Index(o, key))
+                    TSType::TSNumberKeyword(_) | TSType::TSStringKeyword(_) => self.ty(Ty::Index(o, None)),
+                    k => {
+                        let k = self.lower_ty(k);
+                        self.ty(Ty::IndexTy(o, k))
+                    }
+                }
             }
             TSType::TSFunctionType(f) => {
-                let mut ps: Vec<TyId> = vec![];
-                for p in &f.params.items {
-                    ps.push(match &p.type_annotation {
-                        Some(t) => self.lower_ty(&t.type_annotation),
-                        None => TY_UNKNOWN,
-                    });
-                }
-                if let Some(r) = &f.params.rest {
-                    ps.push(match &r.type_annotation {
-                        Some(t) => self.lower_ty(&t.type_annotation),
-                        None => TY_UNKNOWN,
-                    });
-                }
+                let fx = self.func_at(f.span.start);
+                self.params(fx, &f.params);
                 let r = self.lower_ty(&f.return_type.type_annotation);
-                self.ty(Ty::Fn(ps.into(), f.params.rest.is_some(), r))
+                let tparams = self.tparams(&f.type_parameters);
+                let func = &mut self.f.funcs[fx as usize];
+                func.ret = Some(r);
+                func.tparams = tparams;
+                self.ty(Ty::Fn(fx))
             }
+            TSType::TSInferType(i) => match Self::sym_ix(&i.type_parameter.name) {
+                Some(s) => {
+                    self.f.syms[s as usize].src = SymSrc::TypeParam(None, None);
+                    self.ty(Ty::Infer(s))
+                }
+                None => TY_UNKNOWN,
+            },
             TSType::TSTypeLiteral(l) => {
                 let s = self.shape_at(l.span.start);
                 self.ty(Ty::Shape(s))
@@ -828,12 +895,10 @@ impl<'s> X<'s> {
         self.f.refs.retain(|r| match r.target {
             Target::Ex(e) => match exs[e as usize] {
                 Ex::Sym(s) => keep(s),
-                Ex::Global(_) => false,
                 _ => true,
             },
             Target::Ty(t) => match tys[t as usize] {
                 Ty::Sym(s, _) => keep(s),
-                Ty::Global(..) => false,
                 _ => true,
             },
             Target::Spec(_) => true,
@@ -1258,40 +1323,31 @@ impl<'a> Visit<'a> for X<'_> {
         self.f.defs[d as usize].shape = Some(shape);
         self.with_def(Some(d), |x| walk::walk_ts_namespace_declaration(x, n));
         let TSNamespaceDeclarationBody::TSModuleBlock(b) = &n.body else { return };
-        for s in &b.body {
-            let mut ids: Vec<&BindingIdentifier> = vec![];
-            let decl = match s {
-                Statement::ExportDeclaration(e) => Some(&e.declaration),
-                s => s.as_declaration().filter(|_| n.declare),
-            };
-            match decl {
-                Some(Declaration::VariableDeclaration(v)) => {
-                    ids.extend(v.declarations.iter().filter_map(|v| match &v.id {
-                        BindingPattern::BindingIdentifier(b) => Some(&**b),
-                        _ => None,
-                    }))
-                }
-                Some(Declaration::FunctionDeclaration(f)) => ids.extend(f.id.as_ref()),
-                Some(Declaration::ClassDeclaration(c)) => ids.extend(c.id.as_ref()),
-                Some(Declaration::TSTypeAliasDeclaration(t)) => ids.push(&t.id),
-                Some(Declaration::TSInterfaceDeclaration(t)) => ids.push(&t.id),
-                Some(Declaration::TSEnumDeclaration(t)) => ids.push(&t.id),
-                Some(Declaration::TSNamespaceDeclaration(t)) => ids.push(&t.id),
-                _ => {}
-            }
-            for id in ids {
-                let Some(s) = Self::sym_ix(id) else { continue };
-                for def in self.f.syms[s as usize].defs.clone() {
-                    self.f.shapes[shape as usize].members.push(Member {
-                        name: nm(&id.name),
-                        is_static: true,
-                        accessor: false,
-                        def: Some(def),
-                        ty: None,
-                        ex: None,
-                    });
-                }
-            }
+        for (name, def) in self.block_defs(&b.body, n.declare) {
+            self.f.shapes[shape as usize].members.push(Member {
+                name,
+                is_static: true,
+                accessor: false,
+                def: Some(def),
+                ty: None,
+                ex: None,
+            });
+        }
+    }
+
+    fn visit_ts_external_module_declaration(&mut self, m: &TSExternalModuleDeclaration<'a>) {
+        walk::walk_ts_external_module_declaration(self, m);
+        let Some(b) = &m.body else { return };
+        let spec = self.spec(js(&m.id.value));
+        for (_, d) in self.block_defs(&b.body, true) {
+            self.f.ambient.push((Some(spec.clone()), d));
+        }
+    }
+
+    fn visit_ts_global_declaration(&mut self, g: &TSGlobalDeclaration<'a>) {
+        walk::walk_ts_global_declaration(self, g);
+        for (_, d) in self.block_defs(&g.body.body, true) {
+            self.f.ambient.push((None, d));
         }
     }
 
@@ -1303,8 +1359,9 @@ impl<'a> Visit<'a> for X<'_> {
 
     fn visit_ts_type_parameter(&mut self, t: &TSTypeParameter<'a>) {
         let c = t.constraint.as_ref().map(|c| self.lower_ty(c));
+        let d = t.default.as_ref().map(|c| self.lower_ty(c));
         if let Some(s) = Self::sym_ix(&t.name) {
-            self.f.syms[s as usize].src = SymSrc::TypeParam(c);
+            self.f.syms[s as usize].src = SymSrc::TypeParam(c, d);
         }
         walk::walk_ts_type_parameter(self, t);
     }
@@ -1570,13 +1627,13 @@ impl<'a> Visit<'a> for X<'_> {
     }
 
     fn visit_identifier_reference(&mut self, i: &IdentifierReference<'a>) {
-        let Some(s) = self.sym_of(i) else { return };
+        let s = self.sym_of(i);
         let is_type = i.reference_id.get().is_some_and(|r| {
             let f = self.sc.get_reference(r).flags();
             f.is_type() && !f.is_value()
         });
         let kind = if is_type { RefKind::Type } else { self.role(i.span) };
-        let ex = self.ex(Ex::Sym(s));
+        let ex = self.ex(s.map_or(Ex::Global(nm(&i.name)), Ex::Sym));
         self.push_ref(Target::Ex(ex), kind, i.span.start);
     }
 

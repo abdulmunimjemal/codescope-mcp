@@ -98,10 +98,20 @@ pub enum Ty {
     Union(Box<[TyId]>),
     Inter(Box<[TyId]>),
     Shape(ShapeIx),
-    /// Parameters, whether the last one is a rest parameter, return type.
-    Fn(Box<[TyId]>, bool, TyId),
+    Fn(FnIx),
     This(ThisCtx),
     Index(TyId, Option<Name>),
+    /// `T[K]` where `K` is itself a type.
+    IndexTy(TyId, TyId),
+    Keyof(TyId),
+    /// `check extends pattern ? yes : no`
+    Cond([TyId; 4]),
+    /// `infer X` inside a conditional's pattern.
+    Infer(SymIx),
+    /// `...T` inside a tuple.
+    Spread(TyId),
+    /// `{ [K in C]: V }`: K, C, V.
+    MapOver(SymIx, TyId, TyId),
     Module(Str, Option<Name>),
     /// `{ [K in keyof T]: V }` where `V` does not depend on `T`.
     Mapped(TyId),
@@ -220,8 +230,8 @@ pub enum SymSrc {
     Import(Str, ImportName),
     Typed(TyId),
     Init(ExId),
-    /// A generic parameter, with its constraint.
-    TypeParam(Option<TyId>),
+    /// A generic parameter, with its constraint and default.
+    TypeParam(Option<TyId>, Option<TyId>),
     /// `import A = B.C`
     AliasTy(TyId),
 }
@@ -291,6 +301,9 @@ pub struct FileFacts {
     pub spec_refs: Vec<(Str, Name)>,
     pub exports: Vec<(Name, Export)>,
     pub stars: Vec<Str>,
+    /// Declarations inside `declare module "x"` (or `declare global`, `None`),
+    /// and top-level ones of a `.d.ts` that is not a module.
+    pub ambient: Vec<(Option<Str>, DefIx)>,
     /// Every module specifier the file mentions.
     pub specs: Vec<Str>,
     pub parse_errors: u32,
