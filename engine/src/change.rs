@@ -1,0 +1,587 @@
+//! What a change really does: the project is linked twice, as it was and as it
+//! is, and the two are compared. A reference that pointed at something before and
+//! points at nothing now is broken. No guessing, and nothing kept on disk.
+
+use crate::facts::*;
+use crate::git::{self, FileChange, moved};
+use crate::graph::{Graph, Node, title};
+use crate::link::Gid;
+use crate::project::{Cache, Parsed, Project, Times, build, parse_text, read, supported};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum What {
+    Removed,
+    Signature,
+    Body,
+    Added,
+}
+
+pub struct Changed {
+    pub what: What,
+    /// In the current project, except for `Removed`, which is in the old one.
+    pub def: Gid,
+    /// Where a removed definition went, if it only moved.
+    pub moved_to: Option<Gid>,
+}
+
+pub struct Broken {
+    pub at: (u32, u32),
+    /// The old definition it pointed at.
+    pub was: Gid,
+    /// The value is no longer typed well enough to say.
+    pub unsure: bool,
+}
+
+pub struct BadCall {
+    pub at: (u32, u32),
+    pub to: Gid,
+    pub passes: u8,
+    pub needs: (u32, Option<u32>),
+}
+
+/// An object written for an interface that now requires more.
+pub struct Lacks {
+    pub at: (u32, u32),
+    pub member: Gid,
+}
+
+pub struct TestHit {
+    pub file: u32,
+    /// Steps from the change. 0: the test itself changed.
+    pub distance: u32,
+    /// Titles of the test blocks reached, nearest first.
+    pub names: Vec<String>,
+    /// The definition the path enters through.
+    pub via: Option<Gid>,
+}
+
+pub struct Check {
+    /// What the working tree was compared with, in words.
+    pub base: String,
+    pub now: Project,
+    pub old: Project,
+    pub changed: Vec<Changed>,
+    pub broken: Vec<Broken>,
+    pub bad_calls: Vec<BadCall>,
+    pub lacks: Vec<Lacks>,
+    /// Imports of names a project file does not export, in changed files.
+    pub bad_imports: Vec<(u32, u32)>,
+    pub tests: Vec<TestHit>,
+    /// Test files that load changed code without a provable call into it.
+    pub loading_tests: Vec<u32>,
+    /// Untyped references that share a changed member's name.
+    pub unsure: Vec<(Gid, Vec<(u32, u32)>)>,
+    /// Changed files this engine cannot read.
+    pub unread: Vec<String>,
+    /// Changed files with syntax errors: their answers are incomplete.
+    pub syntax: Vec<u32>,
+    pub files_changed: usize,
+    /// Changed lines outside any definition run when these files load.
+    pub top_level: Vec<u32>,
+}
+
+type Key = (String, bool, u32);
+
+/// Definitions by a name that survives edits: title, whether it is a type, and
+/// which of several with that title.
+fn keyed(f: &FileFacts) -> FxHashMap<Key, DefIx> {
+    let mut n: FxHashMap<(String, bool), u32> = FxHashMap::default();
+    let mut out = FxHashMap::default();
+    for i in 0..f.defs.len() as u32 {
+        let k = (title(f, i), matches!(f.defs[i as usize].kind, Kind::Interface | Kind::Type | Kind::Namespace));
+        let c = n.entry(k.clone()).or_default();
+        out.insert((k.0, k.1, *c), i);
+        *c += 1;
+    }
+    out
+}
+
+/// Text with whitespace collapsed, so that reformatting is not a change.
+fn squash(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn slice(text: &str, a: u32, b: u32) -> &str {
+    text.get(a as usize..b as usize).unwrap_or("")
+}
+
+struct Pair<'a> {
+    old: Option<(u32, &'a str)>,
+    new: Option<(u32, &'a str)>,
+    change: &'a FileChange,
+}
+
+pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<Check, String> {
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    if !git::has_head(&root) {
+        return Err("no git commit here to compare with".into());
+    }
+    let (mut label, mut commit) = match base {
+        Some(b) => (b.to_string(), git::base(&root, b)?),
+        None => ("the last commit".to_string(), "HEAD".to_string()),
+    };
+    let (read_now, changes) = std::thread::scope(|s| {
+        let c = s.spawn(|| {
+            let mut c = git::changes(&root, &commit)?;
+            // A clean tree on a branch: the change is the branch.
+            if c.is_empty()
+                && base.is_none()
+                && let Some((point, name)) = git::branch_point(&root)
+            {
+                c = git::changes(&root, &point)?;
+                label = format!("{name}, where this branch started");
+                commit = point;
+            }
+            Ok::<_, String>(c)
+        });
+        let mut times = Times::default();
+        let (files, skipped) = read(&root, cache, &mut times);
+        (((files, skipped), times), c.join().expect("git thread"))
+    });
+    let mut changes = changes?;
+    let ((files, skipped), times) = read_now;
+
+    let mut unread: Vec<String> = vec![];
+    changes.retain(|c| {
+        let p = c.new.as_deref().or(c.old.as_deref()).unwrap_or("");
+        let ours = supported(p);
+        if !ours && !p.is_empty() {
+            unread.push(p.to_string());
+        }
+        ours
+    });
+    // A file the project scan leaves out (ignored, generated, too big) is left out here too.
+    let known: FxHashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    changes.retain(|c| c.new.as_deref().is_none_or(|p| known.contains(p)));
+
+    let old_paths: Vec<&str> = changes.iter().filter_map(|c| c.old.as_deref()).collect();
+    let old_texts: FxHashMap<&str, String> = old_paths
+        .iter()
+        .zip(git::show(&root, &commit, &old_paths)?)
+        .filter_map(|(p, t)| Some((*p, t?)))
+        .collect();
+    let new_texts: FxHashMap<&str, String> = changes
+        .iter()
+        .filter_map(|c| c.new.as_deref())
+        .map(|p| (p, std::fs::read(root.join(p)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()))
+        .collect();
+
+    // The project as it was: every unchanged file is shared with the current one.
+    let changed_now: FxHashSet<&str> = changes.iter().filter_map(|c| c.new.as_deref()).collect();
+    let mut old_files: Vec<Parsed> = files.iter().filter(|f| !changed_now.contains(f.path.as_str())).cloned().collect();
+    old_files.extend(old_texts.iter().map(|(p, t)| parse_text(p, t)));
+    old_files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+
+    let (now, old) = rayon::join(
+        || build(&root, files, skipped, times),
+        || build(&root, old_files, vec![], Times::default()),
+    );
+    let ix = |p: &Project| -> FxHashMap<String, u32> {
+        p.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i as u32)).collect()
+    };
+    let (now_ix, old_ix) = (ix(&now), ix(&old));
+    let pairs: Vec<Pair> = changes
+        .iter()
+        .map(|c| Pair {
+            old: c.old.as_deref().and_then(|p| Some((*old_ix.get(p)?, old_texts.get(p)?.as_str()))),
+            new: c.new.as_deref().and_then(|p| Some((*now_ix.get(p)?, new_texts.get(p)?.as_str()))),
+            change: c,
+        })
+        .collect();
+
+    let (g, og) = (Graph::new(&now), Graph::new(&old));
+    let (changed, survives, top_level) = compare(&g, &og, &pairs);
+    let broken = broken(&g, &og, &pairs, &now_ix, &survives);
+    let bad_calls = bad_calls(&g, &changed);
+    let lacks = lacks(&g, &changed);
+    let bad_imports = bad_imports(&g, &pairs);
+    let (tests, loading_tests) = tests(&g, &og, &changed, &broken, &top_level);
+    let unsure = changed
+        .iter()
+        .filter(|c| c.what != What::Added)
+        .filter_map(|c| {
+            let graph = if c.what == What::Removed { &og } else { &g };
+            // For something removed, only what the current code still says matters.
+            let name = &graph.def(c.def).name;
+            let at: Vec<(u32, u32)> = if c.what == What::Removed {
+                if og.possible(c.def).is_empty() { vec![] } else { g.possible_named(name) }
+            } else {
+                g.possible(c.def).to_vec()
+            };
+            (!at.is_empty()).then_some((c.def, at))
+        })
+        .collect();
+    let syntax =
+        pairs.iter().filter_map(|p| p.new).map(|n| n.0).filter(|f| g.facts(*f).parse_errors > 0).collect();
+    let files_changed = changes.len();
+    drop(pairs);
+    Ok(Check {
+        base: label,
+        changed,
+        broken,
+        bad_calls,
+        lacks,
+        bad_imports,
+        tests,
+        loading_tests,
+        unsure,
+        unread,
+        syntax,
+        files_changed,
+        top_level,
+        now,
+        old,
+    })
+}
+
+/// Old definition -> the same definition now.
+type Survives = FxHashMap<Gid, Gid>;
+
+fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Vec<u32>) {
+    let mut out: Vec<Changed> = vec![];
+    let mut survives = Survives::default();
+    let mut top_level = vec![];
+    for p in pairs {
+        let old = p.old.map(|(f, t)| (f, t, og.facts(f), keyed(og.facts(f))));
+        let new = p.new.map(|(f, t)| (f, t, g.facts(f), keyed(g.facts(f))));
+        if let (Some((of, ot, off, ok)), Some((nf, nt, nff, nk))) = (&old, &new) {
+            let trivial = only_comments(p.change, ot, nt);
+            for (k, &od) in ok {
+                let Some(&nd) = nk.get(k) else { continue };
+                survives.insert(Gid { file: *of, def: od }, Gid { file: *nf, def: nd });
+                if trivial {
+                    continue;
+                }
+                let (a, b) = (&off.defs[od as usize], &nff.defs[nd as usize]);
+                let sig = |t: &str, d: &Def| squash(slice(t, d.start, d.body.unwrap_or(d.end)));
+                let body = |t: &str, d: &Def| d.body.map(|b| squash(slice(t, b, d.end)));
+                let what = if sig(ot, a) != sig(nt, b) {
+                    What::Signature
+                } else if body(ot, a) != body(nt, b) {
+                    What::Body
+                } else {
+                    continue;
+                };
+                out.push(Changed { what, def: Gid { file: *nf, def: nd }, moved_to: None });
+            }
+            if !trivial && top_level_changed(p.change, off, nff, ot, nt) {
+                top_level.push(*nf);
+            }
+        }
+        for (side, other, what) in [(&old, &new, What::Removed), (&new, &old, What::Added)] {
+            let Some((f, _, _, keys)) = side else { continue };
+            for (k, &d) in keys {
+                if other.as_ref().is_none_or(|o| !o.3.contains_key(k)) {
+                    out.push(Changed { what, def: Gid { file: *f, def: d }, moved_to: None });
+                }
+            }
+        }
+    }
+    prune(g, og, &mut out);
+    // Removed here and added there under the same name is a move.
+    let added: Vec<Gid> = out.iter().filter(|c| c.what == What::Added).map(|c| c.def).collect();
+    for c in out.iter_mut().filter(|c| c.what == What::Removed) {
+        let d = og.def(c.def);
+        let mut same = added.iter().filter(|a| {
+            let n = g.def(**a);
+            n.name == d.name && n.kind == d.kind && a.file != c.def.file
+        });
+        if let (Some(a), None) = (same.next(), same.next()) {
+            c.moved_to = Some(*a);
+        }
+    }
+    let path = |c: &Changed| if c.what == What::Removed { og.at(c.def) } else { g.at(c.def) };
+    out.sort_by_cached_key(|c| (c.what, path(c)));
+    (out, survives, top_level)
+}
+
+/// Keep the level a person would name: a function, not the helpers inside it; a
+/// method, not the class around it.
+fn prune(g: &Graph, og: &Graph, out: &mut Vec<Changed>) {
+    let side = |c: &Changed| c.what == What::Removed;
+    let set: FxHashMap<(bool, Gid), What> = out.iter().map(|c| ((side(c), c.def), c.what)).collect();
+    let mut drop: FxHashSet<(bool, Gid)> = FxHashSet::default();
+    for c in out.iter() {
+        let graph = if side(c) { og } else { g };
+        let facts = graph.facts(c.def.file);
+        let mut at = facts.defs[c.def.def as usize].parent;
+        while let Some(p) = at {
+            let up = Gid { file: c.def.file, def: p };
+            let kind = facts.defs[p as usize].kind;
+            if let Some(w) = set.get(&(side(c), up)) {
+                let inside = matches!(kind, Kind::Function | Kind::Method | Kind::Test);
+                if inside || *w == c.what && matches!(w, What::Added | What::Removed) {
+                    drop.insert((side(c), c.def));
+                } else if *w == What::Body || matches!(kind, Kind::Interface | Kind::Type | Kind::Enum) {
+                    // The member says it more precisely.
+                    drop.insert((side(c), up));
+                }
+            }
+            at = facts.defs[p as usize].parent;
+        }
+        // Declared inside a function that did not itself change its name: noise.
+        let d = graph.def(c.def);
+        if matches!(c.what, What::Added | What::Removed)
+            && d.parent.is_some_and(|p| matches!(facts.defs[p as usize].kind, Kind::Function | Kind::Method | Kind::Test))
+        {
+            drop.insert((side(c), c.def));
+        }
+    }
+    out.retain(|c| !drop.contains(&(side(c), c.def)));
+}
+
+fn lines(t: &str) -> Vec<&str> {
+    t.lines().collect()
+}
+
+/// Do all changed lines hold nothing but comments or space?
+fn only_comments(c: &FileChange, old: &str, new: &str) -> bool {
+    let blank = |l: &&str| {
+        let l = l.trim();
+        l.is_empty() || l.starts_with("//") || l.starts_with("/*") || l.starts_with("* ") || l == "*" || l == "*/"
+    };
+    let part = |t: &[&str], at: u32, n: u32| {
+        n == 0 || t.get(at as usize - 1..(at + n - 1) as usize).is_some_and(|s| s.iter().all(|l| blank(l)))
+    };
+    let (o, n) = (lines(old), lines(new));
+    c.hunks.iter().all(|h| part(&o, h.old, h.old_len) && part(&n, h.new, h.new_len))
+}
+
+/// Did code outside every definition change? Imports do not count.
+fn top_level_changed(c: &FileChange, of: &FileFacts, nf: &FileFacts, ot: &str, nt: &str) -> bool {
+    let loose = |f: &FileFacts, text: &[&str], at: u32, n: u32| {
+        (at..at + n).any(|l| {
+            let s = text.get(l as usize - 1).map_or("", |s| s.trim());
+            let plain = s.is_empty() || s.starts_with("//") || s.starts_with('*') || s.starts_with("/*")
+                || s.starts_with("import ") || s.starts_with("export {") || s.starts_with("export *")
+                || s.starts_with('}') || s.starts_with("from ");
+            !plain
+                && !f.defs.iter().any(|d| d.line <= l && l <= d.end_line)
+                && f.refs.iter().any(|r| r.line == l && !matches!(r.kind, RefKind::Import | RefKind::Export))
+        })
+    };
+    let (o, n) = (lines(ot), lines(nt));
+    c.hunks.iter().any(|h| loose(of, &o, h.old, h.old_len) || loose(nf, &n, h.new, h.new_len))
+}
+
+fn broken(g: &Graph, og: &Graph, pairs: &[Pair], now_ix: &FxHashMap<String, u32>, survives: &Survives) -> Vec<Broken> {
+    let by_old: FxHashMap<u32, &Pair> = pairs.iter().filter_map(|p| Some((p.old?.0, p))).collect();
+    // Old file -> (now file, for changed files: refs by line).
+    let mut lines_of: FxHashMap<u32, FxHashMap<u32, Vec<u32>>> = FxHashMap::default();
+    let by_line = |f: u32, facts: &FileFacts| -> FxHashMap<u32, Vec<u32>> {
+        let _ = f;
+        let mut m: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        for (i, r) in facts.refs.iter().enumerate() {
+            m.entry(r.line).or_default().push(i as u32);
+        }
+        for v in m.values_mut() {
+            v.sort_by_key(|i| facts.refs[*i as usize].pos);
+        }
+        m
+    };
+    let mut out: Vec<Broken> = vec![];
+    let mut seen: FxHashSet<(u32, u32)> = FxHashSet::default();
+    for e in &og.p.links.edges {
+        // The definition is in an unchanged file and so is the reference: nothing to look at
+        // unless what lies between them changed, which shows as a missing edge.
+        let (of, or) = (e.file, e.rf);
+        let facts = og.facts(of);
+        let (nf, nr) = match by_old.get(&of) {
+            None => {
+                let Some(&nf) = now_ix.get(og.path(of)) else { continue };
+                (nf, or)
+            }
+            Some(p) => {
+                let Some((nf, _)) = p.new else { continue };
+                let r = &facts.refs[or as usize];
+                let Some(line) = moved(&p.change.hunks, r.line) else { continue };
+                let olds = lines_of.entry(of).or_insert_with(|| by_line(of, facts));
+                let Some(nth) = olds[&r.line].iter().position(|i| *i == or) else { continue };
+                let key = u32::MAX - nf;
+                let news = lines_of.entry(key).or_insert_with(|| by_line(nf, g.facts(nf)));
+                let Some(&nr) = news.get(&line).and_then(|v| v.get(nth)) else { continue };
+                (nf, nr)
+            }
+        };
+        if g.targets(nf, nr).next().is_some() || !seen.insert((nf, nr)) {
+            continue;
+        }
+        let unsure = g.is_possible(nf, nr) && (survives.contains_key(&e.to) || !by_old.contains_key(&e.to.file));
+        out.push(Broken { at: (nf, nr), was: e.to, unsure });
+    }
+    // `a.b.c`, or an import and its uses: report the first thing that fails, not each echo.
+    out.sort_by_key(|b| (b.unsure, b.at.0, g.rf(b.at).line, g.rf(b.at).pos));
+    out.dedup_by(|a, b| a.at.0 == b.at.0 && g.rf(a.at).line == g.rf(b.at).line && a.was == b.was);
+    out
+}
+
+/// Signatures of a definition, or of a class's constructor.
+pub fn signatures<'p>(g: &Graph<'p>, d: Gid) -> Vec<&'p Func> {
+    let facts = g.facts(d.file);
+    let def = g.def(d);
+    let of = |def: &'p Def| -> Vec<&'p Func> {
+        if !def.funcs.is_empty() {
+            return def.funcs.iter().map(|f| &facts.funcs[*f as usize]).collect();
+        }
+        match def.init.map(|e| &facts.exs[e as usize]) {
+            Some(Ex::Fn(f)) => vec![&facts.funcs[*f as usize]],
+            _ => vec![],
+        }
+    };
+    if def.kind == Kind::Class {
+        let ctor = name("constructor");
+        return def
+            .shape
+            .and_then(|s| facts.shapes[s as usize].members.iter().find(|m| m.name == ctor))
+            .and_then(|m| m.def)
+            .map_or(vec![], |c| of(&facts.defs[c as usize]));
+    }
+    of(def)
+}
+
+fn bad_calls(g: &Graph, changed: &[Changed]) -> Vec<BadCall> {
+    let mut out = vec![];
+    for c in changed.iter().filter(|c| c.what == What::Signature) {
+        let d = g.def(c.def);
+        // JavaScript lets a call leave arguments out.
+        if g.path(c.def.file).rsplit('.').next().is_some_and(|e| matches!(e, "js" | "jsx" | "mjs" | "cjs")) {
+            continue;
+        }
+        let to = match (&*d.name, d.owner) {
+            ("constructor", Some(o)) => Gid { file: c.def.file, def: o },
+            _ => c.def,
+        };
+        let sigs = signatures(g, to);
+        if sigs.is_empty() || (d.ty.is_some() && d.funcs.is_empty()) {
+            continue;
+        }
+        let min = sigs.iter().map(|s| s.required).min().unwrap_or(0);
+        let max = if sigs.iter().any(|s| s.rest) { None } else { sigs.iter().map(|s| s.params.len() as u32).max() };
+        for u in g.uses(to) {
+            let r = g.rf(u);
+            let Some(n) = r.argc else { continue };
+            let fits = sigs.iter().any(|s| n as u32 >= s.required && (s.rest || n as usize <= s.params.len()));
+            // `<Component/>` and `new` through a subclass are other kinds of call.
+            if !fits && r.kind != RefKind::Jsx && g.targets(u.0, u.1).count() == 1 {
+                out.push(BadCall { at: u, to, passes: n, needs: (min, max) });
+            }
+        }
+    }
+    out.sort_by_key(|b| (b.at.0, g.rf(b.at).line));
+    out
+}
+
+/// Object literals for a type that gained a required member they do not have.
+fn lacks(g: &Graph, changed: &[Changed]) -> Vec<Lacks> {
+    let mut out = vec![];
+    for c in changed.iter().filter(|c| matches!(c.what, What::Added | What::Signature)) {
+        let facts = g.facts(c.def.file);
+        let d = g.def(c.def);
+        let Some(o) = d.owner else { continue };
+        let owner = &facts.defs[o as usize];
+        if !matches!(owner.kind, Kind::Interface | Kind::Type) {
+            continue;
+        }
+        let Some(shape) = facts.shapes.iter().find(|s| s.owner == Some(o)) else { continue };
+        if shape.members.iter().any(|m| m.def == Some(c.def.def) && m.optional) {
+            continue;
+        }
+        let mut seen: FxHashSet<(u32, ShapeIx)> = FxHashSet::default();
+        for m in shape.members.iter().filter_map(|m| m.def) {
+            for u in g.uses(Gid { file: c.def.file, def: m }) {
+                let Target::Key(s, _) = g.rf(u).target else { continue };
+                if !seen.insert((u.0, s)) {
+                    continue;
+                }
+                let lit = &g.facts(u.0).shapes[s as usize];
+                if lit.spreads.is_empty() && !lit.members.iter().any(|m| m.name == name(&d.name)) {
+                    out.push(Lacks { at: u, member: c.def });
+                }
+            }
+        }
+    }
+    out.sort_by_key(|l| (l.at.0, g.rf(l.at).line));
+    out
+}
+
+fn bad_imports(g: &Graph, pairs: &[Pair]) -> Vec<(u32, u32)> {
+    let mut out = vec![];
+    for (f, _) in pairs.iter().filter_map(|p| p.new) {
+        for (i, r) in g.facts(f).refs.iter().enumerate() {
+            if let Target::Spec(s) = r.target
+                && g.targets(f, i as u32).next().is_none()
+                && g.p.is_missing(f, &g.facts(f).spec_refs[s as usize])
+            {
+                out.push((f, i as u32));
+            }
+        }
+    }
+    out.dedup_by_key(|u| (u.0, g.rf(*u).line));
+    out
+}
+
+fn tests(g: &Graph, og: &Graph, changed: &[Changed], broken: &[Broken], top_level: &[u32]) -> (Vec<TestHit>, Vec<u32>) {
+    let mut start: Vec<Gid> = changed.iter().filter(|c| c.what != What::Removed).map(|c| c.def).collect();
+    // What used a removed definition behaves differently now.
+    for b in broken {
+        if let Node::Def(d) = g.user(b.at) {
+            start.push(d);
+        }
+    }
+    let _ = og;
+    let seen = g.reach(&start);
+    let mut hits: FxHashMap<u32, Vec<(u32, Option<String>, Node)>> = FxHashMap::default();
+    let mut ran: FxHashSet<u32> = top_level.iter().copied().collect();
+    for (n, (d, _)) in &seen {
+        let (f, name) = match n {
+            Node::Def(x) => (x.file, (g.def(*x).kind == Kind::Test).then(|| g.title(*x))),
+            Node::File(f) => {
+                ran.insert(*f);
+                (*f, None)
+            }
+        };
+        if g.is_test(f) && has_tests(g, f) {
+            hits.entry(f).or_default().push((*d, name, *n));
+        }
+    }
+    let mut out: Vec<TestHit> = hits
+        .into_iter()
+        .map(|(file, mut v)| {
+            v.sort_by(|a, b| (a.0, a.1.is_none(), &a.1).cmp(&(b.0, b.1.is_none(), &b.1)));
+            let distance = v[0].0;
+            let mut via = v[0].2;
+            while let Some((d, Some(prev))) = seen.get(&via)
+                && *d > 0
+            {
+                via = *prev;
+                if !matches!(via, Node::Def(d) if d.file == file) {
+                    break;
+                }
+            }
+            let mut names: Vec<String> = v.into_iter().filter_map(|x| x.1).collect();
+            // `suite` says nothing once `suite > case` is there.
+            let all = names.clone();
+            names.retain(|n| !all.iter().any(|m| m.len() > n.len() && m.starts_with(n.as_str()) && m[n.len()..].starts_with(" > ")));
+            names.dedup();
+            TestHit { file, distance, names, via: if let Node::Def(d) = via { Some(d) } else { None } }
+        })
+        .collect();
+    out.sort_by_key(|t| (t.distance, t.file));
+    let sure: FxHashSet<u32> = out.iter().map(|t| t.file).collect();
+    let mut from: Vec<u32> = start.iter().map(|d| d.file).chain(ran).collect();
+    from.sort_unstable();
+    from.dedup();
+    let mut loading: Vec<u32> =
+        g.loaders(&from).into_iter().filter(|f| g.is_test(*f) && has_tests(g, *f) && !sure.contains(f)).collect();
+    loading.sort_unstable();
+    (out, loading)
+}
+
+/// A file of tests, not a helper or fixture beside them.
+pub fn has_tests(g: &Graph, f: u32) -> bool {
+    let p = g.path(f);
+    let n = p.rsplit('/').next().unwrap_or(p);
+    g.facts(f).defs.iter().any(|d| d.kind == Kind::Test) || n.contains(".test.") || n.contains(".spec.")
+}

@@ -11,6 +11,7 @@ use crate::facts::{name as nm, *};
 use bumpalo::Bump;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -30,7 +31,7 @@ pub enum Dest {
 
 pub struct File {
     pub path: String,
-    pub facts: FileFacts,
+    pub facts: Arc<FileFacts>,
     pub dests: FxHashMap<Str, Dest>,
 }
 
@@ -144,6 +145,15 @@ pub fn link(files: &[File]) -> Links {
     out.overrides.sort_unstable();
     out.overrides.dedup();
     out
+}
+
+/// Can `name` be imported from file `f`?
+pub fn exports(files: &[File], f: u32, name: Name) -> bool {
+    let (empty, arena) = (Ambient::default(), Bump::new());
+    let ev = Eval::new(files, &empty, &arena);
+    !matches!(ev.export(f, name), Exported::Missing)
+        || !matches!(ev.export(f, MODULE_EXPORTS), Exported::Missing)
+        || files[f as usize].facts.exports.is_empty() && files[f as usize].facts.stars.is_empty()
 }
 
 /// What the engine believes about every reference on a line. For debugging.

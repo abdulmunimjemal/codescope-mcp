@@ -7,6 +7,7 @@ use oxc_resolver::{ResolveOptions, Resolver, TsconfigDiscovery};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
@@ -19,6 +20,23 @@ pub struct Project {
     pub links: Links,
     pub skipped: Vec<String>,
     pub times: Times,
+}
+
+impl Project {
+    /// Does `(module, name)` in file `f` ask a project file for something it does not export?
+    pub fn is_missing(&self, f: u32, (spec, name): &(Str, Name)) -> bool {
+        match self.files[f as usize].dests.get(spec) {
+            Some(Dest::File(d)) => !crate::link::exports(&self.files, *d, *name),
+            Some(Dest::Missing) => spec.starts_with('.') && supported_or_bare(spec),
+            _ => false,
+        }
+    }
+}
+
+/// `./style.css` is somebody else's business; `./store` and `./store.js` are ours.
+fn supported_or_bare(spec: &str) -> bool {
+    let last = spec.rsplit('/').next().unwrap_or(spec);
+    !last.contains('.') || supported(last)
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -85,26 +103,56 @@ fn resolver() -> Resolver {
     })
 }
 
-pub fn load(root: &Path) -> Project {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let mut times = Times::default();
-    let t = Instant::now();
-    let (paths, mut skipped) = walk(&root);
-    times.walk = t.elapsed();
+/// One file's facts, shared between snapshots of the project.
+#[derive(Clone)]
+pub struct Parsed {
+    pub path: String,
+    pub facts: Arc<FileFacts>,
+}
 
+/// What identifies a file's content without reading it.
+#[derive(PartialEq, Eq, Clone, Copy)]
+struct Stamp(u64, std::time::SystemTime, u64);
+
+fn stamp(m: &std::fs::Metadata) -> Option<Stamp> {
+    #[cfg(unix)]
+    let (ino, changed) = {
+        use std::os::unix::fs::MetadataExt;
+        (m.ino(), m.ctime_nsec() as u64 ^ (m.ctime() as u64).rotate_left(32))
+    };
+    #[cfg(not(unix))]
+    let (ino, changed) = (0u64, 0u64);
+    Some(Stamp(m.len() ^ ino.rotate_left(24), m.modified().ok()?, changed))
+}
+
+/// Facts by path, for a process that answers more than once. Facts depend only
+/// on a file's own text, so reusing them can never make an answer stale.
+#[derive(Default)]
+pub struct Cache(Mutex<FxHashMap<PathBuf, (Stamp, Arc<FileFacts>)>>);
+
+/// Every source file under `root`, parsed, and the files left out.
+pub fn read(root: &Path, cache: Option<&Cache>, times: &mut Times) -> (Vec<Parsed>, Vec<String>) {
     let t = Instant::now();
-    let parsed: Vec<Result<File, String>> = paths
+    let (paths, mut skipped) = walk(root);
+    times.walk = t.elapsed();
+    let t = Instant::now();
+    let parsed: Vec<Result<Parsed, String>> = paths
         .par_iter()
         .map(|p| {
-            let path = rel(&root, p);
-            match std::fs::read(p) {
-                Ok(b) => {
-                    let text = String::from_utf8_lossy(&b);
-                    let facts = extract(&path, &text);
-                    Ok(File { path, facts, dests: FxHashMap::default() })
-                }
-                Err(_) => Err(path),
+            let path = rel(root, p);
+            let st = cache.and_then(|_| stamp(&std::fs::metadata(p).ok()?));
+            if let (Some(c), Some(st)) = (cache, st)
+                && let Some((old, facts)) = c.0.lock().expect("cache").get(p)
+                && *old == st
+            {
+                return Ok(Parsed { path, facts: facts.clone() });
             }
+            let Ok(b) = std::fs::read(p) else { return Err(path) };
+            let facts = Arc::new(extract(&path, &String::from_utf8_lossy(&b)));
+            if let (Some(c), Some(st)) = (cache, st) {
+                c.0.lock().expect("cache").insert(p.clone(), (st, facts.clone()));
+            }
+            Ok(Parsed { path, facts })
         })
         .collect();
     let mut files = Vec::with_capacity(parsed.len());
@@ -115,17 +163,31 @@ pub fn load(root: &Path) -> Project {
         }
     }
     times.parse = t.elapsed();
+    (files, skipped)
+}
 
+pub fn parse_text(path: &str, text: &str) -> Parsed {
+    Parsed { path: path.to_string(), facts: Arc::new(extract(path, text)) }
+}
+
+/// Is this a file the engine can read?
+pub fn supported(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, e)| EXTS.contains(&e))
+}
+
+pub fn build(root: &Path, files: Vec<Parsed>, skipped: Vec<String>, mut times: Times) -> Project {
     let t = Instant::now();
+    let mut files: Vec<File> =
+        files.into_iter().map(|p| File { path: p.path, facts: p.facts, dests: FxHashMap::default() }).collect();
     let index: FxHashMap<PathBuf, u32> =
         files.iter().enumerate().map(|(i, f)| (root.join(&f.path), i as u32)).collect();
-    let packages = workspace_packages(&root, &files);
+    let packages = workspace_packages(root, &files);
     let res = resolver();
     let dests: Vec<FxHashMap<Str, Dest>> = files
         .par_iter()
         .map(|f| {
             let abs = root.join(&f.path);
-            f.facts.specs.iter().map(|s| (s.clone(), resolve_one(&res, &root, &abs, s, &index, &packages))).collect()
+            f.facts.specs.iter().map(|s| (s.clone(), resolve_one(&res, root, &abs, s, &index, &packages))).collect()
         })
         .collect();
     for (f, d) in files.iter_mut().zip(dests) {
@@ -136,7 +198,14 @@ pub fn load(root: &Path) -> Project {
     let t = Instant::now();
     let links = link(&files);
     times.link = t.elapsed();
-    Project { root, files, links, skipped, times }
+    Project { root: root.to_path_buf(), files, links, skipped, times }
+}
+
+pub fn load(root: &Path, cache: Option<&Cache>) -> Project {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut times = Times::default();
+    let (files, skipped) = read(&root, cache, &mut times);
+    build(&root, files, skipped, times)
 }
 
 /// Workspace packages by name, so `@scope/pkg` works before `npm install` ran.
@@ -161,12 +230,35 @@ fn probe(base: &Path, index: &FxHashMap<PathBuf, u32>) -> Option<u32> {
         return Some(i);
     }
     let s = base.to_string_lossy();
-    for e in EXTS {
+    for e in ["ts", "tsx", "d.ts", "mts", "cts", "js", "jsx", "mjs", "cjs"] {
         if let Some(&i) = index.get(Path::new(&format!("{s}.{e}"))) {
             return Some(i);
         }
     }
     EXTS.iter().find_map(|e| index.get(&base.join(format!("index.{e}"))).copied())
+}
+
+fn relative(from: &Path, spec: &str, index: &FxHashMap<PathBuf, u32>) -> Option<u32> {
+    let mut base = from.parent()?.to_path_buf();
+    for part in spec.split('/') {
+        match part {
+            "." | "" => {}
+            ".." => {
+                base.pop();
+            }
+            p => base.push(p),
+        }
+    }
+    // TypeScript sources are imported by the name of their output.
+    let s = base.to_string_lossy();
+    for (js, ts) in [(".js", &[".ts", ".tsx", ".d.ts"][..]), (".jsx", &[".tsx"]), (".mjs", &[".mts", ".d.mts"]), (".cjs", &[".cts", ".d.cts"])] {
+        if let Some(stem) = s.strip_suffix(js)
+            && let Some(i) = ts.iter().find_map(|e| index.get(Path::new(&format!("{stem}{e}"))))
+        {
+            return Some(*i);
+        }
+    }
+    probe(&base, index)
 }
 
 fn resolve_one(
@@ -177,6 +269,13 @@ fn resolve_one(
     index: &FxHashMap<PathBuf, u32>,
     packages: &FxHashMap<String, PathBuf>,
 ) -> Dest {
+    // Relative imports resolve against the files of this snapshot, so a version
+    // from git resolves correctly even where the disk has moved on.
+    if spec.starts_with('.')
+        && let Some(i) = relative(from, spec, index)
+    {
+        return Dest::File(i);
+    }
     if let Ok(r) = res.resolve_file(from, spec) {
         let p = r.path();
         if let Some(&i) = index.get(p) {

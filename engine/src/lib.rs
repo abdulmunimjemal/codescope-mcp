@@ -1,0 +1,10 @@
+//! CodeScope: what does a change to this code really affect?
+
+pub mod extract;
+pub mod facts;
+pub mod link;
+pub mod project;
+pub mod git;
+pub mod graph;
+pub mod change;
+pub mod answer;
