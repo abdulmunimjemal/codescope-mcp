@@ -9,6 +9,12 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() {
     let root = std::env::args().nth(1).unwrap_or_else(|| ".".into());
     let p = project::load(std::path::Path::new(&root));
+    if std::env::args().nth(2).as_deref() == Some("--explain") {
+        let a = std::env::args().nth(3).unwrap();
+        let (path, line) = a.rsplit_once(':').unwrap();
+        print!("{}", link::explain(&p.files, path, line.parse().unwrap()));
+        return;
+    }
     let t = p.times;
     let defs: usize = p.files.iter().map(|f| f.facts.defs.len()).sum();
     let refs: usize = p.files.iter().map(|f| f.facts.refs.len()).sum();

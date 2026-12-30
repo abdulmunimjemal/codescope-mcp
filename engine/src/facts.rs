@@ -298,6 +298,8 @@ pub struct FileFacts {
     pub syms: Vec<Sym>,
     pub refs: Vec<Ref>,
     pub ctxs: Vec<Ctx>,
+    /// Where a call's own result is wanted.
+    pub call_ctx: rustc_hash::FxHashMap<ExId, CtxIx>,
     pub spec_refs: Vec<(Str, Name)>,
     pub exports: Vec<(Name, Export)>,
     pub stars: Vec<Str>,

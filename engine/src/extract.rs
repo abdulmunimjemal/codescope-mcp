@@ -237,6 +237,8 @@ impl<'s> X<'s> {
                 && let Some(init) = &p.initializer
             {
                 let e = self.lower(init);
+                let p = self.ex(Ex::Param(fx, i as u32));
+                let e = self.ex(Ex::OneOf([p, e].into()));
                 self.f.syms[s as usize].src = SymSrc::Init(e);
             } else {
                 self.bind_param(pat, ty, fx, i as u32);
@@ -327,6 +329,10 @@ impl<'s> X<'s> {
                     self.f.ctxs.push(c);
                     self.f.shapes[s].ctx = Some(self.f.ctxs.len() as u32 - 1);
                 }
+            }
+            Ex::Call(..) | Ex::New(..) => {
+                self.f.ctxs.push(c);
+                self.f.call_ctx.insert(e, self.f.ctxs.len() as u32 - 1);
             }
             Ex::OneOf(xs) => {
                 for x in xs.clone() {

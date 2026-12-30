@@ -62,6 +62,8 @@ struct Ambient {
     adds: FxHashMap<Gid, Vec<Gid>>,
     /// Declarations that add to something defined outside the project.
     outside: FxHashSet<Gid>,
+    /// Members those add, by name.
+    outside_members: FxHashSet<Name>,
 }
 
 fn ambient(files: &[File]) -> Ambient {
@@ -95,6 +97,12 @@ fn ambient(files: &[File]) -> Ambient {
                     }
                 },
             }
+        }
+    }
+    for g in &out.outside {
+        let facts = &files[g.file as usize].facts;
+        if let Some(s) = facts.defs[g.def as usize].shape {
+            out.outside_members.extend(facts.shapes[s as usize].members.iter().map(|m| m.name));
         }
     }
     out
@@ -135,6 +143,55 @@ pub fn link(files: &[File]) -> Links {
     out.possible.sort_unstable();
     out.overrides.sort_unstable();
     out.overrides.dedup();
+    out
+}
+
+/// What the engine believes about every reference on a line. For debugging.
+pub fn explain(files: &[File], path: &str, line: u32) -> String {
+    use std::fmt::Write;
+    let (amb, arena) = (ambient(files), Bump::new());
+    let mut ev = Eval::new(files, &amb, &arena);
+    let mut out = String::new();
+    let Some(f) = files.iter().position(|f| f.path == path) else { return format!("no file {path}") };
+    let facts = &files[f].facts;
+    for r in facts.refs.iter().filter(|r| r.line == line) {
+        ev.start();
+        let (defs, unknown) = ev.resolve(f as u32, r.target);
+        let at: Vec<_> = defs
+            .iter()
+            .map(|g| (ev.files[g.file as usize].path.as_str(), ev.def(*g).line, &*ev.def(*g).name))
+            .collect();
+        let _ = write!(out, "{:?} @{} unknown={unknown} {at:?}", r.kind, r.pos);
+        if let Target::Ex(e) = r.target
+            && let Ex::Member(o, _) = facts.exs[e as usize]
+        {
+            let v = ev.ex(f as u32, o);
+            let s = format!("{v:?}");
+            let _ = write!(out, "\n    on {:?}\n    = {}", facts.exs[o as usize], s.chars().take(700).collect::<String>());
+        }
+        out.push('\n');
+    }
+    // The contexts of functions written on the line, outermost last.
+    for (i, func) in facts.funcs.iter().enumerate() {
+        let mut c = func.ctx;
+        while let Some(cx) = c {
+            if i as u32 == u32::MAX {
+                break;
+            }
+            ev.start();
+            let v = ev.expected(f as u32, cx);
+            let s = format!("{v:?}");
+            if std::env::var("FN").is_ok_and(|n| n == i.to_string()) {
+                let _ = writeln!(out, "fn {i} {:?} = {}", facts.ctxs[cx as usize], s.chars().take(900).collect::<String>());
+            }
+            c = match facts.ctxs[cx as usize] {
+                Ctx::Elem(u) => Some(u),
+                Ctx::Prop(s, _) => facts.shapes[s as usize].ctx,
+                Ctx::Ret(f) => facts.funcs[f as usize].ctx,
+                _ => None,
+            };
+        }
+    }
     out
 }
 
@@ -458,7 +515,8 @@ impl<'g, 'a> Eval<'g, 'a> {
         let mut d: Vec<Gid> = l.hits.into_iter().flat_map(|(d, _)| d).collect();
         d.sort_unstable();
         d.dedup();
-        (d, l.unknown)
+        let unknown = l.unknown || (d.is_empty() && self.amb.outside_members.contains(&name));
+        (d, unknown)
     }
 
     // ── Modules ───────────────────────────────────────────────────────────
@@ -724,7 +782,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                         _ => v,
                     };
                 }
-                self.arg_type(v, i, f, args, targs)
+                self.arg_type(v, i, f, args, targs, Some(call))
             }
         }
     }
@@ -740,16 +798,25 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     /// Type of parameter `i` of `callee`, given the call it is made with.
-    fn arg_type(&mut self, callee: V<'a>, i: u32, f: u32, args: &'g [ExId], targs: &'g [TyId]) -> V<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn arg_type(
+        &mut self,
+        callee: V<'a>,
+        i: u32,
+        f: u32,
+        args: &'g [ExId],
+        targs: &'g [TyId],
+        site: Option<ExId>,
+    ) -> V<'a> {
         match *callee.0 {
             N::Over(g, env) => match self.pick(g.file, &self.def(g).funcs, env, f, args, Some(i as usize)) {
-                Some(fx) => self.fn_arg(g.file, fx, env, i, f, args, targs),
+                Some(fx) => self.fn_arg(g.file, fx, env, i, f, args, targs, site),
                 None => self.unknown,
             },
-            N::Fn(cf, fx, env) => self.fn_arg(cf, fx, env, i, f, args, targs),
+            N::Fn(cf, fx, env) => self.fn_arg(cf, fx, env, i, f, args, targs, site),
             N::StdFn(s, name, a) if i == 0 => self.std_callback(s, name, a),
             N::Shape(sf, s, env) => match self.pick(sf, &self.facts(sf).shapes[s as usize].calls, env, f, args, Some(i as usize)) {
-                Some(fx) => self.fn_arg(sf, fx, env, i, f, args, targs),
+                Some(fx) => self.fn_arg(sf, fx, env, i, f, args, targs, site),
                 None => self.unknown,
             },
             N::Inst(g, a) => {
@@ -759,14 +826,23 @@ impl<'g, 'a> Eval<'g, 'a> {
                     && let Some(fx) =
                         self.pick(g.file, &self.facts(g.file).shapes[s as usize].calls, env, f, args, Some(i as usize))
                 {
-                    return self.fn_arg(g.file, fx, env, i, f, args, targs);
+                    return self.fn_arg(g.file, fx, env, i, f, args, targs, site);
                 }
-                let vs: Vec<_> = self.bases(g, env).into_iter().map(|b| self.arg_type(b, i, f, args, targs)).collect();
+                let vs: Vec<_> = self.bases(g, env).into_iter().map(|b| self.arg_type(b, i, f, args, targs, site)).collect();
                 self.known(vs)
             }
-            N::Ext => self.ext,
+            N::Ext => {
+                // `external(ours, x => ...)`: `x` may well be ours.
+                let mut vs: Vec<V> = targs.iter().map(|t| self.ty(f, *t, &[])).collect();
+                for (j, a) in args.iter().enumerate() {
+                    if j != i as usize {
+                        vs.push(self.ex(f, *a));
+                    }
+                }
+                self.outside(&vs)
+            }
             N::Union(u) | N::Inter(u) => {
-                let vs: Vec<_> = u.iter().map(|v| self.arg_type(*v, i, f, args, targs)).collect();
+                let vs: Vec<_> = u.iter().map(|v| self.arg_type(*v, i, f, args, targs, site)).collect();
                 self.known(vs)
             }
             _ => self.param_of(callee, i),
@@ -774,9 +850,9 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fn_arg(&mut self, cf: u32, fx: FnIx, env: Env<'a>, i: u32, f: u32, args: &'g [ExId], targs: &'g [TyId]) -> V<'a> {
+    fn fn_arg(&mut self, cf: u32, fx: FnIx, env: Env<'a>, i: u32, f: u32, args: &'g [ExId], targs: &'g [TyId], site: Option<ExId>) -> V<'a> {
         let func = &self.facts(cf).funcs[fx as usize];
-        let env = self.infer(cf, func, env, f, args, targs, Some(i as usize));
+        let env = self.infer(cf, func, env, f, args, targs, Some(i as usize), site);
         let v = self.v(N::Fn(cf, fx, env));
         self.param_of(v, i)
     }
@@ -1313,7 +1389,11 @@ impl<'g, 'a> Eval<'g, 'a> {
                 N::Inst(..) | N::Inter(_) => None,
                 _ => miss,
             },
-            Ty::Global(G_ARRAY | G_READONLY_ARRAY | G_ITERABLE | G_ASYNC_ITERABLE | G_SET, a) if a.len() == 1 => match *v.0 {
+            Ty::Global(
+                G_ARRAY | G_READONLY_ARRAY | G_ITERABLE | G_ASYNC_ITERABLE | G_SET | G_ITERATOR | G_ASYNC_ITERATOR | G_GENERATOR
+                | G_ASYNC_GENERATOR | G_ITERABLE_ITERATOR | G_ASYNC_ITERABLE_ITERATOR | G_READONLY_SET,
+                a,
+            ) if !a.is_empty() => match *v.0 {
                 N::Std(Std::Tuple | Std::Array | Std::Set, _) => {
                     let e = self.elem(v);
                     self.matches(e, f, a[0], env, out, d + 1).filter(|r| *r)
@@ -2043,40 +2123,57 @@ impl<'g, 'a> Eval<'g, 'a> {
             let fun = &funcs[**fx as usize];
             args.len() >= fun.required as usize && (fun.rest || args.len() <= fun.params.len())
         };
+        let mut maybe = None;
         for fx in fs.iter().filter(arity) {
             let fun = &funcs[*fx as usize];
             let fixed = fun.params.len() - fun.rest as usize;
-            let ok = args.iter().take(fixed).enumerate().all(|(i, a)| {
-                let Some((_, Some(t))) = fun.params.get(i) else { return true };
+            let mut ok = Some(true);
+            for (i, a) in args.iter().take(fixed).enumerate() {
+                let Some((_, Some(t))) = fun.params.get(i) else { continue };
                 let p = self.ty(cf, *t, env);
                 // Its own shape is known even while its parameters are not.
-                let a = match (&self.facts(f).exs[*a as usize], typing) {
-                    (Ex::Fn(_) | Ex::Obj(_), _) => self.ex(f, *a),
-                    (_, Some(t)) if t == i => return true,
-                    _ => self.ex(f, *a),
-                };
-                self.fits(a, p, 0)
-            });
-            if ok {
-                return Some(*fx);
+                let literal = matches!(self.facts(f).exs[*a as usize], Ex::Fn(_) | Ex::Obj(_));
+                if typing == Some(i) && !literal {
+                    continue;
+                }
+                let a = self.ex(f, *a);
+                ok = both(ok, self.fits(a, p, 0));
+                if ok == Some(false) {
+                    break;
+                }
             }
+            match ok {
+                Some(true) => return Some(*fx),
+                None => maybe = maybe.or(Some(*fx)),
+                Some(false) => {}
+            }
+        }
+        if maybe.is_some() {
+            return maybe;
         }
         fs.iter().find(arity).or(fs.last()).copied()
     }
 
-    /// False only when a value of type `a` certainly cannot be passed as `p`.
-    fn fits(&mut self, a: V<'a>, p: V<'a>, d: u32) -> bool {
+    /// Can a value of type `a` be passed as `p`? `None`: only if an outside type allows it.
+    fn fits(&mut self, a: V<'a>, p: V<'a>, d: u32) -> Option<bool> {
         if d > 4 {
-            return true;
+            return Some(true);
         }
         let callable = |v: V| matches!(v.0, N::Fn(..) | N::Over(..));
-        match (*a.0, *p.0) {
-            (_, N::Unknown | N::Ext) | (N::Unknown | N::Ext | N::Prim, _) => true,
+        let ok = match (*a.0, *p.0) {
+            (_, N::Unknown) | (N::Unknown | N::Ext | N::Prim, _) => true,
+            (_, N::Ext) => return None,
             (N::Lit(a), N::Lit(p)) => a == p,
             (N::Str | N::Lit(_), N::Str | N::Lit(_)) => true,
-            (_, N::Union(ps)) => ps.iter().any(|p| self.fits(a, *p, d + 1)),
-            (N::Union(xs), _) => xs.iter().any(|x| self.fits(*x, p, d + 1)),
-            (_, N::Inter(ps)) => ps.iter().all(|p| self.fits(a, *p, d + 1)),
+            (_, N::Union(ps)) => return self.any_fits(ps.iter().map(|p| (a, *p)).collect(), d),
+            (N::Union(xs), _) => return self.any_fits(xs.iter().map(|x| (*x, p)).collect(), d),
+            (_, N::Inter(ps)) => {
+                let mut all = Some(true);
+                for p in ps {
+                    all = both(all, self.fits(a, *p, d + 1));
+                }
+                return all;
+            }
             (N::Str | N::Lit(_), _) => false,
             (_, N::Str | N::Lit(_) | N::Prim) => false,
             _ if callable(a) => match *p.0 {
@@ -2091,18 +2188,34 @@ impl<'g, 'a> Eval<'g, 'a> {
             (N::Shape(..) | N::Inst(..), _) if callable(p) => false,
             (N::Shape(af, s, _), N::Shape(..) | N::Inst(..)) => {
                 // A literal member decides between `{ type: 'a' }` and `{ type: 'b' }`.
-                self.facts(af).shapes[s as usize].members.iter().take(12).all(|m| {
-                    let Some(x) = m.ex else { return true };
+                for m in self.facts(af).shapes[s as usize].members.iter().take(12) {
+                    let Some(x) = m.ex else { continue };
                     if !matches!(self.facts(af).exs[x as usize], Ex::Lit(_)) {
-                        return true;
+                        continue;
                     }
                     let av = self.ex(af, x);
                     let pv = self.member_value(p, m.name);
-                    self.fits(av, pv, d + 1)
-                })
+                    if self.fits(av, pv, d + 1) == Some(false) {
+                        return Some(false);
+                    }
+                }
+                true
             }
             _ => true,
+        };
+        Some(ok)
+    }
+
+    fn any_fits(&mut self, pairs: Vec<(V<'a>, V<'a>)>, d: u32) -> Option<bool> {
+        let mut best = Some(false);
+        for (a, p) in pairs {
+            match self.fits(a, p, d + 1) {
+                Some(true) => return Some(true),
+                None => best = None,
+                _ => {}
+            }
         }
+        best
     }
 
     fn arg(&mut self, f: u32, args: &[ExId], i: usize) -> V<'a> {
@@ -2161,8 +2274,9 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             N::Omit(v, _) => self.call(v, f, args, targs),
             N::Ext => {
-                // `wrap(projectThing)` may hand the thing back.
-                let vs = self.exs(f, args);
+                // `wrap(projectThing)` or `make<Thing>()` may hand the thing back.
+                let mut vs = self.exs(f, args);
+                vs.extend(targs.iter().map(|t| self.ty(f, *t, &[])));
                 self.outside(&vs)
             }
             _ => self.unknown,
@@ -2172,7 +2286,7 @@ impl<'g, 'a> Eval<'g, 'a> {
     fn call_fn(&mut self, cf: u32, fx: FnIx, env: Env<'a>, f: u32, args: &'g [ExId], targs: &'g [TyId]) -> V<'a> {
         let func = &self.facts(cf).funcs[fx as usize];
         if let Some(r) = func.ret {
-            let env = self.infer(cf, func, env, f, args, targs, None);
+            let env = self.infer(cf, func, env, f, args, targs, None, None);
             return self.ty(cf, r, env);
         }
         if !func.has_body {
@@ -2198,6 +2312,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         args: &'g [ExId],
         targs: &'g [TyId],
         skip: Option<usize>,
+        site: Option<ExId>,
     ) -> Env<'a> {
         if func.tparams.is_empty() {
             return env;
@@ -2206,7 +2321,17 @@ impl<'g, 'a> Eval<'g, 'a> {
         for (i, &tp) in func.tparams.iter().enumerate() {
             let v = match targs.get(i) {
                 Some(t) => Some(self.ty(f, *t, &[])),
-                None => self.infer_one(cf, func, tp, f, args, skip).or_else(|| self.default_of(cf, tp, &out)),
+                None => self.infer_one(cf, func, tp, f, args, skip)
+                    .or_else(|| {
+                        // `const s: Store<User> = make(x => ...)`: read it off what is wanted.
+                        let c = *self.facts(f).call_ctx.get(&site?)?;
+                        let want = self.expected(f, c);
+                        if matches!(want.0, N::Unknown | N::Ext | N::Prim) {
+                            return None;
+                        }
+                        self.unify(cf, func.ret?, tp, want, 0)
+                    })
+                    .or_else(|| self.default_of(cf, tp, &out)),
             };
             if let Some(v) = v {
                 out.push(((cf, tp), v));
