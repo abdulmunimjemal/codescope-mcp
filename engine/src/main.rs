@@ -94,6 +94,22 @@ fn debug(a: &[String]) -> Result<String, String> {
             let (path, line) = at.rsplit_once(':').ok_or("FILE:LINE")?;
             return Ok(link::explain(&p.files, path, line.parse().map_err(|_| "FILE:LINE")?));
         }
+        (Some("--absent"), _) => {
+            let line = |f: &link::File, l: u32| {
+                let t = std::fs::read_to_string(p.root.join(&f.path)).unwrap_or_default();
+                t.lines().nth(l as usize - 1).unwrap_or("").trim().chars().take(140).collect::<String>()
+            };
+            return Ok(p
+                .links
+                .absent
+                .iter()
+                .map(|(f, r)| {
+                    let (f, r) = (&p.files[*f as usize], &p.files[*f as usize].facts.refs[*r as usize]);
+                    let n = codescope::graph::ref_name(&f.facts, r).map(|n| n.to_string()).unwrap_or_default();
+                    format!("{}:{}: .{n} | {}\n", f.path, r.line, line(f, r.line))
+                })
+                .collect());
+        }
         (Some("--dump"), Some(file)) => std::fs::write(file, dump(&p)).map_err(|e| e.to_string())?,
         _ => {}
     }

@@ -183,6 +183,8 @@ pub struct Def {
     pub init: Option<ExId>,
     /// `class A extends <expr>`.
     pub extends: Option<ExId>,
+    /// `class A extends B<these>`
+    pub extends_args: Vec<TyId>,
     /// Interface `extends` and class `implements`.
     pub bases: Vec<TyId>,
     /// Generic parameters, in order.
@@ -209,6 +211,8 @@ pub struct Shape {
     pub index: Option<TyId>,
     /// Call signatures: `{ (x: A): B }`.
     pub calls: Vec<FnIx>,
+    /// Some member's name is only known when the code runs.
+    pub open: bool,
     pub ctx: Option<CtxIx>,
 }
 

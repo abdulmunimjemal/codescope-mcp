@@ -1,7 +1,7 @@
 //! Answers as short plain text, written for an agent's context window. Every
 //! list says how long it really is; nothing is cut without saying so.
 
-use crate::change::{Check, What, signatures};
+use crate::change::{Check, What};
 use crate::facts::*;
 use crate::graph::{Graph, Node};
 use crate::link::Gid;
@@ -386,6 +386,95 @@ fn needs((min, max): (u32, Option<u32>)) -> String {
     }
 }
 
+/// Places in the code under the thing they are about.
+struct Section<'a, 'p> {
+    g: &'a Graph<'p>,
+    t: &'a Texts<'p>,
+    limit: usize,
+    groups: Vec<(String, Vec<((u32, u32), String)>)>,
+}
+
+impl Section<'_, '_> {
+    fn add(&mut self, head: String, at: (u32, u32), note: String) {
+        match self.groups.iter_mut().find(|g| g.0 == head) {
+            Some(g) => g.1.push((at, note)),
+            None => self.groups.push((head, vec![(at, note)])),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.groups.iter().map(|g| g.1.len()).sum()
+    }
+
+    fn write(self, out: &mut String, title: &str) {
+        if self.groups.is_empty() {
+            return;
+        }
+        let total = self.len();
+        let _ = writeln!(out, "\n{title}: {}", plural(total, "place"));
+        // Every group gets its share before any gets more.
+        let share = (self.limit / self.groups.len()).max(3);
+        let shown = if self.limit == usize::MAX { usize::MAX } else { 30 };
+        for (head, at) in self.groups.iter().take(shown) {
+            let _ = writeln!(out, "  {head}");
+            for ((f, r), note) in at.iter().take(share) {
+                let line = self.g.rf((*f, *r)).line;
+                let _ = writeln!(out, "    {}:{line}: {}{note}", self.g.path(*f), self.t.line(*f, line, 100));
+            }
+            if at.len() > share {
+                let mut files: Vec<u32> = at[share..].iter().map(|x| x.0.0).collect();
+                files.dedup();
+                let names: Vec<&str> = files.iter().map(|f| self.g.path(*f)).collect();
+                let _ = writeln!(out, "    … {} more in {}", at.len() - share, some(&names, 6));
+            }
+        }
+        if self.groups.len() > shown {
+            let _ = writeln!(out, "  … {} more groups", self.groups.len() - shown);
+        }
+    }
+}
+
+/// Everything that is certainly wrong now, most basic first.
+fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, limit: usize) -> Vec<(&'static str, Section<'a, 'p>)> {
+    let section = || Section { g, t, limit, groups: vec![] };
+    let mut gone = section();
+    for b in c.broken.iter().filter(|b| !b.unsure && !b.echo) {
+        let name = &og.def(b.was).name;
+        let now = match b.now {
+            Some(n) if g.def(n).name != *name => format!("renamed to `{}`, {}", g.def(n).name, g.at(n)),
+            Some(n) if g.path(n.file) != og.path(b.was.file) => format!("now in {}", g.at(n)),
+            Some(n) if g.def(n).exported != og.def(b.was).exported => format!("no longer exported from {}", g.at(n)),
+            Some(n) => format!("still at {}, but not reachable from here any more", g.at(n)),
+            None => "removed".into(),
+        };
+        gone.add(format!("{} ({}): {now}", og.title(b.was), og.at(b.was)), b.at, String::new());
+    }
+    for (head, at) in &mut gone.groups {
+        let n = c.broken.iter().filter(|b| b.echo && head.starts_with(&format!("{} ({})", og.title(b.was), og.at(b.was)))).count();
+        if n > 0 {
+            let _ = write!(head, ". Fixing {} also fixes {}", if at.len() == 1 { "this" } else { "these" }, plural(n, "more use"));
+        }
+    }
+    let mut imports = section();
+    for u in &c.bad_imports {
+        imports.add("the module does not export this".into(), *u, String::new());
+    }
+    let mut calls = section();
+    for b in &c.bad_calls {
+        calls.add(format!("{} {} ({})", g.title(b.to), needs(b.needs), g.at(b.to)), b.at, format!("  passes {}", b.passes));
+    }
+    let mut lacks = section();
+    for l in &c.lacks {
+        lacks.add(format!("`{}` is now required ({})", g.title(l.member), g.at(l.member)), l.at, String::new());
+    }
+    vec![
+        ("BROKEN", gone),
+        ("BROKEN IMPORTS", imports),
+        ("WRONG NUMBER OF ARGUMENTS", calls),
+        ("OBJECTS MISSING A MEMBER", lacks),
+    ]
+}
+
 pub fn check(c: &Check, all: bool) -> String {
     let (g, og) = (Graph::new(&c.now), Graph::new(&c.old));
     let (t, limit) = (Texts::new(&c.now), if all { usize::MAX } else { SHORT });
@@ -394,7 +483,6 @@ pub fn check(c: &Check, all: bool) -> String {
         return format!("Nothing changed since {}.\n", c.base);
     }
     let _ = writeln!(out, "Compared with {}: {} changed.", c.base, plural(c.files_changed, "source file"));
-    let at = |u: (u32, u32)| format!("  {}:{}: {}", g.path(u.0), g.rf(u).line, t.line(u.0, g.rf(u).line, 110));
     let more = |out: &mut String, n: usize| {
         if n > limit {
             let _ = writeln!(out, "  … {} more", n - limit);
@@ -405,64 +493,72 @@ pub fn check(c: &Check, all: bool) -> String {
         let v: Vec<&str> = c.syntax.iter().map(|f| g.path(*f)).collect();
         let _ = writeln!(out, "\nSYNTAX ERRORS in {}. Fix these first: answers about them are incomplete.", some(&v, 8));
     }
-    let sure: Vec<_> = c.broken.iter().filter(|b| !b.unsure).collect();
-    let problems = sure.len() + c.bad_calls.len() + c.bad_imports.len() + c.lacks.len();
-    if !sure.is_empty() {
-        let _ = writeln!(out, "\nBROKEN: {} to something that is gone", plural(sure.len(), "reference"));
-        for b in sure.iter().take(limit) {
-            let to = c.changed.iter().find(|x| x.what == What::Removed && x.def == b.was).and_then(|x| x.moved_to);
-            let to = to.map_or(String::new(), |m| format!(", now in {}", g.at(m)));
-            let _ = writeln!(out, "{}\n      was {} ({}){to}", at(b.at), og.title(b.was), og.at(b.was));
-        }
-        more(&mut out, sure.len());
+    let problems = problems(c, &g, &og, &t, limit);
+    let count: usize = problems.iter().map(|p| p.1.len()).sum();
+    for (title, s) in problems {
+        s.write(&mut out, title);
     }
-    if !c.bad_imports.is_empty() {
-        let _ = writeln!(out, "\nBROKEN IMPORTS: {}", c.bad_imports.len());
-        for u in c.bad_imports.iter().take(limit) {
-            let _ = writeln!(out, "{}", at(*u));
-        }
-        more(&mut out, c.bad_imports.len());
+    let mut other = Section { g: &g, t: &t, limit, groups: vec![] };
+    for r in &c.retargeted {
+        other.add(
+            format!("{}, was {} ({})", describe(&g, r.now), og.title(r.was), og.at(r.was)),
+            r.at,
+            String::new(),
+        );
     }
-    if !c.bad_calls.is_empty() {
-        let _ = writeln!(out, "\nCALLS THAT NO LONGER FIT: {}", c.bad_calls.len());
-        for b in c.bad_calls.iter().take(limit) {
-            let _ = writeln!(out, "{}\n      passes {}, {} {}", at(b.at), b.passes, g.title(b.to), needs(b.needs));
-        }
-        more(&mut out, c.bad_calls.len());
-    }
-    if !c.lacks.is_empty() {
-        let _ = writeln!(out, "\nOBJECTS MISSING A NEW MEMBER: {}", c.lacks.len());
-        for l in c.lacks.iter().take(limit) {
-            let _ = writeln!(out, "{}\n      has no `{}`, required by {}", at(l.at), g.def(l.member).name, g.at(l.member));
-        }
-        more(&mut out, c.lacks.len());
-    }
-    if problems == 0 && c.syntax.is_empty() && !c.changed.is_empty() {
-        let _ = writeln!(out, "\nNothing broken: every reference that worked before still points at something.");
+    other.write(&mut out, "SAME CODE, NEW MEANING: these lines were not edited but now point at");
+    let edited = !c.changed.is_empty() || !c.moved_files.is_empty() || !c.top_level.is_empty();
+    if count == 0 && c.syntax.is_empty() && c.files_changed > 0 {
+        let _ = writeln!(
+            out,
+            "\n{}",
+            if edited {
+                "Nothing broken in names, imports, argument counts or required members. (Types and behaviour: not checked.)"
+            } else {
+                "Only comments, formatting or imports changed. Nothing broken, nothing to test."
+            }
+        );
     }
 
-    if !c.changed.is_empty() {
+    if !c.changed.is_empty() || !c.moved_files.is_empty() {
         let _ = writeln!(out, "\nCHANGED");
+        for (a, b) in c.moved_files.iter().take(limit) {
+            let _ = writeln!(out, "  {a} moved to {b}");
+        }
+        more(&mut out, c.moved_files.len());
         let (tests, code): (Vec<_>, Vec<_>) = c.changed.iter().partition(|x| {
             let graph = if x.what == What::Removed { &og } else { &g };
             graph.def(x.def).kind == Kind::Test || graph.is_test(x.def.file)
         });
         for x in code.iter().take(limit) {
+            let old = x.what == What::Removed;
             let word = match (x.what, x.moved_to) {
+                (What::Removed, Some(m)) if g.def(m).name != og.def(x.def).name => {
+                    format!("renamed to `{}`", g.def(m).name)
+                }
                 (What::Removed, Some(m)) => format!("moved to {}", g.at(m)),
                 (What::Removed, None) => "removed".into(),
                 (What::Added, _) => "new".into(),
                 (What::Signature, _) => "signature".into(),
                 (What::Body, _) => "body".into(),
             };
-            let graph = if x.what == What::Removed { &og } else { &g };
+            let graph = if old { &og } else { &g };
             let u = uses(graph, x.def);
-            let used = if u.all.is_empty() { "no uses".into() } else { format!("{} in {}", plural(u.all.len(), "use"), plural(u.files, "file")) };
+            let used = match u.all.len() {
+                0 => "no uses".into(),
+                n => format!("{} in {}{}", plural(n, "use"), plural(u.files, "file"), if old { " before" } else { "" }),
+            };
             let _ = writeln!(out, "  {}: {word}, {used}", describe(graph, x.def));
-            if x.what == What::Signature && !all {
-                let shown: Vec<_> = u.all.iter().filter(|u| !g.is_test(u.0)).take(4).copied().collect();
-                for s in &shown {
-                    let _ = writeln!(out, "    {}", at(*s).trim_start());
+            // Who depends on the shape that changed, unless they are listed as broken already.
+            if x.what == What::Signature {
+                let told = |s: &(u32, u32)| c.bad_calls.iter().any(|b| b.at == *s) || c.lacks.iter().any(|b| b.at == *s);
+                let shown: Vec<_> = u.all.iter().filter(|u| !g.is_test(u.0) && !told(u)).copied().collect();
+                for s in shown.iter().take(4) {
+                    let line = g.rf(*s).line;
+                    let _ = writeln!(out, "    {}:{line}: {}", g.path(s.0), t.line(s.0, line, 100));
+                }
+                if shown.len() > 4 {
+                    let _ = writeln!(out, "    … {} more outside tests: `codescope uses {}`", shown.len() - 4, g.title(x.def));
                 }
             }
         }
@@ -476,8 +572,20 @@ pub fn check(c: &Check, all: bool) -> String {
 
     if !c.unsure.is_empty() || c.broken.iter().any(|b| b.unsure) {
         let _ = writeln!(out, "\nCANNOT TELL");
-        for b in c.broken.iter().filter(|b| b.unsure).take(limit) {
-            let _ = writeln!(out, "{}\n      was {}; its type can no longer be worked out", at(b.at), og.title(b.was));
+        let v: Vec<_> = c.broken.iter().filter(|b| b.unsure).collect();
+        for b in v.iter().take(8) {
+            let line = g.rf(b.at).line;
+            let _ = writeln!(
+                out,
+                "  {}:{line}: {}  was {}; {}",
+                g.path(b.at.0),
+                t.line(b.at.0, line, 80),
+                og.title(b.was),
+                if g.rf(b.at).kind == RefKind::Key { "the object no longer matches that type" } else { "its type can no longer be worked out" }
+            );
+        }
+        if v.len() > 8 {
+            let _ = writeln!(out, "  … {} more like these", v.len() - 8);
         }
         for (d, at) in c.unsure.iter().take(8) {
             let gone = c.changed.iter().any(|x| x.what == What::Removed && x.def == *d);
@@ -486,7 +594,7 @@ pub fn check(c: &Check, all: bool) -> String {
             let _ = writeln!(
                 out,
                 "  {} of `.{}` on untyped values may be {}: {}{}",
-                at.len(),
+                plural(at.len(), "use"),
                 graph.def(*d).name,
                 graph.title(*d),
                 v.join(", "),
@@ -603,40 +711,13 @@ fn command(root: &Path, files: &[&str]) -> Option<String> {
     }
 }
 
-/// Only what a person would want to be interrupted for, or nothing.
+/// Only what is worth interrupting for, or nothing.
 pub fn urgent(c: &Check) -> Option<String> {
-    let g = Graph::new(&c.now);
-    let og = Graph::new(&c.old);
+    let (g, og) = (Graph::new(&c.now), Graph::new(&c.old));
     let t = Texts::new(&c.now);
-    let sure: Vec<_> = c.broken.iter().filter(|b| !b.unsure).collect();
-    let n = sure.len() + c.bad_calls.len() + c.bad_imports.len() + c.lacks.len();
-    if n == 0 {
-        return None;
+    let mut out = String::new();
+    for (title, s) in problems(c, &g, &og, &t, 10) {
+        s.write(&mut out, title);
     }
-    let mut lines: Vec<String> = vec![];
-    let at = |u: (u32, u32)| format!("{}:{}: {}", g.path(u.0), g.rf(u).line, t.line(u.0, g.rf(u).line, 100));
-    for b in &sure {
-        let to = c.changed.iter().find(|x| x.what == What::Removed && x.def == b.was).and_then(|x| x.moved_to);
-        let to = to.map_or(String::new(), |m| format!(", now in {}", g.at(m)));
-        lines.push(format!("{}  ({} is gone{to})", at(b.at), og.title(b.was)));
-    }
-    lines.extend(c.bad_imports.iter().map(|u| format!("{}  (no such export)", at(*u))));
-    for b in &c.bad_calls {
-        lines.push(format!("{}  (passes {}, {} {})", at(b.at), b.passes, g.title(b.to), needs(b.needs)));
-    }
-    for l in &c.lacks {
-        lines.push(format!("{}  (now needs `{}`)", at(l.at), g.def(l.member).name));
-    }
-    let shown = lines.len().min(12);
-    let mut out = format!("{} left broken by the current changes:\n", plural(n, "place"));
-    out += &lines[..shown].iter().map(|l| format!("  {l}\n")).collect::<String>();
-    if lines.len() > shown {
-        let _ = writeln!(out, "  … {} more: run `codescope check`", lines.len() - shown);
-    }
-    Some(out)
-}
-
-pub fn signature_line(g: &Graph, d: Gid) -> String {
-    let s = signatures(g, d);
-    s.first().map_or(String::new(), |f| format!("{} parameters", f.params.len()))
+    (!out.is_empty()).then(|| out.trim_start().to_string())
 }

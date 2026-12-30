@@ -43,6 +43,7 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
         argc_at: FxHashMap::default(),
         is_test: is_test_path(path),
         in_typeof: false,
+        typed: st.is_typescript(),
         cur: None,
         this: ThisCtx::None,
         fns: vec![],
@@ -93,6 +94,8 @@ struct X<'s> {
     is_test: bool,
     /// Inside `typeof a.b`, where dots are member access.
     in_typeof: bool,
+    /// TypeScript: classes declare their members.
+    typed: bool,
     cur: Option<DefIx>,
     this: ThisCtx,
     fns: Vec<FnIx>,
@@ -178,6 +181,7 @@ impl<'s> X<'s> {
             ty: None,
             init: None,
             extends: None,
+            extends_args: vec![],
             bases: vec![],
             tparams: vec![],
         });
@@ -814,11 +818,20 @@ impl<'s> X<'s> {
         d
     }
 
+    /// A member's name. A shape with a name that cannot be read is open.
+    fn key(&mut self, shape: ShapeIx, k: &PropertyKey) -> Option<Str> {
+        let n = key_name(k);
+        if n.as_ref().is_none_or(|n| n.starts_with('[')) {
+            self.f.shapes[shape as usize].open = true;
+        }
+        n
+    }
+
     fn signatures(&mut self, shape: ShapeIx, sigs: &[TSSignature]) {
         for s in sigs {
             match s {
                 TSSignature::TSPropertySignature(p) => {
-                    let Some(name) = key_name(&p.key) else { continue };
+                    let Some(name) = self.key(shape, &p.key) else { continue };
                     let ty = p.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation));
                     let kind = match p.type_annotation.as_ref().map(|t| &t.type_annotation) {
                         Some(TSType::TSFunctionType(_)) => Kind::Method,
@@ -836,7 +849,7 @@ impl<'s> X<'s> {
                     });
                 }
                 TSSignature::TSMethodSignature(m) => {
-                    let Some(name) = key_name(&m.key) else { continue };
+                    let Some(name) = self.key(shape, &m.key) else { continue };
                     let d = self.member_def(shape, &name, Kind::Method, m.key.span(), m.span);
                     let fx = self.func_at(m.span.start);
                     self.params(fx, &m.params);
@@ -1118,14 +1131,16 @@ impl<'a> Visit<'a> for X<'_> {
         }
         if let Some(h) = &c.heritage {
             let e = self.lower(&h.expression);
+            let args = self.lower_targs(&h.type_arguments);
             self.f.defs[d as usize].extends = Some(e);
+            self.f.defs[d as usize].extends_args = args.to_vec();
             self.mark(&h.expression, RefKind::Extends);
         }
         // Declare every member first so bodies can refer to later ones.
         for el in &c.body.body {
             match el {
                 ClassElement::MethodDefinition(m) => {
-                    let Some(name) = key_name(&m.key) else { continue };
+                    let Some(name) = self.key(shape, &m.key) else { continue };
                     let md = self.member_def(shape, &name, Kind::Method, m.key.span(), m.span);
                     if let Some(b) = &m.value.body {
                         self.f.defs[md as usize].body = Some(b.span.start);
@@ -1147,7 +1162,7 @@ impl<'a> Visit<'a> for X<'_> {
                     }
                 }
                 ClassElement::PropertyDefinition(p) => {
-                    let Some(name) = key_name(&p.key) else { continue };
+                    let Some(name) = self.key(shape, &p.key) else { continue };
                     let prev = std::mem::replace(
                         &mut self.this,
                         if p.r#static { ThisCtx::Static(d) } else { ThisCtx::Inst(d) },
@@ -1214,7 +1229,7 @@ impl<'a> Visit<'a> for X<'_> {
                 }
                 ObjectPropertyKind::MethodProperty(m) => {
                     self.this = ThisCtx::Shape(shape);
-                    let Some(name) = key_name(&m.key) else {
+                    let Some(name) = self.key(shape, &m.key) else {
                         self.visit_function(&m.value, ScopeFlags::Function);
                         continue;
                     };
@@ -1242,7 +1257,7 @@ impl<'a> Visit<'a> for X<'_> {
                     self.this = outer;
                     let ex = self.lower(&p.value);
                     let mut def = None;
-                    if let Some(name) = key_name(&p.key) {
+                    if let Some(name) = self.key(shape, &p.key) {
                         self.give(ex, Ctx::Prop(shape, nm(&name)));
                         self.push_ref(Target::Key(shape, nm(&name)), RefKind::Key, p.key.span().start);
                         if is_fn_like(&p.value) || owner.is_some() {
@@ -1665,6 +1680,7 @@ impl<'a> Visit<'a> for X<'_> {
                 // `this.x = value` in a class that never declared `x` (plain JavaScript).
                 Expression::ThisExpression(_) => {
                     if let ThisCtx::Inst(c) = self.this
+                        && !self.typed
                         && self.find_member(c, m.property.name.as_str()).is_none()
                         && let Some(shape) = self.f.defs[c as usize].shape
                     {

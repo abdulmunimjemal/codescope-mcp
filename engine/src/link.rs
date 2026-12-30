@@ -47,6 +47,8 @@ pub struct Links {
     pub edges: Vec<Edge>,
     /// `x.name` with an untypable receiver: (file, ref).
     pub possible: Vec<(u32, u32)>,
+    /// References to a member that their fully known type does not have.
+    pub absent: Vec<(u32, u32)>,
     /// member -> the same member on a base class or interface.
     pub overrides: Vec<(Gid, Gid)>,
     /// References whose evaluation hit a safety limit.
@@ -136,12 +138,14 @@ pub fn link(files: &[File]) -> Links {
     for p in parts {
         out.edges.extend(p.edges);
         out.possible.extend(p.possible);
+        out.absent.extend(p.absent);
         out.overrides.extend(p.overrides);
         out.limited += p.limited;
     }
     out.edges.sort_unstable_by_key(|e| (e.to, e.file, e.rf));
     out.edges.dedup_by_key(|e| (e.to, e.file, e.rf));
     out.possible.sort_unstable();
+    out.absent.sort_unstable();
     out.overrides.sort_unstable();
     out.overrides.dedup();
     out
@@ -222,6 +226,11 @@ enum Std {
     Promise,
     Record,
     Str,
+}
+
+/// JavaScript, where any object may be given new members anywhere.
+fn is_script(path: &str) -> bool {
+    path.rsplit('.').next().is_some_and(|e| matches!(e, "js" | "jsx" | "mjs" | "cjs"))
 }
 
 /// What a value can be, as far as finding definitions is concerned.
@@ -325,6 +334,8 @@ struct Eval<'g, 'a> {
     prim: V<'a>,
     str: V<'a>,
     digits: FxHashMap<Name, usize>,
+    /// Members of `Object.prototype`.
+    on_any_object: FxHashSet<Name>,
 }
 
 macro_rules! names {
@@ -375,6 +386,13 @@ impl<'g, 'a> Eval<'g, 'a> {
             prim,
             str,
             digits: (0..32).map(|i| (nm(&i.to_string()), i)).collect(),
+            on_any_object: [
+                "constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "toString",
+                "valueOf", "__proto__",
+            ]
+            .map(nm)
+            .into_iter()
+            .collect(),
         }
     }
 
@@ -473,6 +491,9 @@ impl<'g, 'a> Eval<'g, 'a> {
             out.edges.extend(defs.iter().map(|&to| Edge { file: f, rf: i as u32, to }));
             if defs.is_empty() && unknown {
                 out.possible.push((f, i as u32));
+                if !self.limited && !self.tainted && self.is_absent(f, r) {
+                    out.absent.push((f, i as u32));
+                }
             }
         }
         for (i, d) in facts.defs.iter().enumerate() {
@@ -1047,13 +1068,8 @@ impl<'g, 'a> Eval<'g, 'a> {
             Ex::This(c) => self.this(f, *c),
             Ex::Super(c) => match c {
                 ThisCtx::Inst(d) | ThisCtx::Static(d) => match facts.defs[*d as usize].extends {
-                    Some(x) => {
-                        let v = self.ex(f, x);
-                        match (*v.0, c) {
-                            (N::Static(g), ThisCtx::Inst(_)) => self.inst(g, &[]),
-                            _ => v,
-                        }
-                    }
+                    Some(x) if matches!(c, ThisCtx::Static(_)) => self.ex(f, x),
+                    Some(_) => self.bases(Gid { file: f, def: *d }, &[])[0],
                     None => self.unknown,
                 },
                 _ => self.unknown,
@@ -1651,6 +1667,34 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
     }
 
+    /// Is this a member that cannot be there? Only when the whole type is known.
+    fn is_absent(&mut self, f: u32, r: &Ref) -> bool {
+        let Target::Ex(e) = r.target else { return false };
+        let Ex::Member(o, name) = self.facts(f).exs[e as usize] else { return false };
+        if is_script(&self.files[f as usize].path) || self.amb.outside_members.contains(&name) || self.on_any_object.contains(&name) {
+            return false;
+        }
+        // `this` in an object literal is whatever the object is given to.
+        if matches!(self.facts(f).exs[o as usize], Ex::This(ThisCtx::Shape(_) | ThisCtx::None)) {
+            return false;
+        }
+        let v = self.ex(f, o);
+        self.has_not(v, name) && !self.limited && !self.tainted
+    }
+
+    fn has_not(&mut self, v: V<'a>, name: Name) -> bool {
+        match *v.0 {
+            N::Union(u) => u.iter().all(|v| self.has_not(*v, name)),
+            N::Module(f) => matches!(self.export(f, name), Exported::Missing) && !matches!(name, THEN | CATCH | FINALLY) && !is_script(&self.files[f as usize].path),
+            N::Shape(f, ..) if is_script(&self.files[f as usize].path) => false,
+            N::Inst(g, _) if is_script(&self.files[g.file as usize].path) || self.amb.outside.contains(&g) => false,
+            N::Shape(..) | N::Inst(..) | N::Inter(..) | N::Omit(..) => {
+                self.keys(v, 0).is_some_and(|k| !k.is_empty() && k.binary_search(&name).is_err())
+            }
+            _ => false,
+        }
+    }
+
     /// Names of the members of `v`, when all of them are known.
     fn keys(&mut self, v: V<'a>, d: u32) -> Option<Vec<Name>> {
         if d > 8 {
@@ -1658,7 +1702,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
         let own = |x: &Self, f: u32, s: ShapeIx| {
             let sh = &x.facts(f).shapes[s as usize];
-            (sh.index.is_none() && sh.spreads.is_empty())
+            (sh.index.is_none() && sh.spreads.is_empty() && !sh.open)
                 .then(|| sh.members.iter().filter(|m| !m.is_static).map(|m| m.name).collect::<Vec<_>>())
         };
         let mut out = match *v.0 {
@@ -1783,7 +1827,10 @@ impl<'g, 'a> Eval<'g, 'a> {
         if let Some(e) = d.extends {
             let v = self.ex(g.file, e);
             out.push(match *v.0 {
-                N::Static(b) => self.inst(b, &[]),
+                N::Static(b) => {
+                    let args = self.tys(g.file, &d.extends_args, env);
+                    self.inst(b, &args)
+                }
                 _ => v,
             });
         }
@@ -1950,7 +1997,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             N::Module(f) => {
                 let e = self.export(f, name);
                 if let Exported::Missing = e {
-                    if name == THEN {
+                    if matches!(name, THEN | CATCH | FINALLY) {
                         let l = self.list(&[v]);
                         let v = self.v(N::StdFn(Std::Promise, name, l));
                         out.values.push(v);

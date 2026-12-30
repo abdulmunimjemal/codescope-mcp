@@ -30,8 +30,19 @@ pub struct Broken {
     pub at: (u32, u32),
     /// The old definition it pointed at.
     pub was: Gid,
+    /// Where that definition is now, under whatever name.
+    pub now: Option<Gid>,
     /// The value is no longer typed well enough to say.
     pub unsure: bool,
+    /// The reference that has to be fixed first; this one only follows from it.
+    pub echo: bool,
+}
+
+/// An untouched line that silently means something else now.
+pub struct Retargeted {
+    pub at: (u32, u32),
+    pub was: Gid,
+    pub now: Gid,
 }
 
 pub struct BadCall {
@@ -64,6 +75,7 @@ pub struct Check {
     pub old: Project,
     pub changed: Vec<Changed>,
     pub broken: Vec<Broken>,
+    pub retargeted: Vec<Retargeted>,
     pub bad_calls: Vec<BadCall>,
     pub lacks: Vec<Lacks>,
     /// Imports of names a project file does not export, in changed files.
@@ -78,6 +90,8 @@ pub struct Check {
     /// Changed files with syntax errors: their answers are incomplete.
     pub syntax: Vec<u32>,
     pub files_changed: usize,
+    /// Files that only got a new path: (before, now).
+    pub moved_files: Vec<(String, String)>,
     /// Changed lines outside any definition run when these files load.
     pub top_level: Vec<u32>,
 }
@@ -101,6 +115,26 @@ fn keyed(f: &FileFacts) -> FxHashMap<Key, DefIx> {
 /// Text with whitespace collapsed, so that reformatting is not a change.
 fn squash(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The words of a definition with its own name blanked out.
+fn words(s: &str, own: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.char_indices().peekable();
+    let part = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    while let Some((i, c)) = it.next() {
+        if part(c) {
+            let mut end = i + c.len_utf8();
+            while let Some((j, d)) = it.next_if(|(_, d)| part(*d)) {
+                end = j + d.len_utf8();
+            }
+            out.push_str(if &s[i..end] == own { "\u{1}" } else { &s[i..end] });
+            out.push(' ');
+        } else if !c.is_whitespace() {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn slice(text: &str, a: u32, b: u32) -> &str {
@@ -193,10 +227,10 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
 
     let (g, og) = (Graph::new(&now), Graph::new(&old));
     let (changed, survives, top_level) = compare(&g, &og, &pairs);
-    let broken = broken(&g, &og, &pairs, &now_ix, &survives);
     let bad_calls = bad_calls(&g, &changed);
     let lacks = lacks(&g, &changed);
-    let bad_imports = bad_imports(&g, &pairs);
+    let (broken, retargeted) = broken(&g, &og, &pairs, &now_ix, &survives, &changed, &bad_calls);
+    let bad_imports = bad_imports(&g, &og, &pairs, &broken);
     let (tests, loading_tests) = tests(&g, &og, &changed, &broken, &top_level);
     let unsure = changed
         .iter()
@@ -216,11 +250,17 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     let syntax =
         pairs.iter().filter_map(|p| p.new).map(|n| n.0).filter(|f| g.facts(*f).parse_errors > 0).collect();
     let files_changed = changes.len();
+    let moved_files = changes
+        .iter()
+        .filter_map(|c| Some((c.old.clone()?, c.new.clone()?)))
+        .filter(|(a, b)| a != b)
+        .collect();
     drop(pairs);
     Ok(Check {
         base: label,
         changed,
         broken,
+        retargeted,
         bad_calls,
         lacks,
         bad_imports,
@@ -230,6 +270,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         unread,
         syntax,
         files_changed,
+        moved_files,
         top_level,
         now,
         old,
@@ -280,18 +321,44 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
         }
     }
     prune(g, og, &mut out);
-    // Removed here and added there under the same name is a move.
-    let added: Vec<Gid> = out.iter().filter(|c| c.what == What::Added).map(|c| c.def).collect();
+    // Removed here and added there under the same name is a move; added with the
+    // same text under another name is a rename.
+    let mut added: Vec<Gid> = out.iter().filter(|c| c.what == What::Added).map(|c| c.def).collect();
+    let old_text: FxHashMap<u32, &str> = pairs.iter().filter_map(|p| p.old).collect();
+    let new_text: FxHashMap<u32, &str> = pairs.iter().filter_map(|p| p.new).collect();
+    let bare = |t: &str, d: &Def| words(slice(t, d.start, d.end), &d.name);
     for c in out.iter_mut().filter(|c| c.what == What::Removed) {
         let d = og.def(c.def);
-        let mut same = added.iter().filter(|a| {
+        let same_file = |a: &Gid| og.path(c.def.file) == g.path(a.file) || pairs.iter().any(|p| p.old.map(|o| o.0) == Some(c.def.file) && p.new.map(|n| n.0) == Some(a.file));
+        let mut by_name = added.iter().filter(|a| {
             let n = g.def(**a);
-            n.name == d.name && n.kind == d.kind && a.file != c.def.file
+            n.name == d.name && n.kind == d.kind && !same_file(a)
         });
-        if let (Some(a), None) = (same.next(), same.next()) {
-            c.moved_to = Some(*a);
+        let to = match (by_name.next(), by_name.next()) {
+            (Some(a), None) => Some(*a),
+            _ => {
+                let owner = |f: &FileFacts, d: &Def| d.owner.map(|o| f.defs[o as usize].name.clone());
+                let text = bare(old_text.get(&c.def.file).copied().unwrap_or(""), d);
+                let mut alike = added.iter().filter(|a| {
+                    let n = g.def(**a);
+                    same_file(a)
+                        && n.kind == d.kind
+                        && owner(g.facts(a.file), n) == owner(og.facts(c.def.file), d)
+                        && bare(new_text.get(&a.file).copied().unwrap_or(""), n) == text
+                });
+                match (alike.next(), alike.next()) {
+                    (Some(a), None) => Some(*a),
+                    _ => None,
+                }
+            }
+        };
+        if let Some(a) = to {
+            c.moved_to = Some(a);
+            added.retain(|x| *x != a);
         }
     }
+    let gone_to: FxHashSet<Gid> = out.iter().filter_map(|c| c.moved_to).collect();
+    out.retain(|c| c.what != What::Added || !gone_to.contains(&c.def));
     let path = |c: &Changed| if c.what == What::Removed { og.at(c.def) } else { g.at(c.def) };
     out.sort_by_cached_key(|c| (c.what, path(c)));
     (out, survives, top_level)
@@ -366,12 +433,27 @@ fn top_level_changed(c: &FileChange, of: &FileFacts, nf: &FileFacts, ot: &str, n
     c.hunks.iter().any(|h| loose(of, &o, h.old, h.old_len) || loose(nf, &n, h.new, h.new_len))
 }
 
-fn broken(g: &Graph, og: &Graph, pairs: &[Pair], now_ix: &FxHashMap<String, u32>, survives: &Survives) -> Vec<Broken> {
+#[allow(clippy::too_many_arguments)]
+fn broken(
+    g: &Graph,
+    og: &Graph,
+    pairs: &[Pair],
+    now_ix: &FxHashMap<String, u32>,
+    survives: &Survives,
+    changed: &[Changed],
+    bad_calls: &[BadCall],
+) -> (Vec<Broken>, Vec<Retargeted>) {
     let by_old: FxHashMap<u32, &Pair> = pairs.iter().filter_map(|p| Some((p.old?.0, p))).collect();
-    // Old file -> (now file, for changed files: refs by line).
-    let mut lines_of: FxHashMap<u32, FxHashMap<u32, Vec<u32>>> = FxHashMap::default();
-    let by_line = |f: u32, facts: &FileFacts| -> FxHashMap<u32, Vec<u32>> {
-        let _ = f;
+    let moved_to: FxHashMap<Gid, Gid> = changed.iter().filter_map(|c| Some((c.def, c.moved_to?))).collect();
+    // The same definition in the current project.
+    let today = |d: Gid| -> Option<Gid> {
+        if by_old.contains_key(&d.file) {
+            survives.get(&d).or_else(|| moved_to.get(&d)).copied()
+        } else {
+            Some(Gid { file: *now_ix.get(og.path(d.file))?, def: d.def })
+        }
+    };
+    let by_line = |facts: &FileFacts| -> FxHashMap<u32, Vec<u32>> {
         let mut m: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
         for (i, r) in facts.refs.iter().enumerate() {
             m.entry(r.line).or_default().push(i as u32);
@@ -381,11 +463,12 @@ fn broken(g: &Graph, og: &Graph, pairs: &[Pair], now_ix: &FxHashMap<String, u32>
         }
         m
     };
+    let mut old_lines: FxHashMap<u32, FxHashMap<u32, Vec<u32>>> = FxHashMap::default();
+    let mut new_lines: FxHashMap<u32, FxHashMap<u32, Vec<u32>>> = FxHashMap::default();
     let mut out: Vec<Broken> = vec![];
+    let mut other: Vec<Retargeted> = vec![];
     let mut seen: FxHashSet<(u32, u32)> = FxHashSet::default();
     for e in &og.p.links.edges {
-        // The definition is in an unchanged file and so is the reference: nothing to look at
-        // unless what lies between them changed, which shows as a missing edge.
         let (of, or) = (e.file, e.rf);
         let facts = og.facts(of);
         let (nf, nr) = match by_old.get(&of) {
@@ -393,28 +476,75 @@ fn broken(g: &Graph, og: &Graph, pairs: &[Pair], now_ix: &FxHashMap<String, u32>
                 let Some(&nf) = now_ix.get(og.path(of)) else { continue };
                 (nf, or)
             }
+            // The same place on the same line, if the line was not touched.
             Some(p) => {
                 let Some((nf, _)) = p.new else { continue };
                 let r = &facts.refs[or as usize];
                 let Some(line) = moved(&p.change.hunks, r.line) else { continue };
-                let olds = lines_of.entry(of).or_insert_with(|| by_line(of, facts));
+                let olds = old_lines.entry(of).or_insert_with(|| by_line(facts));
                 let Some(nth) = olds[&r.line].iter().position(|i| *i == or) else { continue };
-                let key = u32::MAX - nf;
-                let news = lines_of.entry(key).or_insert_with(|| by_line(nf, g.facts(nf)));
+                let news = new_lines.entry(nf).or_insert_with(|| by_line(g.facts(nf)));
                 let Some(&nr) = news.get(&line).and_then(|v| v.get(nth)) else { continue };
                 (nf, nr)
             }
         };
-        if g.targets(nf, nr).next().is_some() || !seen.insert((nf, nr)) {
+        let now = today(e.to);
+        let r = g.rf((nf, nr));
+        if let Some(first) = g.targets(nf, nr).next() {
+            // Several old meanings: it only changed if none of them is left.
+            let same = |d: Gid| g.targets(nf, nr).any(|t| t == d);
+            if r.kind != RefKind::Key
+                && !og.targets(of, or).filter_map(today).any(same)
+                && !og.targets(of, or).any(|d| today(d).is_none() && g.def(first).name == og.def(d).name && replaced(g, og, first, d))
+                && seen.insert((nf, nr))
+            {
+                other.push(Retargeted { at: (nf, nr), was: e.to, now: first });
+            }
             continue;
         }
-        let unsure = g.is_possible(nf, nr) && (survives.contains_key(&e.to) || !by_old.contains_key(&e.to.file));
-        out.push(Broken { at: (nf, nr), was: e.to, unsure });
+        if !seen.insert((nf, nr)) {
+            continue;
+        }
+        let kept = now.is_some_and(|n| g.def(n).name == og.def(e.to).name);
+        let mut unsure = g.is_possible(nf, nr) && kept;
+        if r.kind == RefKind::Key && kept {
+            // The member is still there; what the object is for changed.
+            if bad_calls.iter().any(|b| b.at.0 == nf && (g.rf(b.at).line..g.rf(b.at).line + 6).contains(&r.line)) {
+                continue;
+            }
+            unsure = true;
+        }
+        out.push(Broken { at: (nf, nr), was: e.to, now, unsure, echo: false });
     }
-    // `a.b.c`, or an import and its uses: report the first thing that fails, not each echo.
-    out.sort_by_key(|b| (b.unsure, b.at.0, g.rf(b.at).line, g.rf(b.at).pos));
+    out.sort_by_key(|b| (b.unsure, b.was, b.at.0, g.rf(b.at).pos));
     out.dedup_by(|a, b| a.at.0 == b.at.0 && g.rf(a.at).line == g.rf(b.at).line && a.was == b.was);
-    out
+
+    // A use after a broken import, or an import of a broken re-export, is fixed by fixing that.
+    let edge = |b: &Broken| matches!(g.rf(b.at).kind, RefKind::Import | RefKind::Export);
+    let imports: FxHashSet<(u32, Gid)> =
+        out.iter().filter(|b| g.rf(b.at).kind == RefKind::Import).map(|b| (b.at.0, b.was)).collect();
+    let exports: FxHashSet<(u32, Gid)> =
+        out.iter().filter(|b| g.rf(b.at).kind == RefKind::Export).map(|b| (b.at.0, b.was)).collect();
+    for b in &mut out {
+        b.echo = if edge(b) {
+            let from = match g.rf(b.at).target {
+                Target::Spec(s) => g.p.files[b.at.0 as usize].dests.get(&g.facts(b.at.0).spec_refs[s as usize].0),
+                _ => None,
+            };
+            matches!(from, Some(crate::link::Dest::File(d)) if *d != b.at.0 && exports.contains(&(*d, b.was)))
+                || g.rf(b.at).kind == RefKind::Export && imports.contains(&(b.at.0, b.was))
+        } else {
+            imports.contains(&(b.at.0, b.was))
+        };
+    }
+    other.sort_by_key(|b| (b.was, b.at.0, g.rf(b.at).pos));
+    other.dedup_by(|a, b| a.at.0 == b.at.0 && g.rf(a.at).line == g.rf(b.at).line && a.was == b.was);
+    (out, other)
+}
+
+/// Is `new` simply what took the place of `old`: same name, same file?
+fn replaced(g: &Graph, og: &Graph, new: Gid, old: Gid) -> bool {
+    g.path(new.file) == og.path(old.file) && title(g.facts(new.file), new.def) == title(og.facts(old.file), old.def)
 }
 
 /// Signatures of a definition, or of a class's constructor.
@@ -506,13 +636,20 @@ fn lacks(g: &Graph, changed: &[Changed]) -> Vec<Lacks> {
     out
 }
 
-fn bad_imports(g: &Graph, pairs: &[Pair]) -> Vec<(u32, u32)> {
+fn bad_imports(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> Vec<(u32, u32)> {
+    let known: FxHashSet<(u32, u32)> = broken.iter().map(|b| b.at).collect();
     let mut out = vec![];
-    for (f, _) in pairs.iter().filter_map(|p| p.new) {
+    for p in pairs {
+        let Some((f, _)) = p.new else { continue };
         for (i, r) in g.facts(f).refs.iter().enumerate() {
-            if let Target::Spec(s) = r.target
-                && g.targets(f, i as u32).next().is_none()
-                && g.p.is_missing(f, &g.facts(f).spec_refs[s as usize])
+            let Target::Spec(s) = r.target else { continue };
+            let what = &g.facts(f).spec_refs[s as usize];
+            // It was already so before the change.
+            let before = |o: u32| og.facts(o).spec_refs.iter().any(|w| w == what) && og.p.is_missing(o, what);
+            if g.targets(f, i as u32).next().is_none()
+                && g.p.is_missing(f, what)
+                && !known.contains(&(f, i as u32))
+                && !p.old.is_some_and(|o| before(o.0))
             {
                 out.push((f, i as u32));
             }
