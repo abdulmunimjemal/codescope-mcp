@@ -235,7 +235,7 @@ pub fn build(root: &Path, files: Vec<Parsed>, skipped: Vec<String>, mut times: T
                 return f.facts.specs.iter().map(|s| (s.clone(), m.resolve(&f.path, s))).collect();
             }
             if let (true, Some(m)) = (f.facts.go, &golang) {
-                return f.facts.specs.iter().map(|s| (s.clone(), m.resolve(s))).collect();
+                return f.facts.specs.iter().map(|s| (s.clone(), m.resolve(&f.path, s))).collect();
             }
             let abs = root.join(&f.path);
             f.facts.specs.iter().map(|s| (s.clone(), resolve_one(&res, root, &abs, s, &index, &packages))).collect()

@@ -65,7 +65,8 @@ impl<'g, 'a> Eval<'g, 'a> {
     pub(super) fn go_export(&self, d: u32, name: Name) -> Vec<Gid> {
         let p = &self.amb.go;
         let ds = p.names.get(&(p.of[d as usize], name)).into_iter().flatten();
-        ds.filter(|g| self.def(**g).exported && !self.files[g.file as usize].path.ends_with("_test.go")).copied().collect()
+        let test = |f: u32| self.files[f as usize].path.ends_with("_test.go");
+        ds.filter(|g| self.def(**g).exported && (test(d) || !test(g.file))).copied().collect()
     }
 
     /// The import of `f` whose package calls itself `name`, whatever its path says.
@@ -140,6 +141,79 @@ impl<'g, 'a> Eval<'g, 'a> {
     /// Does `{name: ..}` after a value of this type name a field?
     pub(super) fn go_has_fields(&mut self, v: V<'a>) -> bool {
         !matches!(self.under(v).0, N::Std(..) | N::Unknown | N::Ext | N::Prim | N::Str)
+    }
+
+    /// Are `Name` keys in a literal of this type values, not fields? An outside type
+    /// may be either: it is a map when every key is a constant or variable here.
+    pub(super) fn go_is_map(&mut self, v: V<'a>, f: u32, all: ExId) -> bool {
+        match *self.under(v).0 {
+            N::Std(..) => true,
+            N::Ext | N::Unknown | N::Prim => {
+                let Ex::Array(keys) = &self.facts(f).exs[all as usize] else { return false };
+                keys.iter().all(|k| {
+                    let ds = self.resolve(f, Target::Ex(*k)).0;
+                    ds.iter().any(|d| self.def(*d).kind == Kind::Variable)
+                        || matches!(&self.facts(f).exs[*k as usize], Ex::Sym(s) if self.facts(f).syms[*s as usize].defs.is_empty())
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// Fields and methods of `v`: its own, then level by level those of what it
+    /// embeds, so that the shallowest wins.
+    pub(super) fn go_look(&mut self, v: V<'a>, name: Name, out: &mut Look<'a>, d: u32) -> bool {
+        let mut level = vec![v];
+        let mut seen: Vec<V<'a>> = vec![];
+        let mut open = false;
+        for _ in 0..12 {
+            let mut next = vec![];
+            for v in std::mem::take(&mut level) {
+                if seen.contains(&v) {
+                    continue;
+                }
+                seen.push(v);
+                let N::Inst(g, args) = *v.0 else {
+                    let mut one = Look::default();
+                    if self.look(v, name, &mut one, d + 1) {
+                        out.hits.extend(one.hits);
+                        out.values.extend(one.values);
+                        return true;
+                    }
+                    open |= !one.unknown;
+                    continue;
+                };
+                for g in std::iter::once(g).chain(self.amb.adds.get(&g).into_iter().flatten().copied()) {
+                    let def = self.def(g);
+                    let env = self.bind(g.file, &def.tparams, args);
+                    if let Some(s) = def.shape
+                        && self.shape_member(g.file, s, name, false, env, out, d)
+                    {
+                        return true;
+                    }
+                }
+                let def = self.def(g);
+                let env = self.bind(g.file, &def.tparams, args);
+                next.extend(self.bases(g, env));
+                // `type A B` has the fields of `B`.
+                if def.ty.is_some() {
+                    let u = self.under(v);
+                    if u != v && !matches!(u.0, N::Std(..) | N::Str | N::Prim | N::Fn(..)) {
+                        next.push(u);
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            level = next;
+        }
+        if open {
+            out.values.push(self.ext);
+        } else {
+            out.unknown = true;
+        }
+        false
     }
 
     /// Every method of a type or interface, its own before those it embeds.

@@ -19,8 +19,10 @@ struct G<'s> {
     types: FxHashMap<&'s str, DefIx>,
     /// Stand-ins for types declared in other files, to hang methods on.
     parts: FxHashMap<&'s str, DefIx>,
-    /// Results of the function being read, for a bare `return`.
+    /// The one value that is never of a project type.
     none: ExId,
+    /// What the types being read are for: `T{}` makes a `T`, `x T` only mentions it.
+    makes: bool,
 }
 
 pub fn extract(path: &str, text: &str) -> FileFacts {
@@ -36,6 +38,7 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
         types: FxHashMap::default(),
         parts: FxHashMap::default(),
         none: 0,
+        makes: false,
     };
     g.none = g.ex(Ex::Prim);
     g.f.quiet = std::mem::take(&mut file.comments);
@@ -119,9 +122,9 @@ fn is_basic(n: &str) -> bool {
     )
 }
 
-/// `TestX`, `BenchmarkX`, `FuzzX`, `ExampleX`: what `go test` runs.
+/// `TestX`, `FuzzX`, `ExampleX`: what `go test` runs.
 fn is_go_test(n: &str) -> bool {
-    ["Test", "Benchmark", "Fuzz", "Example"]
+    ["Test", "Fuzz", "Example"]
         .iter()
         .any(|p| n.strip_prefix(p).is_some_and(|r| !r.starts_with(|c: char| c.is_lowercase())) && n != "TestMain")
 }
@@ -277,7 +280,10 @@ impl<'s> G<'s> {
                     // `init` cannot be named, and runs when the package loads.
                     if x.recv.is_none() && !matches!(x.name.s, "init" | "_") {
                         let test = self.is_test && is_go_test(x.name.s) && x.sig.params.len() < 2;
-                        self.named_def(&x.name, if test { Kind::Test } else { Kind::Function }, x.start, x.end, x.at);
+                        let d = self.named_def(&x.name, if test { Kind::Test } else { Kind::Function }, x.start, x.end, x.at);
+                        if self.is_test && x.name.s == "TestMain" {
+                            self.f.autouse.push(d);
+                        }
                     }
                 }
             }
@@ -532,10 +538,10 @@ impl<'s> G<'s> {
                     }
                     x => g.t(x),
                 };
+                let fx = g.sig(&x.sig, vec![]);
                 for n in &r.names {
                     g.bind(n, SymSrc::Typed(ty));
                 }
-                let fx = g.sig(&x.sig, vec![]);
                 g.f.defs[d as usize].funcs.push(fx);
                 let s = g.f.defs[owner as usize].shape.expect("an owner has one");
                 g.member(s, x.name.s, d, None);
@@ -564,8 +570,10 @@ impl<'s> G<'s> {
 
     fn sig(&mut self, s: &Sig<'s>, tparams: Vec<SymIx>) -> FnIx {
         let mut f = Func { tparams, ..Func::default() };
-        for p in &s.params {
-            let mut ty = self.t(&p.ty);
+        // The types first: in `func(url string, v url.Values)` the second `url` is the package.
+        let ts: Vec<TyId> = s.params.iter().chain(&s.results).map(|p| self.t(&p.ty)).collect();
+        for (p, t) in s.params.iter().zip(&ts) {
+            let mut ty = *t;
             if p.rest {
                 ty = self.ty(Ty::Array(ty));
                 f.rest = true;
@@ -580,14 +588,13 @@ impl<'s> G<'s> {
         }
         f.required = f.params.len() as u32 - f.rest as u32;
         let mut rets = vec![];
-        for p in &s.results {
-            let ty = self.t(&p.ty);
+        for (p, ty) in s.results.iter().zip(&ts[s.params.len()..]) {
             if p.names.is_empty() {
-                rets.push(ty);
+                rets.push(*ty);
             }
             for n in &p.names {
-                self.bind(n, SymSrc::Typed(ty));
-                rets.push(ty);
+                self.bind(n, SymSrc::Typed(*ty));
+                rets.push(*ty);
             }
         }
         f.ret = Some(match rets.len() {
@@ -651,6 +658,14 @@ impl<'s> G<'s> {
         }
     }
 
+    /// The type in `T{}` and `new(T)`.
+    fn made(&mut self, e: &E<'s>) -> TyId {
+        let up = std::mem::replace(&mut self.makes, true);
+        let t = self.t(e);
+        self.makes = up;
+        t
+    }
+
     /// A type without noting that it was mentioned here.
     fn t_quiet(&mut self, e: &E<'s>) -> TyId {
         let n = self.f.refs.len();
@@ -667,7 +682,7 @@ impl<'s> G<'s> {
                     None if n.s == "string" => self.ty(Ty::GoName(nm(n.s), true, args)),
                     None => self.ty(Ty::GoName(nm(n.s), is_basic(n.s), args)),
                 };
-                self.refer(Target::Ty(t), RefKind::Type, n.pos);
+                self.refer(Target::Ty(t), if self.makes { RefKind::New } else { RefKind::Type }, n.pos);
                 t
             }
             E::Sel(x, n) => {
@@ -683,7 +698,7 @@ impl<'s> G<'s> {
                     x => self.t(x),
                 };
                 let t = self.ty(Ty::Qual(q, nm(n.s), args));
-                self.refer(Target::Ty(t), RefKind::Type, n.pos);
+                self.refer(Target::Ty(t), if self.makes { RefKind::New } else { RefKind::Type }, n.pos);
                 t
             }
             E::Paren(x) | E::Star(x) => self.name_ty(x, args),
@@ -787,7 +802,7 @@ impl<'s> G<'s> {
             E::Lit(t, v) => {
                 let on = match t {
                     Some(t) => {
-                        let t = self.t(t);
+                        let t = self.made(t);
                         self.ex(Ex::As(t))
                     }
                     None => self.ex(Ex::Unknown),
@@ -811,17 +826,19 @@ impl<'s> G<'s> {
             Some(E::Star(x)) => return self.literal(on, v, Some(x)),
             _ => (None, None),
         };
+        let mut others = vec![];
         for (k, x) in v {
             let mut inner = None;
             match k {
                 Some(E::Name(n)) if elem_t.is_none() => {
                     // A field, unless `T` is a map or array with this as a key.
+                    let f = self.ex(Ex::Field(on, nm(n.s)));
+                    self.refer(Target::Ex(f), RefKind::Key, n.pos);
                     let other = match self.find(n.s) {
                         Some(s) => self.ex(Ex::Sym(s)),
                         None => self.ex(Ex::Global(nm(n.s))),
                     };
-                    let f = self.ex(Ex::Field(on, nm(n.s), other));
-                    self.refer(Target::Ex(f), RefKind::Key, n.pos);
+                    others.push((n.pos, other));
                 }
                 Some(E::Lit(None, kv)) => {
                     let key = self.ex(Ex::Range(on, 0));
@@ -837,6 +854,14 @@ impl<'s> G<'s> {
                 self.literal(at, xv, elem_t);
             } else {
                 self.e(x);
+            }
+        }
+        if !others.is_empty() {
+            let all = others.iter().map(|o| o.1).collect::<Vec<_>>();
+            let all = self.ex(Ex::Array(all.into()));
+            for (pos, other) in others {
+                let k = self.ex(Ex::MapKey(on, other, all));
+                self.refer(Target::Ex(k), RefKind::Use, pos);
             }
         }
     }
@@ -861,7 +886,7 @@ impl<'s> G<'s> {
             let mut made = None;
             for (i, a) in c.args.iter().enumerate() {
                 if i == 0 && matches!(n.s, "new" | "make") {
-                    let t = self.t(a);
+                    let t = self.made(a);
                     made = Some(self.ex(Ex::As(t)));
                 } else {
                     xs.push(self.e(a));

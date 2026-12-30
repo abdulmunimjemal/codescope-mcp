@@ -106,8 +106,10 @@ pub enum Ex {
     Range(ExId, u8),
     /// `x[i]` or `F[int]`.
     At(ExId, Box<[TyId]>),
-    /// `T{name: ..}`: field `name` of `.0`, or where that is a map, the key `.2`.
-    Field(ExId, Name, ExId),
+    /// `T{name: ..}`: field `name` of `.0`.
+    Field(ExId, Name),
+    /// The same `name` as the value `.1`, where `.0` is a map or array; `.2` holds all its keys.
+    MapKey(ExId, ExId, ExId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -458,4 +460,11 @@ pub struct FileFacts {
     pub parse_errors: u32,
     /// The parser gave up: this file's facts are incomplete.
     pub panicked: bool,
+}
+
+impl FileFacts {
+    /// Go: is this only a stand-in for a type another file declares?
+    pub fn is_part(&self, d: DefIx) -> bool {
+        self.parts.iter().any(|p| p.1 == d)
+    }
 }

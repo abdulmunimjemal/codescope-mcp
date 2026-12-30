@@ -345,6 +345,9 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
                 if trivial {
                     continue;
                 }
+                if nff.is_part(nd) {
+                    continue;
+                }
                 let (a, b) = (&off.defs[od as usize], &nff.defs[nd as usize]);
                 let sig = |t: &str, d: &Def| squash(slice(t, d.start, d.body.unwrap_or(d.end)), py);
                 let body = |t: &str, d: &Def| d.body.map(|b| squash(slice(t, b, d.end), py));
@@ -364,7 +367,7 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
         let (was, is): (FxHashSet<DefIx>, FxHashSet<DefIx>) = pairs.iter().copied().unzip();
         for (side, known, what) in [(&old, was, What::Removed), (&new, is, What::Added)] {
             let Some((f, _, facts)) = side else { continue };
-            for def in (0..facts.defs.len() as u32).filter(|d| !known.contains(d)) {
+            for def in (0..facts.defs.len() as u32).filter(|d| !known.contains(d) && !facts.is_part(*d)) {
                 out.push(Changed { what, def: Gid { file: *f, def }, moved_to: None });
             }
         }
@@ -1133,10 +1136,12 @@ pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestH
     let beside = |f: u32| {
         around.iter().any(|a| match a.strip_suffix("conftest.py") {
             Some(dir) => g.facts(f).py && g.path(f).starts_with(dir),
+            None if a.ends_with(".go") => a.rsplit_once('/').map(|p| p.0) == g.path(f).rsplit_once('/').map(|p| p.0),
             None => *a == g.path(f),
         })
     };
-    let mut from: Vec<u32> = start.iter().map(|d| d.file).chain(ran).collect();
+    // Loading a Go package runs only its variables and `init`, which are in `ran`.
+    let mut from: Vec<u32> = start.iter().map(|d| d.file).filter(|f| !g.facts(*f).go).chain(ran).collect();
     from.sort_unstable();
     from.dedup();
     let mut loading: Vec<u32> = g.loaders(&from).into_iter().collect();

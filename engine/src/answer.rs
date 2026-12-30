@@ -56,7 +56,7 @@ fn plural(n: usize, one: &str) -> String {
 }
 
 fn describe(g: &Graph, d: Gid) -> String {
-    format!("{} {} ({})", g.at(d), g.title(d), g.def(d).kind.label())
+    format!("{} {} ({})", g.at(d), g.title(d), g.kind(d))
 }
 
 struct Uses {
@@ -464,7 +464,12 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
     for u in &c.bad_imports {
         let f = g.facts(u.0);
         let gone = matches!(g.rf(*u).target, crate::facts::Target::Spec(s) if matches!(g.p.files[u.0 as usize].dests.get(&f.spec_refs[s as usize].0), Some(crate::link::Dest::Missing)));
-        imports.add(if gone { "there is no such file" } else { "the module does not export this" }.into(), *u, String::new());
+        let why = match gone {
+            true if f.go => "there is no such package",
+            true => "there is no such file",
+            false => "the module does not export this",
+        };
+        imports.add(why.into(), *u, String::new());
     }
     let mut names = section();
     for (at, n, there) in &c.undeclared {
@@ -694,10 +699,11 @@ fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
         let _ = writeln!(out, "  … {} more", tests.len() - limit);
     }
     if tests.len() <= 12 && !tests.is_empty() {
-        let (py, js): (Vec<_>, Vec<_>) = tests.iter().partition(|h| g.facts(h.file).py);
+        let (go, rest): (Vec<_>, Vec<_>) = tests.iter().partition(|h| g.facts(h.file).go);
+        let (py, js): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).py);
         let js: Vec<&str> = js.iter().map(|h| g.path(h.file)).collect();
         let cmds = [command(&g.p.root, &js), (!py.is_empty()).then(|| pytest(g, &py))];
-        cmds.iter().flatten().for_each(|c| {
+        cmds.into_iter().flatten().chain(go_test(g, &go)).for_each(|c| {
             let _ = writeln!(out, "  {c}");
         });
     }
@@ -761,6 +767,43 @@ fn pytest(g: &Graph, tests: &[&crate::change::TestHit]) -> String {
                 let _ = write!(out, " {}::{n}", g.path(h.file));
             });
         }
+    }
+    out
+}
+
+/// One `go test` for each module, by test name when they are few.
+fn go_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
+    let mut by_module: std::collections::BTreeMap<String, Vec<&crate::change::TestHit>> = Default::default();
+    for h in tests {
+        let mut dir = Path::new(g.path(h.file)).parent().unwrap_or(Path::new(""));
+        while !g.p.root.join(dir).join("go.mod").exists()
+            && let Some(up) = dir.parent()
+        {
+            dir = up;
+        }
+        by_module.entry(dir.to_string_lossy().into()).or_default().push(h);
+    }
+    let mut out = vec![];
+    for (module, hs) in by_module {
+        let mut dirs: Vec<String> = hs
+            .iter()
+            .map(|h| {
+                let d = g.path(h.file).rsplit_once('/').map_or("", |(d, _)| d);
+                let d = d.strip_prefix(module.as_str()).unwrap_or(d).trim_start_matches('/');
+                if d.is_empty() { ".".into() } else { format!("./{d}") }
+            })
+            .collect();
+        dirs.sort_unstable();
+        dirs.dedup();
+        let mut names: Vec<&str> = hs.iter().flat_map(|h| h.names.iter().map(|n| n.as_str())).collect();
+        names.sort_unstable();
+        names.dedup();
+        let mut cmd = if module.is_empty() { String::new() } else { format!("cd {module} && ") };
+        let _ = write!(cmd, "go test {}", dirs.join(" "));
+        if names.len() <= 8 && hs.iter().all(|h| !h.names.is_empty()) {
+            let _ = write!(cmd, " -run '^({})$'", names.join("|"));
+        }
+        out.push(cmd);
     }
     out
 }
@@ -844,7 +887,7 @@ pub fn check_json(c: &Check) -> String {
     let (g, og) = (Graph::new(&c.now), Graph::new(&c.old));
     let at = |u: (u32, u32)| json!({"file": g.path(u.0), "line": g.rf(u).line});
     let lacks: Vec<_> = c.lacks.iter().map(|l| json!({"file": g.path(l.at.0), "line": l.at.1, "problem": "lacks"})).collect();
-    let def = |g: &Graph, d: Gid| json!({"name": g.title(d), "kind": g.def(d).kind.label(), "file": g.path(d.file), "line": g.def(d).line});
+    let def = |g: &Graph, d: Gid| json!({"name": g.title(d), "kind": g.kind(d), "file": g.path(d.file), "line": g.def(d).line});
     let mut problems = vec![];
     let mut add = |kind: &str, u: (u32, u32), about: serde_json::Value| {
         let mut v = at(u);

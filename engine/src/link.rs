@@ -61,6 +61,8 @@ pub struct Links {
     pub lacking: Vec<(u32, ShapeIx, Gid)>,
     /// member -> the same member on a base class or interface.
     pub overrides: Vec<(Gid, Gid)>,
+    /// Go: stand-in for a type -> the type.
+    pub parts: FxHashMap<Gid, Gid>,
     /// References whose evaluation hit a safety limit.
     pub limited: u32,
 }
@@ -242,6 +244,9 @@ pub fn link(files: &[File]) -> Links {
         out.limited += p.limited;
     }
     out.overrides.extend(go::implementations(files, amb));
+    for (t, ps) in amb.adds.iter().filter(|(t, _)| files[t.file as usize].facts.go) {
+        out.parts.extend(ps.iter().map(|p| (*p, *t)));
+    }
     out.edges.sort_unstable_by_key(|e| (e.to, e.file, e.rf));
     out.edges.dedup_by_key(|e| (e.to, e.file, e.rf));
     out.possible.sort_unstable();
@@ -902,17 +907,14 @@ impl<'g, 'a> Eval<'g, 'a> {
                 Ex::Sym(s) => (self.sym_defs(f, *s), false),
                 Ex::Global(n) if facts.py => (self.export_defs(f, *n), false),
                 Ex::Global(n) if facts.go => (self.go_defs(f, *n), false),
-                Ex::Field(on, name, other) => {
+                Ex::Field(on, name) => {
                     let v = self.ex(f, *on);
-                    if self.go_has_fields(v) {
-                        let (d, unknown) = self.member_defs(v, *name);
-                        if !d.is_empty() {
-                            return (d, unknown);
-                        }
-                    }
-                    self.resolve(f, Target::Ex(*other))
+                    if self.go_has_fields(v) { self.member_defs(v, *name) } else { (vec![], false) }
                 }
-                Ex::Global(n) => (self.amb.globals.get(n).cloned().unwrap_or_default(), false),
+                Ex::MapKey(on, key, all) => {
+                    let v = self.ex(f, *on);
+                    if self.go_is_map(v, f, *all) { self.resolve(f, Target::Ex(*key)) } else { (vec![], false) }
+                }
                 Ex::Fixture(n) => (self.fixture(f, *n).into_iter().collect(), false),
                 Ex::Member(o, name) => {
                     let v = self.ex(f, *o);
@@ -2542,7 +2544,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         let facts = self.facts(f);
         let (v, name) = match r.target {
             Target::Ex(e) => {
-                if let Ex::Field(on, name, _) = facts.exs[e as usize] {
+                if let Ex::Field(on, name) = facts.exs[e as usize] {
                     let v = self.ex(f, on);
                     return self.go_has_fields(v) && self.has_not(v, name) && !self.limited && !self.tainted;
                 }
@@ -3034,6 +3036,9 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             N::Inst(g, args) => {
                 let def = self.def(g);
+                if self.facts(g.file).go {
+                    return self.go_look(v, name, out, d);
+                }
                 let env = self.bind(g.file, &def.tparams, args);
                 if self.facts(g.file).py {
                     if name == DUNDER_CLASS {
@@ -3061,8 +3066,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                     }
                 }
                 // `implements` is only a promise the class itself must keep.
-                let go = self.facts(g.file).go;
-                let is_class = def.kind == Kind::Class && !go;
+                let is_class = def.kind == Kind::Class;
                 let n = def.extends.is_some() as usize;
                 let mut open = false;
                 for (i, b) in self.bases(g, env).into_iter().enumerate() {
@@ -3083,13 +3087,6 @@ impl<'g, 'a> Eval<'g, 'a> {
                     let v = self.ty(g.file, t, env);
                     out.values.push(v);
                     return true;
-                }
-                // `type A B` has the fields of `B`.
-                if go && def.ty.is_some() {
-                    let u = self.under(v);
-                    if u != v && !matches!(u.0, N::Std(..) | N::Str | N::Prim) {
-                        return self.look(u, name, out, d + 1);
-                    }
                 }
                 if open || self.amb.outside.contains(&g) {
                     out.values.push(self.ext);

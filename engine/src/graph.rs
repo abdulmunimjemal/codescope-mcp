@@ -32,7 +32,7 @@ pub fn ref_name(f: &FileFacts, r: &Ref) -> Option<Name> {
     match r.target {
         Target::Ex(e) => match &f.exs[e as usize] {
             Ex::Sym(s) => Some(name(&f.syms[*s as usize].name)),
-            Ex::Member(_, n) | Ex::Global(n) | Ex::IndexBy(_, n) | Ex::Fixture(n) | Ex::Field(_, n, _) => Some(*n),
+            Ex::Member(_, n) | Ex::Global(n) | Ex::IndexBy(_, n) | Ex::Fixture(n) | Ex::Field(_, n) => Some(*n),
             _ => None,
         },
         Target::Ty(t) => match &f.tys[t as usize] {
@@ -139,6 +139,14 @@ impl<'p> Graph<'p> {
         is_test_path(self.path(f))
     }
 
+    /// What a definition is, in the words of its language.
+    pub fn kind(&self, g: Gid) -> &'static str {
+        match self.def(g).kind {
+            Kind::Class if self.facts(g.file).go => "struct",
+            k => k.label(),
+        }
+    }
+
     /// `Store.setState`, or a test's title path.
     pub fn title(&self, g: Gid) -> String {
         title(self.facts(g.file), g.def)
@@ -174,7 +182,7 @@ impl<'p> Graph<'p> {
                 }
                 for (i, d) in file.facts.defs.iter().enumerate() {
                     let same = if fold { d.name.eq_ignore_ascii_case(last) } else { *d.name == **last };
-                    if d.kind == Kind::Test || !same {
+                    if d.kind == Kind::Test || !same || file.facts.is_part(i as u32) {
                         continue;
                     }
                     let g = Gid { file: f as u32, def: i as u32 };
@@ -290,8 +298,8 @@ impl<'p> Graph<'p> {
             let up = &facts.defs[p as usize];
             let owner_is_class = d.owner.is_some_and(|o| facts.defs[o as usize].kind == Kind::Class);
             let part_of = match up.kind {
-                Kind::Class => {
-                    owner_is_class
+                Kind::Class | Kind::Type if up.kind == Kind::Class || facts.go => {
+                    (owner_is_class || facts.go)
                         && (matches!(&*d.name, "constructor" | "__init__" | "__new__" | "__post_init__")
                             || d.kind == Kind::Property
                             || !used)
@@ -300,7 +308,8 @@ impl<'p> Graph<'p> {
                 _ => d.owner.is_none() || !used,
             };
             if part_of {
-                out.push(Node::Def(Gid { file: g.file, def: p }));
+                let up = Gid { file: g.file, def: p };
+                out.push(Node::Def(self.p.links.parts.get(&up).copied().unwrap_or(up)));
             }
         }
         out
@@ -324,9 +333,22 @@ impl<'p> Graph<'p> {
                 }
             }
         }
+        // A Go package loads as a whole.
+        let dir = |f: u32| self.path(f).rsplit_once('/').map_or("", |(d, _)| d);
+        let mut beside: FxHashMap<&str, Vec<u32>> = FxHashMap::default();
+        for f in (0..self.p.files.len() as u32).filter(|f| self.facts(*f).go) {
+            beside.entry(dir(f)).or_default().push(f);
+        }
         let mut seen: FxHashSet<u32> = from.iter().copied().collect();
         let mut q: Vec<u32> = from.to_vec();
         while let Some(f) = q.pop() {
+            if self.facts(f).go {
+                for &g in beside.get(dir(f)).into_iter().flatten() {
+                    if seen.insert(g) {
+                        q.push(g);
+                    }
+                }
+            }
             for &g in back.get(&f).into_iter().flatten() {
                 if seen.insert(g) {
                     q.push(g);
