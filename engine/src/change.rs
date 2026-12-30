@@ -162,9 +162,9 @@ fn words(s: &str, own: &str) -> String {
 /// The identifier that starts at `pos`.
 pub fn word_at(text: &str, pos: u32) -> &str {
     let s = text.get(pos as usize..).unwrap_or("");
-
-    let end = s.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '#'))).unwrap_or(s.len());
-    &s[..end]
+    // `#private` starts with it; elsewhere it starts a Python comment.
+    let end = s.char_indices().find(|(i, c)| !(c.is_alphanumeric() || matches!(c, '_' | '$') || *c == '#' && *i == 0));
+    &s[..end.map_or(s.len(), |e| e.0)]
 }
 
 fn slice(text: &str, a: u32, b: u32) -> &str {
@@ -612,6 +612,7 @@ fn lost(g: &Graph, at: (u32, u32), word: &str) -> Lost {
     let (f, facts, r) = (at.0, g.facts(at.0), g.rf(at));
     let sym = |s: SymIx| match &facts.syms[s as usize].src {
         SymSrc::Import(spec, ImportName::Named(n)) if g.p.is_missing(f, &(spec.clone(), *n)) => Lost::Yes,
+        SymSrc::Import(spec, ImportName::Sub(n, _)) if g.p.is_missing(f, &(spec.clone(), *n)) => Lost::Yes,
         SymSrc::Import(spec, ImportName::Default) if g.p.is_missing(f, &(spec.clone(), name("default"))) => Lost::Yes,
         _ => Lost::No,
     };
@@ -628,7 +629,7 @@ fn lost(g: &Graph, at: (u32, u32), word: &str) -> Lost {
         }
     };
     let global = || {
-        if is_builtin(word) { Lost::No } else { Lost::Yes }
+        if may_be_undeclared(g, f, word) { Lost::Yes } else { Lost::No }
     };
     match r.target {
         Target::Spec(s) => match g.p.is_missing(f, &facts.spec_refs[s as usize]) {
@@ -798,12 +799,67 @@ fn lacks(g: &Graph, og: &Graph, pairs: &[Pair], now_ix: &FxHashMap<String, u32>)
     out
 }
 
+/// The name a reference looks up outside the file, when nothing declares it.
+fn global(f: &FileFacts, r: &Ref) -> Option<Name> {
+    match r.target {
+        Target::Ex(e) => match f.exs[e as usize] {
+            Ex::Global(n) => Some(n),
+            _ => None,
+        },
+        Target::Ty(t) => match f.tys[t as usize] {
+            Ty::Global(n, _) => Some(n),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Is this a file where something that cannot be found is a mistake? Not in plain JavaScript.
+fn strict(g: &Graph, f: u32) -> bool {
+    g.facts(f).py || !is_script(g.path(f))
+}
+
+fn may_be_undeclared(g: &Graph, f: u32, word: &str) -> bool {
+    if g.facts(f).py {
+        // `_` is often installed as the translation function.
+        return !is_python(word) && word != "_" && crate::link::closed(&g.p.files, f, 0);
+    }
+    !is_builtin(word)
+}
+
 /// Everything this engine would object to if the whole project were new. In a
 /// project that compiles, each of these is a mistake of the engine.
 pub fn audit(p: &Project) -> Vec<String> {
     let g = Graph::new(p);
     let mut out = vec![];
-    let ok = |f: u32, l: u32| !is_script(g.path(f)) && !g.facts(f).excused.contains(&l);
+    let ok = |f: u32, l: u32| strict(&g, f) && !g.facts(f).excused.contains(&l);
+    for m in &p.links.misfits {
+        let r = g.rf(m.at);
+        if ok(m.at.0, r.line) {
+            out.push(format!("arguments {}:{} {}: {}", g.path(m.at.0), r.line, g.title(m.to), m.why));
+        }
+    }
+    for (f, file) in p.files.iter().enumerate().filter(|(_, f)| f.facts.py) {
+        let f = f as u32;
+        let text = std::fs::read_to_string(p.root.join(&file.path)).unwrap_or_default();
+        for (i, r) in file.facts.refs.iter().enumerate() {
+            let word = word_at(&text, r.pos);
+            if ok(f, r.line)
+                && global(&file.facts, r).is_some()
+                && g.targets(f, i as u32).next().is_none()
+                && may_be_undeclared(&g, f, word)
+            {
+                out.push(format!("name      {}:{} {word}", file.path, r.line));
+            }
+            if let Target::Spec(s) = r.target
+                && ok(f, r.line)
+                && g.targets(f, i as u32).next().is_none()
+                && p.is_missing(f, &file.facts.spec_refs[s as usize])
+            {
+                out.push(format!("import    {}:{} {word}", file.path, r.line));
+            }
+        }
+    }
     for &u in &p.links.absent {
         let r = g.rf(u);
         if ok(u.0, r.line) {
@@ -884,17 +940,6 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
     let told: FxHashSet<(u32, u32)> = broken.iter().map(|b| b.at).collect();
     let named = |g: &Graph, u: &(u32, u32)| ref_name(g.facts(u.0), g.rf(*u));
     let usual: FxHashSet<Name> = og.p.links.absent.iter().filter_map(|u| named(og, u)).collect();
-    let global = |f: &FileFacts, r: &Ref| match r.target {
-        Target::Ex(e) => match f.exs[e as usize] {
-            Ex::Global(n) => Some(n),
-            _ => None,
-        },
-        Target::Ty(t) => match f.tys[t as usize] {
-            Ty::Global(n, _) => Some(n),
-            _ => None,
-        },
-        _ => None,
-    };
     let mut members = vec![];
     let mut names: Vec<Undeclared> = vec![];
     let mut ambient: Option<FxHashSet<Name>> = None;
@@ -905,7 +950,7 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
         for u in g.p.links.absent[from..].iter().take_while(|u| u.0 == f) {
             let line = g.rf(*u).line;
             if fresh(p.change, line)
-                && !is_script(g.path(f))
+                && strict(g, f)
                 && !facts.excused.contains(&line)
                 && !told.contains(u)
                 && named(g, u).is_some_and(|n| !usual.contains(&n))
@@ -926,13 +971,13 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
                 continue;
             }
             let word = word_at(text, r.pos);
-            if is_builtin(word) {
+            if !may_be_undeclared(g, f, word) {
                 continue;
             }
             // Exported somewhere here, or declared in this file until now.
             let there = fresh(p.change, r.line).then(|| g.find_exported(word)).flatten();
             // In TypeScript a name nobody declares and nobody used before is a mistake.
-            let new = fresh(p.change, r.line) && !is_script(g.path(f)) && !facts.excused.contains(&r.line);
+            let new = fresh(p.change, r.line) && strict(g, f) && !facts.excused.contains(&r.line);
             if there.is_some() || had.contains(word) || new {
                 names.push((at, word.to_string(), there));
             }
@@ -946,6 +991,12 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
 /// Names the language, a browser, Node or a test runner supplies.
 fn is_builtin(n: &str) -> bool {
     static NAMES: std::sync::LazyLock<FxHashSet<&str>> = std::sync::LazyLock::new(|| include_str!("globals.txt").lines().collect());
+    NAMES.contains(n)
+}
+
+/// Names Python itself supplies.
+fn is_python(n: &str) -> bool {
+    static NAMES: std::sync::LazyLock<FxHashSet<&str>> = std::sync::LazyLock::new(|| include_str!("py_builtins.txt").lines().collect());
     NAMES.contains(n)
 }
 

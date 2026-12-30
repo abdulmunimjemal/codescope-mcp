@@ -49,6 +49,8 @@ pub struct Links {
     pub possible: Vec<(u32, u32)>,
     /// References to a member that their fully known type does not have.
     pub absent: Vec<(u32, u32)>,
+    /// Python: calls that do not fit what they call, and why.
+    pub misfits: Vec<Misfit>,
     /// References to a member that one half of a union does not have.
     pub partial: Vec<(u32, u32)>,
     /// Members of a project class that only its base class from outside could supply.
@@ -77,6 +79,8 @@ struct Ambient {
     outside: FxHashSet<Gid>,
     /// Members those add, by name.
     outside_members: FxHashSet<Name>,
+    /// Python: attributes set or asked for from outside a class.
+    stored: FxHashSet<Name>,
     /// Every member name of every type and object here.
     members: FxHashSet<Name>,
 }
@@ -165,6 +169,7 @@ fn ambient(files: &[File]) -> Ambient {
     }
     out.submodules = crate::pyimport::Modules::submodules(files);
     for f in files {
+        out.stored.extend(&f.facts.stored);
         out.members.extend(f.facts.shapes.iter().flat_map(|s| s.members.iter().map(|m| m.name)));
     }
     out
@@ -197,6 +202,7 @@ pub fn link(files: &[File]) -> Links {
         out.edges.extend(p.edges);
         out.possible.extend(p.possible);
         out.absent.extend(p.absent);
+        out.misfits.extend(p.misfits);
         out.partial.extend(p.partial);
         out.inherited.extend(p.inherited);
         out.lacking.extend(p.lacking);
@@ -207,6 +213,7 @@ pub fn link(files: &[File]) -> Links {
     out.edges.dedup_by_key(|e| (e.to, e.file, e.rf));
     out.possible.sort_unstable();
     out.absent.sort_unstable();
+    out.misfits.sort_unstable();
     out.partial.sort_unstable();
     out.inherited.sort_unstable();
     out.lacking.sort_unstable();
@@ -279,6 +286,58 @@ pub fn explain(files: &[File], path: &str, line: u32) -> String {
     out
 }
 
+// ── Python calls ──────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Misfit {
+    pub at: (u32, u32),
+    pub to: Gid,
+    pub why: String,
+}
+
+/// Why a call that passes `p` cannot go to something that takes `a`.
+fn mismatch(a: &Accepts, p: &Passed, given_self: bool) -> Option<String> {
+    let quote = |v: Vec<&str>| v.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+    let mut by_place = p.by_place as usize;
+    if given_self {
+        // `Base.run(self, x)`
+        if by_place == 0 {
+            return None;
+        }
+        by_place -= 1;
+    }
+    let places: Vec<&PyParam> = a.params.iter().filter(|x| x.by_place).collect();
+    if by_place > places.len() && !a.rest {
+        return Some(match places.len() {
+            0 => format!("passes {by_place} by position, takes none"),
+            n => format!("passes {by_place} by position, takes at most {n}"),
+        });
+    }
+    let named = |n: &str| p.by_name.iter().any(|k| **k == *n);
+    if let Some(x) = places.iter().take(by_place).find(|x| x.by_name && named(&x.name)) {
+        return Some(format!("gives `{}` twice", x.name));
+    }
+    if !a.kwargs {
+        let known = |k: &str| a.params.iter().any(|x| x.by_name && *x.name == *k);
+        let extra: Vec<&str> = p.by_name.iter().filter(|k| !known(k)).map(|k| &**k).collect();
+        if !extra.is_empty() {
+            return Some(format!("passes {}, which it does not take", quote(extra)));
+        }
+    }
+    let mut place = 0;
+    let mut missing = vec![];
+    for x in &a.params {
+        let filled = x.by_place && {
+            place += 1;
+            place <= by_place || p.star
+        };
+        if x.required && !filled && !p.stars && !(x.by_name && named(&x.name)) {
+            missing.push(&*x.name);
+        }
+    }
+    (!missing.is_empty()).then(|| format!("does not pass {}", quote(missing)))
+}
+
 // ── Values ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -290,6 +349,84 @@ enum Std {
     Promise,
     Record,
     Str,
+}
+
+/// What every Python object, class, function or module has.
+const PY_OBJECT: &[&str] = &[
+    "__abstractmethods__",
+    "__all__",
+    "__annotations__",
+    "__bases__",
+    "__base__",
+    "__cached__",
+    "__call__",
+    "__class__",
+    "__closure__",
+    "__code__",
+    "__dataclass_fields__",
+    "__dataclass_params__",
+    "__defaults__",
+    "__delattr__",
+    "__dict__",
+    "__dir__",
+    "__doc__",
+    "__eq__",
+    "__file__",
+    "__format__",
+    "__func__",
+    "__ge__",
+    "__getattribute__",
+    "__getstate__",
+    "__globals__",
+    "__gt__",
+    "__hash__",
+    "__init__",
+    "__init_subclass__",
+    "__kwdefaults__",
+    "__le__",
+    "__loader__",
+    "__lt__",
+    "__match_args__",
+    "__module__",
+    "__mro__",
+    "__name__",
+    "__ne__",
+    "__new__",
+    "__orig_bases__",
+    "__orig_class__",
+    "__package__",
+    "__parameters__",
+    "__path__",
+    "__post_init__",
+    "__qualname__",
+    "__reduce__",
+    "__reduce_ex__",
+    "__repr__",
+    "__self__",
+    "__setattr__",
+    "__sizeof__",
+    "__slots__",
+    "__spec__",
+    "__str__",
+    "__subclasses__",
+    "__subclasshook__",
+    "__text_signature__",
+    "__type_params__",
+    "__version__",
+    "__weakref__",
+    "__wrapped__",
+    "mro",
+    "register",
+];
+
+/// Python: are all names of module `f` known, also those it takes over with `*`?
+pub fn closed(files: &[File], f: u32, d: u32) -> bool {
+    let file = &files[f as usize];
+    d < 8
+        && !file.facts.open
+        && !file.facts.panicked
+        && file.facts.parse_errors == 0
+        && file.facts.stars.iter().all(|s| matches!(file.dests.get(s), Some(Dest::File(t)) if closed(files, *t, d + 1)))
 }
 
 /// Is this value the object a method was called on, or in a class method a new one
@@ -451,6 +588,9 @@ struct Eval<'g, 'a> {
     digits: FxHashMap<Name, usize>,
     /// Python: the classes a lookup goes through, in order.
     orders: FxHashMap<V<'a>, &'a [V<'a>]>,
+    /// Is the file being linked Python?
+    py: bool,
+    on_py_object: FxHashSet<Name>,
     /// Members of `Object.prototype`.
     on_any_object: FxHashSet<Name>,
 }
@@ -459,7 +599,7 @@ macro_rules! names {
     ($($id:ident = $s:expr;)*) => { $(const $id: Name = nm($s);)* };
 }
 names! {
-    INIT = "__init__"; DUNDER_GET = "__get__"; ITER = "__iter__"; AITER = "__aiter__"; NEXT = "__next__"; ANEXT = "__anext__"; ENTER = "__enter__"; AENTER = "__aenter__";
+    INIT = "__init__"; DUNDER_NEW = "__new__"; GETATTR = "__getattr__"; GETATTRIBUTE = "__getattribute__"; DUNDER_GET = "__get__"; ITER = "__iter__"; AITER = "__aiter__"; NEXT = "__next__"; ANEXT = "__anext__"; ENTER = "__enter__"; AENTER = "__aenter__";
     GETITEM = "__getitem__"; DUNDER_CALL = "__call__"; DUNDER_CLASS = "__class__"; ITEMS = "items"; SETDEFAULT = "setdefault"; COPY = "copy"; SEND = "send";
     DEFAULT = "default"; EXPORTS = "exports"; MODULE = "module"; MODULE_EXPORTS = "module.exports"; THEN = "then"; CATCH = "catch"; FINALLY = "finally";
     N_NAME = "name"; PROTOTYPE = "prototype"; LENGTH = "length"; BIND = "bind"; CALL = "call"; APPLY = "apply"; TO_STRING = "toString";
@@ -508,6 +648,8 @@ impl<'g, 'a> Eval<'g, 'a> {
             lib: &LIB,
             orders: FxHashMap::default(),
             digits: (0..32).map(|i| (nm(&i.to_string()), i)).collect(),
+            py: false,
+            on_py_object: PY_OBJECT.iter().map(|n| nm(n)).collect(),
             on_any_object: [
                 "constructor",
                 "hasOwnProperty",
@@ -613,6 +755,7 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     fn link_file(&mut self, f: u32, out: &mut Links) {
         let facts = self.facts(f);
+        self.py = facts.py;
         (self.steps, self.spent) = (0, 0);
         for (i, r) in facts.refs.iter().enumerate() {
             self.start();
@@ -630,6 +773,19 @@ impl<'g, 'a> Eval<'g, 'a> {
                 }
             } else if self.is_partial(f, r) {
                 out.partial.push((f, i as u32));
+            }
+            if facts.py
+                && r.kind == RefKind::Call
+                && let Some(p) = facts.passed.get(&r.pos)
+                && let Target::Ex(e) = r.target
+            {
+                self.start();
+                if let Some((to, why)) = self.misfit(f, e, p)
+                    && !self.limited
+                    && !self.tainted
+                {
+                    out.misfits.push(Misfit { at: (f, i as u32), to, why });
+                }
             }
         }
         for (i, sh) in facts.shapes.iter().enumerate() {
@@ -1043,7 +1199,15 @@ impl<'g, 'a> Eval<'g, 'a> {
         let sym = &self.facts(f).syms[s as usize];
         if !sym.defs.is_empty() || matches!(sym.src, SymSrc::Import(..)) {
             let t = self.sym_target(f, s);
-            return self.exported_value(t);
+            let v = self.exported_value(t);
+            // `except ImportError: class Lazy: ..` stands in for the real one.
+            if let SymSrc::Import(spec, _) = &sym.src
+                && !sym.defs.is_empty()
+                && self.dest(f, spec) == Dest::External
+            {
+                return self.union(vec![v, self.ext]);
+            }
+            return v;
         }
         match &sym.src {
             SymSrc::Typed(t) => self.ty(f, *t, &[]),
@@ -1461,6 +1625,9 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             Ex::Await(o) => {
                 let v = self.ex(f, *o);
+                if facts.py && matches!(v.0, N::Inst(..)) {
+                    return self.unknown;
+                }
                 self.awaited(v)
             }
             Ex::Call(c, args, targs) => {
@@ -1488,6 +1655,11 @@ impl<'g, 'a> Eval<'g, 'a> {
                 Dest::External => self.ext,
                 Dest::Missing => self.unknown,
             },
+            Ex::Partial(v) => {
+                let v = self.ex(f, *v);
+                let l = self.list(&[v]);
+                self.v(N::Inter(l))
+            }
             Ex::Known(v, or) => {
                 let v = self.ex(f, *v);
                 if v == self.unknown || v == self.ext || v == self.prim { self.ex(f, *or) } else { v }
@@ -2070,6 +2242,128 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
     }
 
+    /// Python: does the call `e(p)` not fit the only thing it can go to?
+    fn misfit(&mut self, f: u32, e: ExId, p: &Passed) -> Option<(Gid, String)> {
+        let v = self.ex(f, e);
+        let on = match self.facts(f).exs[e as usize] {
+            Ex::Member(o, _) => Some(self.ex(f, o)),
+            _ => None,
+        };
+        match *v.0 {
+            N::Over(g, _) => {
+                let facts = self.facts(g.file);
+                if !facts.py || facts.loose.contains(&g.def) {
+                    return None;
+                }
+                // `x.run = Mock()` earlier in this file.
+                if on.is_some() && self.facts(f).stored.contains(&nm(&self.def(g).name)) {
+                    return None;
+                }
+                let given_self = match on.map(|o| *o.0) {
+                    None | Some(N::Module(_)) => {
+                        // A method by its bare name inside the class body.
+                        if self.def(g).owner.is_some() {
+                            return None;
+                        }
+                        false
+                    }
+                    Some(N::Static(_)) => {
+                        let a = facts.accepts.get(self.def(g).funcs.first()?)?;
+                        a.on_object && !a.is_class
+                    }
+                    // `run = some_function` in a class receives the object.
+                    Some(N::Inst(..) | N::Super(_)) if self.def(g).owner.is_some() => false,
+                    _ => return None,
+                };
+                self.fits_none(g, p, given_self).map(|why| (g, why))
+            }
+            N::Static(g) if self.facts(g.file).py => {
+                let v = self.inst(g, &[]);
+                let order = self.order(v, 0);
+                let mut classes = vec![];
+                for v in order {
+                    let N::Inst(c, _) = *v.0 else { return None };
+                    let facts = self.facts(c.file);
+                    let member = |n: Name| {
+                        let s = self.def(c).shape?;
+                        facts.shapes[s as usize].members.iter().find(|m| m.name == n)
+                    };
+                    if facts.classes.get(&c.def).is_some_and(|k| k.odd) || member(DUNDER_NEW).is_some() || facts.protocols.contains(&c.def)
+                    {
+                        return None;
+                    }
+                    classes.push((c, member(INIT).map(|m| m.def)));
+                }
+                let at = classes
+                    .iter()
+                    .position(|(c, init)| init.is_some() || self.facts(c.file).classes.get(&c.def).is_some_and(|k| k.from_fields));
+                let Some(at) = at else {
+                    // Nothing but `object()`.
+                    let some = p.by_place > 0 || !p.by_name.is_empty();
+                    return some.then(|| (g, "passes arguments, takes none".to_string()));
+                };
+                if let (c, Some(init)) = classes[at] {
+                    let init = Gid { file: c.file, def: init? };
+                    if self.facts(c.file).loose.contains(&init.def) {
+                        return None;
+                    }
+                    return self.fits_none(init, p, false).map(|why| (g, why));
+                }
+                // The fields, those of the furthest base first.
+                let mut a = Accepts::default();
+                for (c, _) in classes[at..].iter().rev() {
+                    let Some(k) = self.facts(c.file).classes.get(&c.def).filter(|k| k.from_fields) else { continue };
+                    for x in &k.fields {
+                        match a.params.iter_mut().find(|y| y.name == x.name) {
+                            Some(y) => *y = x.clone(),
+                            None => a.params.push(x.clone()),
+                        }
+                    }
+                }
+                mismatch(&a, p, false).map(|why| (g, why))
+            }
+            _ => None,
+        }
+    }
+
+    /// No signature of `g` takes this call: why the last one does not.
+    fn fits_none(&self, g: Gid, p: &Passed, given_self: bool) -> Option<String> {
+        let mut why = None;
+        for fx in &self.def(g).funcs {
+            why = Some(mismatch(self.facts(g.file).accepts.get(fx)?, p, given_self)?);
+        }
+        why
+    }
+
+    /// Python: `v` has no attribute `name`, and nothing can have added it.
+    fn py_lacks(&mut self, g: Gid, name: Name) -> bool {
+        if self.amb.stored.contains(&name) {
+            return false;
+        }
+        let v = self.inst(g, &[]);
+        self.order(v, 0).iter().all(|v| {
+            let N::Inst(c, _) = *v.0 else { return false };
+            let facts = self.facts(c.file);
+            if facts.classes.get(&c.def).is_some_and(|k| k.odd || k.open) || facts.tuples.contains(&c.def) {
+                return false;
+            }
+            self.def(c).shape.is_some_and(|s| {
+                facts.shapes[s as usize].members.iter().all(|m| m.name != name && !matches!(m.name, GETATTR | GETATTRIBUTE))
+            })
+        })
+    }
+
+    /// Python: nothing in module `f` can be called `name`.
+    fn py_module_lacks(&self, f: u32, name: Name) -> bool {
+        let facts = self.facts(f);
+        matches!(self.export(f, name), Exported::Missing)
+            && matches!(self.export(f, GETATTR), Exported::Missing)
+            && !self.amb.submodules.contains_key(&(f, name))
+            && !self.amb.stored.contains(&name)
+            && !facts.open
+            && closed(self.files, f, 0)
+    }
+
     /// Is this a member that cannot be there? Only when the whole type is known.
     fn is_absent(&mut self, f: u32, r: &Ref) -> bool {
         let facts = self.facts(f);
@@ -2081,6 +2375,19 @@ impl<'g, 'a> Eval<'g, 'a> {
                 // `this` in an object literal is whatever the object is given to.
                 if matches!(facts.exs[o as usize], Ex::This(ThisCtx::Shape(_) | ThisCtx::None)) {
                     return false;
+                }
+                if facts.py {
+                    if matches!(facts.exs[o as usize], Ex::Global(_)) || self.on_py_object.contains(&name) {
+                        return false;
+                    }
+                    // A mixin uses what the classes it is mixed into have, and a test
+                    // knows which subclass it was given.
+                    if (matches!(facts.exs[o as usize], Ex::This(_) | Ex::Super(_))
+                        || crate::extract::is_test_path(&self.files[f as usize].path))
+                        && self.amb.members.contains(&name)
+                    {
+                        return false;
+                    }
                 }
                 if let Ex::Global(g) = facts.exs[o as usize] {
                     return !self.amb.globals.contains_key(&g)
@@ -2230,11 +2537,15 @@ impl<'g, 'a> Eval<'g, 'a> {
     fn has_not(&mut self, v: V<'a>, name: Name) -> bool {
         match *v.0 {
             N::Union(u) => u.iter().all(|v| self.has_not(*v, name)),
+            N::Module(f) if self.facts(f).py => self.py_module_lacks(f, name),
+            N::Inst(g, _) | N::Static(g) if self.facts(g.file).py => self.py_lacks(g, name),
             N::Module(f) => matches!(self.export(f, name), Exported::Missing) && !matches!(name, THEN | CATCH | FINALLY),
             N::Inst(g, _) if self.amb.outside.contains(&g) => false,
             N::Shape(..) | N::Inst(..) | N::Inter(..) | N::Omit(..) => {
                 self.keys(v, 0).is_some_and(|k| !k.is_empty() && k.binary_search(&name).is_err())
             }
+            // The lists of members known here are JavaScript's.
+            N::Std(..) | N::Str | N::Lit(_) if self.py => false,
             N::Std(s, _) if s != Std::Record => {
                 !matches!(self.digits.get(&name), Some(_)) && self.lib.members.get(&s).is_some_and(|m| !m.contains(&name))
             }

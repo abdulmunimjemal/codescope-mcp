@@ -99,6 +99,8 @@ pub enum Ex {
     Fixture(Name),
     /// `.0` if anything is known about it, else `.1`.
     Known(ExId, ExId),
+    /// `partial(f, ..)`: called like `f`, with other arguments.
+    Partial(ExId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,8 +347,64 @@ pub enum Export {
     Def(DefIx),
 }
 
+/// Python: one parameter, and how it can be given.
+#[derive(Debug, Clone)]
+pub struct PyParam {
+    pub name: Str,
+    pub required: bool,
+    pub by_place: bool,
+    pub by_name: bool,
+}
+
+/// Python: what a function takes, `self` left out.
+#[derive(Debug, Clone, Default)]
+pub struct Accepts {
+    pub params: Vec<PyParam>,
+    pub rest: bool,
+    pub kwargs: bool,
+    /// Has a `self` or `cls` that a call through the object supplies.
+    pub on_object: bool,
+    pub is_class: bool,
+}
+
+/// Python: what a call gives.
+#[derive(Debug, Clone, Default)]
+pub struct Passed {
+    pub by_place: u32,
+    pub by_name: Vec<Str>,
+    /// `*args`, `**kwargs`: any number more.
+    pub star: bool,
+    pub stars: bool,
+}
+
+/// Python: what decides how a class is made and which attributes it has.
+#[derive(Debug, Clone, Default)]
+pub struct PyClass {
+    /// A metaclass or an unknown decorator may change anything.
+    pub odd: bool,
+    /// `__init__` is written by `@dataclass` or `NamedTuple` from the fields.
+    pub from_fields: bool,
+    pub fields: Vec<PyParam>,
+    /// Attributes appear while it runs: `setattr(self, ..)`.
+    pub open: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FileFacts {
+    /// Comments and doc strings: changing these changes nothing.
+    pub quiet: Vec<(u32, u32)>,
+    pub accepts: rustc_hash::FxHashMap<FnIx, Accepts>,
+    /// By position of the called name.
+    pub passed: rustc_hash::FxHashMap<u32, Passed>,
+    pub classes: rustc_hash::FxHashMap<DefIx, PyClass>,
+    /// Functions whose signature a decorator or a second definition may change.
+    pub loose: rustc_hash::FxHashSet<DefIx>,
+    /// Attribute names set or asked for from outside the class: `x.a = 1`, `hasattr(x, "a")`.
+    pub stored: Vec<Name>,
+    /// `globals()[..] = ..`: names appear while it runs.
+    pub open: bool,
+    /// Fixtures every test nearby uses without naming them, and pytest hooks.
+    pub autouse: Vec<DefIx>,
     /// Lines the author marked as errors on purpose: `@ts-expect-error`.
     pub excused: Vec<u32>,
     pub exs: Vec<Ex>,

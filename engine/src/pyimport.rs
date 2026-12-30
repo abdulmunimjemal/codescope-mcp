@@ -13,6 +13,8 @@ pub struct Modules<'f> {
     roots: Vec<String>,
     /// First part of every importable name, to tell a missing module from a foreign one.
     tops: FxHashSet<String>,
+    /// What each file imports.
+    specs: FxHashMap<&'f str, &'f [crate::facts::Str]>,
 }
 
 fn parent(p: &str) -> &str {
@@ -27,7 +29,8 @@ impl<'f> Modules<'f> {
     pub fn new(root: &Path, all: &'f [File]) -> Self {
         let files: FxHashMap<&str, u32> =
             all.iter().enumerate().filter(|(_, f)| f.facts.py).map(|(i, f)| (f.path.as_str(), i as u32)).collect();
-        let mut m = Modules { files, roots: vec![String::new()], tops: FxHashSet::default() };
+        let specs = all.iter().filter(|f| f.facts.py).map(|f| (f.path.as_str(), &f.facts.specs[..])).collect();
+        let mut m = Modules { files, roots: vec![String::new()], tops: FxHashSet::default(), specs };
         let mut dirs: FxHashSet<&str> = FxHashSet::default();
         for p in m.files.keys() {
             let mut d = parent(p);
@@ -50,7 +53,10 @@ impl<'f> Modules<'f> {
         for r in &m.roots {
             for p in m.files.keys() {
                 let rest = if r.is_empty() { Some(*p) } else { p.strip_prefix(r.as_str()).and_then(|x| x.strip_prefix('/')) };
-                if let Some(top) = rest.and_then(|x| x.split('/').next()) {
+                // A plain folder is no package: `examples/redis/` does not make `redis` ours.
+                if let Some(top) = rest.and_then(|x| x.split('/').next())
+                    && (top.ends_with(".py") || m.is_package(&join(r, top)))
+                {
                     m.tops.insert(top.trim_end_matches(".py").to_string());
                 }
             }
@@ -66,6 +72,14 @@ impl<'f> Modules<'f> {
         let base = if dotted.is_empty() { dir.to_string() } else { join(dir, &dotted.replace('.', "/")) };
         let package = join(&base, "__init__.py");
         self.files.get(package.as_str()).or_else(|| self.files.get(format!("{base}.py").as_str())).copied()
+    }
+
+    /// Does this file import its own package by name or by dots? Then it is not run
+    /// from its own folder, and `import redis` in `app/redis.py` means the other one.
+    fn is_library(&self, from: &str, above: &str) -> bool {
+        let top = from[above.len()..].trim_start_matches('/').split('/').next().unwrap_or("");
+        let own = |s: &str| s.starts_with('.') || s.strip_prefix(top).is_some_and(|r| r.is_empty() || r.starts_with('.'));
+        self.specs.get(from).is_some_and(|v| v.iter().any(|s| own(s)))
     }
 
     pub fn resolve(&self, from: &str, spec: &str) -> Dest {
@@ -102,10 +116,12 @@ impl<'f> Modules<'f> {
         if let Some(f) = self.roots.iter().find_map(|r| self.at(r, dotted)) {
             return Dest::File(f);
         }
-        // A module beside the file, when tests are run with their folder on the path.
+        // A module beside the file, when a script or test runs with its folder on the path.
         let mut d = parent(from);
-        while self.is_package(d) {
-            if let Some(f) = self.at(d, dotted) {
+        while self.is_package(d) && !self.is_library(from, own) {
+            if let Some(f) = self.at(d, dotted)
+                && self.files.get(from) != Some(&f)
+            {
                 return Dest::File(f);
             }
             d = parent(d);

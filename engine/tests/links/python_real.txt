@@ -147,3 +147,14 @@ class TestIt:
         self.mw = Made.from_crawler(3)
     def test_a(self):
         self.mw.yo() #> yo=Made.yo
+@@ app/keyed.py
+from functools import partial
+from app.scope import Conn
+def dig(xs, conn):
+    assert isinstance(xs["a"], Conn)
+    xs["a"].ping() #> ping=Conn.ping
+    xs["a"] = conn
+    xs["a"].ping() #> ping=?
+def make(a, b) -> Conn: ...
+half = partial(make, 1)
+half(2).ping() #> half=half ping=Conn.ping

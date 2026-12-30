@@ -64,6 +64,7 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
             let l = x.line(c.span.end) + 1;
             x.f.excused.push(l);
         }
+        x.f.quiet.push((c.span.start, c.span.end));
     }
     x.visit_program(program);
     if path.ends_with(".d.ts") && x.f.exports.is_empty() && x.f.stars.is_empty() && x.f.specs.is_empty() {
