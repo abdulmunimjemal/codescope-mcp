@@ -120,7 +120,7 @@ fn blind_spots(p: &Project) -> String {
     }
     if !p.skipped.is_empty() {
         let v: Vec<&str> = p.skipped.iter().map(|s| s.as_str()).collect();
-        let _ = writeln!(s, "Not read, too large: {}", some(&v, 5));
+        let _ = writeln!(s, "Not read, too large or unreadable: {}", some(&v, 5));
     }
     s
 }
@@ -632,8 +632,6 @@ pub fn check(c: &Check, all: bool) -> String {
 
 /// The tests that can notice this change.
 pub fn tests(c: &Check, g: &Graph, all: bool) -> String {
-    let mut out = String::new();
-    let limit = if all { usize::MAX } else { SHORT };
     let only_types = c.changed.iter().filter(|x| x.what != What::Removed).all(|x| {
         let d = g.def(x.def);
         let owner = d.owner.map(|o| g.facts(x.def.file).defs[o as usize].kind);
@@ -641,54 +639,80 @@ pub fn tests(c: &Check, g: &Graph, all: bool) -> String {
         is_type(d.kind) || owner.is_some_and(is_type)
     });
     if c.tests.is_empty() {
-        if !c.changed.is_empty() {
-            let _ = writeln!(
-                out,
-                "\nTESTS: {}",
-                if only_types {
-                    "only types changed, so the type checker is the test"
-                } else {
-                    "none reaches this change through calls this tool can follow"
-                }
-            );
+        if c.changed.is_empty() {
+            return String::new();
         }
-    } else {
-        let _ = writeln!(out, "\nTESTS TO RUN: {}, nearest first", plural(c.tests.len(), "file"));
-        for h in c.tests.iter().take(limit) {
-            let how = match (h.distance, h.via) {
-                (0, _) => "changed itself".to_string(),
-                (d, Some(v)) => format!("through {}, {}", g.title(v), plural(d as usize, "step")),
-                (d, None) => plural(d as usize, "step"),
-            };
-            let _ = write!(out, "  {}  ({how})", g.path(h.file));
-            let total = g.facts(h.file).defs.iter().filter(|d| d.kind == Kind::Test).count();
-            if !h.names.is_empty() && h.names.len() <= 3 && total > h.names.len() {
-                let _ = write!(out, ": {}", h.names.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", "));
-            } else if !h.names.is_empty() {
-                let _ = write!(out, ": {}", plural(h.names.len(), "test"));
-            }
-            out.push('\n');
-        }
-        if c.tests.len() > limit {
-            let _ = writeln!(out, "  … {} more", c.tests.len() - limit);
-        }
-        if let Some(cmd) = command(&c.now.root, &c.tests.iter().take(12).map(|h| g.path(h.file)).collect::<Vec<_>>())
-            && c.tests.len() <= 12
-        {
-            let _ = writeln!(out, "  {cmd}");
-        }
+        let why = if only_types {
+            "only types changed, so the type checker is the test"
+        } else {
+            "none reaches this change through calls this tool can follow"
+        };
+        return format!("\nTESTS: {why}\n") + &loading(g, &c.loading_tests, all);
     }
-    if !c.loading_tests.is_empty() {
-        let v: Vec<&str> = c.loading_tests.iter().map(|f| g.path(*f)).collect();
-        let _ = writeln!(
-            out,
-            "  {} {} the changed files but no call into the change was found: {}",
-            plural(v.len(), "other test file"),
-            if v.len() == 1 { "loads" } else { "load" },
-            some(&v, if all { usize::MAX } else { 6 })
-        );
+    format!("\nTESTS TO RUN: {}, nearest first\n", plural(c.tests.len(), "file")) + &test_list(g, &c.tests, all) + &loading(g, &c.loading_tests, all)
+}
+
+fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
+    let mut out = String::new();
+    let limit = if all { usize::MAX } else { SHORT };
+    for h in tests.iter().take(limit) {
+        let how = match (h.distance, h.via) {
+            (0, _) => "changed itself".to_string(),
+            (d, Some(v)) => format!("through {}, {}", g.title(v), plural(d as usize, "step")),
+            (d, None) => plural(d as usize, "step"),
+        };
+        let _ = write!(out, "  {}  ({how})", g.path(h.file));
+        let total = g.facts(h.file).defs.iter().filter(|d| d.kind == Kind::Test).count();
+        if !h.names.is_empty() && h.names.len() <= 3 && total > h.names.len() {
+            let _ = write!(out, ": {}", h.names.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", "));
+        } else if !h.names.is_empty() {
+            let _ = write!(out, ": {}", plural(h.names.len(), "test"));
+        }
+        out.push('\n');
+    }
+    if tests.len() > limit {
+        let _ = writeln!(out, "  … {} more", tests.len() - limit);
+    }
+    if tests.len() <= 12
+        && let Some(cmd) = command(&g.p.root, &tests.iter().map(|h| g.path(h.file)).collect::<Vec<_>>())
+    {
+        let _ = writeln!(out, "  {cmd}");
     }
     out
+}
+
+fn loading(g: &Graph, files: &[u32], all: bool) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+    let v: Vec<&str> = files.iter().map(|f| g.path(*f)).collect();
+    format!(
+        "  {} {} this code, but no call into it was found: {}\n",
+        plural(v.len(), "other test file"),
+        if v.len() == 1 { "loads" } else { "load" },
+        some(&v, if all { usize::MAX } else { 6 })
+    )
+}
+
+/// Which tests reach a definition?
+pub fn tests_of(p: &Project, what: &str, all: bool) -> String {
+    let g = Graph::new(p);
+    let found = g.find(what);
+    if found.is_empty() {
+        return not_found(&g, what);
+    }
+    let mut out = String::new();
+    for d in found.iter().take(5) {
+        let (tests, loaded) = crate::change::tests_reaching(&g, &[*d], &[]);
+        let n = if tests.is_empty() { "no test reaches it through calls this tool can follow".into() } else { plural(tests.len(), "test file") };
+        let _ = writeln!(out, "{}: {n}", describe(&g, *d));
+        out += &test_list(&g, &tests, all);
+        out += &loading(&g, &loaded, all);
+    }
+    if found.len() > 5 {
+        let _ = writeln!(out, "… {} more definitions match `{what}`: use file:name", found.len() - 5);
+    }
+    out + &blind_spots(p)
 }
 
 /// How this project runs single test files, when package.json makes it plain.
@@ -729,15 +753,39 @@ fn command(root: &Path, files: &[&str]) -> Option<String> {
     }
 }
 
-/// Only what is worth interrupting for, or nothing.
-pub fn urgent(c: &Check) -> Option<String> {
-    let (g, og) = (Graph::new(&c.now), Graph::new(&c.old));
-    let t = Texts::new(&c.now);
+/// Each problem as a line that stays the same while other lines move.
+fn keys_of(s: &Section) -> Vec<String> {
+    s.groups
+        .iter()
+        .flat_map(|(h, at)| {
+            let h = h.split(". Fixing").next().unwrap_or(h);
+            // Line numbers shift as the work goes on.
+            let h: String = h.split(':').next().unwrap_or(h).into();
+            at.iter().map(move |((f, l), _)| format!("{h}|{}|{}", s.g.path(*f), s.t.line(*f, *l, 200)))
+        })
+        .collect()
+}
+
+pub fn problem_keys(c: &Check) -> std::collections::BTreeSet<String> {
+    let (g, og, t) = (Graph::new(&c.now), Graph::new(&c.old), Texts::new(&c.now));
+    problems(c, &g, &og, &t, 10).iter().flat_map(|(_, s)| keys_of(s)).collect()
+}
+
+/// Only what is worth interrupting for, or nothing. Leaves out what was `told`.
+pub fn urgent(c: &Check, told: Option<&std::collections::BTreeSet<String>>) -> Option<String> {
+    let (g, og, t) = (Graph::new(&c.now), Graph::new(&c.old), Texts::new(&c.now));
     let mut out = String::new();
-    for (title, s) in problems(c, &g, &og, &t, 10) {
+    for (title, mut s) in problems(c, &g, &og, &t, 10) {
+        if let Some(told) = told {
+            let mut keys = keys_of(&s).into_iter();
+            for group in &mut s.groups {
+                group.1.retain(|_| keys.next().is_none_or(|k| !told.contains(&k)));
+            }
+            s.groups.retain(|g| !g.1.is_empty());
+        }
         s.write(&mut out, title);
     }
-    (!out.is_empty()).then(|| out.trim_start().to_string())
+    (!out.is_empty()).then(|| out.trim().to_string())
 }
 
 /// The same answer for programs.

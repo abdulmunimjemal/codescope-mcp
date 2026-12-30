@@ -1,7 +1,7 @@
 use codescope::change;
 use codescope::graph::Graph;
 use codescope::project::Project;
-use codescope::{answer, facts, git, link, project};
+use codescope::{answer, facts, git, hook, install, link, project, serve};
 use std::path::{Path, PathBuf};
 
 #[global_allocator]
@@ -13,7 +13,12 @@ codescope: what does a change to this code really affect?
   codescope check [--base BRANCH]   what your edits broke, what they affect, which tests to run
   codescope uses NAME               everything that uses a function, type, field or constant
   codescope show NAME|FILE ...      source, what it uses, who uses it; or a file's outline
-  codescope tests [--base BRANCH]   only the tests that can notice your edits
+  codescope tests [NAME]            the tests that reach NAME, or that can notice your edits
+
+  codescope install AGENT           set up claude, codex, cursor or vscode in this project
+  codescope uninstall AGENT         take that back
+  codescope serve                   MCP server on stdin and stdout (what agents start)
+  codescope hook                    for agent hooks: speaks only when an edit broke something
 
 NAME can be `name`, `Owner.name`, `file:name` or `file:line`.
   --all        never shorten a list
@@ -61,6 +66,33 @@ fn run() -> Result<String, String> {
     match a.words.first().map_or("help", |s| s.as_str()) {
         "check" if a.json => Ok(answer::check_json(&change::check(&root, a.base.as_deref(), None)?)),
         "check" => Ok(answer::check(&change::check(&root, a.base.as_deref(), None)?, a.all)),
+        "tests" if !rest.is_empty() => Ok(answer::tests_of(&project::load(&root, None), &rest, a.all)),
+        "serve" => {
+            serve::serve(a.root.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into())));
+            Ok(String::new())
+        }
+        "hook" => {
+            let mut s = String::new();
+            let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut s);
+            Ok(std::panic::catch_unwind(|| hook::run(&s)).ok().flatten().unwrap_or_default())
+        }
+        w @ ("install" | "uninstall") => {
+            if rest.is_empty() {
+                return Err(format!("{w} for which agent? {}", install::AGENTS.join(", ")));
+            }
+            // On the PATH, the name is enough and keeps working after an upgrade.
+            let me = std::env::current_exe().map_err(|e| e.to_string())?;
+            let dirs = std::env::var_os("PATH").unwrap_or_default();
+            let on_path = std::env::split_paths(&dirs).any(|d| d.join("codescope").canonicalize().ok() == me.canonicalize().ok());
+            let bin = if on_path { "codescope".to_string() } else { me.to_string_lossy().into_owned() };
+            let mut out = String::new();
+            for agent in &a.words[1..] {
+                for l in install::set(&root, agent, &bin, w == "install")? {
+                    out += &format!("{l}\n");
+                }
+            }
+            Ok(out)
+        }
         "tests" => {
             let c = change::check(&root, a.base.as_deref(), None)?;
             let t = answer::tests(&c, &Graph::new(&c.now), a.all);

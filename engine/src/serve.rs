@@ -1,0 +1,150 @@
+//! The MCP server: one JSON message per line on stdin and stdout. It speaks
+//! both the handshake versions of the protocol and the stateless one after.
+
+use crate::project::{Cache, load};
+use crate::{answer, change, git};
+use serde_json::{Value, json};
+use std::io::{BufRead, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+
+const LEGACY: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const MODERN: &str = "2026-07-28";
+
+const INSTRUCTIONS: &str = "Answers come from the files as they are now; there is no index to build or refresh. \
+After editing TypeScript or JavaScript, call codescope with do=check: it says what the edits broke and which tests to run. \
+Before changing something shared, do=uses says who depends on it.";
+
+fn tool() -> Value {
+    json!({
+        "name": "codescope",
+        "title": "CodeScope",
+        "description": "Follows code by meaning, not text: real imports, scopes and types (TypeScript and JavaScript). \
+Always reads the current files.\n\
+- check: compare the working tree with git and report what your edits broke (renamed or removed things still in use, \
+wrong imports, members that do not exist, wrong argument counts), what they affect, and which tests to run. Use after editing.\n\
+- uses: everything that uses a function, method, type, field or constant, with the code of each line. \
+Use before changing it, instead of grep.\n\
+- show: source of one or more definitions with what they use and who uses them; or the outline of a file.\n\
+- tests: the test files that reach a definition, nearest first.\n\
+Answers say when something could not be determined.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "do": { "type": "string", "enum": ["check", "uses", "show", "tests"] },
+                "what": { "type": "string", "description": "For uses, show, tests: `name`, `Owner.name`, `file:name` or `file:line`. For show also a file, or several names separated by commas." },
+                "base": { "type": "string", "description": "For check: branch or commit to compare with. Default: the last commit, or the branch point if nothing is uncommitted." },
+                "all": { "type": "boolean", "description": "Do not shorten long lists." },
+                "root": { "type": "string", "description": "Project directory, if it is not the one this server was started in (for example another worktree)." }
+            },
+            "required": ["do"],
+            "additionalProperties": false
+        },
+        "annotations": { "readOnlyHint": true, "idempotentHint": true, "openWorldHint": false }
+    })
+}
+
+/// Runs one question. `Err` is something the caller can correct.
+pub fn ask(args: &Value, dir: &Path, cache: &Cache) -> Result<String, String> {
+    let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let dir = text("root").map_or(dir.to_path_buf(), |r| dir.join(r));
+    if !dir.is_dir() {
+        return Err(format!("no such directory: {}", dir.display()));
+    }
+    let root = git::toplevel(&dir).unwrap_or(dir);
+    let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+    let what = || text("what").ok_or("`what` is needed: a name, Owner.name, file:name or file:line".to_string());
+    match text("do") {
+        Some("check") => Ok(answer::check(&change::check(&root, text("base"), Some(cache))?, all)),
+        Some("uses") => what().map(|w| answer::uses_of(&load(&root, Some(cache)), w, all)),
+        Some("show") => what().map(|w| answer::show(&load(&root, Some(cache)), w, all)),
+        Some("tests") => what().map(|w| answer::tests_of(&load(&root, Some(cache)), w, all)),
+        Some(o) => Err(format!("`do` is check, uses, show or tests, not `{o}`")),
+        None => Err("`do` is needed: check, uses, show or tests".into()),
+    }
+}
+
+fn error(code: i32, message: &str) -> Value {
+    json!({ "error": { "code": code, "message": message } })
+}
+
+fn answer_to(msg: &Value, dir: &Path, cache: &Cache) -> Value {
+    let params = &msg["params"];
+    let version = params["_meta"]["io.modelcontextprotocol/protocolVersion"].as_str();
+    if let Some(v) = version
+        && v != MODERN
+        && !LEGACY.contains(&v)
+    {
+        let supported: Vec<&str> = std::iter::once(MODERN).chain(LEGACY.iter().copied()).collect();
+        return json!({ "error": { "code": -32022, "message": "Unsupported protocol version", "data": { "supported": supported, "requested": v } } });
+    }
+    let me = json!({ "name": "codescope", "version": env!("CARGO_PKG_VERSION") });
+    let mut result = match msg["method"].as_str().unwrap_or("") {
+        "initialize" => {
+            let asked = params["protocolVersion"].as_str().unwrap_or("");
+            let v = if LEGACY.contains(&asked) { asked } else { LEGACY[0] };
+            return json!({ "result": { "protocolVersion": v, "capabilities": { "tools": {} }, "serverInfo": me, "instructions": INSTRUCTIONS } });
+        }
+        "server/discover" => json!({
+            "supportedVersions": [MODERN],
+            "capabilities": { "tools": {} },
+            "_meta": { "io.modelcontextprotocol/serverInfo": me },
+            "instructions": INSTRUCTIONS,
+            "ttlMs": 3_600_000,
+            "cacheScope": "public"
+        }),
+        "ping" => json!({}),
+        "tools/list" => json!({ "tools": [tool()], "ttlMs": 3_600_000, "cacheScope": "public" }),
+        "tools/call" => {
+            if params["name"].as_str() != Some("codescope") {
+                return error(-32602, &format!("Unknown tool: {}", params["name"].as_str().unwrap_or("")));
+            }
+            let got = catch_unwind(AssertUnwindSafe(|| ask(&params["arguments"], dir, cache)))
+                .unwrap_or_else(|_| Err("codescope failed on this question; other questions still work".into()));
+            let (text, bad) = match got {
+                Ok(t) => (t, false),
+                Err(e) => (e, true),
+            };
+            json!({ "content": [{ "type": "text", "text": text.trim_end() }], "isError": bad })
+        }
+        m => return error(-32601, &format!("Method not found: {m}")),
+    };
+    // Older clients never ask for a version this way, and do not expect these.
+    if version == Some(MODERN) {
+        result["resultType"] = "complete".into();
+    } else if let Some(o) = result.as_object_mut() {
+        o.shift_remove("ttlMs");
+        o.shift_remove("cacheScope");
+    }
+    json!({ "result": result })
+}
+
+pub fn serve(dir: PathBuf) {
+    let cache = Cache::default();
+    let (stdin, mut stdout) = (std::io::stdin().lock(), std::io::stdout());
+    for line in stdin.split(b'\n') {
+        let Ok(line) = line else { break };
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let reply = match serde_json::from_slice::<Value>(&line) {
+            Err(e) => {
+                let mut r = error(-32700, &format!("Parse error: {e}"));
+                r["id"] = Value::Null;
+                r
+            }
+            Ok(msg) => {
+                // No id: a notification, which gets no reply. No method: a reply to us.
+                let Some(id) = msg.get("id").filter(|_| msg.get("method").is_some()) else { continue };
+                let mut r = answer_to(&msg, &dir, &cache);
+                r["id"] = id.clone();
+                r
+            }
+        };
+        let mut r = reply;
+        r["jsonrpc"] = "2.0".into();
+        if writeln!(stdout, "{r}").and_then(|_| stdout.flush()).is_err() {
+            break;
+        }
+    }
+}

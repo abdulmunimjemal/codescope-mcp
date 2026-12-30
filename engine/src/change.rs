@@ -265,7 +265,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     let (no_member, undeclared) = invented(&g, &og, &pairs, &broken);
     prune(&g, &og, &mut changed);
     let bad_imports = bad_imports(&g, &og, &pairs, &broken);
-    let (tests, loading_tests) = tests(&g, &og, &changed, &broken, &top_level);
+    let (tests, loading_tests) = tests_to_run(&g, &og, &changed, &broken, &top_level);
     let unsure = changed
         .iter()
         .filter(|c| c.what != What::Added)
@@ -906,7 +906,7 @@ fn is_builtin(n: &str) -> bool {
     NAMES.contains(n)
 }
 
-fn tests(g: &Graph, og: &Graph, changed: &[Changed], broken: &[Broken], top_level: &[u32]) -> (Vec<TestHit>, Vec<u32>) {
+fn tests_to_run(g: &Graph, og: &Graph, changed: &[Changed], broken: &[Broken], top_level: &[u32]) -> (Vec<TestHit>, Vec<u32>) {
     let mut start: Vec<Gid> = changed.iter().filter(|c| c.what != What::Removed).map(|c| c.def).collect();
     // What used a removed definition behaves differently now.
     for b in broken {
@@ -915,7 +915,13 @@ fn tests(g: &Graph, og: &Graph, changed: &[Changed], broken: &[Broken], top_leve
         }
     }
     let _ = og;
-    let seen = g.reach(&start);
+    tests_reaching(g, &start, top_level)
+}
+
+/// Test files whose behaviour depends on `start` or on what `loaded` files do
+/// when loaded; then those that only load them.
+pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestHit>, Vec<u32>) {
+    let seen = g.reach(start);
     let mut hits: FxHashMap<u32, Vec<(u32, Option<String>, Node)>> = FxHashMap::default();
     let mut ran: FxHashSet<u32> = top_level.iter().copied().collect();
     for (n, (d, _)) in &seen {

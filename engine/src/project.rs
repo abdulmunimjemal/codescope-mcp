@@ -163,7 +163,10 @@ pub fn read(root: &Path, cache: Option<&Cache>, times: &mut Times) -> (Vec<Parse
                 return Ok(Parsed { path, facts: facts.clone() });
             }
             let Ok(b) = std::fs::read(p) else { return Err(path) };
-            let facts = Arc::new(extract(&path, &String::from_utf8_lossy(&b)));
+            // One file that trips the parser must not take the others down.
+            let text = String::from_utf8_lossy(&b);
+            let Ok(facts) = std::panic::catch_unwind(|| extract(&path, &text)) else { return Err(path) };
+            let facts = Arc::new(facts);
             if let (Some(c), Some(st)) = (cache, st) {
                 c.0.lock().expect("cache").insert(p.clone(), (st, facts.clone()));
             }
