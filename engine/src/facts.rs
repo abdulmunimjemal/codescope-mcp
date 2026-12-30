@@ -63,6 +63,8 @@ pub enum Ex {
     Super(ThisCtx),
     Member(ExId, Name),
     Index(ExId),
+    /// `x[NAME]`: member `[NAME]` if there is one, else an index.
+    IndexBy(ExId, Name),
     Call(ExId, Box<[ExId]>, Box<[TyId]>),
     New(ExId, Box<[ExId]>, Box<[TyId]>),
     Await(ExId),
@@ -93,7 +95,7 @@ pub enum Ty {
     Str,
     Sym(SymIx, Box<[TyId]>),
     Global(Name, Box<[TyId]>),
-    Qual(TyId, Name),
+    Qual(TyId, Name, Box<[TyId]>),
     Typeof(ExId),
     Array(TyId),
     Tuple(Box<[TyId]>),

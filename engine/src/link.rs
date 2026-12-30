@@ -496,7 +496,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             Target::Ty(t) => match &facts.tys[t as usize] {
                 Ty::Sym(s, _) => (self.sym_defs(f, *s), false),
                 Ty::Global(n, _) => (self.amb.globals.get(n).cloned().unwrap_or_default(), false),
-                Ty::Qual(q, name) => (self.qual(f, *q, *name), false),
+                Ty::Qual(q, name, _) => (self.qual(f, *q, *name), false),
                 Ty::Index(o, Some(name)) => {
                     let v = self.ty(f, *o, &[]);
                     self.member_defs(v, *name)
@@ -642,14 +642,25 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// `A.B` in a type position.
     fn qual(&mut self, f: u32, left: TyId, name: Name) -> Vec<Gid> {
+        match self.qualified(f, left, name) {
+            Exported::Defs(d) => d,
+            _ => vec![],
+        }
+    }
+
+    fn qualified(&mut self, f: u32, left: TyId, name: Name) -> Exported {
         let facts = self.facts(f);
         let m = match &facts.tys[left as usize] {
             Ty::Sym(s, _) => self.sym_target(f, *s),
-            Ty::Qual(l, n) => Exported::Defs(self.qual(f, *l, *n)),
-            _ => return vec![],
+            Ty::Qual(l, n, _) => self.qualified(f, *l, *n),
+            Ty::Global(n, _) => match self.amb.globals.get(n) {
+                Some(ds) => Exported::Defs(ds.clone()),
+                None => Exported::External,
+            },
+            _ => return Exported::Missing,
         };
         match m {
-            Exported::Module(d) => self.export_defs(d, name),
+            Exported::Module(d) => self.export(d, name),
             Exported::Defs(ds) => {
                 let mut out = vec![];
                 for g in ds {
@@ -658,9 +669,10 @@ impl<'g, 'a> Eval<'g, 'a> {
                         out.extend(self.member_defs(v, name).0);
                     }
                 }
-                out
+                Exported::Defs(out)
             }
-            _ => vec![],
+            Exported::External => Exported::External,
+            _ => Exported::Missing,
         }
     }
 
@@ -745,7 +757,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             SymSrc::Init(e) => self.ex(f, *e),
             SymSrc::AliasTy(t) => match &self.facts(f).tys[*t as usize] {
                 Ty::Sym(s, _) if *s != sym_ix(self.facts(f), sym) => self.sym_value(f, *s),
-                Ty::Qual(q, n) => {
+                Ty::Qual(q, n, _) => {
                     let ds = self.qual(f, *q, *n);
                     self.exported_value(Exported::Defs(ds))
                 }
@@ -1047,6 +1059,11 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let v = self.ex(f, *o);
                 self.index(v)
             }
+            Ex::IndexBy(o, name) => {
+                let v = self.ex(f, *o);
+                let l = self.lookup(v, *name);
+                if l.hits.is_empty() { self.index(v) } else { self.member_value(v, *name) }
+            }
             Ex::Elem(o) => {
                 let v = self.ex(f, *o);
                 self.elem(v)
@@ -1198,9 +1215,14 @@ impl<'g, 'a> Eval<'g, 'a> {
                     None => self.global_ty(*n, &a),
                 }
             }
-            Ty::Qual(q, n) => {
-                let ds = self.qual(f, *q, *n);
-                if ds.is_empty() { self.unknown } else { self.named(&ds, &[]) }
+            Ty::Qual(q, n, args) => {
+                let e = self.qualified(f, *q, *n);
+                let a = self.tys(f, args, env);
+                match e {
+                    Exported::Defs(ds) if !ds.is_empty() => self.named(&ds, &a),
+                    Exported::External => self.outside(&a),
+                    _ => self.unknown,
+                }
             }
             Ty::Typeof(e) => self.ex(f, *e),
             Ty::Array(t) => {
@@ -2473,7 +2495,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let Exported::Defs(ds) = self.sym_target(f, *s) else { return None };
                 for g in ds {
                     let def = self.def(g);
-                    let p = *def.tparams.get(i)?;
+                    let Some(&p) = def.tparams.get(i) else { continue };
                     // A value made from this very alias remembers its arguments.
                     if def.kind == Kind::Type
                         && let Some(iv) = self.alias_arg(v, g.file, p)

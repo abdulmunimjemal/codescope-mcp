@@ -152,6 +152,9 @@ for (const sf of program.getSourceFiles()) {
     return lastByte;
   };
   const visit = (n) => {
+    // `<div>` and closing tags say nothing an opening component tag does not.
+    const tag = ts.isIdentifier(n) && (ts.isJsxOpeningLikeElement(n.parent) || ts.isJsxClosingElement(n.parent)) && n.parent.tagName === n;
+    if (ts.isJsxClosingElement(n) || (tag && /^[a-z]/.test(n.text))) return;
     if ((ts.isIdentifier(n) || ts.isPrivateIdentifier(n)) && !isDeclName(n)) {
       let sym;
       if (ts.isShorthandPropertyAssignment(n.parent) && n.parent.name === n) sym = checker.getShorthandAssignmentValueSymbol(n.parent);

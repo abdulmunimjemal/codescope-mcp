@@ -42,6 +42,7 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
         kind_at: FxHashMap::default(),
         argc_at: FxHashMap::default(),
         is_test: is_test_path(path),
+        in_typeof: false,
         cur: None,
         this: ThisCtx::None,
         fns: vec![],
@@ -90,6 +91,8 @@ struct X<'s> {
     /// Argument count of the call whose callee's name is at a position.
     argc_at: FxHashMap<u32, u8>,
     is_test: bool,
+    /// Inside `typeof a.b`, where dots are member access.
+    in_typeof: bool,
     cur: Option<DefIx>,
     this: ThisCtx,
     fns: Vec<FnIx>,
@@ -463,6 +466,7 @@ impl<'s> X<'s> {
                 match &m.expression {
                     Expression::StringLiteral(s) => self.ex(Ex::Member(o, nm(&js(&s.value)))),
                     Expression::NumericLiteral(n) => self.ex(Ex::Member(o, nm(&n.value.to_string()))),
+                    Expression::Identifier(i) => self.ex(Ex::IndexBy(o, nm(&format!("[{}]", i.name)))),
                     _ => self.ex(Ex::Index(o)),
                 }
             }
@@ -476,7 +480,11 @@ impl<'s> X<'s> {
                 ChainElement::StaticMemberExpression(m) => self.lower_static(m),
                 ChainElement::ComputedMemberExpression(m) => {
                     let o = self.lower(&m.object);
-                    self.ex(Ex::Index(o))
+                    match &m.expression {
+                        Expression::StringLiteral(s) => self.ex(Ex::Member(o, nm(js(&s.value)))),
+                        Expression::Identifier(i) => self.ex(Ex::IndexBy(o, nm(&format!("[{}]", i.name)))),
+                        _ => self.ex(Ex::Index(o)),
+                    }
                 }
                 ChainElement::PrivateFieldExpression(m) => {
                     let o = self.lower(&m.object);
@@ -602,7 +610,7 @@ impl<'s> X<'s> {
             },
             TSTypeName::QualifiedName(q) => {
                 let l = self.lower_tn(&q.left, Box::new([]));
-                self.ty(Ty::Qual(l, nm(&q.right.name)))
+                self.ty(Ty::Qual(l, nm(&q.right.name), args))
             }
             TSTypeName::ThisExpression(_) => self.ty(Ty::This(self.this)),
         }
@@ -972,6 +980,10 @@ fn js<'b>(s: &'b oxc_str::JSStr<'_>) -> &'b str {
 fn key_name(k: &PropertyKey) -> Option<Str> {
     if let PropertyKey::PrivateIdentifier(p) = k {
         return Some(format!("#{}", p.name).into());
+    }
+    // `[DRAFT_STATE]: ...`, a member named by a constant.
+    if let Some(Expression::Identifier(i)) = k.as_expression() {
+        return Some(format!("[{}]", i.name).into());
     }
     k.static_name().and_then(|n| n.as_str().map(Into::into))
 }
@@ -1495,6 +1507,9 @@ impl<'a> Visit<'a> for X<'_> {
                 self.f.spec_refs.push((spec.clone(), n));
                 let ix = self.f.spec_refs.len() as u32 - 1;
                 self.push_ref(Target::Spec(ix), RefKind::Import, pos);
+                if local.span.start != pos {
+                    self.push_ref(Target::Spec(ix), RefKind::Import, local.span.start);
+                }
             }
             if let Some(s) = Self::sym_ix(local) {
                 self.f.syms[s as usize].src = SymSrc::Import(spec.clone(), name);
@@ -1519,7 +1534,7 @@ impl<'a> Visit<'a> for X<'_> {
             }
             TSModuleReference::QualifiedName(q) => {
                 let l = self.lower_tn(&q.left, Box::new([]));
-                let t = self.ty(Ty::Qual(l, nm(&q.right.name)));
+                let t = self.ty(Ty::Qual(l, nm(&q.right.name), Box::new([])));
                 self.f.syms[s as usize].src = SymSrc::AliasTy(t);
             }
         }
@@ -1542,6 +1557,9 @@ impl<'a> Visit<'a> for X<'_> {
                 self.f.exports.push((nm(&s.exported.name()), Export::Sym(sym)));
                 let ex = self.ex(Ex::Sym(sym));
                 self.push_ref(Target::Ex(ex), RefKind::Export, r.span.start);
+                if s.exported.span().start != r.span.start {
+                    self.push_ref(Target::Ex(ex), RefKind::Export, s.exported.span().start);
+                }
             }
         }
     }
@@ -1554,6 +1572,9 @@ impl<'a> Visit<'a> for X<'_> {
             self.f.spec_refs.push((spec.clone(), local));
             let ix = self.f.spec_refs.len() as u32 - 1;
             self.push_ref(Target::Spec(ix), RefKind::Export, s.local.span().start);
+            if s.exported.span().start != s.local.span().start {
+                self.push_ref(Target::Spec(ix), RefKind::Export, s.exported.span().start);
+            }
         }
     }
 
@@ -1782,9 +1803,24 @@ impl<'a> Visit<'a> for X<'_> {
         walk::walk_computed_member_expression(self, m);
     }
 
+    fn visit_ts_type_query(&mut self, q: &TSTypeQuery<'a>) {
+        let prev = std::mem::replace(&mut self.in_typeof, true);
+        self.visit_ts_type_query_expr_name(&q.expr_name);
+        self.in_typeof = prev;
+        if let Some(a) = &q.type_arguments {
+            self.visit_ts_type_parameter_instantiation(a);
+        }
+    }
+
     fn visit_ts_qualified_name(&mut self, q: &TSQualifiedName<'a>) {
+        if self.in_typeof {
+            let l = self.tn_expr(&q.left);
+            let e = self.ex(Ex::Member(l, nm(&q.right.name)));
+            self.push_ref(Target::Ex(e), RefKind::Type, q.right.span.start);
+            return walk::walk_ts_qualified_name(self, q);
+        }
         let l = self.lower_tn(&q.left, Box::new([]));
-        let t = self.ty(Ty::Qual(l, nm(&q.right.name)));
+        let t = self.ty(Ty::Qual(l, nm(&q.right.name), Box::new([])));
         self.push_ref(Target::Ty(t), RefKind::Type, q.right.span.start);
         walk::walk_ts_qualified_name(self, q);
     }
