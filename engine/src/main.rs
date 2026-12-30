@@ -13,14 +13,16 @@ fn main() {
     let defs: usize = p.files.iter().map(|f| f.facts.defs.len()).sum();
     let refs: usize = p.files.iter().map(|f| f.facts.refs.len()).sum();
     println!(
-        "files={} defs={defs} refs={refs} proven={} possible={} | walk {:?} parse {:?} resolve {:?} link {:?}",
-        p.files.len(), p.links.edges.len(), p.links.possible.len(), t.walk, t.parse, t.resolve, t.link
+        "files={} defs={defs} refs={refs} proven={} possible={} limited={} | walk {:?} parse {:?} resolve {:?} link {:?}",
+        p.files.len(), p.links.edges.len(), p.links.possible.len(), p.links.limited, t.walk, t.parse, t.resolve, t.link
     );
     if std::env::args().nth(2).as_deref() == Some("--dump") {
         let pos = |f: u32, r: u32| serde_json::json!([p.files[f as usize].path, p.files[f as usize].facts.refs[r as usize].pos]);
         let proven: Vec<_> = p.links.edges.iter().map(|e| {
             let (f, d) = (&p.files[e.file as usize], &p.files[e.to.file as usize]);
-            let to = format!("{}:{}", d.path, d.facts.defs[e.to.def as usize].line);
+            let def = &d.facts.defs[e.to.def as usize];
+            let mut to = vec![format!("{}:{}", d.path, def.line)];
+            to.extend(def.more_lines.iter().map(|l| format!("{}:{l}", d.path)));
             serde_json::json!([f.path, f.facts.refs[e.rf as usize].pos, to])
         }).collect();
         let possible: Vec<_> = p.links.possible.iter().map(|&(f, r)| pos(f, r)).collect();

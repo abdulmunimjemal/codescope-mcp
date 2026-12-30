@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+bumpalo = "3.20.4"
 ignore = "0.4.35"
 mimalloc = "3.7.3"
 oxc_allocator = "0.165.1"

@@ -9,6 +9,40 @@ pub type FnIx = u32;
 pub type ShapeIx = u32;
 pub type SymIx = u32;
 pub type Str = Box<str>;
+pub type CtxIx = u32;
+
+/// An identifier, by hash. Comparing names is comparing integers, and well-known
+/// names can be matched as constants. 64 bits: with a million distinct names the
+/// chance of any collision is about 1 in 40 million.
+pub type Name = u64;
+
+pub const fn name(s: &str) -> Name {
+    let b = s.as_bytes();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = 0;
+    while i < b.len() {
+        h = (h ^ b[i] as u64).wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    h ^= h >> 32;
+    h = h.wrapping_mul(0xd6e8_feb8_6659_fd93);
+    h ^ (h >> 32)
+}
+
+/// Where a function or object literal is written, which is what gives its
+/// untyped parameters and members their types.
+#[derive(Debug, Clone, Copy)]
+pub enum Ctx {
+    /// Argument `.1` of call or `new` expression `.0`.
+    Arg(ExId, u32),
+    Ty(TyId),
+    /// Returned from function `.0`.
+    Ret(FnIx),
+    /// Value of a member of object literal `.0`.
+    Prop(ShapeIx, Name),
+    /// An element of an array literal in context `.0`.
+    Elem(CtxIx),
+}
 
 /// A lowered value expression. Only what can influence "which definition is this".
 #[derive(Debug, Clone)]
@@ -17,11 +51,15 @@ pub enum Ex {
     /// Literals and operators: a value that never has project members.
     Prim,
     Str,
+    /// A string literal.
+    Lit(Name),
     Sym(SymIx),
-    Global(Str),
+    Global(Name),
+    /// Untyped parameter `.1` of function `.0`.
+    Param(FnIx, u32),
     This(ThisCtx),
     Super(ThisCtx),
-    Member(ExId, Str),
+    Member(ExId, Name),
     Index(ExId),
     Call(ExId, Box<[ExId]>, Box<[TyId]>),
     New(ExId, Box<[ExId]>, Box<[TyId]>),
@@ -52,18 +90,23 @@ pub enum Ty {
     Prim,
     Str,
     Sym(SymIx, Box<[TyId]>),
-    Global(Str, Box<[TyId]>),
-    Qual(TyId, Str),
+    Global(Name, Box<[TyId]>),
+    Qual(TyId, Name),
     Typeof(ExId),
     Array(TyId),
     Tuple(Box<[TyId]>),
     Union(Box<[TyId]>),
     Inter(Box<[TyId]>),
     Shape(ShapeIx),
-    Fn(Box<[TyId]>, TyId),
+    /// Parameters, whether the last one is a rest parameter, return type.
+    Fn(Box<[TyId]>, bool, TyId),
     This(ThisCtx),
-    Index(TyId, Option<Str>),
-    Module(Str, Option<Str>),
+    Index(TyId, Option<Name>),
+    Module(Str, Option<Name>),
+    /// `{ [K in keyof T]: V }` where `V` does not depend on `T`.
+    Mapped(TyId),
+    /// A string literal type.
+    Lit(Name),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -113,7 +156,10 @@ pub struct Def {
     pub sym: Option<SymIx>,
     pub exported: bool,
     pub shape: Option<ShapeIx>,
-    pub func: Option<FnIx>,
+    /// Signatures: overloads first, else the implementation.
+    pub funcs: Vec<FnIx>,
+    /// Lines of further declarations of the same thing: overloads, a setter.
+    pub more_lines: Vec<u32>,
     pub ty: Option<TyId>,
     pub init: Option<ExId>,
     /// `class A extends <expr>`.
@@ -126,7 +172,7 @@ pub struct Def {
 
 #[derive(Debug, Clone)]
 pub struct Member {
-    pub name: Str,
+    pub name: Name,
     pub is_static: bool,
     pub accessor: bool,
     pub def: Option<DefIx>,
@@ -141,8 +187,9 @@ pub struct Shape {
     pub spreads: Vec<ExId>,
     /// `[key: string]: T`
     pub index: Option<TyId>,
-    /// Call signature's return type: `{ (x: A): B }`.
-    pub call: Option<TyId>,
+    /// Call signatures: `{ (x: A): B }`.
+    pub calls: Vec<FnIx>,
+    pub ctx: Option<CtxIx>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -154,15 +201,15 @@ pub struct Func {
     pub is_gen: bool,
     pub has_body: bool,
     pub tparams: Vec<SymIx>,
-    /// Passed as argument `.1` of the call to `.0`: its parameters get their
-    /// types from there.
-    pub ctx: Option<(ExId, u32)>,
-    pub ctx_ty: Option<TyId>,
+    pub rest: bool,
+    /// How many leading parameters a call must provide.
+    pub required: u32,
+    pub ctx: Option<CtxIx>,
 }
 
 #[derive(Debug, Clone)]
 pub enum ImportName {
-    Named(Str),
+    Named(Name),
     Default,
     Namespace,
 }
@@ -173,13 +220,6 @@ pub enum SymSrc {
     Import(Str, ImportName),
     Typed(TyId),
     Init(ExId),
-    /// `const { key } = value`
-    Field(ExId, Str),
-    FieldTy(TyId, Str),
-    /// Untyped parameter `.1` of function `.0`.
-    Param(FnIx, u32),
-    /// `({ key }) => ...`
-    ParamField(FnIx, u32, Str),
     /// A generic parameter, with its constraint.
     TypeParam(Option<TyId>),
     /// `import A = B.C`
@@ -232,7 +272,7 @@ pub struct Ref {
 #[derive(Debug, Clone)]
 pub enum Export {
     Sym(SymIx),
-    From(Str, Str),
+    From(Str, Name),
     Namespace(Str),
     Ex(ExId),
     Def(DefIx),
@@ -247,8 +287,9 @@ pub struct FileFacts {
     pub funcs: Vec<Func>,
     pub syms: Vec<Sym>,
     pub refs: Vec<Ref>,
-    pub spec_refs: Vec<(Str, Str)>,
-    pub exports: Vec<(Str, Export)>,
+    pub ctxs: Vec<Ctx>,
+    pub spec_refs: Vec<(Str, Name)>,
+    pub exports: Vec<(Name, Export)>,
     pub stars: Vec<Str>,
     /// Every module specifier the file mentions.
     pub specs: Vec<Str>,

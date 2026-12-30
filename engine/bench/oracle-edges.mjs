@@ -43,6 +43,21 @@ if (cfg && !relative(root, cfg).startsWith("..")) {
   const { paths, baseUrl, jsx, customConditions } = raw.options;
   extra = { paths, baseUrl, jsx, customConditions, pathsBasePath: raw.options.pathsBasePath };
 }
+// Unbuilt workspace packages: point `@scope/pkg` at its source, as a build would.
+const wsPaths = {};
+for (const dir of new Set(files.flatMap((f) => { const a = []; for (let d = dirname(f); d.length >= root.length; d = dirname(d)) a.push(d); return a; }))) {
+  const pj = join(dir, "package.json");
+  if (!existsSync(pj)) continue;
+  const { name } = JSON.parse(ts.sys.readFile(pj));
+  if (!name || dir === root) continue;
+  const idx = ["src/index.ts", "src/index.tsx", "index.ts"].map((x) => join(dir, x)).find((x) => existsSync(x));
+  if (!idx) continue;
+  wsPaths[name] = [idx];
+  wsPaths[`${name}/*`] = [join(dir, "src/*"), join(dir, "src/*/index.ts"), join(dir, "*")];
+}
+extra.paths = { ...wsPaths, ...Object.fromEntries(Object.entries(extra.paths ?? {}).map(([k, v]) => [k, v.map((x) => resolve(extra.pathsBasePath ?? extra.baseUrl ?? root, x))])) };
+delete extra.pathsBasePath;
+delete extra.baseUrl;
 const program = ts.createProgram(files, {
   allowJs: true,
   target: ts.ScriptTarget.ESNext,

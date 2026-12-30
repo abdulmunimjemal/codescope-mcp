@@ -6,7 +6,9 @@ const [o, e] = process.argv.slice(2, 4).map((p) => JSON.parse(readFileSync(p, "u
 const show = Number(process.argv[process.argv.indexOf("--misses") + 1]) || 0;
 const key = (f, p) => `${f}:${p}`;
 const edges = new Map();
-for (const [f, p, to] of e.proven) { const k = key(f, p); (edges.get(k) ?? edges.set(k, new Set()).get(k)).add(to); }
+// One engine definition may span several declarations (overloads, getter and setter).
+const edges1 = edges;
+for (const [f, p, to] of e.proven) { const k = key(f, p); (edges1.get(k) ?? edges1.set(k, []).get(k)).push(to); }
 const possible = new Set(e.possible.map(([f, p]) => key(f, p)));
 const seen = new Set(e.seen.map(([f, p]) => key(f, p)));
 const g = {}; const wrong = [], missed = [];
@@ -16,8 +18,10 @@ for (const s of o.sites) {
   b.n++;
   const k = key(s.file, s.pos); const got = edges.get(k);
   if (got) {
-    const hit = s.to.filter((t) => got.has(t)).length;
-    if (hit === s.to.length && got.size === hit) b.right++;
+    const all = new Set(got.flat());
+    const hit = s.to.filter((t) => all.has(t)).length;
+    const good = got.filter((g) => g.some((l) => s.to.includes(l))).length;
+    if (hit === s.to.length && good === got.length) b.right++;
     else if (hit) b.partial++;
     else { b.wrong++; wrong.push([s, [...got]]); }
   } else if (possible.has(k)) { b.possible++; missed.push([s, "possible"]); }
