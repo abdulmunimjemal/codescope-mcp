@@ -1263,7 +1263,7 @@ impl<'t> P<'t> {
             Some(ScopeKind::Class(c)) => Some(c),
             _ => None,
         };
-        let test = self.is_test && n.starts_with("test") && marks.fixture.is_none() && self.scopes.len() <= 2;
+        let test = self.is_test && n.starts_with("test") && marks.fixture.is_none() && self.scopes.len() <= 3;
         let d = match owner {
             Some(c) => {
                 let (d, i) = self.member(c, n, if test { Kind::Test } else { Kind::Method }, pos, f.range);

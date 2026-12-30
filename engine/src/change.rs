@@ -50,6 +50,8 @@ pub struct BadCall {
     pub to: Gid,
     pub passes: u8,
     pub needs: (u32, Option<u32>),
+    /// Python: what is wrong with it, in words.
+    pub why: Option<String>,
 }
 
 /// An object written for an interface that now requires more.
@@ -134,9 +136,29 @@ fn matched(of: &FileFacts, nf: &FileFacts, hunks: &[git::Hunk]) -> Vec<(DefIx, D
     out
 }
 
-/// Text with whitespace collapsed, so that reformatting is not a change.
-fn squash(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+/// Text without comments and with whitespace collapsed, so that neither is a change.
+/// In Python the indentation of a line is part of what it says.
+fn squash(s: &str, py: bool) -> String {
+    if !py {
+        return s.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+    let mut out = String::with_capacity(s.len());
+    for l in s.lines().map(str::trim_end).filter(|l| !l.is_empty()) {
+        out.push_str(l);
+        out.push('\n');
+    }
+    out
+}
+
+/// The text with everything that only talks to people blanked out, in place.
+fn without_comments(text: &str, f: &FileFacts) -> String {
+    let mut b = text.as_bytes().to_vec();
+    for &(from, to) in &f.quiet {
+        for c in b.get_mut(from as usize..to as usize).into_iter().flatten().filter(|c| **c != b'\n') {
+            *c = b' ';
+        }
+    }
+    String::from_utf8(b).unwrap_or_else(|_| text.to_string())
 }
 
 /// The words of a definition with its own name blanked out.
@@ -306,11 +328,12 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
     let mut survives = Survives::default();
     let mut top_level = vec![];
     for p in pairs {
-        let old = p.old.map(|(f, t)| (f, t, og.facts(f)));
-        let new = p.new.map(|(f, t)| (f, t, g.facts(f)));
+        let old = p.old.map(|(f, t)| (f, without_comments(t, og.facts(f)), og.facts(f)));
+        let new = p.new.map(|(f, t)| (f, without_comments(t, g.facts(f)), g.facts(f)));
         let mut pairs: Vec<(DefIx, DefIx)> = vec![];
         if let (Some((of, ot, off)), Some((nf, nt, nff))) = (&old, &new) {
-            let trivial = only_comments(p.change, ot, nt);
+            let py = nff.py;
+            let trivial = squash(ot, py) == squash(nt, py);
             pairs = matched(off, nff, &p.change.hunks);
             for &(od, nd) in &pairs {
                 survives.insert(Gid { file: *of, def: od }, Gid { file: *nf, def: nd });
@@ -318,8 +341,8 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
                     continue;
                 }
                 let (a, b) = (&off.defs[od as usize], &nff.defs[nd as usize]);
-                let sig = |t: &str, d: &Def| squash(slice(t, d.start, d.body.unwrap_or(d.end)));
-                let body = |t: &str, d: &Def| d.body.map(|b| squash(slice(t, b, d.end)));
+                let sig = |t: &str, d: &Def| squash(slice(t, d.start, d.body.unwrap_or(d.end)), py);
+                let body = |t: &str, d: &Def| d.body.map(|b| squash(slice(t, b, d.end), py));
                 let what = if sig(ot, a) != sig(nt, b) {
                     What::Signature
                 } else if body(ot, a) != body(nt, b) {
@@ -428,27 +451,12 @@ fn lines(t: &str) -> Vec<&str> {
     t.lines().collect()
 }
 
-/// Do all changed lines hold nothing but comments or space?
-fn only_comments(c: &FileChange, old: &str, new: &str) -> bool {
-    let blank = |l: &&str| {
-        let l = l.trim();
-        l.is_empty() || l.starts_with("//") || l.starts_with("/*") || l.starts_with("* ") || l == "*" || l == "*/"
-    };
-    let part =
-        |t: &[&str], at: u32, n: u32| n == 0 || t.get(at as usize - 1..(at + n - 1) as usize).is_some_and(|s| s.iter().all(|l| blank(l)));
-    let (o, n) = (lines(old), lines(new));
-    c.hunks.iter().all(|h| part(&o, h.old, h.old_len) && part(&n, h.new, h.new_len))
-}
-
 /// Did code outside every definition change? Imports do not count.
 fn top_level_changed(c: &FileChange, of: &FileFacts, nf: &FileFacts, ot: &str, nt: &str) -> bool {
     let loose = |f: &FileFacts, text: &[&str], at: u32, n: u32| {
         (at..at + n).any(|l| {
             let s = text.get(l as usize - 1).map_or("", |s| s.trim());
             let plain = s.is_empty()
-                || s.starts_with("//")
-                || s.starts_with('*')
-                || s.starts_with("/*")
                 || s.starts_with("import ")
                 || s.starts_with("export {")
                 || s.starts_with("export *")
@@ -756,11 +764,43 @@ fn bad_calls(g: &Graph, og: &Graph, changed: &[Changed], pairs: &[Pair]) -> Vec<
     };
     let mut out: Vec<BadCall> = at
         .into_iter()
-        .filter_map(|u| misfit(g, u).map(|(to, passes, needs)| BadCall { at: u, to, passes, needs }))
+        .filter_map(|u| misfit(g, u).map(|(to, passes, needs)| BadCall { at: u, to, passes, needs, why: None }))
         .filter(|b| !odd(b.to))
         .collect();
+    out.extend(python_calls(g, og, pairs));
     out.sort_by_key(|b| (b.at.0, g.rf(b.at).line));
     out
+}
+
+/// Python calls that do not fit now and did before, or are new.
+fn python_calls(g: &Graph, og: &Graph, pairs: &[Pair]) -> Vec<BadCall> {
+    if g.p.links.misfits.is_empty() {
+        return vec![];
+    }
+    let by_old: FxHashMap<u32, &Pair> = pairs.iter().filter_map(|p| Some((p.old?.0, p))).collect();
+    let now_ix: FxHashMap<&str, u32> = g.p.files.iter().enumerate().map(|(i, f)| (f.path.as_str(), i as u32)).collect();
+    let mut before: FxHashSet<(u32, u32, String)> = FxHashSet::default();
+    let mut often: FxHashMap<String, (usize, usize)> = FxHashMap::default();
+    for m in &og.p.links.misfits {
+        let line = og.rf(m.at).line;
+        let now = match by_old.get(&m.at.0) {
+            Some(p) => p.new.and_then(|n| Some((n.0, moved(&p.change.hunks, line)?))),
+            None => now_ix.get(og.path(m.at.0)).map(|n| (*n, line)),
+        };
+        let t = og.title(m.to);
+        if let Some((f, l)) = now {
+            before.insert((f, l, t.clone()));
+        }
+        often.entry(t).or_insert_with(|| (0, og.uses(m.to).count())).0 += 1;
+    }
+    let ours = g.p.links.misfits.iter().filter(|m| {
+        let (line, t) = (g.rf(m.at).line, g.title(m.to));
+        // One odd call may be a test of the error; many mean something here is not understood.
+        !before.contains(&(m.at.0, line, t.clone()))
+            && often.get(&t).is_none_or(|(odd, all)| odd * 4 <= *all)
+            && !g.facts(m.at.0).excused.contains(&line)
+    });
+    ours.map(|m| BadCall { at: m.at, to: m.to, passes: 0, needs: (0, None), why: Some(m.why.clone()) }).collect()
 }
 
 fn lacking<'g>(g: &'g Graph) -> impl Iterator<Item = ((u32, u32), Gid)> + 'g {
@@ -1054,11 +1094,28 @@ pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestH
         .collect();
     out.sort_by_key(|t| (t.distance, t.file));
     let sure: FxHashSet<u32> = out.iter().map(|t| t.file).collect();
+    // Fixtures and hooks every test beside or below them runs without naming them.
+    let around: FxHashSet<&str> = seen
+        .keys()
+        .filter_map(|n| match n {
+            Node::Def(d) if g.facts(d.file).autouse.contains(&d.def) => Some(g.path(d.file)),
+            _ => None,
+        })
+        .collect();
+    let beside = |f: u32| {
+        around.iter().any(|a| match a.strip_suffix("conftest.py") {
+            Some(dir) => g.facts(f).py && g.path(f).starts_with(dir),
+            None => *a == g.path(f),
+        })
+    };
     let mut from: Vec<u32> = start.iter().map(|d| d.file).chain(ran).collect();
     from.sort_unstable();
     from.dedup();
-    let mut loading: Vec<u32> = g.loaders(&from).into_iter().filter(|f| g.is_test(*f) && has_tests(g, *f) && !sure.contains(f)).collect();
+    let mut loading: Vec<u32> = g.loaders(&from).into_iter().collect();
+    loading.extend((0..g.p.files.len() as u32).filter(|f| beside(*f)));
+    loading.retain(|f| g.is_test(*f) && has_tests(g, *f) && !sure.contains(f));
     loading.sort_unstable();
+    loading.dedup();
     (out, loading)
 }
 

@@ -480,7 +480,10 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
     }
     let mut calls = section();
     for b in &c.bad_calls {
-        calls.add(format!("{} {} ({})", g.title(b.to), needs(b.needs), g.at(b.to)), b.at, format!("  passes {}", b.passes));
+        match &b.why {
+            Some(why) => calls.add(format!("{} ({})", g.title(b.to), g.at(b.to)), b.at, format!("  {why}")),
+            None => calls.add(format!("{} {} ({})", g.title(b.to), needs(b.needs), g.at(b.to)), b.at, format!("  passes {}", b.passes)),
+        }
     }
     let mut lacks = section();
     for l in &c.lacks {
@@ -491,7 +494,7 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
         ("BROKEN IMPORTS", imports),
         ("UNDECLARED NAMES", names),
         ("NO SUCH MEMBER", members),
-        ("WRONG NUMBER OF ARGUMENTS", calls),
+        ("CALLS THAT DO NOT FIT", calls),
         ("OBJECTS MISSING A MEMBER", lacks),
     ]
 }
@@ -678,10 +681,13 @@ fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
     if tests.len() > limit {
         let _ = writeln!(out, "  … {} more", tests.len() - limit);
     }
-    if tests.len() <= 12
-        && let Some(cmd) = command(&g.p.root, &tests.iter().map(|h| g.path(h.file)).collect::<Vec<_>>())
-    {
-        let _ = writeln!(out, "  {cmd}");
+    if tests.len() <= 12 && !tests.is_empty() {
+        let (py, js): (Vec<_>, Vec<_>) = tests.iter().partition(|h| g.facts(h.file).py);
+        let js: Vec<&str> = js.iter().map(|h| g.path(h.file)).collect();
+        let cmds = [command(&g.p.root, &js), (!py.is_empty()).then(|| pytest(g, &py))];
+        cmds.iter().flatten().for_each(|c| {
+            let _ = writeln!(out, "  {c}");
+        });
     }
     out
 }
@@ -722,6 +728,29 @@ pub fn tests_of(p: &Project, what: &str, all: bool) -> String {
         let _ = writeln!(out, "… {} more definitions match `{what}`: use file:name", found.len() - 5);
     }
     out + &blind_spots(p)
+}
+
+/// The tests by name when they are few, else their files.
+fn pytest(g: &Graph, tests: &[&crate::change::TestHit]) -> String {
+    let has = |n: &str| g.p.root.join(n).exists();
+    let run = match () {
+        _ if has("uv.lock") => "uv run pytest",
+        _ if has("poetry.lock") => "poetry run pytest",
+        _ if has("pdm.lock") => "pdm run pytest",
+        _ => "python -m pytest",
+    };
+    let mut out = run.to_string();
+    for h in tests {
+        let total = g.facts(h.file).defs.iter().filter(|d| d.kind == Kind::Test).count();
+        if h.names.is_empty() || h.names.len() > 6 || h.names.len() == total {
+            let _ = write!(out, " {}", g.path(h.file));
+        } else {
+            h.names.iter().for_each(|n| {
+                let _ = write!(out, " {}::{n}", g.path(h.file));
+            });
+        }
+    }
+    out
 }
 
 /// How this project runs single test files, when package.json makes it plain.

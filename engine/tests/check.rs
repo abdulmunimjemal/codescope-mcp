@@ -35,13 +35,17 @@ const FILES: &[(&str, &str)] = &[
 
 impl Repo {
     fn new() -> Repo {
+        Repo::with(FILES)
+    }
+
+    fn with(files: &[(&str, &str)]) -> Repo {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("codescope-check-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let r = Repo(dir.canonicalize().unwrap());
-        FILES.iter().for_each(|(p, t)| r.write(p, t));
+        files.iter().for_each(|(p, t)| r.write(p, t));
         r.git(&["init", "-q", "-b", "main"]);
         r.commit();
         r
@@ -96,7 +100,7 @@ fn section(text: &str, title: &str) -> String {
 }
 
 fn quiet(text: &str) {
-    for bad in ["BROKEN", "UNDECLARED", "NO SUCH", "WRONG NUMBER", "MISSING A MEMBER"] {
+    for bad in ["BROKEN", "UNDECLARED", "NO SUCH", "DO NOT FIT", "MISSING A MEMBER"] {
         assert!(!text.contains(bad), "should not report {bad}:\n{text}");
     }
 }
@@ -275,4 +279,112 @@ fn cached_equals_fresh() {
     }
     std::fs::remove_file(r.0.join("src/app.ts")).unwrap();
     assert_eq!(everything(&r.0, Some(&cache)), everything(&r.0, None), "after deleting a file");
+}
+
+// ── Python ────────────────────────────────────────────────────────────────
+
+const PY: &[(&str, &str)] = &[
+    ("pyproject.toml", "[project]\nname = 'app'\n"),
+    ("app/__init__.py", ""),
+    (
+        "app/store.py",
+        "\"\"\"Stores.\"\"\"\nfrom dataclasses import dataclass, field\n\n@dataclass\nclass Item:\n    name: str\n    tags: list[str] = field(default_factory=list)\n\nclass Store:\n    def __init__(self, size: int, *, strict: bool = False):\n        self.size = size\n        self.strict = strict\n\n    def save(self, item: Item, limit: int = 10) -> int:\n        \"\"\"Save it.\"\"\"\n        # how much\n        if limit:\n            limit += 1\n        return limit\n\n    def load(self):\n        return helper(self.size)\n\ndef helper(n):\n    return n * 2\n",
+    ),
+    (
+        "app/main.py",
+        "from app.store import Item, Store, helper\n\ndef run():\n    store = Store(3, strict=True)\n    store.save(Item('a'), limit=2)\n    return helper(3)\n",
+    ),
+    (
+        "tests/conftest.py",
+        "import pytest\nfrom app.store import Store\n\n@pytest.fixture\ndef store():\n    return Store(1)\n\n@pytest.fixture(autouse=True)\ndef clean():\n    wipe()\n\ndef wipe():\n    pass\n",
+    ),
+    (
+        "tests/test_store.py",
+        "import pytest\nfrom app.store import Store\n\nclass TestStore:\n    def test_load(self, store):\n        assert store.load() == 2\n\n    def test_size(self, store):\n        assert store.size == 1\n\ndef test_bad():\n    with pytest.raises(TypeError):\n        Store()\n",
+    ),
+    ("tests/test_main.py", "from app.main import run\n\ndef test_run():\n    assert run() == 6\n"),
+    ("tests/test_other.py", "def test_nothing():\n    assert 1\n"),
+];
+
+fn py() -> Repo {
+    Repo::with(PY)
+}
+
+#[test]
+fn python_comments_are_not_changes() {
+    let r = py();
+    r.edit("app/store.py", "# how much", "# how much of it\n        # really");
+    r.edit("app/store.py", "\"\"\"Save it.\"\"\"", "\"\"\"Save it, now.\n\n        And well.\n        \"\"\"");
+    let t = r.check();
+    assert!(!t.contains("Store.save") && !t.contains("TESTS TO RUN"), "{t}");
+    // Moving a line out of the `if` is one.
+    r.edit("app/store.py", "            limit += 1", "            pass\n        limit += 1");
+    assert!(r.check().contains("Store.save"), "{}", r.check());
+}
+
+#[test]
+fn python_indentation_counts() {
+    let r = py();
+    r.edit("app/store.py", "            limit += 1\n        return limit", "            limit += 1\n            return limit");
+    assert!(r.check().contains("Store.save"), "{}", r.check());
+}
+
+#[test]
+fn python_rename_and_signature() {
+    let r = py();
+    r.edit("app/store.py", "def helper(n):", "def helper(n, by):");
+    r.edit("app/store.py", "limit: int = 10", "most: int = 10");
+    r.edit("app/store.py", "if limit:\n            limit += 1\n        return limit", "return most");
+    let calls = section(&r.check(), "CALLS THAT DO NOT FIT");
+    assert!(calls.contains("app/main.py:6") && calls.contains("does not pass `by`"), "{calls}");
+    assert!(calls.contains("app/store.py:20") && calls.contains("app/main.py:5"), "{calls}");
+    assert!(calls.contains("passes `limit`, which it does not take"), "{calls}");
+    let r = py();
+    r.edit("app/store.py", "def load(self)", "def read(self)");
+    let t = r.check();
+    assert!(section(&t, "BROKEN").contains("tests/test_store.py:6"), "{t}");
+}
+
+#[test]
+fn python_constructors() {
+    let r = py();
+    r.edit("app/store.py", "    name: str\n", "    name: str\n    price: int\n");
+    let t = r.check();
+    assert!(section(&t, "CALLS THAT DO NOT FIT").contains("app/main.py:5") && t.contains("does not pass `price`"), "{t}");
+    let r = py();
+    r.edit("app/store.py", "size: int, *, strict: bool = False", "size: int");
+    r.edit("app/store.py", "self.strict = strict", "self.strict = False");
+    let calls = section(&r.check(), "CALLS THAT DO NOT FIT");
+    assert!(calls.contains("app/main.py:4") && calls.contains("`strict`"), "{calls}");
+    // The test that expects a TypeError was so before.
+    assert!(!calls.contains("test_store.py"), "{calls}");
+}
+
+#[test]
+fn python_invented_things() {
+    let r = py();
+    r.write(
+        "app/new.py",
+        "from app.store import Store, Shelf\nfrom app.nowhere import x\nimport json\n\ndef go(s: Store):\n    s.keep()\n    s.size\n    json.dumps(1)\n    print(len(undeclared_thing))\n    s.save()\n    try:\n        import ujson\n    except ImportError:\n        ujson = None\n",
+    );
+    let t = r.check();
+    assert!(section(&t, "BROKEN IMPORTS").contains("app/new.py:1") && section(&t, "BROKEN IMPORTS").contains("app/new.py:2"), "{t}");
+    assert!(section(&t, "NO SUCH MEMBER").contains("app/new.py:6"), "{t}");
+    assert!(section(&t, "UNDECLARED NAMES").contains("undeclared_thing"), "{t}");
+    assert!(section(&t, "CALLS THAT DO NOT FIT").contains("app/new.py:10"), "{t}");
+    assert!(!t.contains("new.py:7") && !t.contains("new.py:8") && !t.contains("new.py:12"), "{t}");
+}
+
+#[test]
+fn python_tests_to_run() {
+    let r = py();
+    r.edit("app/store.py", "return helper(self.size)", "return helper(self.size) + 0");
+    let t = section(&r.check(), "TESTS TO RUN");
+    assert!(t.contains("pytest tests/test_store.py::TestStore::test_load"), "{t}");
+    assert!(!t.contains("test_size") && !t.contains("test_other") && !t.contains("pytest tests/test_main"), "{t}");
+    // A fixture nobody names reaches every test beside it.
+    let r = py();
+    r.edit("tests/conftest.py", "    pass", "    return 1");
+    let t = r.check();
+    assert!(t.contains("tests/test_other.py") && t.contains("tests/test_main.py"), "{t}");
 }
