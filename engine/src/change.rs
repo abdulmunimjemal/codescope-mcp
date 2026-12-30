@@ -1007,7 +1007,9 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
             }
             let known = ambient
                 .get_or_insert_with(|| og.p.files.iter().flat_map(|f| f.facts.refs.iter().filter_map(|r| global(&f.facts, r))).collect());
-            if known.contains(&n) {
+            // In Python a name belongs to its file; elsewhere it may be anyone's.
+            let before = || p.old.is_some_and(|o| og.facts(o.0).refs.iter().any(|r| global(og.facts(o.0), r) == Some(n)));
+            if if facts.py { before() } else { known.contains(&n) } {
                 continue;
             }
             let word = word_at(text, r.pos);

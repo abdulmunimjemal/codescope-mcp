@@ -120,6 +120,8 @@ pub enum Ty {
     Global(Name, Box<[TyId]>),
     Qual(TyId, Name, Box<[TyId]>),
     Typeof(ExId),
+    /// Python: the value, but none of these types: after `if isinstance(x, A): return`.
+    Without(ExId, TyId),
     Array(TyId),
     Tuple(Box<[TyId]>),
     Union(Box<[TyId]>),
@@ -387,6 +389,8 @@ pub struct PyClass {
     pub fields: Vec<PyParam>,
     /// Attributes appear while it runs: `setattr(self, ..)`.
     pub open: bool,
+    /// Based on `Enum` or an exception, whose attributes are listed under this name.
+    pub std: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Default)]

@@ -158,3 +158,21 @@ def dig(xs, conn):
 def make(a, b) -> Conn: ...
 half = partial(make, 1)
 half(2).ping() #> half=half ping=Conn.ping
+@@ app/not_a.py
+import re
+from app.scope import Conn
+class Other:
+    def wave(self): ...
+def one(x: Conn | Other | str):
+    if isinstance(x, str):
+        return
+    if isinstance(x, Conn):
+        x.ping() #> ping=Conn.ping
+    else:
+        x.wave() #> wave=Other.wave
+class Suite:
+    kind: type[Conn] = Conn
+class More(Suite):
+    kind = Other
+    def go(self):
+        self.kind().wave() #> kind=Suite.kind wave=Other.wave

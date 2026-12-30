@@ -1499,6 +1499,34 @@ impl<'t> P<'t> {
                 self.f.tuples.push(d);
                 self.f.classes.entry(d).or_default().from_fields = true;
             }
+            let std = self.origin_of(head).and_then(|(m, n)| match (m.as_str(), n.as_str()) {
+                ("enum", "Enum" | "IntEnum" | "StrEnum" | "Flag" | "IntFlag") => Some(".enum"),
+                ("builtins", n)
+                    if n.ends_with("Error")
+                        || n.ends_with("Warning")
+                        || matches!(
+                            n,
+                            "Exception"
+                                | "BaseException"
+                                | "ExceptionGroup"
+                                | "BaseExceptionGroup"
+                                | "KeyboardInterrupt"
+                                | "SystemExit"
+                                | "StopIteration"
+                                | "StopAsyncIteration"
+                                | "GeneratorExit"
+                        ) =>
+                {
+                    Some(".error")
+                }
+                _ => None,
+            });
+            if std.is_some() {
+                self.f.classes.entry(d).or_default().std = std;
+                self.mark(head, RefKind::Extends);
+                self.visit_expr(head);
+                continue;
+            }
             // These add nothing anyone could look up.
             if self.origin_of(head).is_some_and(|(m, n)| matches!((m.as_str(), n.as_str()), ("builtins", "object") | ("abc", "ABC"))) {
                 self.mark(head, RefKind::Extends);
@@ -1907,7 +1935,9 @@ impl<'t> P<'t> {
                         e => vec![self.lower_ty(e)],
                     };
                     let t = if ts.len() == 1 { ts[0] } else { self.ty(Ty::Union(ts.into())) };
-                    return (vec![(s, t)], vec![]);
+                    let v = self.lower(x);
+                    let not = self.ty(Ty::Without(v, t));
+                    return (vec![(s, t)], vec![(s, not)]);
                 }
                 (vec![], vec![])
             }

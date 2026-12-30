@@ -36,6 +36,7 @@ impl Project {
                         && !crate::link::exports(&self.files, *d, crate::facts::name("__getattr__"))
                 }
                 Some(Dest::Missing) => *name == crate::facts::WHOLE,
+                Some(Dest::External) => crate::link::std_lacks(spec, *name) && !(*name == crate::facts::WHOLE && spec.is_empty()),
                 _ => false,
             };
         }

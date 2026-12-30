@@ -91,6 +91,27 @@ struct Lib {
     statics: FxHashMap<Name, FxHashSet<Name>>,
 }
 
+/// Python: names in each standard module, and under `.str`, `.list`, `.map`, `.enum`
+/// and `.error` the attributes of built-in types. Written by `bench/py-members.py`.
+static PY_STD: std::sync::LazyLock<FxHashMap<Name, FxHashSet<Name>>> = std::sync::LazyLock::new(|| {
+    let lines = include_str!("py_std.txt").lines();
+    lines
+        .map(|l| {
+            let mut w = l.split(' ');
+            (nm(w.next().unwrap_or("")), w.map(nm).collect())
+        })
+        .collect()
+});
+
+/// Python: is `name` not in standard module `spec`? `false` when the module is not known.
+pub fn std_lacks(spec: &str, name: Name) -> bool {
+    match PY_STD.get(&nm(spec)) {
+        Some(m) => name != WHOLE && !m.contains(&name),
+        // `import os.nothing`
+        None => name == WHOLE && spec.rsplit_once('.').is_some_and(|(up, _)| PY_STD.contains_key(&nm(up))),
+    }
+}
+
 static LIB: std::sync::LazyLock<Lib> = std::sync::LazyLock::new(|| {
     let mut lib = Lib { members: FxHashMap::default(), statics: FxHashMap::default() };
     for l in include_str!("lib_members.txt").lines() {
@@ -415,6 +436,10 @@ const PY_OBJECT: &[&str] = &[
     "__version__",
     "__weakref__",
     "__wrapped__",
+    "__enter__",
+    "__exit__",
+    "__aenter__",
+    "__aexit__",
     "mro",
     "register",
 ];
@@ -590,6 +615,8 @@ struct Eval<'g, 'a> {
     orders: FxHashMap<V<'a>, &'a [V<'a>]>,
     /// Is the file being linked Python?
     py: bool,
+    /// Count attributes that are only ever assigned from outside as missing.
+    any_stored: bool,
     on_py_object: FxHashSet<Name>,
     /// Members of `Object.prototype`.
     on_any_object: FxHashSet<Name>,
@@ -649,6 +676,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             orders: FxHashMap::default(),
             digits: (0..32).map(|i| (nm(&i.to_string()), i)).collect(),
             py: false,
+            any_stored: false,
             on_py_object: PY_OBJECT.iter().map(|n| nm(n)).collect(),
             on_any_object: [
                 "constructor",
@@ -768,7 +796,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                 }
                 if !self.limited && !self.tainted && self.is_absent(f, r) {
                     out.absent.push((f, i as u32));
-                } else if !unknown && self.is_inherited(f, r) {
+                } else if !unknown && self.is_inherited(f, r) || facts.py && self.is_only_assigned(f, r) {
                     out.inherited.push((f, i as u32));
                 }
             } else if self.is_partial(f, r) {
@@ -1796,6 +1824,11 @@ impl<'g, 'a> Eval<'g, 'a> {
                     _ => self.unknown,
                 }
             }
+            Ty::Without(e, t) => {
+                let v = self.ex(f, *e);
+                let t = self.ty(f, *t, env);
+                self.without(v, t)
+            }
             Ty::Typeof(e) => self.ex(f, *e),
             Ty::ClassOf(t) => {
                 let v = self.ty(f, *t, env);
@@ -2277,6 +2310,10 @@ impl<'g, 'a> Eval<'g, 'a> {
                 };
                 self.fits_none(g, p, given_self).map(|why| (g, why))
             }
+            // `self.item_class(..)`: a subclass may hold another one.
+            N::Static(_) if matches!(self.facts(f).exs[e as usize], Ex::Member(o, _) if matches!(self.facts(f).exs[o as usize], Ex::This(_))) => {
+                None
+            }
             N::Static(g) if self.facts(g.file).py => {
                 let v = self.inst(g, &[]);
                 let order = self.order(v, 0);
@@ -2288,11 +2325,19 @@ impl<'g, 'a> Eval<'g, 'a> {
                         let s = self.def(c).shape?;
                         facts.shapes[s as usize].members.iter().find(|m| m.name == n)
                     };
-                    if facts.classes.get(&c.def).is_some_and(|k| k.odd) || member(DUNDER_NEW).is_some() || facts.protocols.contains(&c.def)
-                    {
+                    let k = facts.classes.get(&c.def);
+                    if k.is_some_and(|k| k.odd) || member(DUNDER_NEW).is_some() || facts.protocols.contains(&c.def) {
                         return None;
                     }
-                    classes.push((c, member(INIT).map(|m| m.def)));
+                    let init = member(INIT).map(|m| m.def);
+                    classes.push((c, init));
+                    // Written out here, whatever the classes above it do.
+                    if init.is_some() {
+                        break;
+                    }
+                    if k.is_some_and(|k| k.std.is_some()) {
+                        return None;
+                    }
                 }
                 let at = classes
                     .iter()
@@ -2335,16 +2380,26 @@ impl<'g, 'a> Eval<'g, 'a> {
         why
     }
 
+    /// Python: does a built-in type lack `name`? `None` for anything else.
+    fn builtin_lacks(&self, v: V<'a>, name: Name) -> Option<bool> {
+        let list = match v.0 {
+            N::Str | N::Lit(_) => ".str",
+            N::Std(Std::Array | Std::Tuple | Std::Set, _) => ".list",
+            N::Std(Std::Map, _) => ".map",
+            _ => return None,
+        };
+        Some(!PY_STD[&nm(list)].contains(&name) && !self.on_py_object.contains(&name))
+    }
+
     /// Python: `v` has no attribute `name`, and nothing can have added it.
     fn py_lacks(&mut self, g: Gid, name: Name) -> bool {
-        if self.amb.stored.contains(&name) {
-            return false;
-        }
         let v = self.inst(g, &[]);
         self.order(v, 0).iter().all(|v| {
-            let N::Inst(c, _) = *v.0 else { return false };
+            let N::Inst(c, _) = *v.0 else { return self.builtin_lacks(*v, name) == Some(true) };
             let facts = self.facts(c.file);
-            if facts.classes.get(&c.def).is_some_and(|k| k.odd || k.open) || facts.tuples.contains(&c.def) {
+            let k = facts.classes.get(&c.def);
+            if k.is_some_and(|k| k.odd || k.open || k.std.is_some_and(|s| PY_STD[&nm(s)].contains(&name))) || facts.tuples.contains(&c.def)
+            {
                 return false;
             }
             self.def(c).shape.is_some_and(|s| {
@@ -2359,7 +2414,6 @@ impl<'g, 'a> Eval<'g, 'a> {
         matches!(self.export(f, name), Exported::Missing)
             && matches!(self.export(f, GETATTR), Exported::Missing)
             && !self.amb.submodules.contains_key(&(f, name))
-            && !self.amb.stored.contains(&name)
             && !facts.open
             && closed(self.files, f, 0)
     }
@@ -2377,8 +2431,23 @@ impl<'g, 'a> Eval<'g, 'a> {
                     return false;
                 }
                 if facts.py {
-                    if matches!(facts.exs[o as usize], Ex::Global(_)) || self.on_py_object.contains(&name) {
+                    if self.on_py_object.contains(&name) || !self.any_stored && self.amb.stored.contains(&name) {
                         return false;
+                    }
+                    // `os.nothing`
+                    let module = match &facts.exs[o as usize] {
+                        Ex::Global(_) => return false,
+                        Ex::Module(spec) => Some(spec),
+                        Ex::Sym(s) => match &facts.syms[*s as usize].src {
+                            SymSrc::Import(spec, ImportName::Namespace) if facts.syms[*s as usize].defs.is_empty() => Some(spec),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(spec) = module
+                        && self.dest(f, spec) == Dest::External
+                    {
+                        return std_lacks(spec, name);
                     }
                     // A mixin uses what the classes it is mixed into have, and a test
                     // knows which subclass it was given.
@@ -2499,15 +2568,34 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
     }
 
+    /// Python: `x.a = 1` where no class says that `x` has an `a`.
+    fn is_only_assigned(&mut self, f: u32, r: &Ref) -> bool {
+        self.start();
+        self.any_stored = true;
+        let yes = self.is_absent(f, r);
+        self.any_stored = false;
+        yes && !self.limited && !self.tainted
+    }
+
     fn is_inherited(&mut self, f: u32, r: &Ref) -> bool {
         let Target::Ex(e) = r.target else {
             return false;
         };
-        let Ex::Member(o, _) = self.facts(f).exs[e as usize] else {
+        let Ex::Member(o, name) = self.facts(f).exs[e as usize] else {
             return false;
         };
         let v = self.ex(f, o);
         match *v.0 {
+            // `class Headers(Mapping)` still has `keys` after its own is gone.
+            N::Inst(g, _) | N::Static(g) if self.facts(g.file).py => {
+                let v = self.inst(g, &[]);
+                !self.order(v, 0).iter().any(|v| match *v.0 {
+                    N::Inst(c, _) => {
+                        self.facts(c.file).classes.get(&c.def).and_then(|k| k.std).is_some_and(|s| PY_STD[&nm(s)].contains(&name))
+                    }
+                    _ => self.builtin_lacks(*v, name) == Some(false),
+                }) && !self.on_py_object.contains(&name)
+            }
             N::Inst(g, _) | N::Static(g) => self.def(g).kind == Kind::Class && !self.amb.outside.contains(&g),
             _ => false,
         }
@@ -2544,8 +2632,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             N::Shape(..) | N::Inst(..) | N::Inter(..) | N::Omit(..) => {
                 self.keys(v, 0).is_some_and(|k| !k.is_empty() && k.binary_search(&name).is_err())
             }
-            // The lists of members known here are JavaScript's.
-            N::Std(..) | N::Str | N::Lit(_) if self.py => false,
+            N::Std(..) | N::Str | N::Lit(_) if self.py => self.builtin_lacks(v, name) == Some(true),
             N::Std(s, _) if s != Std::Record => {
                 !matches!(self.digits.get(&name), Some(_)) && self.lib.members.get(&s).is_some_and(|m| !m.contains(&name))
             }
@@ -2758,6 +2845,10 @@ impl<'g, 'a> Eval<'g, 'a> {
                 out.values.push(self.ext);
                 false
             }
+            _ if self.py && self.builtin_lacks(v, name) == Some(true) => {
+                out.unknown = true;
+                false
+            }
             N::Str | N::Lit(_) => {
                 let v = self.v(N::StdFn(Std::Str, name, &[]));
                 out.values.push(v);
@@ -2822,8 +2913,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                         return true;
                     }
                     let order = self.order(v, 0);
-                    let at = self.declared_in(order, name).unwrap_or(0);
-                    return self.look_along(&order[at..], name, out, d);
+                    return self.look_up(order, name, out, d);
                 }
                 if let Some(s) = def.shape
                     && self.shape_member(g.file, s, name, false, env, out, d)
@@ -2874,8 +2964,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             N::Static(g) if self.facts(g.file).py => {
                 let v = self.inst(g, &[]);
                 let order = self.order(v, 0);
-                let at = self.declared_in(order, name).unwrap_or(0);
-                self.look_along(&order[at..], name, out, d)
+                self.look_up(order, name, out, d)
             }
             N::Super(g) => {
                 let v = self.inst(g, &[]);
@@ -3048,10 +3137,34 @@ impl<'g, 'a> Eval<'g, 'a> {
         order.iter().position(|v| declares(v) == Some(true))
     }
 
+    /// The definition is the one that declares a type; the value is the nearest one.
+    fn look_up(&mut self, order: &[V<'a>], name: Name, out: &mut Look<'a>, d: u32) -> bool {
+        let Some(at) = self.declared_in(order, name) else { return self.look_along(order, name, out, d) };
+        let mut near = Look::default();
+        self.look_along(order, name, &mut near, d);
+        let mut far = Look::default();
+        let found = self.look_along(&order[at..], name, &mut far, d);
+        if let [(_, HitSrc::Member(f, s, i, _))] = near.hits[..]
+            && let Some(e) = self.facts(f).shapes[s as usize].members[i].ex
+        {
+            let v = self.ex(f, e);
+            if v != self.unknown && v != self.ext && v != self.prim {
+                far.hits.iter_mut().for_each(|h| h.1 = HitSrc::Value(v));
+            }
+        }
+        out.hits.extend(far.hits);
+        out.values.extend(far.values);
+        out.unknown |= far.unknown;
+        found
+    }
+
     fn look_along(&mut self, order: &[V<'a>], name: Name, out: &mut Look<'a>, d: u32) -> bool {
         let mut open = false;
         for v in order {
             let N::Inst(g, args) = *v.0 else {
+                if self.builtin_lacks(*v, name) == Some(true) {
+                    continue;
+                }
                 let mut one = Look::default();
                 if self.look(*v, name, &mut one, d + 1) {
                     out.hits.extend(one.hits);
@@ -3068,6 +3181,12 @@ impl<'g, 'a> Eval<'g, 'a> {
             {
                 return true;
             }
+            open |= self
+                .facts(g.file)
+                .classes
+                .get(&g.def)
+                .and_then(|k| k.std)
+                .is_some_and(|s| PY_STD[&nm(s)].contains(&name) || self.on_py_object.contains(&name));
         }
         if open {
             out.values.push(self.ext);
@@ -3249,7 +3368,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             N::Union(u) => {
                 let vs: Vec<_> = u.iter().map(|v| self.iter(*v)).collect();
-                self.known(vs)
+                self.union(vs)
             }
             // `for color in Color`
             N::Static(g) => self.inst(g, &[]),
@@ -3272,7 +3391,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             N::Std(Std::Array, _) => self.elem(v),
             N::Union(u) => {
                 let vs: Vec<_> = u.iter().map(|v| self.enter_with(*v, is_async)).collect();
-                self.known(vs)
+                self.union(vs)
             }
             N::Ext => self.ext,
             _ => self.unknown,
@@ -3284,7 +3403,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             N::Inst(g, _) => self.v(N::Static(g)),
             N::Union(u) => {
                 let vs = u.iter().map(|v| self.class_of(*v)).collect();
-                self.known(vs)
+                self.union(vs)
             }
             N::Ext => self.ext,
             _ => self.unknown,
@@ -3514,6 +3633,29 @@ impl<'g, 'a> Eval<'g, 'a> {
             _ => true,
         };
         Some(ok)
+    }
+
+    /// Python: `v` after it turned out not to be a `t`.
+    fn without(&mut self, v: V<'a>, t: V<'a>) -> V<'a> {
+        let out = match *t.0 {
+            N::Union(ts) => return ts.iter().fold(v, |v, t| self.without(v, *t)),
+            _ => match *v.0 {
+                N::Union(u) => u.iter().copied().filter(|x| !self.is_a(*x, t)).collect(),
+                _ if self.is_a(v, t) => vec![],
+                _ => return v,
+            },
+        };
+        self.union(out)
+    }
+
+    fn is_a(&mut self, v: V<'a>, t: V<'a>) -> bool {
+        match (*v.0, *t.0) {
+            (N::Str | N::Lit(_), N::Str) => true,
+            // `isinstance(x, list)`; what a sequence is made of cannot be asked.
+            (N::Std(a, _), N::Std(b, _)) => a == b,
+            (N::Inst(..), N::Inst(..)) => self.fits_class(v, t) == Some(true),
+            _ => false,
+        }
     }
 
     /// Python: is `a` an instance (or a subclass) of what `p` asks for?
