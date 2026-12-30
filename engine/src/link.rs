@@ -85,6 +85,7 @@ struct Ambient {
     stored: FxHashSet<Name>,
     /// Every member name of every type and object here.
     members: FxHashSet<Name>,
+    go: go::Packages,
 }
 
 /// What JavaScript's own types and globals offer.
@@ -197,6 +198,7 @@ fn ambient(files: &[File]) -> Ambient {
         }
     }
     out.submodules = crate::pyimport::Modules::submodules(files);
+    out.go = go::packages(files, &mut out.adds);
     for f in files {
         out.stored.extend(&f.facts.stored);
         out.members.extend(f.facts.shapes.iter().flat_map(|s| s.members.iter().map(|m| m.name)));
@@ -239,6 +241,7 @@ pub fn link(files: &[File]) -> Links {
         out.overrides.extend(p.overrides);
         out.limited += p.limited;
     }
+    out.overrides.extend(go::implementations(files, amb));
     out.edges.sort_unstable_by_key(|e| (e.to, e.file, e.rf));
     out.edges.dedup_by_key(|e| (e.to, e.file, e.rf));
     out.possible.sort_unstable();
@@ -630,6 +633,7 @@ struct Eval<'g, 'a> {
     orders: FxHashMap<V<'a>, &'a [V<'a>]>,
     /// Is the file being linked Python?
     py: bool,
+    go: bool,
     /// Count attributes that are only ever assigned from outside as missing.
     any_stored: bool,
     /// A class that gets attributes while it runs was on the way.
@@ -643,7 +647,7 @@ macro_rules! names {
     ($($id:ident = $s:expr;)*) => { $(const $id: Name = nm($s);)* };
 }
 names! {
-    INIT = "__init__"; DUNDER_NEW = "__new__"; GETATTR = "__getattr__"; GETATTRIBUTE = "__getattribute__"; DUNDER_GET = "__get__"; ITER = "__iter__"; AITER = "__aiter__"; NEXT = "__next__"; ANEXT = "__anext__"; ENTER = "__enter__"; AENTER = "__aenter__";
+    GO_STRING = "string"; GO_ANY = "any"; INIT = "__init__"; DUNDER_NEW = "__new__"; GETATTR = "__getattr__"; GETATTRIBUTE = "__getattribute__"; DUNDER_GET = "__get__"; ITER = "__iter__"; AITER = "__aiter__"; NEXT = "__next__"; ANEXT = "__anext__"; ENTER = "__enter__"; AENTER = "__aenter__";
     GETITEM = "__getitem__"; DUNDER_CALL = "__call__"; DUNDER_CLASS = "__class__"; ITEMS = "items"; SETDEFAULT = "setdefault"; COPY = "copy"; SEND = "send";
     DEFAULT = "default"; EXPORTS = "exports"; MODULE = "module"; MODULE_EXPORTS = "module.exports"; THEN = "then"; CATCH = "catch"; FINALLY = "finally";
     N_NAME = "name"; PROTOTYPE = "prototype"; LENGTH = "length"; BIND = "bind"; CALL = "call"; APPLY = "apply"; TO_STRING = "toString";
@@ -663,6 +667,9 @@ names! {
     ALL = "all"; ALL_SETTLED = "allSettled"; RACE = "race"; ANY = "any"; RESOLVE = "resolve"; ASSIGN = "assign"; FREEZE = "freeze"; SEAL = "seal"; FROM = "from";
     GLOBAL_THIS = "globalThis"; WINDOW = "window"; SELF_ = "self"; GLOBAL = "global"; ERROR = "Error";
 }
+
+mod go;
+pub use go::undeclared as go_undeclared;
 
 impl<'g, 'a> Eval<'g, 'a> {
     fn new(files: &'g [File], amb: &'g Ambient, arena: &'a Bump) -> Self {
@@ -693,6 +700,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             orders: FxHashMap::default(),
             digits: (0..32).map(|i| (nm(&i.to_string()), i)).collect(),
             py: false,
+            go: false,
             any_stored: false,
             opened: false,
             on_py_object: PY_OBJECT.iter().map(|n| nm(n)).collect(),
@@ -801,7 +809,7 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     fn link_file(&mut self, f: u32, out: &mut Links) {
         let facts = self.facts(f);
-        self.py = facts.py;
+        (self.py, self.go) = (facts.py, facts.go);
         (self.steps, self.spent) = (0, 0);
         for (i, r) in facts.refs.iter().enumerate() {
             self.start();
@@ -824,6 +832,18 @@ impl<'g, 'a> Eval<'g, 'a> {
                 }
             } else if self.is_partial(f, r) {
                 out.partial.push((f, i as u32));
+            }
+            if facts.go
+                && r.kind == RefKind::Call
+                && let (Target::Ex(e), Some(n)) = (r.target, r.argc)
+            {
+                self.start();
+                if let Some((to, (why, line))) = self.go_misfit(f, e, n)
+                    && !self.limited
+                    && !self.tainted
+                {
+                    out.misfits.push(Misfit { at: (f, i as u32), to, why, line });
+                }
             }
             if facts.py
                 && r.kind == RefKind::Call
@@ -859,7 +879,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             let missing = need.into_iter().filter(|(n, _)| have.binary_search(n).is_err());
             out.lacking.extend(missing.map(|(_, d)| (f, i as u32, d)));
         }
-        for (i, d) in facts.defs.iter().enumerate() {
+        for (i, d) in facts.defs.iter().enumerate().filter(|_| !facts.go) {
             let me = Gid { file: f, def: i as u32 };
             let Some(owner) = d.owner else { continue };
             let o = &facts.defs[owner as usize];
@@ -881,6 +901,17 @@ impl<'g, 'a> Eval<'g, 'a> {
             Target::Ex(e) => match &facts.exs[e as usize] {
                 Ex::Sym(s) => (self.sym_defs(f, *s), false),
                 Ex::Global(n) if facts.py => (self.export_defs(f, *n), false),
+                Ex::Global(n) if facts.go => (self.go_defs(f, *n), false),
+                Ex::Field(on, name, other) => {
+                    let v = self.ex(f, *on);
+                    if self.go_has_fields(v) {
+                        let (d, unknown) = self.member_defs(v, *name);
+                        if !d.is_empty() {
+                            return (d, unknown);
+                        }
+                    }
+                    self.resolve(f, Target::Ex(*other))
+                }
                 Ex::Global(n) => (self.amb.globals.get(n).cloned().unwrap_or_default(), false),
                 Ex::Fixture(n) => (self.fixture(f, *n).into_iter().collect(), false),
                 Ex::Member(o, name) => {
@@ -892,6 +923,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             Target::Ty(t) => match &facts.tys[t as usize] {
                 Ty::Sym(s, _) => (self.sym_defs(f, *s), false),
                 Ty::Global(n, _) => (self.amb.globals.get(n).cloned().unwrap_or_default(), false),
+                Ty::GoName(n, ..) => (self.go_defs(f, *n), false),
                 Ty::Qual(q, name, _) => (self.qual(f, *q, *name), false),
                 Ty::Index(o, Some(name)) => {
                     let v = self.ty(f, *o, &[]);
@@ -957,6 +989,10 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
         seen.push((f, name));
         let facts = self.facts(f);
+        if facts.go {
+            let ds = self.go_export(f, name);
+            return if ds.is_empty() { Exported::Missing } else { Exported::Defs(ds) };
+        }
         let via = |spec: &str| match self.dest(f, spec) {
             Dest::File(d) => Ok(d),
             Dest::External => Err(Exported::External),
@@ -1153,6 +1189,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         let m = match &facts.tys[left as usize] {
             Ty::Sym(s, _) => self.sym_target(f, *s),
             Ty::Qual(l, n, _) => self.qualified(f, *l, *n),
+            Ty::GoName(n, ..) => self.go_import(f, *n).map_or(Exported::External, Exported::Module),
             Ty::Global(n, _) => match self.amb.globals.get(n) {
                 Some(ds) => Exported::Defs(ds.clone()),
                 None => Exported::External,
@@ -1224,13 +1261,15 @@ impl<'g, 'a> Eval<'g, 'a> {
     // ── Values ────────────────────────────────────────────────────────────
 
     fn is_value(&self, g: Gid) -> bool {
-        !matches!(self.def(g).kind, Kind::Interface | Kind::Type)
+        self.facts(g.file).go || !matches!(self.def(g).kind, Kind::Interface | Kind::Type)
     }
 
     fn def_value(&mut self, g: Gid, env: Env<'a>) -> V<'a> {
         let d = self.def(g);
         match d.kind {
             Kind::Class | Kind::Enum | Kind::Namespace => self.v(N::Static(g)),
+            // `Kind(3)`
+            Kind::Interface | Kind::Type if self.facts(g.file).go => self.v(N::Static(g)),
             Kind::Interface | Kind::Type => self.unknown,
             _ => {
                 if let Some(t) = d.ty {
@@ -1542,6 +1581,25 @@ impl<'g, 'a> Eval<'g, 'a> {
                 Exported::Missing => self.ext,
                 e => self.exported_value(e),
             },
+            Ex::Global(n) if facts.go => {
+                let ds = self.go_defs(f, *n);
+                if !ds.is_empty() {
+                    return self.exported_value(Exported::Defs(ds));
+                }
+                match self.go_import(f, *n) {
+                    Some(d) => self.v(N::Module(d)),
+                    None => self.ext,
+                }
+            }
+            Ex::Range(o, i) => {
+                let v = self.ex(f, *o);
+                self.range(v, *i)
+            }
+            Ex::At(o, ts) => {
+                let v = self.ex(f, *o);
+                self.go_at(v, f, ts)
+            }
+            Ex::Part(o) if facts.go => self.ex(f, *o),
             Ex::Iter(o) => {
                 let v = self.ex(f, *o);
                 self.iter(v)
@@ -1645,7 +1703,9 @@ impl<'g, 'a> Eval<'g, 'a> {
                 _ => self.unknown,
             },
             Ex::Member(o, name) => {
-                if let Ex::Global(g) = facts.exs[*o as usize] {
+                if let Ex::Global(g) = facts.exs[*o as usize]
+                    && !facts.go
+                {
                     if is_script(&self.files[f as usize].path) {
                         if (g, *name) == (MODULE, EXPORTS) {
                             let e = self.required_module(f, &mut vec![]);
@@ -1831,6 +1891,19 @@ impl<'g, 'a> Eval<'g, 'a> {
                     _ => self.unknown,
                 }
             }
+            Ty::GoName(n, basic, args) => {
+                let ds = self.go_defs(f, *n);
+                if ds.is_empty() {
+                    return match *n {
+                        GO_STRING => self.str,
+                        GO_ANY => self.unknown,
+                        _ if *basic => self.prim,
+                        _ => self.ext,
+                    };
+                }
+                let a = self.tys(f, args, env);
+                self.named(&ds, &a)
+            }
             Ty::Global(n, args) => {
                 let a = self.tys(f, args, env);
                 match self.amb.globals.get(n) {
@@ -1978,6 +2051,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             let d = self.def(g);
             match d.kind {
                 Kind::Class | Kind::Interface => vs.push(self.inst(g, args)),
+                Kind::Type if self.facts(g.file).go && !self.facts(g.file).aliases.contains(&g.def) => vs.push(self.inst(g, args)),
                 Kind::Type => {
                     if let Some(t) = d.ty {
                         let env = self.bind(g.file, &d.tparams, args);
@@ -2468,6 +2542,10 @@ impl<'g, 'a> Eval<'g, 'a> {
         let facts = self.facts(f);
         let (v, name) = match r.target {
             Target::Ex(e) => {
+                if let Ex::Field(on, name, _) = facts.exs[e as usize] {
+                    let v = self.ex(f, on);
+                    return self.go_has_fields(v) && self.has_not(v, name) && !self.limited && !self.tainted;
+                }
                 let Ex::Member(o, name) = facts.exs[e as usize] else {
                     return false;
                 };
@@ -2495,7 +2573,9 @@ impl<'g, 'a> Eval<'g, 'a> {
                         return false;
                     }
                 }
-                if let Ex::Global(g) = facts.exs[o as usize] {
+                if let Ex::Global(g) = facts.exs[o as usize]
+                    && !facts.go
+                {
                     return !self.amb.globals.contains_key(&g)
                         && !self.on_any_object.contains(&name)
                         && !matches!(name, N_NAME | PROTOTYPE | LENGTH | BIND | CALL | APPLY)
@@ -2633,6 +2713,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                     _ => self.builtin_lacks(*v, name) == Some(false),
                 }) && !self.on_py_object.contains(&name)
             }
+            N::Inst(g, _) | N::Static(g) if self.facts(g.file).go => false,
             N::Inst(g, _) | N::Static(g) => self.def(g).kind == Kind::Class && !self.amb.outside.contains(&g),
             _ => false,
         }
@@ -2668,6 +2749,11 @@ impl<'g, 'a> Eval<'g, 'a> {
             N::Inst(g, _) if self.amb.outside.contains(&g) => false,
             N::Shape(..) | N::Inst(..) | N::Inter(..) | N::Omit(..) => {
                 self.keys(v, 0).is_some_and(|k| !k.is_empty() && k.binary_search(&name).is_err())
+            }
+            N::Std(..) | N::Str | N::Lit(_) if self.go => false,
+            N::Static(g) if self.facts(g.file).go => {
+                let v = self.inst(g, &[]);
+                self.has_not(v, name)
             }
             N::Std(..) | N::Str | N::Lit(_) if self.py => self.builtin_lacks(v, name) == Some(true),
             N::Std(s, _) if s != Std::Record => {
@@ -2707,6 +2793,12 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let env = self.bind(g.file, &self.def(g).tparams, a);
                 for b in self.bases(g, env) {
                     ks.extend(self.keys(b, d + 1)?);
+                }
+                if self.facts(g.file).go && self.def(g).ty.is_some() {
+                    let u = self.under(v);
+                    if !matches!(u.0, N::Std(..) | N::Str | N::Prim | N::Fn(..)) {
+                        ks.extend(self.keys(u, d + 1)?);
+                    }
                 }
                 ks
             }
@@ -2969,7 +3061,8 @@ impl<'g, 'a> Eval<'g, 'a> {
                     }
                 }
                 // `implements` is only a promise the class itself must keep.
-                let is_class = def.kind == Kind::Class;
+                let go = self.facts(g.file).go;
+                let is_class = def.kind == Kind::Class && !go;
                 let n = def.extends.is_some() as usize;
                 let mut open = false;
                 for (i, b) in self.bases(g, env).into_iter().enumerate() {
@@ -2991,12 +3084,24 @@ impl<'g, 'a> Eval<'g, 'a> {
                     out.values.push(v);
                     return true;
                 }
+                // `type A B` has the fields of `B`.
+                if go && def.ty.is_some() {
+                    let u = self.under(v);
+                    if u != v && !matches!(u.0, N::Std(..) | N::Str | N::Prim) {
+                        return self.look(u, name, out, d + 1);
+                    }
+                }
                 if open || self.amb.outside.contains(&g) {
                     out.values.push(self.ext);
                 } else {
                     out.unknown = true;
                 }
                 false
+            }
+            // `T.Method`
+            N::Static(g) if self.facts(g.file).go => {
+                let v = self.inst(g, &[]);
+                self.look(v, name, out, d + 1)
             }
             N::Static(g) if self.facts(g.file).py => {
                 let v = self.inst(g, &[]);
@@ -3775,6 +3880,11 @@ impl<'g, 'a> Eval<'g, 'a> {
                     Some(fx) => self.call_fn(sf, fx, env, f, args, targs),
                     None => self.unknown,
                 }
+            }
+            N::Static(g) if self.facts(g.file).go => self.named(&[g], &[]),
+            N::Inst(g, _) if self.facts(g.file).go => {
+                let v = self.under(callee);
+                if v == callee { self.unknown } else { self.call(v, f, args, targs) }
             }
             N::Static(g) if self.facts(g.file).py => {
                 let ta: Vec<V> = targs.iter().map(|t| self.ty(f, *t, &[])).collect();

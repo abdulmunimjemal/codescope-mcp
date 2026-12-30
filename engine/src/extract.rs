@@ -14,6 +14,9 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
     if path.ends_with(".py") {
         return crate::python::extract(path, text);
     }
+    if path.ends_with(".go") {
+        return crate::golang::extract(path, text);
+    }
     let allocator = Allocator::default();
     let mut st = SourceType::from_path(path).unwrap_or_else(|_| SourceType::tsx());
     if st.is_javascript() {

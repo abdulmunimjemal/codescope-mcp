@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "py"];
+pub const EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "py", "go"];
 /// Bigger files are bundles or generated data, and are reported as skipped.
 const MAX_BYTES: u64 = 2_000_000;
 
@@ -26,6 +26,9 @@ impl Project {
     /// Does `(module, name)` in file `f` ask a project file for something it does not export?
     pub fn is_missing(&self, f: u32, (spec, name): &(Str, Name)) -> bool {
         let file = &self.files[f as usize];
+        if file.facts.go {
+            return matches!(file.dests.get(spec), Some(Dest::Missing));
+        }
         if file.facts.py {
             let sub = file.facts.subs.get(&(spec.clone(), *name)).and_then(|s| file.dests.get(s));
             return match file.dests.get(spec) {
@@ -223,12 +226,16 @@ pub fn build(root: &Path, files: Vec<Parsed>, skipped: Vec<String>, mut times: T
     let index: FxHashMap<PathBuf, u32> = files.iter().enumerate().map(|(i, f)| (root.join(&f.path), i as u32)).collect();
     let packages = workspace_packages(root, &files);
     let res = resolver();
+    let golang = files.iter().any(|f| f.facts.go).then(|| crate::goimport::Modules::new(root, &files));
     let python = files.iter().any(|f| f.facts.py).then(|| crate::pyimport::Modules::new(root, &files));
     let dests: Vec<FxHashMap<Str, Dest>> = files
         .par_iter()
         .map(|f| {
             if let (true, Some(m)) = (f.facts.py, &python) {
                 return f.facts.specs.iter().map(|s| (s.clone(), m.resolve(&f.path, s))).collect();
+            }
+            if let (true, Some(m)) = (f.facts.go, &golang) {
+                return f.facts.specs.iter().map(|s| (s.clone(), m.resolve(s))).collect();
             }
             let abs = root.join(&f.path);
             f.facts.specs.iter().map(|s| (s.clone(), resolve_one(&res, root, &abs, s, &index, &packages))).collect()

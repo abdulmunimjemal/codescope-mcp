@@ -1,0 +1,1046 @@
+//! Facts of a Go file.
+//!
+//! A pointer counts as what it points to, a channel as a set of what it carries,
+//! and an embedded field as a base whose members the struct also has. Names that
+//! this file does not declare are left to the linker, which knows the package.
+
+use crate::extract::is_test_path;
+use crate::facts::{name as nm, *};
+use crate::goparse::{self, *};
+use rustc_hash::FxHashMap;
+
+struct G<'s> {
+    f: FileFacts,
+    lines: Vec<u32>,
+    is_test: bool,
+    scopes: Vec<FxHashMap<&'s str, SymIx>>,
+    cur: Option<DefIx>,
+    /// Types declared at the top of this file.
+    types: FxHashMap<&'s str, DefIx>,
+    /// Stand-ins for types declared in other files, to hang methods on.
+    parts: FxHashMap<&'s str, DefIx>,
+    /// Results of the function being read, for a bare `return`.
+    none: ExId,
+}
+
+pub fn extract(path: &str, text: &str) -> FileFacts {
+    let mut file = goparse::parse(text);
+    let mut lines = vec![0];
+    lines.extend(text.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i as u32 + 1));
+    let mut g = G {
+        f: FileFacts { go: true, parse_errors: file.errors, ..FileFacts::default() },
+        lines,
+        is_test: is_test_path(path),
+        scopes: vec![FxHashMap::default()],
+        cur: None,
+        types: FxHashMap::default(),
+        parts: FxHashMap::default(),
+        none: 0,
+    };
+    g.none = g.ex(Ex::Prim);
+    g.f.quiet = std::mem::take(&mut file.comments);
+    g.f.package = file.package.map_or("", |p| p.s).into();
+    g.declare(&file.decls);
+    // Types first: methods hang on them, wherever they are written.
+    let (types, rest): (Vec<_>, Vec<_>) = file.decls.iter().partition(|d| matches!(d, Decl::Type(_)));
+    for d in types.into_iter().chain(rest) {
+        g.decl(d);
+    }
+    g.f.refs.sort_by_key(|r| r.pos);
+    g.f
+}
+
+/// Where the last path element says little about the package's name.
+fn package_name(path: &str) -> &str {
+    let mut parts = path.rsplit('/');
+    let last = parts.next().unwrap_or(path);
+    // `example.com/pkg/v2`
+    let version = last.len() > 1 && last.starts_with('v') && last[1..].bytes().all(|b| b.is_ascii_digit());
+    let last = if version { parts.next().unwrap_or(last) } else { last };
+    // `gopkg.in/yaml.v3`
+    last.split_once(".v").map_or(last, |(n, _)| n)
+}
+
+/// The type names and functions Go supplies.
+pub fn is_builtin(n: &str) -> bool {
+    is_basic(n)
+        || matches!(
+            n,
+            "error"
+                | "any"
+                | "comparable"
+                | "true"
+                | "false"
+                | "nil"
+                | "iota"
+                | "append"
+                | "cap"
+                | "clear"
+                | "close"
+                | "complex"
+                | "copy"
+                | "delete"
+                | "imag"
+                | "len"
+                | "make"
+                | "max"
+                | "min"
+                | "new"
+                | "panic"
+                | "print"
+                | "println"
+                | "real"
+                | "recover"
+        )
+}
+
+fn is_basic(n: &str) -> bool {
+    matches!(
+        n,
+        "string"
+            | "int"
+            | "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "uint"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
+            | "uintptr"
+            | "byte"
+            | "rune"
+            | "bool"
+            | "float32"
+            | "float64"
+            | "complex64"
+            | "complex128"
+    )
+}
+
+/// `TestX`, `BenchmarkX`, `FuzzX`, `ExampleX`: what `go test` runs.
+fn is_go_test(n: &str) -> bool {
+    ["Test", "Benchmark", "Fuzz", "Example"]
+        .iter()
+        .any(|p| n.strip_prefix(p).is_some_and(|r| !r.starts_with(|c: char| c.is_lowercase())) && n != "TestMain")
+}
+
+/// The name a type is called by: `T` of `*pkg.T[int]`.
+fn base<'a, 's>(e: &'a E<'s>) -> Option<&'a Id<'s>> {
+    match e {
+        E::Name(n) | E::Sel(_, n) => Some(n),
+        E::Star(x) | E::Paren(x) | E::Index(x, _) => base(x),
+        _ => None,
+    }
+}
+
+fn plain<'a, 's>(e: &'a E<'s>) -> &'a E<'s> {
+    if let E::Paren(x) = e { plain(x) } else { e }
+}
+
+/// Can only be a type, never a value.
+fn is_type(e: &E) -> bool {
+    match plain(e) {
+        E::ArrayT(..) | E::MapT(..) | E::ChanT(_) | E::FuncT(_) | E::StructT(_) | E::IfaceT(_) => true,
+        E::Star(x) => is_type(x),
+        _ => false,
+    }
+}
+
+impl<'s> G<'s> {
+    fn line(&self, pos: u32) -> u32 {
+        self.lines.partition_point(|&s| s <= pos) as u32
+    }
+
+    fn ex(&mut self, e: Ex) -> ExId {
+        self.f.exs.push(e);
+        self.f.exs.len() as u32 - 1
+    }
+
+    fn ty(&mut self, t: Ty) -> TyId {
+        self.f.tys.push(t);
+        self.f.tys.len() as u32 - 1
+    }
+
+    fn sym(&mut self, name: &str, src: SymSrc) -> SymIx {
+        self.f.syms.push(Sym { name: name.into(), src, defs: vec![], narrowed: false });
+        self.f.syms.len() as u32 - 1
+    }
+
+    fn refer(&mut self, target: Target, kind: RefKind, pos: u32) {
+        let line = self.line(pos);
+        self.f.refs.push(Ref { target, kind, pos, line, argc: None, from: self.cur });
+    }
+
+    fn find(&self, n: &str) -> Option<SymIx> {
+        self.scopes.iter().rev().find_map(|s| s.get(n)).copied()
+    }
+
+    fn bind(&mut self, n: &Id<'s>, src: SymSrc) -> SymIx {
+        let s = self.sym(n.s, src);
+        if n.s != "_" {
+            self.scopes.last_mut().expect("a scope").insert(n.s, s);
+        }
+        s
+    }
+
+    fn scoped<R>(&mut self, inner: impl FnOnce(&mut Self) -> R) -> R {
+        self.scopes.push(FxHashMap::default());
+        let r = inner(self);
+        self.scopes.pop();
+        r
+    }
+
+    fn within<R>(&mut self, d: DefIx, inner: impl FnOnce(&mut Self) -> R) -> R {
+        let up = self.cur.replace(d);
+        let r = inner(self);
+        self.cur = up;
+        r
+    }
+
+    fn def(&mut self, n: &Id<'s>, kind: Kind, start: u32, end: u32, body: Option<u32>, owner: Option<DefIx>) -> DefIx {
+        let (line, end_line) = (self.line(n.pos), self.line(end.max(1) - 1));
+        self.f.defs.push(Def {
+            name: n.s.into(),
+            kind,
+            line,
+            end_line,
+            name_pos: n.pos,
+            start,
+            end,
+            body,
+            owner,
+            parent: owner.or(self.cur),
+            sym: None,
+            exported: n.s.starts_with(char::is_uppercase),
+            shape: None,
+            funcs: vec![],
+            more_lines: vec![],
+            ty: None,
+            init: None,
+            extends: None,
+            extends_args: vec![],
+            bases: vec![],
+            tparams: vec![],
+        });
+        self.f.defs.len() as u32 - 1
+    }
+
+    /// A declaration other code can name.
+    fn named_def(&mut self, n: &Id<'s>, kind: Kind, start: u32, end: u32, body: Option<u32>) -> DefIx {
+        let d = self.def(n, kind, start, end, body, None);
+        let s = self.bind(n, SymSrc::None);
+        self.f.syms[s as usize].defs.push(d);
+        self.f.defs[d as usize].sym = Some(s);
+        if self.scopes.len() == 1 {
+            self.f.exports.push((nm(n.s), Export::Def(d)));
+        }
+        d
+    }
+
+    // ── Declarations ──────────────────────────────────────────────────────
+
+    /// Makes everything at the top of the file known, whatever the order.
+    fn declare(&mut self, decls: &[Decl<'s>]) {
+        for d in decls {
+            match d {
+                Decl::Import(v) => {
+                    for (name, path, pos) in v {
+                        let spec: Str = (*path).into();
+                        if !self.f.specs.contains(&spec) {
+                            self.f.specs.push(spec.clone());
+                        }
+                        self.f.spec_refs.push((spec.clone(), WHOLE));
+                        let r = self.f.spec_refs.len() as u32 - 1;
+                        self.refer(Target::Spec(r), RefKind::Import, *pos);
+                        match name {
+                            Some(n) if n.s == "." => self.f.stars.push(spec),
+                            Some(n) => {
+                                self.bind(n, SymSrc::Import(spec, ImportName::Namespace));
+                            }
+                            None => {
+                                let n = Id { pos: *pos, s: package_name(path) };
+                                self.bind(&n, SymSrc::Import(spec, ImportName::Namespace));
+                            }
+                        }
+                    }
+                }
+                Decl::Const(v) | Decl::Var(v) => self.declare_values(v),
+                Decl::Type(v) => {
+                    for t in v {
+                        let d = self.declare_type(t);
+                        self.types.insert(t.name.s, d);
+                    }
+                }
+                Decl::Func(x) => {
+                    // `init` cannot be named, and runs when the package loads.
+                    if x.recv.is_none() && !matches!(x.name.s, "init" | "_") {
+                        let test = self.is_test && is_go_test(x.name.s) && x.sig.params.len() < 2;
+                        self.named_def(&x.name, if test { Kind::Test } else { Kind::Function }, x.start, x.end, x.at);
+                    }
+                }
+            }
+        }
+    }
+
+    fn declare_values(&mut self, v: &[ValueSpec<'s>]) {
+        for s in v {
+            for n in &s.names {
+                if n.s != "_" {
+                    self.named_def(n, Kind::Variable, s.start, s.end, s.at);
+                }
+            }
+        }
+    }
+
+    fn declare_type(&mut self, t: &TypeSpec<'s>) -> DefIx {
+        let kind = match &t.ty {
+            E::StructT(_) if !t.alias => Kind::Class,
+            E::IfaceT(_) if !t.alias => Kind::Interface,
+            _ => Kind::Type,
+        };
+        self.named_def(&t.name, kind, t.start, t.end, None)
+    }
+
+    fn decl(&mut self, d: &Decl<'s>) {
+        match d {
+            Decl::Import(_) => {}
+            Decl::Const(v) => self.values(v, true),
+            Decl::Var(v) => self.values(v, false),
+            Decl::Type(v) => v.iter().for_each(|t| self.type_decl(t)),
+            Decl::Func(x) => self.func_decl(x),
+        }
+    }
+
+    fn values(&mut self, specs: &[ValueSpec<'s>], is_const: bool) {
+        let mut last: Option<&ValueSpec<'s>> = None;
+        let mut last_ty = None;
+        for s in specs {
+            let ids: Vec<Option<DefIx>> = s
+                .names
+                .iter()
+                .map(|n| {
+                    let sym = self.scopes.last()?.get(n.s)?;
+                    self.f.syms[*sym as usize].defs.first().copied()
+                })
+                .collect();
+            let first = ids.iter().flatten().next().copied();
+            let up = self.cur;
+            self.cur = first.or(up);
+            let mut ty = s.ty.as_ref().map(|t| self.t(t));
+            let xs: Vec<ExId> = s.values.iter().map(|v| self.e(v)).collect();
+            self.cur = up;
+            if is_const {
+                // `B` after `A Kind = iota` is a `Kind` as well.
+                if s.ty.is_none() && s.values.is_empty() {
+                    ty = last_ty;
+                } else {
+                    (last, last_ty) = (Some(s), ty);
+                }
+            }
+            let from = if s.values.is_empty() && is_const { last } else { Some(s) };
+            for (i, d) in ids.iter().enumerate() {
+                let init = if ty.is_some() {
+                    None
+                } else if xs.len() == 1 && s.names.len() > 1 {
+                    from.map(|f| self.part(&f.values[0], xs[0], i))
+                } else {
+                    xs.get(i).copied()
+                };
+                if let Some(d) = d {
+                    let d = &mut self.f.defs[*d as usize];
+                    (d.ty, d.init) = (ty, init);
+                }
+            }
+        }
+    }
+
+    /// Value `i` of `a, b := x`.
+    fn part(&mut self, e: &E<'s>, x: ExId, i: usize) -> ExId {
+        match plain(e) {
+            E::Call(_) => self.ex(Ex::Item(x, i as i32)),
+            // `v, ok := m[k]`
+            _ if i == 0 => x,
+            _ => self.none,
+        }
+    }
+
+    fn type_params(&mut self, ps: &[Param<'s>]) -> Vec<SymIx> {
+        // All are in scope for each other's constraints.
+        let syms: Vec<Vec<SymIx>> =
+            ps.iter().map(|p| p.names.iter().map(|n| self.bind(n, SymSrc::TypeParam(None, None))).collect()).collect();
+        for (p, ss) in ps.iter().zip(&syms) {
+            let t = self.t(&p.ty);
+            // `T ~[]E` says what `T` is like; `T any` says nothing.
+            let known = !matches!(&p.ty, E::Name(n) if matches!(n.s, "any" | "comparable"));
+            for s in ss {
+                self.f.syms[*s as usize].src = SymSrc::TypeParam(known.then_some(t), None);
+            }
+        }
+        syms.into_iter().flatten().collect()
+    }
+
+    fn type_decl(&mut self, t: &TypeSpec<'s>) {
+        let Some(d) = self.scopes.last().and_then(|s| s.get(t.name.s)).and_then(|s| self.f.syms[*s as usize].defs.first().copied()) else {
+            return;
+        };
+        self.within(d, |g| {
+            g.scoped(|g| {
+                let ps = g.type_params(&t.tparams);
+                g.f.defs[d as usize].tparams = ps;
+                match &t.ty {
+                    E::StructT(fields) if !t.alias => {
+                        let s = g.fields(fields, Some(d));
+                        g.f.defs[d as usize].shape = Some(s);
+                    }
+                    E::IfaceT(elems) if !t.alias => {
+                        let s = g.methods(elems, Some(d));
+                        g.f.defs[d as usize].shape = Some(s);
+                    }
+                    x => {
+                        let x = g.t(x);
+                        g.f.defs[d as usize].ty = Some(x);
+                        if t.alias {
+                            g.f.aliases.push(d);
+                        }
+                    }
+                }
+            })
+        });
+    }
+
+    fn shape(&mut self, owner: Option<DefIx>, line: u32) -> ShapeIx {
+        self.f.shapes.push(Shape { owner, line, ..Shape::default() });
+        self.f.shapes.len() as u32 - 1
+    }
+
+    fn member(&mut self, s: ShapeIx, n: &str, def: DefIx, ty: Option<TyId>) {
+        self.f.shapes[s as usize].members.push(Member {
+            name: nm(n),
+            is_static: false,
+            accessor: false,
+            optional: false,
+            def: Some(def),
+            ty,
+            ex: None,
+        });
+    }
+
+    fn fields(&mut self, fs: &[Field<'s>], owner: Option<DefIx>) -> ShapeIx {
+        let s = self.shape(owner, 0);
+        for f in fs {
+            let ty = self.t(&f.ty);
+            for n in f.names.iter().filter(|n| n.s != "_") {
+                let d = self.def(n, Kind::Property, f.start, f.end, None, owner);
+                self.f.defs[d as usize].ty = Some(ty);
+                self.member(s, n.s, d, Some(ty));
+            }
+            if f.names.is_empty()
+                && let Some(n) = base(&f.ty)
+            {
+                let d = self.def(n, Kind::Property, f.start, f.end, None, owner);
+                self.f.defs[d as usize].ty = Some(ty);
+                self.member(s, n.s, d, Some(ty));
+                match owner {
+                    Some(o) => self.f.defs[o as usize].bases.push(ty),
+                    None => {
+                        let e = self.ex(Ex::As(ty));
+                        self.f.shapes[s as usize].spreads.push(e);
+                    }
+                }
+            }
+        }
+        s
+    }
+
+    fn methods(&mut self, es: &[Elem<'s>], owner: Option<DefIx>) -> ShapeIx {
+        let s = self.shape(owner, 0);
+        for e in es {
+            match e {
+                Elem::Method(n, sig, end) => {
+                    let d = self.def(n, Kind::Method, n.pos, *end, None, owner);
+                    let fx = self.scoped(|g| g.sig(sig, vec![]));
+                    self.f.defs[d as usize].funcs.push(fx);
+                    self.member(s, n.s, d, None);
+                }
+                Elem::Embed(t) => {
+                    let ty = self.t(t);
+                    match owner {
+                        Some(o) => self.f.defs[o as usize].bases.push(ty),
+                        None => {
+                            let e = self.ex(Ex::As(ty));
+                            self.f.shapes[s as usize].spreads.push(e);
+                        }
+                    }
+                }
+                Elem::Union(v) => {
+                    for t in v {
+                        self.t(t);
+                    }
+                }
+            }
+        }
+        s
+    }
+
+    fn func_decl(&mut self, x: &FuncDecl<'s>) {
+        let own = |g: &Self| g.scopes[0].get(x.name.s).and_then(|s| g.f.syms[*s as usize].defs.first().copied());
+        let Some(r) = &x.recv else {
+            // `init` belongs to loading the package.
+            let d = if matches!(x.name.s, "init" | "_") { None } else { own(self) };
+            let up = std::mem::replace(&mut self.cur, d);
+            let fx = self.scoped(|g| {
+                let tps = g.type_params(&x.tparams);
+                let fx = g.sig(&x.sig, tps);
+                g.body(fx, x.body.as_deref());
+                fx
+            });
+            if let Some(d) = d {
+                self.f.defs[d as usize].funcs.push(fx);
+            }
+            self.cur = up;
+            return;
+        };
+        let Some(t) = base(&r.ty) else { return };
+        let owner = self.owner(t, x);
+        let d = self.def(&x.name, Kind::Method, x.start, x.end, x.at, Some(owner));
+        self.f.defs[d as usize].parent = Some(owner);
+        self.within(d, |g| {
+            g.scoped(|g| {
+                // `func (s *Stack[E]) ..`: `E` is the type's own parameter by another name.
+                let inner = if let E::Star(x) = plain(&r.ty) { plain(x) } else { plain(&r.ty) };
+                if let E::Index(_, ps) = inner {
+                    let mine = g.f.defs[owner as usize].tparams.clone();
+                    for (i, p) in ps.iter().enumerate() {
+                        let E::Name(n) = p else { continue };
+                        match mine.get(i) {
+                            Some(s) => {
+                                g.scopes.last_mut().expect("a scope").insert(n.s, *s);
+                            }
+                            None => {
+                                let s = g.bind(n, SymSrc::TypeParam(None, None));
+                                g.f.defs[owner as usize].tparams.push(s);
+                            }
+                        }
+                    }
+                }
+                let ty = match inner {
+                    E::Index(x, ps) => {
+                        let args: Vec<TyId> = ps.iter().map(|p| g.t_quiet(p)).collect();
+                        g.name_ty(x, args.into())
+                    }
+                    x => g.t(x),
+                };
+                for n in &r.names {
+                    g.bind(n, SymSrc::Typed(ty));
+                }
+                let fx = g.sig(&x.sig, vec![]);
+                g.f.defs[d as usize].funcs.push(fx);
+                let s = g.f.defs[owner as usize].shape.expect("an owner has one");
+                g.member(s, x.name.s, d, None);
+                g.body(fx, x.body.as_deref());
+            })
+        });
+    }
+
+    /// What the methods of `t` hang on: its declaration, or a stand-in.
+    fn owner(&mut self, t: &Id<'s>, x: &FuncDecl<'s>) -> DefIx {
+        let d = match (self.types.get(t.s), self.parts.get(t.s)) {
+            (Some(d), _) | (None, Some(d)) => *d,
+            _ => {
+                let d = self.def(t, Kind::Class, x.start, x.start, None, None);
+                self.parts.insert(t.s, d);
+                self.f.parts.push((nm(t.s), d));
+                d
+            }
+        };
+        if self.f.defs[d as usize].shape.is_none() {
+            let s = self.shape(Some(d), 0);
+            self.f.defs[d as usize].shape = Some(s);
+        }
+        d
+    }
+
+    fn sig(&mut self, s: &Sig<'s>, tparams: Vec<SymIx>) -> FnIx {
+        let mut f = Func { tparams, ..Func::default() };
+        for p in &s.params {
+            let mut ty = self.t(&p.ty);
+            if p.rest {
+                ty = self.ty(Ty::Array(ty));
+                f.rest = true;
+            }
+            if p.names.is_empty() {
+                f.params.push((None, Some(ty)));
+            }
+            for n in &p.names {
+                let s = self.bind(n, SymSrc::Typed(ty));
+                f.params.push((Some(s), Some(ty)));
+            }
+        }
+        f.required = f.params.len() as u32 - f.rest as u32;
+        let mut rets = vec![];
+        for p in &s.results {
+            let ty = self.t(&p.ty);
+            if p.names.is_empty() {
+                rets.push(ty);
+            }
+            for n in &p.names {
+                self.bind(n, SymSrc::Typed(ty));
+                rets.push(ty);
+            }
+        }
+        f.ret = Some(match rets.len() {
+            0 => self.ty(Ty::Prim),
+            1 => rets[0],
+            _ => self.ty(Ty::Tuple(rets.into())),
+        });
+        self.f.funcs.push(f);
+        self.f.funcs.len() as u32 - 1
+    }
+
+    fn body(&mut self, fx: FnIx, b: Option<&[S<'s>]>) {
+        if let Some(b) = b {
+            self.f.funcs[fx as usize].has_body = true;
+            self.scoped(|g| g.stmts(b));
+        }
+    }
+
+    // ── Types ─────────────────────────────────────────────────────────────
+
+    fn t(&mut self, e: &E<'s>) -> TyId {
+        match e {
+            E::Name(_) | E::Sel(..) => self.name_ty(e, Box::new([])),
+            E::Index(x, a) => {
+                let a: Vec<TyId> = a.iter().map(|a| self.t(a)).collect();
+                self.name_ty(x, a.into())
+            }
+            E::Paren(x) | E::Star(x) | E::Same(x) => self.t(x),
+            E::ArrayT(n, x) => {
+                if let Some(n) = n {
+                    self.e(n);
+                }
+                let t = self.t(x);
+                self.ty(Ty::Array(t))
+            }
+            E::MapT(k, v) => {
+                let kv = [self.t(k), self.t(v)];
+                self.ty(Ty::Global(nm("Map"), kv.into()))
+            }
+            E::ChanT(x) => {
+                let t = self.t(x);
+                self.ty(Ty::Global(nm("Set"), [t].into()))
+            }
+            E::FuncT(s) => {
+                let fx = self.scoped(|g| g.sig(s, vec![]));
+                self.ty(Ty::Fn(fx))
+            }
+            E::StructT(f) => {
+                let s = self.fields(f, None);
+                self.ty(Ty::Shape(s))
+            }
+            E::IfaceT(m) => {
+                let s = self.methods(m, None);
+                self.ty(Ty::Shape(s))
+            }
+            E::Bad => self.ty(Ty::Unknown),
+            x => {
+                self.e(x);
+                self.ty(Ty::Unknown)
+            }
+        }
+    }
+
+    /// A type without noting that it was mentioned here.
+    fn t_quiet(&mut self, e: &E<'s>) -> TyId {
+        let n = self.f.refs.len();
+        let t = self.t(e);
+        self.f.refs.truncate(n);
+        t
+    }
+
+    fn name_ty(&mut self, e: &E<'s>, args: Box<[TyId]>) -> TyId {
+        match e {
+            E::Name(n) => {
+                let t = match self.find(n.s) {
+                    Some(s) => self.ty(Ty::Sym(s, args)),
+                    None if n.s == "string" => self.ty(Ty::GoName(nm(n.s), true, args)),
+                    None => self.ty(Ty::GoName(nm(n.s), is_basic(n.s), args)),
+                };
+                self.refer(Target::Ty(t), RefKind::Type, n.pos);
+                t
+            }
+            E::Sel(x, n) => {
+                let q = match &**x {
+                    E::Name(p) => {
+                        let q = match self.find(p.s) {
+                            Some(s) => self.ty(Ty::Sym(s, Box::new([]))),
+                            None => self.ty(Ty::GoName(nm(p.s), false, Box::new([]))),
+                        };
+                        self.refer(Target::Ty(q), RefKind::Use, p.pos);
+                        q
+                    }
+                    x => self.t(x),
+                };
+                let t = self.ty(Ty::Qual(q, nm(n.s), args));
+                self.refer(Target::Ty(t), RefKind::Type, n.pos);
+                t
+            }
+            E::Paren(x) | E::Star(x) => self.name_ty(x, args),
+            x => self.t(x),
+        }
+    }
+
+    // ── Expressions ───────────────────────────────────────────────────────
+
+    fn es(&mut self, es: &[E<'s>]) -> Vec<ExId> {
+        es.iter().map(|e| self.e(e)).collect()
+    }
+
+    fn e(&mut self, e: &E<'s>) -> ExId {
+        self.value(e, RefKind::Use)
+    }
+
+    /// Reads an expression, noting what it mentions; `kind` is what is done with it.
+    fn value(&mut self, e: &E<'s>, kind: RefKind) -> ExId {
+        match e {
+            E::Bad => self.ex(Ex::Unknown),
+            E::Num => self.none,
+            E::Str => self.ex(Ex::Str),
+            E::Name(n) => {
+                if n.s == "_" {
+                    return self.ex(Ex::Unknown);
+                }
+                let x = match self.find(n.s) {
+                    Some(s) => self.ex(Ex::Sym(s)),
+                    None if matches!(n.s, "true" | "false" | "nil" | "iota") => return self.none,
+                    None => self.ex(Ex::Global(nm(n.s))),
+                };
+                self.refer(Target::Ex(x), kind, n.pos);
+                x
+            }
+            E::Paren(x) => self.value(x, kind),
+            E::Star(x) | E::Same(x) => self.e(x),
+            E::Not(x) => {
+                self.e(x);
+                self.none
+            }
+            E::Recv(x) => {
+                let x = self.e(x);
+                self.ex(Ex::Range(x, 0))
+            }
+            E::Ops(v, test) => {
+                let xs = self.es(v);
+                if *test {
+                    return self.none;
+                }
+                // `2 * time.Second`: the operand that has a type gives it.
+                let mut all = xs.into_iter();
+                let first = all.next().unwrap_or(self.none);
+                all.fold(first, |l, r| if l == self.none { r } else { l })
+            }
+            E::Sel(x, n) => {
+                let o = self.e(x);
+                let m = self.ex(Ex::Member(o, nm(n.s)));
+                self.refer(Target::Ex(m), kind, n.pos);
+                m
+            }
+            E::Index(x, a) => {
+                let x = self.value(x, kind);
+                // An index, or type arguments: `At` tells by what `x` is.
+                let ts: Vec<TyId> = a
+                    .iter()
+                    .map(|a| {
+                        if is_type(a) {
+                            self.t(a)
+                        } else {
+                            self.e(a);
+                            self.t_quiet(a)
+                        }
+                    })
+                    .collect();
+                self.ex(Ex::At(x, ts.into()))
+            }
+            E::Slice(x, a) => {
+                let x = self.e(x);
+                self.es(a);
+                self.ex(Ex::Part(x))
+            }
+            E::Assert(x, t) => {
+                self.e(x);
+                match t {
+                    Some(t) => {
+                        let t = self.t(t);
+                        self.ex(Ex::As(t))
+                    }
+                    None => self.ex(Ex::Unknown),
+                }
+            }
+            E::Func(s, b) => {
+                let fx = self.scoped(|g| {
+                    let fx = g.sig(s, vec![]);
+                    g.body(fx, Some(b));
+                    fx
+                });
+                self.ex(Ex::Fn(fx))
+            }
+            E::Lit(t, v) => {
+                let on = match t {
+                    Some(t) => {
+                        let t = self.t(t);
+                        self.ex(Ex::As(t))
+                    }
+                    None => self.ex(Ex::Unknown),
+                };
+                self.literal(on, v, t.as_deref());
+                on
+            }
+            E::Call(c) => self.call(c),
+            E::ArrayT(..) | E::MapT(..) | E::ChanT(_) | E::FuncT(_) | E::StructT(_) | E::IfaceT(_) => {
+                let t = self.t(e);
+                self.ex(Ex::As(t))
+            }
+        }
+    }
+
+    /// The entries of `T{..}`, where `on` is a value of `T` and `t` is how `T` is written.
+    fn literal(&mut self, on: ExId, v: &[(Option<E<'s>>, E<'s>)], t: Option<&E<'s>>) {
+        let (key_t, elem_t) = match t.map(plain) {
+            Some(E::MapT(k, v)) => (Some(&**k), Some(&**v)),
+            Some(E::ArrayT(_, v)) => (None, Some(&**v)),
+            Some(E::Star(x)) => return self.literal(on, v, Some(x)),
+            _ => (None, None),
+        };
+        for (k, x) in v {
+            let mut inner = None;
+            match k {
+                Some(E::Name(n)) if elem_t.is_none() => {
+                    // A field, unless `T` is a map or array with this as a key.
+                    let other = match self.find(n.s) {
+                        Some(s) => self.ex(Ex::Sym(s)),
+                        None => self.ex(Ex::Global(nm(n.s))),
+                    };
+                    let f = self.ex(Ex::Field(on, nm(n.s), other));
+                    self.refer(Target::Ex(f), RefKind::Key, n.pos);
+                }
+                Some(E::Lit(None, kv)) => {
+                    let key = self.ex(Ex::Range(on, 0));
+                    self.literal(key, kv, key_t);
+                }
+                Some(k) => {
+                    self.e(k);
+                }
+                None => {}
+            }
+            if let E::Lit(None, xv) = x {
+                let at = *inner.get_or_insert_with(|| self.ex(Ex::Range(on, 1)));
+                self.literal(at, xv, elem_t);
+            } else {
+                self.e(x);
+            }
+        }
+    }
+
+    fn call(&mut self, c: &Call<'s>) -> ExId {
+        let f = plain(&c.f);
+        if is_type(f) {
+            let t = self.t(f);
+            self.es(&c.args);
+            return self.ex(Ex::As(t));
+        }
+        if let E::Name(n) = f
+            && self.find(n.s).is_none()
+            && is_builtin(n.s)
+        {
+            // Something else, should the package declare a function of that name.
+            let g = self.ex(Ex::Global(nm(n.s)));
+            self.refer(Target::Ex(g), RefKind::Call, n.pos);
+            let at = self.f.refs.len() - 1;
+            self.count(at, c);
+            let mut xs = vec![];
+            let mut made = None;
+            for (i, a) in c.args.iter().enumerate() {
+                if i == 0 && matches!(n.s, "new" | "make") {
+                    let t = self.t(a);
+                    made = Some(self.ex(Ex::As(t)));
+                } else {
+                    xs.push(self.e(a));
+                }
+            }
+            let otherwise = match n.s {
+                "new" | "make" => made.unwrap_or(self.none),
+                "append" => xs.first().copied().unwrap_or(self.none),
+                "min" | "max" => self.ex(Ex::OneOf(xs.clone().into())),
+                "recover" => self.ex(Ex::Unknown),
+                "string" => self.ex(Ex::Str),
+                _ => self.none,
+            };
+            let call = self.ex(Ex::Call(g, xs.into(), Box::new([])));
+            return self.ex(Ex::Known(call, otherwise));
+        }
+        let callee = self.value(&c.f, RefKind::Call);
+        // The callee's own reference is the last one before its type arguments.
+        let named = match f {
+            E::Index(x, _) => plain(x),
+            f => f,
+        };
+        if let E::Name(n) | E::Sel(_, n) = named
+            && let Some(at) = self.f.refs.iter().rposition(|r| r.pos == n.pos)
+        {
+            self.count(at, c);
+        }
+        let xs = self.es(&c.args);
+        self.ex(Ex::Call(callee, xs.into(), Box::new([])))
+    }
+
+    fn count(&mut self, at: usize, c: &Call<'s>) {
+        // `f(g())` may pass several values, `f(xs...)` any number.
+        let open = c.spread || c.args.len() == 1 && matches!(plain(&c.args[0]), E::Call(_));
+        self.f.refs[at].argc = if open { None } else { u8::try_from(c.args.len()).ok() };
+    }
+
+    // ── Statements ────────────────────────────────────────────────────────
+
+    fn stmts(&mut self, b: &[S<'s>]) {
+        b.iter().for_each(|s| self.stmt(s));
+    }
+
+    fn block(&mut self, b: &[S<'s>]) {
+        self.scoped(|g| g.stmts(b));
+    }
+
+    fn opt(&mut self, s: &Option<Box<S<'s>>>) {
+        if let Some(s) = s {
+            self.stmt(s);
+        }
+    }
+
+    /// `a, b := ..`: new names, except those this block already has.
+    fn define(&mut self, lhs: &[E<'s>], values: &[ExId]) {
+        for (e, v) in lhs.iter().zip(values) {
+            match e {
+                E::Name(n) if self.scopes.last().is_some_and(|s| s.contains_key(n.s)) => {
+                    self.e(e);
+                }
+                E::Name(n) => {
+                    self.bind(n, SymSrc::Init(*v));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn stmt(&mut self, s: &S<'s>) {
+        match s {
+            S::Empty => {}
+            S::Expr(e) => {
+                self.e(e);
+            }
+            S::Exprs(v) | S::Return(v) => {
+                self.es(v);
+            }
+            S::Assign { lhs, rhs, define } => {
+                let xs = self.es(rhs);
+                if !*define {
+                    self.es(lhs);
+                    return;
+                }
+                let vs: Vec<ExId> =
+                    if rhs.len() == 1 && lhs.len() > 1 { (0..lhs.len()).map(|i| self.part(&rhs[0], xs[0], i)).collect() } else { xs };
+                self.define(lhs, &vs);
+            }
+            S::Block(b) => self.block(b),
+            S::If(init, cond, then, other) => self.scoped(|g| {
+                g.opt(init);
+                if let Some(c) = cond {
+                    g.e(c);
+                }
+                g.block(then);
+                g.opt(other);
+            }),
+            S::Switch(init, tag, clauses) => self.scoped(|g| {
+                g.opt(init);
+                g.opt(tag);
+                for (on, b) in clauses {
+                    g.es(on);
+                    g.block(b);
+                }
+            }),
+            S::TypeSwitch(init, name, x, clauses) => self.scoped(|g| {
+                g.opt(init);
+                let x = g.e(x);
+                for (on, b) in clauses {
+                    let ts: Vec<TyId> = on.iter().filter(|t| !matches!(t, E::Name(n) if n.s == "nil")).map(|t| g.t(t)).collect();
+                    g.scoped(|g| {
+                        if let Some(n) = name {
+                            let src = if let ([t], 1) = (&ts[..], on.len()) { SymSrc::Typed(*t) } else { SymSrc::Init(x) };
+                            g.bind(n, src);
+                        }
+                        g.stmts(b);
+                    });
+                }
+            }),
+            S::Select(clauses) => {
+                for (on, b) in clauses {
+                    self.scoped(|g| {
+                        if let Some(s) = on {
+                            g.stmt(s);
+                        }
+                        g.stmts(b);
+                    });
+                }
+            }
+            S::For(init, cond, post, body) => self.scoped(|g| {
+                g.opt(init);
+                g.opt(cond);
+                g.opt(post);
+                g.block(body);
+            }),
+            S::Range { lhs, define, over, body } => {
+                let x = self.e(over);
+                self.scoped(|g| {
+                    if *define {
+                        let vs: Vec<ExId> = (0..lhs.len()).map(|i| g.ex(Ex::Range(x, i as u8))).collect();
+                        g.define(lhs, &vs);
+                    } else {
+                        g.es(lhs);
+                    }
+                    g.block(body);
+                });
+            }
+            S::Decl(d) => {
+                match d {
+                    Decl::Const(v) | Decl::Var(v) => return self.local_values(v, matches!(d, Decl::Const(_))),
+                    Decl::Type(v) => v.iter().for_each(|t| {
+                        self.declare_type(t);
+                    }),
+                    _ => {}
+                }
+                self.decl(d);
+            }
+        }
+    }
+
+    fn local_values(&mut self, specs: &[ValueSpec<'s>], is_const: bool) {
+        let mut last_ty = None;
+        for s in specs {
+            let mut ty = s.ty.as_ref().map(|t| self.t(t));
+            let xs = self.es(&s.values);
+            if is_const {
+                if s.ty.is_none() && s.values.is_empty() {
+                    ty = last_ty;
+                } else {
+                    last_ty = ty;
+                }
+            }
+            for (i, n) in s.names.iter().enumerate() {
+                let src = match ty {
+                    Some(t) => SymSrc::Typed(t),
+                    None if xs.len() == 1 && s.names.len() > 1 => SymSrc::Init(self.part(&s.values[0], xs[0], i)),
+                    None => SymSrc::Init(xs.get(i).copied().unwrap_or(self.none)),
+                };
+                self.bind(n, src);
+            }
+        }
+    }
+}

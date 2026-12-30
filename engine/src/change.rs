@@ -642,7 +642,7 @@ fn lost(g: &Graph, at: (u32, u32), word: &str) -> Lost {
         }
     };
     let global = || {
-        if may_be_undeclared(g, f, word) { Lost::Yes } else { Lost::No }
+        if may_be_undeclared(g, f, r, word) { Lost::Yes } else { Lost::No }
     };
     match r.target {
         Target::Spec(s) => match g.p.is_missing(f, &facts.spec_refs[s as usize]) {
@@ -656,7 +656,7 @@ fn lost(g: &Graph, at: (u32, u32), word: &str) -> Lost {
         },
         Target::Ty(t) => match facts.tys[t as usize] {
             Ty::Sym(s, _) => sym(s),
-            Ty::Global(..) => global(),
+            Ty::Global(..) | Ty::GoName(..) => global(),
             _ => member(),
         },
         _ => member(),
@@ -856,7 +856,7 @@ fn global(f: &FileFacts, r: &Ref) -> Option<Name> {
             _ => None,
         },
         Target::Ty(t) => match f.tys[t as usize] {
-            Ty::Global(n, _) => Some(n),
+            Ty::Global(n, _) | Ty::GoName(n, false, _) if !f.go || !matches!(f.tys[t as usize], Ty::Global(..)) => Some(n),
             _ => None,
         },
         _ => None,
@@ -865,10 +865,13 @@ fn global(f: &FileFacts, r: &Ref) -> Option<Name> {
 
 /// Is this a file where something that cannot be found is a mistake? Not in plain JavaScript.
 fn strict(g: &Graph, f: u32) -> bool {
-    g.facts(f).py || !is_script(g.path(f))
+    g.facts(f).py || g.facts(f).go || !is_script(g.path(f))
 }
 
-fn may_be_undeclared(g: &Graph, f: u32, word: &str) -> bool {
+fn may_be_undeclared(g: &Graph, f: u32, r: &Ref, word: &str) -> bool {
+    if g.facts(f).go {
+        return crate::link::go_undeclared(&g.p.files, f, r) && !crate::golang::is_builtin(word);
+    }
     if g.facts(f).py {
         // `_` is often installed as the translation function.
         return !is_python(word) && word != "_" && crate::link::closed(&g.p.files, f, 0);
@@ -888,7 +891,7 @@ pub fn audit(p: &Project) -> Vec<String> {
             out.push(format!("arguments {}:{} {}: {}", g.path(m.at.0), m.line.unwrap_or(r.line), g.title(m.to), m.why));
         }
     }
-    for (f, file) in p.files.iter().enumerate().filter(|(_, f)| f.facts.py) {
+    for (f, file) in p.files.iter().enumerate().filter(|(_, f)| f.facts.py || f.facts.go) {
         let f = f as u32;
         let text = std::fs::read_to_string(p.root.join(&file.path)).unwrap_or_default();
         for (i, r) in file.facts.refs.iter().enumerate() {
@@ -896,7 +899,7 @@ pub fn audit(p: &Project) -> Vec<String> {
             if ok(f, r.line)
                 && global(&file.facts, r).is_some()
                 && g.targets(f, i as u32).next().is_none()
-                && may_be_undeclared(&g, f, word)
+                && may_be_undeclared(&g, f, r, word)
             {
                 out.push(format!("name      {}:{} {word}", file.path, r.line));
             }
@@ -1003,11 +1006,11 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
                 .get_or_insert_with(|| og.p.files.iter().flat_map(|f| f.facts.refs.iter().filter_map(|r| global(&f.facts, r))).collect());
             // In Python a name belongs to its file; elsewhere it may be anyone's.
             let before = || p.old.is_some_and(|o| og.facts(o.0).refs.iter().any(|r| global(og.facts(o.0), r) == Some(n)));
-            if if facts.py { before() } else { known.contains(&n) } {
+            if if facts.py || facts.go { before() } else { known.contains(&n) } {
                 continue;
             }
             let word = word_at(text, r.pos);
-            if !may_be_undeclared(g, f, word) {
+            if !may_be_undeclared(g, f, r, word) {
                 continue;
             }
             // Exported somewhere here, or declared in this file until now.

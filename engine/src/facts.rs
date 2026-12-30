@@ -101,6 +101,13 @@ pub enum Ex {
     Known(ExId, ExId),
     /// `partial(f, ..)`: called like `f`, with other arguments.
     Partial(ExId),
+    // Go only, from here on.
+    /// The first or second value of `range x`.
+    Range(ExId, u8),
+    /// `x[i]` or `F[int]`.
+    At(ExId, Box<[TyId]>),
+    /// `T{name: ..}`: field `name` of `.0`, or where that is a map, the key `.2`.
+    Field(ExId, Name, ExId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +157,8 @@ pub enum Ty {
     ClassOf(TyId),
     /// An instance of the class an expression names, with type arguments.
     InstOf(ExId, Box<[TyId]>),
+    /// Go: a name from elsewhere in the package, or a basic type if `.1`.
+    GoName(Name, bool, Box<[TyId]>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -431,6 +440,13 @@ pub struct FileFacts {
     /// Every module specifier the file mentions.
     pub specs: Vec<Str>,
     pub py: bool,
+    pub go: bool,
+    /// Go: `package x`.
+    pub package: Str,
+    /// Go: stand-ins for types of other files that this one declares methods on.
+    pub parts: Vec<(Name, DefIx)>,
+    /// Go: `type A = B`.
+    pub aliases: Vec<DefIx>,
     /// Classes that are also tuples of their fields.
     pub tuples: Vec<DefIx>,
     /// Classes anything with the same members fits.
