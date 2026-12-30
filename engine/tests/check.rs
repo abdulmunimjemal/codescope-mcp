@@ -471,3 +471,29 @@ fn go_tests_to_run() {
     assert!(a.contains("go test ./store -run '^TestHelper$'") || a.contains("go test ./store -run '^(TestHelper)$'"), "{a}");
     assert!(!a.contains("TestSave"), "{a}");
 }
+
+#[test]
+fn typescript_reads_installed_types() {
+    let lib = "declare function make(): make.Out;\ndeclare namespace make { interface Out { size: number } function deep(a: string, b: number): Out }\nexport = make;\n";
+    let r = Repo::with(&[
+        ("package.json", "{}"),
+        ("tsconfig.json", "{ \"compilerOptions\": { \"strict\": true } }"),
+        ("a.ts", "import make from 'lib'\nimport { hop } from 'typed'\nconst o: make.Out = make()\nexport const n = o.size + hop({ far: 1 })\n"),
+    ]);
+    r.write("node_modules/lib/package.json", "{ \"name\": \"lib\", \"main\": \"index.js\" }");
+    r.write("node_modules/lib/index.js", "module.exports = () => ({ size: 1 })\n");
+    r.write("node_modules/@types/lib/index.d.ts", lib);
+    r.write("node_modules/typed/package.json", "{ \"name\": \"typed\", \"types\": \"t.d.ts\", \"main\": \"t.js\" }");
+    r.write("node_modules/typed/t.d.ts", "export * from './more.js'\n");
+    r.write("node_modules/typed/more.d.ts", "export interface Hop { far: number }\nexport declare function hop(h: Hop): number;\n");
+    r.write(".gitignore", "node_modules\n");
+    r.commit();
+    r.edit("a.ts", "o.size +", "o.length + make.deep('a', 1).size + make.shallow() +");
+    r.edit("a.ts", "{ far: 1 }", "{ near: 1 }");
+    let a = r.check();
+    let m = section(&a, "NO SUCH MEMBER");
+    assert!(m.contains("length") && m.contains("a.ts:4"), "{a}");
+    r.edit("a.ts", "{ hop }", "{ hop, skip }");
+    let a = r.check();
+    assert!(section(&a, "BROKEN IMPORTS").contains("skip"), "{a}");
+}

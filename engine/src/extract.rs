@@ -10,6 +10,45 @@ use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
 use rustc_hash::FxHashMap;
 
+/// Only what other code can use of a `.d.ts` file outside the project.
+pub fn declarations(path: &str, text: &str) -> FileFacts {
+    let mut f = extract(path, text);
+    let mut specs: Vec<Str> = f.stars.clone();
+    let mut need = |s: &Str| {
+        if !specs.contains(s) {
+            specs.push(s.clone());
+        }
+    };
+    let named = f.tys.iter().filter_map(|t| if let Ty::Sym(s, _) = t { Some(*s) } else { None });
+    let used = f.exs.iter().filter_map(|e| if let Ex::Sym(s) = e { Some(*s) } else { None });
+    let given = f.exports.iter().filter_map(|(_, e)| if let Export::Sym(s) = e { Some(*s) } else { None });
+    for s in named.chain(used).chain(given) {
+        if let SymSrc::Import(spec, _) = &f.syms[s as usize].src {
+            need(spec);
+        }
+    }
+    f.tys.iter().for_each(|t| {
+        if let Ty::Module(s, _) = t {
+            need(s)
+        }
+    });
+    f.exs.iter().for_each(|e| {
+        if let Ex::Module(s) = e {
+            need(s)
+        }
+    });
+    f.exports.iter().for_each(|(_, e)| {
+        if let Export::From(s, _) | Export::Namespace(s) = e {
+            need(s)
+        }
+    });
+    f.specs = specs;
+    f.refs = vec![];
+    f.quiet = vec![];
+    f.spec_refs = vec![];
+    f
+}
+
 pub fn extract(path: &str, text: &str) -> FileFacts {
     if path.ends_with(".py") {
         return crate::python::extract(path, text);

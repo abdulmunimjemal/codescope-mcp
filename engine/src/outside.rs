@@ -1,10 +1,11 @@
 //! Code a project uses but did not write, read from where it is installed: Go's
-//! standard library and the modules in the download cache. Only declarations are
-//! read, and only of the packages that types can lead to. What is not installed
-//! stays unknown.
+//! standard library and the modules in the download cache, and the type declarations
+//! of npm packages. Only what types can lead to is read. What is not installed stays
+//! unknown.
 
 use crate::facts::*;
 use crate::link::{Dest, File};
+use oxc_resolver::{ResolveOptions, Resolver};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
@@ -47,7 +48,14 @@ impl Installed {
             let text = std::fs::read(p).ok()?;
             let text = String::from_utf8_lossy(&text);
             let path = p.to_string_lossy();
-            std::panic::catch_unwind(|| crate::golang::declarations(&path, &text)).ok()?.map(Arc::new)
+            let read = || {
+                if path.ends_with(".go") {
+                    crate::golang::declarations(&path, &text)
+                } else {
+                    Some(crate::extract::declarations(&path, &text))
+                }
+            };
+            std::panic::catch_unwind(read).ok()?.map(Arc::new)
         })
     }
 }
@@ -249,6 +257,99 @@ impl Go {
             }
             for (f, spec, dir, _) in asks {
                 if let Some(Some(d)) = at.get(&dir) {
+                    files[f as usize].dests.insert(spec, Dest::File(*d));
+                }
+            }
+        }
+        for f in files[own..].iter_mut().filter(|f| f.facts.go) {
+            for s in &f.facts.specs {
+                f.dests.entry(s.clone()).or_insert(Dest::External);
+            }
+        }
+    }
+}
+
+/// Reads the type declarations of npm packages.
+pub struct Node {
+    resolver: Resolver,
+}
+
+/// Beyond this many files a dependency costs more than it tells.
+const MAX_DECLARATIONS: usize = 4000;
+
+impl Default for Node {
+    fn default() -> Self {
+        let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let resolver = Resolver::new(ResolveOptions {
+            extensions: own(&[".d.ts", ".d.mts", ".d.cts", ".ts", ".tsx", ".mts", ".cts"]),
+            extension_alias: vec![
+                (".js".into(), own(&[".d.ts", ".ts", ".tsx"])),
+                (".jsx".into(), own(&[".d.ts", ".tsx"])),
+                (".mjs".into(), own(&[".d.mts", ".mts"])),
+                (".cjs".into(), own(&[".d.cts", ".cts"])),
+            ],
+            condition_names: own(&["types", "import", "module", "node", "default", "require"]),
+            main_fields: own(&["types", "typings", "main"]),
+            ..Default::default()
+        });
+        Node { resolver }
+    }
+}
+
+impl Node {
+    fn find(&self, from: &Path, spec: &str) -> Option<PathBuf> {
+        let typed = |p: &Path| {
+            let s = p.to_string_lossy();
+            if [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| s.ends_with(e)) {
+                return Some(p.to_path_buf());
+            }
+            let pairs = [(".js", ".d.ts"), (".mjs", ".d.mts"), (".cjs", ".d.cts"), (".js", ".d.mts")];
+            pairs.iter().filter_map(|(js, ts)| Some(PathBuf::from(format!("{}{ts}", s.strip_suffix(js)?)))).find(|p| p.is_file())
+        };
+        let look = |spec: &str| self.resolver.resolve_file(from, spec).ok().and_then(|r| typed(r.path()));
+        if let Some(p) = look(spec) {
+            return Some(p);
+        }
+        if spec.starts_with(['.', '/', '#']) || spec.starts_with("node:") {
+            return None;
+        }
+        // Types kept by others: `@types/lodash`, `@types/babel__core`.
+        let named = spec.strip_prefix('@').map_or(spec.to_string(), |s| s.replacen('/', "__", 1));
+        look(&format!("@types/{named}"))
+    }
+
+    /// Adds the declarations of every package the project imports.
+    pub fn add(&self, root: &Path, files: &mut Vec<File>, installed: &Installed) {
+        let own = files.len();
+        let mut at: FxHashMap<PathBuf, Option<u32>> = FxHashMap::default();
+        let mut from = 0;
+        while from < files.len() && files.len() - own < MAX_DECLARATIONS {
+            let asks: Vec<(u32, Str, PathBuf)> = (from..files.len())
+                .into_par_iter()
+                .filter(|i| !files[*i].facts.go && !files[*i].facts.py)
+                .flat_map_iter(|i| {
+                    let f = &files[i];
+                    let open = f.facts.specs.iter().filter(|s| i >= own || f.dests.get(*s) == Some(&Dest::External));
+                    let here = root.join(&f.path);
+                    open.filter_map(|s| self.find(&here, s).map(|p| (i as u32, s.clone(), p))).collect::<Vec<_>>()
+                })
+                .collect();
+            let mut new: Vec<PathBuf> = vec![];
+            for (_, _, p) in &asks {
+                if !at.contains_key(p) {
+                    at.insert(p.clone(), None);
+                    new.push(p.clone());
+                }
+            }
+            let read: Vec<Option<Arc<FileFacts>>> = new.par_iter().map(|p| installed.facts(p)).collect();
+            from = files.len();
+            for (p, facts) in new.into_iter().zip(read) {
+                let Some(facts) = facts else { continue };
+                at.insert(p.clone(), Some(files.len() as u32));
+                files.push(File { path: p.to_string_lossy().into_owned(), facts, dests: FxHashMap::default() });
+            }
+            for (f, spec, p) in asks {
+                if let Some(Some(d)) = at.get(&p) {
                     files[f as usize].dests.insert(spec, Dest::File(*d));
                 }
             }

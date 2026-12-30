@@ -176,7 +176,11 @@ fn ambient(files: &[File], own: usize) -> Ambient {
                 }
                 Some(s) => match ev.dest(i as u32, s) {
                     Dest::File(d) => {
-                        for t in ev.export_defs(d, name) {
+                        let to = ev.export_defs(d, name);
+                        if to.is_empty() {
+                            out.modules.entry((s.clone(), name)).or_default().push(g);
+                        }
+                        for t in to {
                             out.adds.entry(t).or_default().push(g);
                         }
                     }
@@ -235,7 +239,14 @@ pub fn link(files: &[File], own: usize) -> Links {
     });
     let mut out = Links::default();
     for p in parts {
-        out.edges.extend(p.edges.into_iter().filter(|e| (e.to.file as usize) < own));
+        for e in p.edges {
+            // `declare module "lib" { interface X {..} }` here is part of the `X` there.
+            let added = if (e.to.file as usize) < own { None } else { amb.adds.get(&e.to) };
+            out.edges.extend(added.into_iter().flatten().filter(|g| (g.file as usize) < own).map(|&to| Edge { to, ..e }));
+            if (e.to.file as usize) < own {
+                out.edges.push(e);
+            }
+        }
         out.possible.extend(p.possible);
         out.absent.extend(p.absent);
         out.doubtful.extend(p.doubtful);
@@ -783,7 +794,12 @@ impl<'g, 'a> Eval<'g, 'a> {
                 if inter && let Some(l) = out.iter().find(|v| matches!(v.0, N::Lit(_))) {
                     return *l;
                 }
-                out.truncate(if matches!(out[0].0, N::Lit(_)) { 512 } else { 16 });
+                let most = if matches!(out[0].0, N::Lit(_)) { 512 } else { 128 };
+                if out.len() > most {
+                    // Whatever is left out may have any member.
+                    out.truncate(most);
+                    out.push(self.unknown);
+                }
                 let l = self.list(&out);
                 self.v(if inter { N::Inter(l) } else { N::Union(l) })
             }
@@ -1066,7 +1082,12 @@ impl<'g, 'a> Eval<'g, 'a> {
                 _ => return Exported::Missing,
             },
             Exported::Defs(ds) => {
-                let Some(g) = ds.first() else {
+                // `export = e`, where `e` is a function and a namespace of its types.
+                let inside = |g: &&Gid| {
+                    let f = self.facts(g.file);
+                    f.defs[g.def as usize].shape.is_some_and(|s| f.shapes[s as usize].members.iter().any(|m| m.name == name && m.is_static))
+                };
+                let Some(g) = ds.iter().find(inside).or(ds.first()) else {
                     return Exported::Missing;
                 };
                 let d = self.def(*g);
@@ -1196,6 +1217,40 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
     }
 
+    /// `export default x`: what `x` is.
+    fn named_by(&mut self, mut e: Exported) -> Exported {
+        for _ in 0..6 {
+            e = match e {
+                // `import x = require("x")`
+                Exported::Sym(f, s) if matches!(self.facts(f).syms[s as usize].src, SymSrc::Init(_)) => {
+                    match self.facts(f).syms[s as usize].src {
+                        SymSrc::Init(x) if matches!(self.facts(f).exs[x as usize], Ex::Module(_)) => Exported::Ex(f, x),
+                        _ => return Exported::Sym(f, s),
+                    }
+                }
+                Exported::Ex(f, x) => match &self.facts(f).exs[x as usize] {
+                    Ex::Sym(s) => self.sym_target(f, *s),
+                    Ex::Module(spec) => match self.dest(f, spec) {
+                        Dest::File(d) => self.required_module(d, &mut vec![]),
+                        Dest::External => return Exported::External,
+                        Dest::Missing => return Exported::Missing,
+                    },
+                    _ => return Exported::Ex(f, x),
+                },
+                Exported::Sym(f, s) => match &self.facts(f).syms[s as usize].src {
+                    SymSrc::AliasTy(t) => match self.facts(f).tys[*t as usize] {
+                        Ty::Qual(l, n, _) => return self.qualified(f, l, n),
+                        Ty::Sym(s, _) => self.sym_target(f, s),
+                        _ => return Exported::Sym(f, s),
+                    },
+                    _ => return Exported::Sym(f, s),
+                },
+                e => return e,
+            };
+        }
+        e
+    }
+
     fn qualified(&mut self, f: u32, left: TyId, name: Name) -> Exported {
         let facts = self.facts(f);
         let m = match &facts.tys[left as usize] {
@@ -1208,6 +1263,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             },
             _ => return Exported::Missing,
         };
+        let m = self.named_by(m);
         match m {
             Exported::Module(d) => self.export(d, name),
             Exported::Defs(ds) => {
@@ -2883,6 +2939,8 @@ impl<'g, 'a> Eval<'g, 'a> {
     fn is_ours(&self, v: V<'a>, d: u32) -> bool {
         match *v.0 {
             N::Unknown | N::Ext | N::Prim | N::Str | N::Lit(_) | N::GlobalFn(..) => false,
+            N::Inst(g, _) | N::Static(g) | N::Over(g, _) if g.file as usize >= self.amb.own => false,
+            N::Shape(f, ..) | N::Fn(f, ..) | N::Mapped(f, ..) | N::Module(f) if f as usize >= self.amb.own => false,
             N::Union(a) | N::Inter(a) | N::Std(_, a) | N::StdFn(_, _, a) => d < 6 && a.iter().any(|v| self.is_ours(*v, d + 1)),
             _ => true,
         }
