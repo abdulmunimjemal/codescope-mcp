@@ -2737,8 +2737,10 @@ impl<'g, 'a> Eval<'g, 'a> {
                 _ => self.unknown,
             },
             Ex::Member(o, name) => {
+                // In Python that is a name `from x import *` may bring.
                 if let Ex::Global(g) = facts.exs[*o as usize]
                     && !facts.go
+                    && !facts.py
                 {
                     if is_script(&self.files[f as usize].path) {
                         if (g, *name) == (MODULE, EXPORTS) {

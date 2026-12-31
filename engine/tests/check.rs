@@ -2110,3 +2110,19 @@ fn python_class_that_lacks_what_its_base_asks_for() {
         assert!(!m.contains(other), "{other}: {a}");
     }
 }
+
+#[test]
+fn python_objects_that_come_from_outside() {
+    let r = Repo::with(&[
+        ("shop.py", "class Item:\n    def variant_axes(self): ...\n    def get(self): ...\n\nclass Box:\n    def get(self): ...\n"),
+        (
+            "use.py",
+            "import outside\nfrom outside import Thing\n\noutside.make('Item').variant_axes()\noutside.make('Item').get()\nThing.variant_axes()\noutside.variant_axes()\n",
+        ),
+    ]);
+    r.edit("shop.py", "    def variant_axes(self): ...\n    def get(self): ...\n", "    size = 1\n");
+    let a = r.check();
+    // Only this project had such a name. `get` is what anything may have.
+    assert!(section(&a, "CANNOT TELL").contains("1 use of `.variant_axes` on untyped values may be Item.variant_axes: use.py:4"), "{a}");
+    assert!(!a.contains("use.py:5") && !a.contains("BROKEN"), "{a}");
+}

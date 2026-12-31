@@ -88,3 +88,14 @@ class Base(models.Model):
 class Leaf(Base):
     def turn(self): ...
 Leaf.objects.first().turn() #> objects=Base.objects turn=Leaf.turn
+@@ api/all.py
+from .models import *
+Check.objects.get(id=1).get_status() #> Check=Check objects=Check.objects get_status=Check.get_status
+@@ api/late.py
+from django.apps import apps
+from api.loading import get_model, old_apps
+Late = get_model("api", "Check") #> Check=Check
+Late.objects.get(id=1).get_status() #> get_status=Check.get_status
+apps.get_model("api.Check").objects.get(id=1).get_status() #> get_status=Check.get_status
+get_model("api", "Nothing").objects.get(id=1).get_status() #> get_status=?
+old_apps.get_model("api", "Check").objects.get(id=1).get_status() #> get_status=?

@@ -955,6 +955,34 @@ impl<'t> P<'t> {
         }
     }
 
+    /// A text that names a class as `to` says.
+    fn push_named(&mut self, to: ExId, s: &ast::ExprStringLiteral) {
+        let at = s.range.start().to_u32() as usize;
+        let last = s.value.to_str().rsplit('.').next().unwrap_or("");
+        if let Some(i) = self.text[at..s.range.end().to_u32() as usize].rfind(last).filter(|_| !last.is_empty()) {
+            self.push_ref(Target::Ex(to), RefKind::Use, (at + i) as u32);
+        }
+    }
+
+    /// Django: `apps.get_model("shop", "Order")`, or a function of that name made to do it:
+    /// what it asks for, and the text that names the class.
+    fn model_named<'c>(&self, c: &'c ast::ExprCall) -> Option<(String, &'c ast::ExprStringLiteral)> {
+        let asks = match &*c.func {
+            Expr::Name(n) => n.id.as_str() == "get_model",
+            // Not `old_apps.get_model(..)`, which gives a class as it once was.
+            Expr::Attribute(a) => {
+                a.attr.as_str() == "get_model"
+                    && self.origin_of(&a.value).is_some_and(|(m, n)| (m.as_str(), n.as_str()) == ("django.apps", "apps"))
+            }
+            _ => false,
+        };
+        match &c.arguments.args[..] {
+            [Expr::StringLiteral(s)] if asks && s.value.to_str().contains('.') => Some((s.value.to_str().to_string(), s)),
+            [Expr::StringLiteral(app), Expr::StringLiteral(s)] if asks => Some((format!("{}.{}", app.value.to_str(), s.value.to_str()), s)),
+            _ => None,
+        }
+    }
+
     fn lower_call(&mut self, c: &ast::ExprCall) -> ExId {
         let args = &c.arguments.args;
         let first = args.first();
@@ -1065,6 +1093,10 @@ impl<'t> P<'t> {
             _ => return call,
         };
         self.f.call_at.insert(call, at.to_u32());
+        if let Some((whole, s)) = self.model_named(c) {
+            let class = self.ex(Ex::Called(nm(&whole), nm(s.value.to_str().rsplit('.').next().unwrap_or(""))));
+            return self.ex(Ex::Known(class, call));
+        }
         call
     }
 
@@ -2892,12 +2924,13 @@ impl<'a> Visitor<'a> for P<'_> {
                 {
                     let named = c.arguments.keywords.iter().find(|k| k.arg.as_ref().is_some_and(|a| a.as_str() == "to")).map(|k| &k.value);
                     if let Some(Expr::StringLiteral(s)) = c.arguments.args.first().or(named) {
-                        let at = s.range.start().to_u32() as usize;
-                        let last = s.value.to_str().rsplit('.').next().unwrap_or("");
-                        if let Some(i) = self.text[at..s.range.end().to_u32() as usize].rfind(last).filter(|_| !last.is_empty()) {
-                            self.push_ref(Target::Ex(to), RefKind::Use, (at + i) as u32);
-                        }
+                        self.push_named(to, s);
                     }
+                }
+                if let Some((_, s)) = self.model_named(c)
+                    && let Ex::Known(to, _) = self.f.exs[v as usize]
+                {
+                    self.push_named(to, s);
                 }
                 // `cast("Item", x)`, `usefixtures("db")`
                 if let Some((m, n)) = self.origin_of(&c.func)

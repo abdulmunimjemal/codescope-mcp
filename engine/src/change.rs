@@ -435,7 +435,11 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
             // For something removed, only what the current code still says matters.
             let name = &graph.def(c.def).name;
             let at: Vec<(u32, u32)> = if c.what == What::Removed {
-                if og.possible(c.def).is_empty() { vec![] } else { g.possible_named(name) }
+                let mut at = if og.possible(c.def).is_empty() { vec![] } else { g.possible_named(name) };
+                at.extend(on_outsiders(&g, &og, c.def));
+                at.sort_unstable();
+                at.dedup();
+                at
             } else {
                 g.possible(c.def).to_vec()
             };
@@ -1247,6 +1251,34 @@ fn lacks(g: &Graph, og: &Graph, pairs: &[Pair], now_ix: &FxHashMap<String, u32>)
         .collect();
     out.sort_by_key(|l| (l.at, l.member));
     out.dedup_by_key(|l| (l.at, l.member));
+    out
+}
+
+/// Python: `make().area()`, where something from outside gives the object and `area`, which is
+/// gone, was a name that only this project had. It may well have been one of ours.
+fn on_outsiders(g: &Graph, og: &Graph, d: Gid) -> Vec<(u32, u32)> {
+    let was = og.def(d);
+    if !og.facts(d.file).py || was.owner.is_none() || was.name.starts_with("__") {
+        return vec![];
+    }
+    let any = |g: &Graph| g.p.files.iter().filter(|f| f.facts.py).flat_map(|f| &f.facts.defs).filter(|x| x.name == was.name).count();
+    if any(og) != 1 || any(g) > 0 {
+        return vec![];
+    }
+    let n = name(&was.name);
+    let mut out = vec![];
+    for (f, file) in g.p.own().iter().enumerate().filter(|(_, f)| f.facts.py) {
+        let exs = &file.facts.exs;
+        for (i, r) in file.facts.refs.iter().enumerate() {
+            let Target::Ex(e) = r.target else { continue };
+            let Ex::Member(on, m) = exs[e as usize] else { continue };
+            // What a module or a class from outside has is not ours.
+            let known = matches!(exs[on as usize], Ex::Sym(s) if matches!(file.facts.syms[s as usize].src, SymSrc::Import(..)));
+            if m == n && !known && g.targets(f as u32, i as u32).next().is_none() {
+                out.push((f as u32, i as u32));
+            }
+        }
+    }
     out
 }
 
