@@ -1101,7 +1101,7 @@ impl<'s> CSharp<'s> {
     fn way(&self, n: Node) -> Way {
         let on = Way { ends: true, ..Way::default() };
         let body = || field(n, "body").map_or(on, |b| self.way(b));
-        let varies = || field(n, "condition").is_some_and(|c| self.varies(c));
+        let varies = |at_loop| field(n, "condition").is_some_and(|c| self.varies(c, at_loop));
         match n.kind() {
             "return_statement" | "throw_statement" | "goto_statement" | "ERROR" => Way::default(),
             "break_statement" => Way { breaks: true, ..Way::default() },
@@ -1110,13 +1110,13 @@ impl<'s> CSharp<'s> {
             "if_statement" => {
                 let a = field(n, "consequence").map_or(on, |c| self.way(c));
                 let b = field(n, "alternative").map_or(on, |c| self.way(c));
-                if varies() { a.or(b) } else { a.and(b) }
+                if varies(false) { a.or(b) } else { a.and(b) }
             }
-            "while_statement" => Way { ends: varies() || body().breaks, ..Way::default() },
-            "for_statement" => Way { ends: varies() || body().breaks, ..Way::default() },
+            "while_statement" => Way { ends: varies(true) || body().breaks, ..Way::default() },
+            "for_statement" => Way { ends: varies(true) || body().breaks, ..Way::default() },
             "do_statement" => {
                 let b = body();
-                Way { ends: b.breaks || varies() && (b.ends || b.again), ..Way::default() }
+                Way { ends: b.breaks || varies(true) && (b.ends || b.again), ..Way::default() }
             }
             "using_statement" => body(),
             "lock_statement" | "fixed_statement" | "checked_statement" | "unsafe_statement" | "labeled_statement" => {
@@ -1147,24 +1147,26 @@ impl<'s> CSharp<'s> {
     }
 
     /// Is this condition surely no constant? `true`, `1 < 2` and `Debug` may be.
-    fn varies(&self, n: Node) -> bool {
+    fn varies(&self, n: Node, at_loop: bool) -> bool {
         // Constants are written `Like`, or else `LIKE`, this; or else it is seen here that they are.
+        // Nobody gives a value only `if` one from elsewhere is set, and nothing if not.
         let small = |n: Node| {
             let w = self.r.say(n);
-            w.starts_with(|c: char| c.is_lowercase() || c == '_') && !self.r.text.contains(&format!("const bool {w}"))
+            let like = !at_loop || w.starts_with(|c: char| c.is_lowercase() || c == '_');
+            like && !self.r.text.contains(&format!("const bool {w}"))
         };
         match n.kind() {
             "invocation_expression" | "null_literal" | "assignment_expression" | "element_access_expression" | "await_expression" => true,
             "is_pattern_expression" | "is_expression" | "conditional_access_expression" | "postfix_unary_expression" => true,
             "identifier" => small(n),
             "member_access_expression" => {
-                field(n, "expression").is_some_and(|o| matches!(o.kind(), "this" | "this_expression") || self.varies(o))
+                field(n, "expression").is_some_and(|o| matches!(o.kind(), "this" | "this_expression") || self.varies(o, at_loop))
             }
             // Nobody goes on for ever by comparing two constants that have names.
             "binary_expression" if n.child(1).is_some_and(|o| matches!(o.kind(), "<" | ">" | "<=" | ">=" | "==" | "!=")) => {
                 children(n).iter().any(|c| !c.kind().ends_with("_literal"))
             }
-            _ => children(n).into_iter().any(|c| self.varies(c)),
+            _ => children(n).into_iter().any(|c| self.varies(c, at_loop)),
         }
     }
 

@@ -416,6 +416,7 @@ public class Ways
     const bool Always = true;
     const bool always = true;
     bool _open;
+    bool Open => _open;
     public int Size { get { if (_open) { return 1; } else { throw new Exception(); } } }
     public IEnumerable<int> Row(int n) { while (n-- > 0) yield return n; }
     public async Task Wait() { await Task.Delay(1); }
@@ -423,6 +424,7 @@ public class Ways
     public int For() { for (;;) { if (_open) return 1; } }
     public int While(int n) { while (true) { switch (n) { case 1: break; default: return 2; } } }
     public int Named(int n) { while (Always) { n++; if (n > 3) return n; } }
+    public int Sure() { if (Always) return 1; }
     public int Small(int n) { do { n++; if (n > 3) return n; } while (always); }
     public int Local(int n) { return Of(n); int Of(int k) { return k; } }
     public int Switch(int n) { switch (n) { case 1: return 1; case 2: goto default; default: throw new Exception(); } }
@@ -453,7 +455,7 @@ public class Ways
             "Switch",
         ),
         ("catch (IOException) { throw; }", "catch (IOException) { }", "Tried"),
-        ("lock (this) { return 1; }", "lock (this) { if (_open) return 1; }", "Held"),
+        ("lock (this) { return 1; }", "lock (this) { if (Open) return 1; }", "Held"),
     ] {
         r.edit("Ways.cs", from, to);
         let t = r.check();
