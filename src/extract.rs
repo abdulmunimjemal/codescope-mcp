@@ -133,6 +133,9 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
     if let Some(lang) = crate::nom::Lang::of(path) {
         return lang.read(path, text);
     }
+    if crate::plain::is_plain(path) {
+        return crate::plain::read(path, text);
+    }
     read(path, text, false)
 }
 
@@ -2305,7 +2308,8 @@ fn value_body(e: &Expression) -> u32 {
 pub fn is_test_path(p: &str) -> bool {
     let file = p.rsplit('/').next().unwrap_or(p);
     let dirs = &p[..p.len() - file.len()];
-    file.contains(".test.")
+    crate::plain::is_plain(file) && crate::plain::is_test(file, dirs)
+        || file.contains(".test.")
         || file.contains(".spec.")
         || file.contains("-test.")
         || file.contains(".cy.")

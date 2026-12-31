@@ -58,7 +58,8 @@ pub(crate) fn plural(n: usize, one: &str) -> String {
 }
 
 pub(crate) fn describe(g: &Graph, d: Gid) -> String {
-    format!("{} {} ({})", g.at(d), g.title(d), g.kind(d))
+    let by = g.facts(d.file).plain.map_or(String::new(), |l| format!(", {l} is read by name"));
+    format!("{} {} ({}{by})", g.at(d), g.title(d), g.kind(d))
 }
 
 pub(crate) struct Uses {
@@ -166,7 +167,7 @@ fn unseen(p: &Project, names: &[&str], about: &str, limit: usize) -> String {
             out
         })
         .collect();
-    let mut s = format!("Files this tool cannot read ({}) were searched as plain text: ", foreign(p));
+    let mut s = format!("Files in languages whose types are not known here ({}) were searched as plain text: ", foreign(p));
     if hits.is_empty() {
         let _ = writeln!(s, "no mention of {about}.");
         return s;
@@ -296,6 +297,8 @@ pub fn uses_of(p: &Project, what: &str, all: bool) -> String {
             maybe_shown = true;
             let what = if g.by_text(*d) {
                 format!("the text '{}'", def.name)
+            } else if g.facts(d.file).plain.is_some() {
+                format!("the name `{}`, which several things here have", def.name)
             } else {
                 format!("`.{}` on a value whose type could not be worked out", def.name)
             };
@@ -309,6 +312,10 @@ pub fn uses_of(p: &Project, what: &str, all: bool) -> String {
         }
     }
     let names: Vec<&str> = found.iter().map(|d| &*g.def(*d).name).take(1).collect();
+    // What is read by name was found by name already.
+    if g.facts(found[0].file).plain.is_some() {
+        return out + &blind_spots(p, &[]);
+    }
     out += &unseen(p, &names, &format!("`{}`", names[0]), if all { usize::MAX } else { 6 });
     out + &blind_spots(p, &[])
 }
@@ -924,7 +931,8 @@ pub fn check(c: &Check, all: bool) -> String {
         let _ = writeln!(out, "\nChanged but not analysed: {}", some(&v, 8));
     }
     let gone = c.changed.iter().filter(|x| matches!(x.what, What::Removed | What::Signature));
-    let mut names: Vec<&str> = gone.map(|x| &*if x.what == What::Removed { &og } else { &g }.def(x.def).name).collect();
+    let whose = |x: &&crate::change::Changed| if x.what == What::Removed { &og } else { &g };
+    let mut names: Vec<&str> = gone.filter(|x| whose(x).facts(x.def.file).plain.is_none()).map(|x| &*whose(&x).def(x.def).name).collect();
     names.sort_unstable();
     names.dedup();
     let other = unseen(&c.now, &names, "what changed", if all { usize::MAX } else { 6 });
@@ -1028,14 +1036,53 @@ fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
         let (c, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).c.is_some());
         let (go, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).go);
         let (rust, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).rust.is_some());
+        let (plain, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).plain.is_some());
         let (py, js): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).py);
         let (django, py) = if has_pytest(g) { (vec![], py) } else { django_test(g, &py) };
         let cmds = crate::runner::javascript(g, &js).into_iter().chain(django).chain((!py.is_empty()).then(|| pytest(g, &py)));
         let classes = java_test(g, &java).into_iter().chain(dotnet_test(g, &dotnet));
-        let own = go_test(g, &go).into_iter().chain(cargo_test(g, &rust)).chain(php_test(g, &php));
+        let own = go_test(g, &go).into_iter().chain(cargo_test(g, &rust)).chain(php_test(g, &php)).chain(plain_test(g, &plain));
         cmds.chain(own).chain(classes).chain(c_test(g, &c)).for_each(|c| {
             let _ = writeln!(out, "  {c}");
         });
+    }
+    out
+}
+
+/// What runs tests of languages that are read by name.
+fn plain_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
+    let has = |n: &str| g.p.root.join(n).exists();
+    let of =
+        |ends: &[&str]| -> Vec<&str> { tests.iter().map(|h| g.path(h.file)).filter(|p| ends.iter().any(|e| p.ends_with(e))).collect() };
+    let stems = |v: &[&str]| -> Vec<String> {
+        v.iter().map(|p| p.rsplit('/').next().unwrap_or(p).split('.').next().unwrap_or("").to_string()).collect()
+    };
+    let mut out = vec![];
+    let mut add = |ends: &[&str], run: &str| {
+        let v = of(ends);
+        if !v.is_empty() {
+            out.push(format!("{run} {}", v.join(" ")));
+        }
+    };
+    add(&["_spec.rb"], "bundle exec rspec");
+    add(&["_test.exs"], "mix test");
+    add(
+        &["_test.dart"],
+        if has("pubspec.yaml") && std::fs::read_to_string(g.p.root.join("pubspec.yaml")).is_ok_and(|t| t.contains("sdk: flutter")) {
+            "flutter test"
+        } else {
+            "dart test"
+        },
+    );
+    add(&[".bats"], "bats");
+    add(&["_spec.lua"], "busted");
+    let swift = of(&[".swift"]);
+    if !swift.is_empty() && has("Package.swift") {
+        out.push(format!("swift test --filter '{}'", stems(&swift).join("|")));
+    }
+    let jvm = of(&[".kt", ".groovy"]);
+    if !jvm.is_empty() && has("gradlew") {
+        out.push(format!("./gradlew test {}", stems(&jvm).iter().map(|s| format!("--tests '*{s}'")).collect::<Vec<_>>().join(" ")));
     }
     out
 }

@@ -319,8 +319,12 @@ fn trouble(g: &Graph, now: &Graph, plan: &Plan) -> Vec<String> {
         }
         m
     };
-    if often(g, &FxHashMap::default(), &skip(g)) != often(now, &back, &skip(now)) {
-        out.push("a place that writes `{ name }` for both a member and its value would mean something else".into());
+    let (x, y) = (often(g, &FxHashMap::default(), &skip(g)), often(now, &back, &skip(now)));
+    for k in x.keys().chain(y.keys()).filter(|k| x.get(*k) != y.get(*k)).collect::<BTreeSet<_>>().into_iter().take(6) {
+        let (was, is) = (x.get(k).unwrap_or(&0), y.get(k).unwrap_or(&0));
+        let what = g.p().own().iter().position(|p| p.path == k.1).map(|f| g.title(Gid { file: f as u32, def: k.2 }));
+        let why = if is < was { ". Is the name in a text or a type like `Pick<T, 'name'>`?" } else { "" };
+        out.push(format!("{} would have {is} uses of {}, and has {was}{why}", k.0, what.unwrap_or_default()));
     }
     // A method that had nothing above it would take the place of one, or the other way round.
     let above = |g: &Graph, moved: &FxHashMap<&str, &str>| -> BTreeSet<(String, u32, String, u32)> {
@@ -373,7 +377,11 @@ fn mentions(root: &Path, p: &Project, old: &str, plan: &Plan) -> Vec<String> {
             if text.contains(old) {
                 for (i, _) in text.match_indices(old) {
                     let alone = !text[..i].ends_with(part) && !text[i + old.len()..].starts_with(part);
-                    if alone && !edits.iter().any(|e| (e.pos..e.pos + e.len).contains(&(i as u32))) {
+                    let ours = |e: &Edit| {
+                        let (a, b) = ((e.pos as usize).min(i), (e.pos as usize).max(i));
+                        a == b || e.text.contains(": ") && !text.as_bytes()[a..b].contains(&b'\n')
+                    };
+                    if alone && !edits.iter().any(ours) {
                         let n = text[..i].matches('\n').count() as u32 + 1;
                         let line: String = text.lines().nth(n as usize - 1).unwrap_or("").trim().chars().take(100).collect();
                         v.push((rel.clone(), n, line));
@@ -495,20 +503,43 @@ pub fn rename(root: &Path, what: &str, new: &str, write: bool, all_lines: bool, 
         let _ = writeln!(out, "  … {} in all", plural(count, "edit"));
     }
     let links = before.links.edges.len();
-    let _ = writeln!(out, "Put together again with the new name, all {links} links of the project still lead where they led.");
-    let maybe: Vec<_> = whole.iter().flat_map(|d| g.possible(*d)).collect::<BTreeSet<_>>().into_iter().collect();
+    match whole.iter().find_map(|d| g.facts(d.file).plain) {
+        Some(l) => {
+            let _ = writeln!(
+                out,
+                "{l} is read by name, without types: these are the places where the name can only mean this. Go through them."
+            );
+        }
+        None => {
+            let _ = writeln!(out, "Put together again with the new name, all {links} links of the project still lead where they led.");
+        }
+    }
+    let mut maybe: BTreeSet<_> = whole.iter().flat_map(|d| g.possible(*d)).copied().collect();
+    // C# takes a method added to a type where none of the type's own takes what is passed, and the other way
+    // round. Which it is can hang on types that are not known here.
+    let texts = crate::answer::Texts::new(&before);
+    let added = |d: Gid| {
+        let (from, to) = (g.def(d).line, g.def(d).line + 6);
+        let head = (from..to).map(|l| texts.line(d.file, l, 400)).collect::<Vec<_>>().join(" ");
+        g.path(d.file).ends_with(".cs") && head.split(['{', ';']).next().is_some_and(|h| h.contains("(this ") || h.contains("( this "))
+    };
+    let ours = whole.iter().any(|d| added(*d));
+    let others =
+        before.links.edges.iter().filter(|e| *g.def(e.to).name == *old && !whole.contains(&e.to) && g.path(e.to.file).ends_with(".cs"));
+    maybe.extend(others.filter(|e| ours || added(e.to)).map(|e| (e.file, e.rf)));
+    let maybe: Vec<_> = maybe.into_iter().collect();
     if !maybe.is_empty() {
-        let _ = writeln!(out, "\nNOT CHANGED, and may be meant: `{old}` on a value whose type is not known");
-        let t = crate::answer::Texts::new(&before);
+        let _ = writeln!(out, "\nNOT CHANGED, and may be meant: `{old}` where the type of a value is not known well enough");
+        let t = &texts;
         for u in maybe.iter().take(if all_lines { usize::MAX } else { 10 }) {
-            let line = g.rf(**u).line;
+            let line = g.rf(*u).line;
             let _ = writeln!(out, "  {}:{line}: {}", g.path(u.0), t.line(u.0, line, 100));
         }
         if maybe.len() > 10 && !all_lines {
             let _ = writeln!(out, "  … {} more", maybe.len() - 10);
         }
     }
-    let known: FxHashSet<String> = maybe.iter().map(|u| format!("{}:{}:", g.path(u.0), g.rf(**u).line)).collect();
+    let known: FxHashSet<String> = maybe.iter().map(|u| format!("{}:{}:", g.path(u.0), g.rf(*u).line)).collect();
     let gone = if write { Plan { edits: BTreeMap::new(), moves: vec![], texts: FxHashMap::default() } } else { plan };
     let mut said = mentions(&root, &before, &old, &gone);
     said.retain(|m| !known.iter().any(|k| m.starts_with(k.as_str())));

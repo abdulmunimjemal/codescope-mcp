@@ -683,6 +683,10 @@ pub struct FileFacts {
     pub unused: Vec<(u32, String)>,
     /// Go: imports no name of which is used here, going by the path: line, path, name, and whether it was given one.
     pub idle_imports: Vec<(u32, Str, Str, bool)>,
+    /// Of a language that is read by name only: which.
+    pub plain: Option<&'static str>,
+    /// There: what stands before the name of each reference.
+    pub before: Vec<u8>,
     pub parse_errors: u32,
     /// Line of the first syntax error, and what is wrong.
     pub first_error: Option<(u32, Str)>,
@@ -721,7 +725,7 @@ impl Shared {
 impl FileFacts {
     /// Is it TypeScript or JavaScript, alone or in markup?
     pub fn is_script(&self) -> bool {
-        !self.py && !self.go && self.nom.is_none() && self.php.is_none() && self.c.is_none() && self.rust.is_none()
+        !self.py && !self.go && self.nom.is_none() && self.php.is_none() && self.c.is_none() && self.rust.is_none() && self.plain.is_none()
     }
 
     /// Gives back what the vectors took for growing.

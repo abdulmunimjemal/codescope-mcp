@@ -355,5 +355,13 @@ fn dump(p: &Project) -> String {
         .flat_map(|f| (0..p.files[f as usize].facts.refs.len() as u32).map(move |r| (f, r)))
         .map(|(f, r)| pos(f, r))
         .collect();
-    serde_json::json!({"proven": list(false), "possible": possible, "seen": seen, "keys": list(true)}).to_string()
+    let named: Vec<_> = p
+        .own()
+        .iter()
+        .filter_map(|f| Some((f, f.facts.plain?)))
+        .flat_map(|(f, l)| {
+            f.facts.defs.iter().map(move |d| serde_json::json!([f.path, d.line, d.end_line, d.name, d.kind.label(), l, d.more_lines]))
+        })
+        .collect();
+    serde_json::json!({"named": named, "proven": list(false), "possible": possible, "seen": seen, "keys": list(true)}).to_string()
 }

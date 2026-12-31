@@ -494,6 +494,11 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     let (mut broken, mut retargeted) = broken(&g, &og, &pairs, &now_ix, &survives, &changed, &bad_calls, &dropped);
     settle(&g, &og, &changed, &mut broken);
     settle_c(&g, &og, &pairs, &mut broken);
+    // Of a name alone nothing is certain.
+    for b in broken.iter_mut().filter(|b| og.facts(b.was.file).plain.is_some()) {
+        (b.unsure, b.echo, b.note) = (true, false, "found by name only");
+    }
+    retargeted.retain(|r| g.facts(r.at.0).plain.is_none());
     let far = elsewhere(&g, &og, &root, &pairs, &old_ix);
     let more = far.iter().map(|(o, n, text, change)| Pair { old: Some((*o, text)), new: Some((*n, text)), change });
     let every: Vec<Pair> = pairs.iter().map(|p| Pair { ..*p }).chain(more).collect();
@@ -1053,6 +1058,9 @@ fn broken(
         }
         let kept = now.is_some_and(|n| g.def(n).name == og.def(e.to).name);
         let unsure = match lost(g, (nf, nr), &og.def(e.to).name) {
+            // By name it means another one, or several, now.
+            _ if og.facts(e.to.file).plain.is_some() && kept => continue,
+            _ if og.facts(e.to.file).plain.is_some() => true,
             Lost::No => continue,
             // It is there as before, and what it is asked of is something else now, by an edit in this very file.
             Lost::Maybe if kept && by_old.contains_key(&of) && now.is_some_and(|n| g.def(n).owner.is_some()) => continue,
@@ -2621,5 +2629,9 @@ pub fn has_tests(g: &Graph, f: u32) -> bool {
     let p = g.path(f);
     let n = p.rsplit('/').next().unwrap_or(p);
     let main = || g.facts(f).c.as_ref().is_some_and(|c| c.main || crate::c::is_source(p));
-    g.facts(f).defs.iter().any(|d| d.kind == Kind::Test) || n.contains(".test.") || n.contains(".spec.") || main()
+    g.facts(f).plain.is_some()
+        || g.facts(f).defs.iter().any(|d| d.kind == Kind::Test)
+        || n.contains(".test.")
+        || n.contains(".spec.")
+        || main()
 }

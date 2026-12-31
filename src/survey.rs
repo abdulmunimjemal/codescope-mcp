@@ -76,7 +76,8 @@ pub fn map(p: &Project, all: bool) -> String {
     for f in p.own() {
         *langs.entry(crate::project::spoken(&f.path)).or_default() += 1;
     }
-    for (_, l) in &p.left.foreign {
+    let unread = || p.left.foreign.iter().filter(|f| !crate::plain::is_plain(&f.0));
+    for (_, l) in unread() {
         *langs.entry(l).or_default() += 1;
     }
     let mut langs: Vec<(usize, &str)> = langs.into_iter().map(|(l, n)| (n, l)).collect();
@@ -86,7 +87,7 @@ pub fn map(p: &Project, all: bool) -> String {
     let _ = writeln!(
         out,
         "{}, {} of them tests, {}: {}",
-        plural(n + p.left.foreign.len(), "source file"),
+        plural(n + unread().count(), "source file"),
         tests,
         plural(defs, "definition"),
         langs.iter().map(|(n, l)| format!("{l} {n}")).collect::<Vec<_>>().join(", ")
@@ -300,7 +301,7 @@ pub fn unused(p: &Project, within: &str, all: bool) -> String {
     let here = |f: u32| within.is_empty() || g.path(f).starts_with(within.trim_start_matches("./").trim_end_matches('/'));
     let (mut sure, mut out_there, mut only_tests): (Vec<Gid>, Vec<Gid>, Vec<Gid>) = Default::default();
     let (mut asked, mut made) = (0, 0);
-    for f in (0..p.own().len() as u32).filter(|f| here(*f) && !g.is_test(*f) && !g.facts(*f).panicked) {
+    for f in (0..p.own().len() as u32).filter(|f| here(*f) && !g.is_test(*f) && !g.facts(*f).panicked && g.facts(*f).plain.is_none()) {
         let facts = g.facts(f);
         // A package without a program is there for others.
         for i in 0..facts.defs.len() as u32 {

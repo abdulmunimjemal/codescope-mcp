@@ -22,21 +22,12 @@ pub struct Left {
     pub foreign: Vec<(String, &'static str)>,
 }
 
+/// Languages whose types are not known here. Most are read by name, some only searched.
 fn language(ext: &str) -> Option<&'static str> {
-    Some(match ext {
-        "kt" | "kts" => "Kotlin",
-        "rb" => "Ruby",
-        "swift" => "Swift",
-        "m" | "mm" => "Objective-C",
-        "scala" => "Scala",
-        "ex" | "exs" => "Elixir",
-        "dart" => "Dart",
-        "lua" => "Lua",
-        "zig" => "Zig",
-        "mdx" => "MDX",
-        "ipynb" => "notebook",
-        "pyx" | "pxd" => "Cython",
-        _ => return None,
+    crate::plain::language(ext).or(match ext {
+        "mdx" => Some("MDX"),
+        "ipynb" => Some("notebook"),
+        _ => None,
     })
 }
 
@@ -282,7 +273,9 @@ fn walk(root: &Path) -> (Vec<PathBuf>, Left) {
     for (p, big) in rx {
         if let Some(l) = p.extension().and_then(|x| language(x.to_str()?)) {
             foreign.push((rel(root, &p), l));
-            continue;
+            if big || !crate::plain::is_plain(&foreign[foreign.len() - 1].0) {
+                continue;
+            }
         }
         if big { skipped.push(rel(root, &p)) } else { files.push(p) }
     }
@@ -494,7 +487,7 @@ pub fn spoken(path: &str) -> &'static str {
 
 /// Is this a file the engine can read?
 pub fn supported(path: &str) -> bool {
-    path.rsplit_once('.').is_some_and(|(_, e)| EXTS.contains(&e))
+    path.rsplit_once('.').is_some_and(|(_, e)| EXTS.contains(&e)) || crate::plain::is_plain(path)
 }
 
 pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, cache: &Cache, disk: &Disk) -> Project {
@@ -538,7 +531,7 @@ pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, 
                 };
                 return (f.facts.specs.iter().map(one).collect(), None, lost, vec![]);
             }
-            if f.facts.rust.is_some() {
+            if f.facts.rust.is_some() || f.facts.plain.is_some() {
                 return Default::default();
             }
             let abs = root.join(&f.path);
