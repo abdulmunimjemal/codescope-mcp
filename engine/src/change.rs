@@ -417,6 +417,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     let mut bad_calls = bad_calls(&g, &og, &changed, &pairs);
     let mut lacks = lacks(&g, &og, &pairs, &now_ix);
     let (mut broken, mut retargeted) = broken(&g, &og, &pairs, &now_ix, &survives, &changed, &bad_calls);
+    settle(&g, &og, &changed, &mut broken);
     let (no_member, undeclared) = invented(&g, &og, &pairs, &broken);
     let doubtful = no_members(&g, &og, &pairs, &broken, |l| &l.doubtful);
     prune(&g, &og, &mut changed);
@@ -829,6 +830,23 @@ fn broken(
     (out, other)
 }
 
+/// A member went away while what it belonged to stayed, and nothing in the project has
+/// that name now: then uses that pointed at it are broken, whatever is known of their type.
+fn settle(g: &Graph, og: &Graph, changed: &[Changed], broken: &mut [Broken]) {
+    let gone: FxHashSet<Gid> = changed.iter().filter(|c| c.what == What::Removed).map(|c| c.def).collect();
+    let stays = |d: Gid| {
+        let owner = og.def(d).owner.map(|o| &og.facts(d.file).defs[o as usize].name);
+        let file = g.p.own().iter().find(|f| f.path == og.path(d.file));
+        file.is_some_and(|f| owner.is_none_or(|o| f.facts.defs.iter().any(|d| d.name == *o)))
+    };
+    let member = |b: &Broken| matches!(g.rf(b.at).target, Target::Ex(e) if matches!(g.facts(b.at.0).exs[e as usize], Ex::Member(..)));
+    let may = |b: &Broken| b.unsure && gone.contains(&b.was) && member(b) && stays(b.was);
+    let words = never_made(g, broken.iter().filter(|b| may(b)).map(|b| og.def(b.was).name.to_string()).collect(), true);
+    for b in broken.iter_mut().filter(|b| words.contains(&*og.def(b.was).name)) {
+        b.unsure &= !may(b);
+    }
+}
+
 enum Lost {
     Yes,
     Maybe,
@@ -863,7 +881,14 @@ fn lost(g: &Graph, at: (u32, u32), word: &str) -> Lost {
         }
     };
     let global = || {
-        if may_be_undeclared(g, f, r, word) { Lost::Yes } else { Lost::No }
+        if may_be_undeclared(g, f, r, word) {
+            Lost::Yes
+        } else if facts.is_script() && g.find_exported(word).is_some() {
+            // It means the platform's `Option` now, and ours is still there.
+            Lost::Maybe
+        } else {
+            Lost::No
+        }
     };
     match r.target {
         Target::Spec(s) => match nowhere(&facts.spec_refs[s as usize].0) || g.p.is_missing(f, &facts.spec_refs[s as usize]) {
@@ -1097,6 +1122,11 @@ fn lacks(g: &Graph, og: &Graph, pairs: &[Pair], now_ix: &FxHashMap<String, u32>)
 }
 
 /// The name a reference looks up outside the file, when nothing declares it.
+/// Is this the bare name of something no file declares?
+pub fn is_global(g: &Graph, at: (u32, u32)) -> bool {
+    global(g.facts(at.0), g.rf(at)).is_some()
+}
+
 fn global(f: &FileFacts, r: &Ref) -> Option<Name> {
     match r.target {
         Target::Ex(e) => match f.exs[e as usize] {
@@ -1649,7 +1679,9 @@ fn no_members(
     }
     out.dedup_by_key(|u| (u.0.0, g.rf(u.0).line));
     let loose = |u: &((u32, u32), String)| !strict(g, u.0.0);
-    let sure = never_made(g, out.iter().filter(|u| loose(u)).map(|u| u.1.clone()).collect(), true);
+    // A comment that says `Cart` where it means a list of them.
+    let usual = |w: &str| include_str!("lib_members.txt").split([' ', '\n', ',']).any(|m| m == w);
+    let sure = never_made(g, out.iter().filter(|u| loose(u) && !usual(&u.1)).map(|u| u.1.clone()).collect(), true);
     out.retain(|u| !loose(u) || sure.contains(&u.1));
     out
 }

@@ -200,6 +200,8 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
         is_dts: [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| path.ends_with(e)),
         in_typeof: false,
         typed: st.is_typescript(),
+        docs: vec![],
+        typedefs: vec![],
         var_fn: None,
         cur: None,
         this: ThisCtx::None,
@@ -239,6 +241,15 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
         }
     }
     x.f.is_module = is_module;
+    if !x.typed {
+        let says = |t: &str| t.starts_with("/**") && ["@param", "@type", "@return"].iter().any(|w| t.contains(w));
+        let all = program.comments.iter().map(|c| (c.span.start, c.span.end));
+        x.typedefs = all
+            .clone()
+            .filter(|c| ["@typedef", "@callback", "@template"].iter().any(|w| text[c.0 as usize..c.1 as usize].contains(w)))
+            .collect();
+        x.docs = all.filter(|c| says(&text[c.0 as usize..c.1 as usize])).collect();
+    }
     match markup {
         Some(m) => x.component(path, m, program),
         None => x.visit_program(program),
@@ -343,6 +354,10 @@ struct X<'s> {
     in_typeof: bool,
     /// TypeScript: classes declare their members.
     typed: bool,
+    /// Plain JavaScript: where comments with types in them start and end.
+    docs: Vec<(u32, u32)>,
+    /// Those that give a type a name.
+    typedefs: Vec<(u32, u32)>,
     /// `const Old = function () {}`: the definition and where its function starts.
     var_fn: Option<(DefIx, u32)>,
     cur: Option<DefIx>,
@@ -372,6 +387,86 @@ enum Fact {
 }
 
 impl<'s> X<'s> {
+    /// The comment that speaks of what starts at `pos`: between the two there is only
+    /// the head of a declaration, `export const load = async`.
+    fn doc(&self, pos: u32) -> Option<&'s str> {
+        let (from, to) = *self.docs[..self.docs.partition_point(|d| d.1 <= pos)].last()?;
+        let between = self.text.get(to as usize..pos as usize).filter(|b| b.len() < 300)?;
+        let head =
+            |c: char| c.is_alphanumeric() || c.is_whitespace() || matches!(c, '_' | '$' | '=' | '.' | ':' | '*' | '#' | '"' | '\'' | '-');
+        between.chars().all(head).then(|| &self.text[from as usize..to as usize])
+    }
+
+    /// The type a comment says, if all of it is understood.
+    fn said(&mut self, t: &str) -> Option<TyId> {
+        Some(self.doc_ty(&crate::jsdoc::parse(t), 0)).filter(|t| *t != TY_UNKNOWN)
+    }
+
+    fn doc_ty(&mut self, t: &crate::jsdoc::Doc, depth: u32) -> TyId {
+        use crate::jsdoc::Doc;
+        let many = |x: &mut Self, v: &[Doc]| -> Box<[TyId]> { v.iter().map(|t| x.doc_ty(t, depth)).collect() };
+        match t {
+            Doc::Unknown => TY_UNKNOWN,
+            Doc::Prim => TY_PRIM,
+            Doc::Str => self.ty(Ty::Str),
+            Doc::List(t) => {
+                let t = self.doc_ty(t, depth);
+                self.ty(Ty::Array(t))
+            }
+            Doc::Any(v) => {
+                let v = many(self, v);
+                if v.contains(&TY_UNKNOWN) { TY_UNKNOWN } else { self.ty(Ty::Union(v)) }
+            }
+            Doc::Import(from, name) => {
+                let s = self.spec(from);
+                self.ty(Ty::Module(s, name.map(nm)))
+            }
+            Doc::Name(n, args) => {
+                // `@typedef {import("./cart").Cart} Cart`, or a type written out, which is not read.
+                let here = self.docs_all().find_map(|c| {
+                    let made = |tag| crate::jsdoc::tagged(c, tag).find(|(_, r)| crate::jsdoc::named(r) == Some(n)).map(|(t, _)| t);
+                    made("@typedef").or_else(|| {
+                        (c.contains("@callback") || c.contains("@template") || c.contains("@typedef")).then_some("*").filter(|_| {
+                            c.split(['@', '\n']).any(|l| {
+                                ["callback ", "template ", "typedef "].iter().any(|w| {
+                                    l.strip_prefix(w)
+                                        .is_some_and(|l| l.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).any(|w| w == *n))
+                                })
+                            })
+                        })
+                    })
+                });
+                if let Some(t) = here {
+                    return if depth > 3 { TY_UNKNOWN } else { self.doc_ty(&crate::jsdoc::parse(t), depth + 1) };
+                }
+                let args = many(self, args);
+                match self.sc.get_root_binding((*n).into()) {
+                    Some(s) => self.ty(Ty::Sym(s.index() as u32, args)),
+                    None => self.ty(Ty::Global(nm(n), args)),
+                }
+            }
+        }
+    }
+
+    /// Every comment that may name a type.
+    fn docs_all(&self) -> impl Iterator<Item = &'s str> + use<'s, '_> {
+        self.typedefs.iter().map(|(a, b)| &self.text[*a as usize..*b as usize])
+    }
+
+    /// `/** @type {Cart} */`
+    fn doc_type(&mut self, pos: u32) -> Option<TyId> {
+        let doc = self.doc(pos)?;
+        let (t, _) = crate::jsdoc::tagged(doc, "@type").next()?;
+        self.said(t)
+    }
+
+    /// `@returns {Cart}`
+    fn doc_ret(&mut self, pos: u32) -> Option<TyId> {
+        let doc = self.doc(pos)?;
+        let (t, _) = crate::jsdoc::tagged(doc, "@returns").chain(crate::jsdoc::tagged(doc, "@return")).next()?;
+        self.said(t)
+    }
+
     fn line(&self, pos: u32) -> u32 {
         self.lines.partition_point(|&s| s <= pos) as u32
     }
@@ -970,7 +1065,8 @@ impl<'s> X<'s> {
                         continue;
                     };
                     let prev = std::mem::replace(&mut self.this, if p.r#static { ThisCtx::Static(d) } else { ThisCtx::Inst(d) });
-                    let ty = p.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation));
+                    let ty =
+                        p.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation)).or_else(|| self.doc_type(p.key.span().start));
                     let ex = p.value.as_ref().map(|v| self.lower(v));
                     self.this = prev;
                     let kind = if p.value.as_ref().is_some_and(is_fn_like) { Kind::Method } else { Kind::Property };
@@ -1094,14 +1190,19 @@ impl<'s> X<'s> {
         ix
     }
 
-    fn params(&mut self, fx: FnIx, params: &FormalParameters) {
+    fn params(&mut self, fx: FnIx, from: u32, params: &FormalParameters) {
         let mut out = Vec::with_capacity(params.items.len());
+        let doc = if self.docs.is_empty() { None } else { self.doc(from) };
         for (i, p) in params.items.iter().enumerate() {
-            let ty = p.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation));
+            let mut ty = p.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation));
             let pat = match &p.pattern {
                 BindingPattern::AssignmentPattern(a) => &a.left,
                 other => other,
             };
+            if let (Some(doc), BindingPattern::BindingIdentifier(b)) = (doc, pat) {
+                let said = crate::jsdoc::tagged(doc, "@param").find(|(_, r)| crate::jsdoc::named(r) == Some(b.name.as_str()));
+                ty = ty.or_else(|| self.said(said?.0));
+            }
             let sym = match pat {
                 BindingPattern::BindingIdentifier(b) => Self::sym_ix(b),
                 _ => None,
@@ -1836,7 +1937,7 @@ impl<'s> X<'s> {
             }
             TSType::TSFunctionType(f) => {
                 let fx = self.func_at(f.span.start);
-                self.params(fx, &f.params);
+                self.params(fx, f.span.start, &f.params);
                 let r = self.lower_ty(&f.return_type.type_annotation);
                 let tparams = self.tparams(&f.type_parameters);
                 let func = &mut self.f.funcs[fx as usize];
@@ -1953,7 +2054,7 @@ impl<'s> X<'s> {
                     };
                     let d = self.member_def(shape, &name, Kind::Method, m.key.span(), m.span);
                     let fx = self.func_at(m.span.start);
-                    self.params(fx, &m.params);
+                    self.params(fx, m.span.start, &m.params);
                     let ret = m.return_type.as_ref().map(|t| self.lower_ty(&t.type_annotation));
                     self.f.funcs[fx as usize].ret = ret;
                     self.f.funcs[fx as usize].tparams = self.tparams(&m.type_parameters);
@@ -1979,7 +2080,7 @@ impl<'s> X<'s> {
                 }
                 TSSignature::TSCallSignatureDeclaration(c) => {
                     let fx = self.func_at(c.span.start);
-                    self.params(fx, &c.params);
+                    self.params(fx, c.span.start, &c.params);
                     let ret = c.return_type.as_ref().map(|t| self.lower_ty(&t.type_annotation));
                     self.f.funcs[fx as usize].ret = ret;
                     self.f.funcs[fx as usize].tparams = self.tparams(&c.type_parameters);
@@ -1987,7 +2088,7 @@ impl<'s> X<'s> {
                 }
                 TSSignature::TSConstructSignatureDeclaration(c) => {
                     let fx = self.func_at(c.span.start);
-                    self.params(fx, &c.params);
+                    self.params(fx, c.span.start, &c.params);
                     let ret = c.return_type.as_ref().map(|t| self.lower_ty(&t.type_annotation));
                     self.f.funcs[fx as usize].ret = ret;
                     self.f.funcs[fx as usize].tparams = self.tparams(&c.type_parameters);
@@ -2202,8 +2303,8 @@ impl<'a> Visit<'a> for X<'_> {
             }
             def = Some(d);
         }
-        self.params(fx, &f.params);
-        let ret = f.return_type.as_ref().map(|t| self.lower_ty(&t.type_annotation));
+        self.params(fx, f.span.start, &f.params);
+        let ret = f.return_type.as_ref().map(|t| self.lower_ty(&t.type_annotation)).or_else(|| self.doc_ret(f.span.start));
         let func = &mut self.f.funcs[fx as usize];
         func.ret = ret;
         func.is_async = f.r#async;
@@ -2229,8 +2330,8 @@ impl<'a> Visit<'a> for X<'_> {
 
     fn visit_arrow_function_expression(&mut self, f: &ArrowFunctionExpression<'a>) {
         let fx = self.func_at(f.span.start);
-        self.params(fx, &f.params);
-        let ret = f.return_type.as_ref().map(|t| self.lower_ty(&t.type_annotation));
+        self.params(fx, f.span.start, &f.params);
+        let ret = f.return_type.as_ref().map(|t| self.lower_ty(&t.type_annotation)).or_else(|| self.doc_ret(f.span.start));
         let func = &mut self.f.funcs[fx as usize];
         func.ret = ret;
         func.is_async = f.r#async;
@@ -2429,7 +2530,7 @@ impl<'a> Visit<'a> for X<'_> {
         if let (BindingPattern::BindingIdentifier(_), Some(e)) = (&v.id, &v.init) {
             self.guards(e);
         }
-        let ty = v.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation));
+        let ty = v.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation)).or_else(|| self.doc_type(v.span.start));
         let mut def = None;
         if let BindingPattern::BindingIdentifier(b) = &v.id {
             let sym = Self::sym_ix(b);
@@ -3366,6 +3467,8 @@ impl X<'_> {
         }
         let kind = if is_fn_like(value) { Kind::Method } else { Kind::Property };
         let d = self.member_def(shape, name, kind, m.property.span, a.span);
+        let ty = self.doc_type(a.span.start);
+        self.f.defs[d as usize].ty = ty;
         self.f.defs[d as usize].init = Some(ex);
         self.f.defs[d as usize].body = Some(value_body(value));
         self.f.shapes[shape as usize].members.push(Member {
@@ -3374,7 +3477,7 @@ impl X<'_> {
             accessor: false,
             optional: false,
             def: Some(d),
-            ty: None,
+            ty,
             ex: Some(ex),
         });
         Some(d)

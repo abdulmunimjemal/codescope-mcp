@@ -14,6 +14,7 @@ pub mod goparse;
 pub mod graph;
 pub mod hook;
 pub mod install;
+pub mod jsdoc;
 pub mod link;
 pub mod markup;
 pub mod nom;

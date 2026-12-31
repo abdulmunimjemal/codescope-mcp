@@ -80,7 +80,7 @@ for (const f of src) {
       put("unexport", id?.text ?? n.declarationList?.declarations[0].name.getText() ?? "?", n.modifiers[0].getStart(), n.modifiers[0].end + 1, "");
     if ((ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)) && n.body && !n.parameters.some((p) => p.questionToken || p.initializer || p.dotDotDotToken || p.name.getText() === "this")) {
       const at = n.parameters.length ? n.parameters.at(-1).end : t.indexOf("(", (n.typeParameters?.end ?? id?.end ?? n.getStart())) + 1;
-      put("new parameter", id?.text ?? "?", at, at, `${n.parameters.length ? ", " : ""}added: string`);
+      put("new parameter", id?.text ?? "?", at, at, `${n.parameters.length ? ", " : ""}added${js ? "" : ": string"}`);
     }
     // `exports.name = ...`, and `name` in `module.exports = { name }`
     if (js && ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && /^(module\.)?exports(\.\w+)?$/.test(n.left.getText())) {

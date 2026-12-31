@@ -590,6 +590,13 @@ pub fn exports(files: &[File], f: u32, name: Name) -> bool {
             let space = ds.iter().find(|g| ev.def(**g).kind == Kind::Namespace);
             space.and_then(|g| ev.space_keys(*g)).is_none_or(|k| k.contains(&name))
         }
+        // `module.exports = { load, save }`
+        Exported::Ex(d, e) if name != DEFAULT && is_script(&files[d as usize].path) && !files[d as usize].facts.py => {
+            let facts = &files[d as usize].facts;
+            let Ex::Obj(s) = facts.exs[e as usize] else { return true };
+            let shape = &facts.shapes[s as usize];
+            !shape.spreads.is_empty() || shape.members.iter().any(|m| m.name == name) || shape.open || shape.index.is_some()
+        }
         _ => true,
     };
     // `export default x`, where `x` comes round to this again.
@@ -597,7 +604,19 @@ pub fn exports(files: &[File], f: u32, name: Name) -> bool {
     !matches!(ev.export(f, name), Exported::Missing)
         || !files[f as usize].facts.py && files[f as usize].facts.exports.iter().any(said)
         || whole
-        || is_script(&files[f as usize].path) && files[f as usize].facts.exports.is_empty() && files[f as usize].facts.stars.is_empty()
+        || is_script(&files[f as usize].path)
+            && files[f as usize].facts.exports.is_empty()
+            && files[f as usize].facts.stars.is_empty()
+            && (files[f as usize].facts.py || gives_somehow(&files[f as usize].facts))
+}
+
+/// Plain JavaScript that exports nothing by name: may it in some way that is not followed?
+fn gives_somehow(f: &FileFacts) -> bool {
+    f.unchecked
+        || !f.is_module
+            && f.exs
+                .iter()
+                .any(|e| matches!(e, Ex::Global(n) if matches!(*n, MODULE | EXPORTS) || *n == name("define")) || matches!(e, Ex::This(_)))
 }
 
 /// TypeScript: is it certain that module `f` does not export `name`? What a module
@@ -1690,6 +1709,19 @@ impl<'g, 'a> Eval<'g, 'a> {
         Exported::Missing
     }
 
+    /// Plain JavaScript: is this function what its file exports as a whole?
+    fn is_module_itself(&self, g: Gid) -> bool {
+        self.facts(g.file).is_script()
+            && is_script(&self.files[g.file as usize].path)
+            && matches!(self.export(g.file, MODULE_EXPORTS), Exported::Defs(d) if d.contains(&g))
+    }
+
+    /// Is this plain JavaScript that says `exports.x = ...` or `module.exports = ...`?
+    fn is_common(&self, d: u32) -> bool {
+        let f = &self.files[d as usize];
+        is_script(&f.path) && !f.facts.py && !f.facts.is_module && !f.facts.exports.is_empty()
+    }
+
     /// What `require` of file `d` gives.
     fn required_module(&self, d: u32, seen: &mut Vec<(u32, Name)>) -> Exported {
         match self.export_in(d, MODULE_EXPORTS, seen) {
@@ -1821,6 +1853,9 @@ impl<'g, 'a> Eval<'g, 'a> {
                         Exported::Missing if self.files[d as usize].path.contains('#') => Exported::Module(d),
                         // `import type Sass from "sass"`, which has no default: all of it.
                         Exported::Missing if d as usize >= self.amb.own && !self.facts(d).exports.is_empty() => Exported::Module(d),
+                        // `import utils from "./utils.cjs"`, which has `exports.clean = ...`: all of it.
+                        Exported::Missing if self.is_common(d) => Exported::Module(d),
+                        Exported::Ex(..) if self.is_common(d) => self.required_module(d, seen),
                         e => e,
                     },
                     e => e,
@@ -4649,6 +4684,11 @@ impl<'g, 'a> Eval<'g, 'a> {
                 self.keys(v, 0).is_some_and(|k| (!k.is_empty() || self.is_empty_type(v)) && k.binary_search(&name).is_err())
             }
             N::GoError => name != GO_ERROR_METHOD,
+            // `module.exports = make; module.exports.json = json`: what such a function carries is listed there.
+            N::Over(g, _) if self.is_module_itself(g) => {
+                let has = |s: ShapeIx| self.facts(g.file).shapes[s as usize].members.iter().any(|m| m.name == name);
+                !self.on_function(name) && !self.def(g).shape.is_some_and(has) && matches!(self.export(g.file, name), Exported::Missing)
+            }
             // Go: slices, maps, strings and functions without a name of their own have no members.
             N::Std(..) | N::Str | N::Fn(..) if self.go => true,
             N::Lit(_) if self.go => false,
@@ -5341,6 +5381,14 @@ impl<'g, 'a> Eval<'g, 'a> {
                     && self.shape_member(g.file, s, name, true, &[], out, d)
                 {
                     return true;
+                }
+                // `exports = module.exports = make; exports.json = json`
+                if let N::Over(g, _) = *v.0
+                    && self.facts(g.file).exports.iter().any(|e| e.0 == name)
+                    && self.is_module_itself(g)
+                {
+                    let m = self.v(N::Module(g.file));
+                    return self.look(m, name, out, d + 1);
                 }
                 out.unknown |= !matches!(name, CALL | APPLY | N_NAME | LENGTH | TO_STRING);
                 false

@@ -2017,3 +2017,34 @@ fn javascript_names_and_members_nothing_makes() {
     assert!(section(&t, "NEEDS A LOOK").contains("`.total`, which was Cart.total"), "{t}");
     assert!(section(&t, "BROKEN").contains("use.js:5:"), "{t}");
 }
+
+/// CommonJS: what a module gives, said in each of the usual ways, and the types comments say.
+#[test]
+fn javascript_modules_and_comments() {
+    let r = Repo::with(&[
+        ("package.json", "{}"),
+        ("list.js", "function load() {}\nfunction save() {}\nmodule.exports = { load, save }\n"),
+        ("make.js", "exports = module.exports = make\nfunction make() {}\nexports.json = () => 1\n"),
+        ("util.cjs", "exports.clean = (s) => s\n"),
+        ("only.mjs", "export function only() {}\n"),
+        ("cart.js", "/** One. */\nclass Cart {\n  total() { return 1 }\n}\nmodule.exports = { Cart }\n"),
+        ("a.js", "const { load, save } = require('./list')\nconst make = require('./make')\nload(save)\nmake.json()\n"),
+        ("b.mjs", "import util from './util.cjs'\nimport { only } from './only.mjs'\nonly(util.clean('x'))\n"),
+        (
+            "c.js",
+            "const { Cart } = require('./cart')\n/**\n * @param {Cart} cart\n * @param {?Cart[]} [more]\n */\nmodule.exports = function (cart, more) {\n  cart.total()\n  return more.map((c) => c.total())\n}\nclass Box {\n  constructor() {\n    /** @type {Cart} */\n    this.cart = null\n  }\n  get() { return this.cart.total() }\n}\nnew Box().get()\n",
+        ),
+    ]);
+    let after = |path: &str, from: &str, to: &str, lines: &[&str]| {
+        r.edit(path, from, to);
+        let t = r.check();
+        let s = section(&t, "BROKEN");
+        assert!(lines.iter().all(|l| s.contains(l)), "{path}: {t}");
+        r.undo();
+    };
+    after("list.js", "{ load, save }", "{ load, store: save }", &["a.js:1:"]);
+    after("make.js", "exports.json", "exports.text", &["a.js:4:"]);
+    after("util.cjs", "exports.clean", "exports.wash", &["b.mjs:3:"]);
+    after("only.mjs", "export function", "function", &["b.mjs:2:"]);
+    after("cart.js", "total()", "sum()", &["c.js:7:", "c.js:8:", "c.js:15:"]);
+}

@@ -642,7 +642,13 @@ fn doubts(c: &Check, g: &Graph, og: &Graph, t: &Texts) -> String {
             g.path(b.at.0),
             t.line(b.at.0, line, 80),
             og.title(b.was),
-            if g.rf(b.at).kind == RefKind::Key { "the object no longer matches that type" } else { "its type can no longer be worked out" }
+            if g.facts(b.at.0).is_script() && crate::change::is_global(g, b.at) {
+                "it is no longer imported, and the platform has one of that name"
+            } else if g.rf(b.at).kind == RefKind::Key {
+                "the object no longer matches that type"
+            } else {
+                "its type can no longer be worked out"
+            }
         );
     }
     if v.len() > 8 {
