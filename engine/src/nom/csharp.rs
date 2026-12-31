@@ -1336,8 +1336,9 @@ impl<'s> CSharp<'s> {
             }
             "switch_statement" => {
                 let on = field(n, "value").map_or(0, |v| self.expr(v));
-                for s in field(n, "body").map(children).into_iter().flatten() {
-                    self.block(|c| {
+                // What one section declares the next ones see.
+                self.block(|c| {
+                    for s in field(n, "body").map(children).into_iter().flatten() {
                         let mut rest = vec![];
                         for x in kids(s) {
                             match x.kind() {
@@ -1348,8 +1349,8 @@ impl<'s> CSharp<'s> {
                             }
                         }
                         c.statements(rest);
-                    });
-                }
+                    }
+                });
             }
             "goto_statement" => {
                 if has(n, "case") {

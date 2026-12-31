@@ -110,6 +110,7 @@ impl<'g> World<'g> {
         }
         if lang.extends() {
             w.more = more::More::new(&w);
+            w.more.note_twins(w.spaces.values().flat_map(|s| s.types.values()));
         }
         w.root = lang.root().and_then(|(s, t)| w.spaces.get(&key(&parts(s)))?.types.get(&name(t))?.first().copied());
         w
@@ -404,7 +405,10 @@ impl<'w, 'g> Eval<'w, 'g> {
         let T::Path(path, _, scope) = &self.w.nom(f).tys[t as usize] else { return false };
         let up = &path[..upto as usize - 1];
         let Some(V::Static(o)) = self.find_type(f, *scope, up) else { return false };
-        (o.0 as usize) < self.w.own && !self.typ(o).open && self.closed(o, path[upto as usize - 1]) && self.inner(o, path[upto as usize - 1]).is_none()
+        (o.0 as usize) < self.w.own
+            && !self.typ(o).open
+            && self.closed(o, path[upto as usize - 1])
+            && self.inner(o, path[upto as usize - 1]).is_none()
     }
 
     /// May this import bring along something called `n` that is not known?
@@ -639,7 +643,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             // The first type parameter of one is the first of the other.
             (V::Param(a, i), V::Param(b, j)) if a == b || matches!((a, b), (Own::F(_), Own::F(_))) => i == j,
             (V::Param(Own::T(_) | Own::W(_), _), _) | (_, V::Param(Own::T(_) | Own::W(_), _)) => true,
-            (V::Inst(a, _), V::Inst(b, _)) => a == b,
+            (V::Inst(a, x), V::Inst(b, y)) => a == b && (!self.w.lang.extends() || x.iter().zip(y.iter()).all(|(x, y)| self.alike(x, y))),
             (V::Array(a), V::Array(b)) => self.alike(a, b),
             (V::Fn(..), V::Fn(..)) => true,
             (V::Prim(a), V::Prim(b)) => a == b,
@@ -687,7 +691,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                         let v = self.ex(f, *o);
                         let mut found = self.member(&v, *name);
                         if found.hits.is_empty() && self.w.lang.extends() {
-                            self.added_found(f, &v, *name, &mut found);
+                            self.added_found(f, e, &v, *name, &mut found);
                         }
                         found
                     }
@@ -995,7 +999,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 V::Inst(b, args) if b != t => {
                     let up = self.supers(b);
                     known &= up.1;
-                    kin &= up.2;
+                    kin &= up.2 && !w.more.is_twin(t.0, b);
                     let env: Env = Rc::new([(Own::T(b), args)]);
                     for (s, a) in &up.0 {
                         if !all.iter().any(|x| x.0 == *s) {
@@ -1131,6 +1135,10 @@ impl<'w, 'g> Eval<'w, 'g> {
                 if matches!(m.what, What::Fun(i) if self.fun((s.0, i)).is_new) {
                     continue;
                 }
+                // C# looks for what is overridden, which says who may call it.
+                if m.private && self.w.lang.extends() && matches!(m.what, What::Fun(i) if self.fun((s.0, i)).instead > 0) {
+                    continue;
+                }
                 let a: Rc<[V]> = if args.is_empty() { a.clone() } else { a.iter().map(|v| self.fill(v, &env)).collect() };
                 let hit = Hit { file: s.0, what: m.what, env: self.env_of(*s, &a), private: m.private && !self.is_part(*s) };
                 let hidden = match m.what {
@@ -1150,7 +1158,11 @@ impl<'w, 'g> Eval<'w, 'g> {
             hits.retain(|h| !h.private);
         }
         let more = self.w.lang.extends();
-        let open = if more { !supers.2 || supers.0.iter().any(|s| self.may_have(s.0, n)) } else { !supers.1 };
+        let open = if more {
+            !supers.2 && !self.lacks_only_faces(&supers) || supers.0.iter().any(|s| self.may_have(s.0, n)) || self.w.more.is_twin(self.f, t)
+        } else {
+            !supers.1
+        };
         Found { absent: hits.is_empty() && !open && (more || (t.0 as usize) < self.w.own), hits, unknown: false, open }
     }
 
@@ -1851,7 +1863,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 for (p, v) in params.iter().zip(&lam.params) {
                     if let Some(t) = self.w.nom(f).vars[*v as usize].ty {
                         let t = self.ty(f, t);
-                        if !matches!(p, V::Param(..)) && !self.alike(p, &t) {
+                        if !matches!(p, V::Param(..)) && !self.alike_yet(p, &t) {
                             return None;
                         }
                     }

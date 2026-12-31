@@ -45,6 +45,7 @@ pub struct More {
     /// The part that stands for all of a type, by its other parts.
     whole: FxHashMap<Id, Id>,
     parts: FxHashMap<Id, Vec<Id>>,
+    twins: FxHashSet<Id>,
     /// Functions called as members of a type that is there already, and the space they are in.
     added: FxHashMap<Name, Vec<(Id, u64)>>,
     /// The unit of each file.
@@ -239,6 +240,19 @@ impl More {
         self.whole.get(&t).copied().unwrap_or(t)
     }
 
+    /// Notes the types several units have under one name.
+    pub fn note_twins<'a>(&mut self, all: impl Iterator<Item = &'a Vec<Id>>) {
+        let unit = |t: &Id| self.unit_of.get(t.0 as usize).copied().unwrap_or(NONE);
+        let twins = all.filter(|a| a.iter().any(|t| unit(t) != NONE && unit(t) != unit(&a[0]))).flatten();
+        self.twins = twins.map(|t| self.whole(*t)).collect();
+    }
+
+    /// Seen from `f`, may another unit's type be the one meant by the name of `t`? Which one it is, is not
+    /// always known: one may be kept to its unit.
+    pub fn is_twin(&self, f: u32, t: Id) -> bool {
+        self.twins.contains(&t) && self.unit_of.get(t.0 as usize) != self.unit_of.get(f as usize)
+    }
+
     /// Of a type in several parts, all of them, itself first.
     pub fn parts(&self, t: Id) -> Option<&[Id]> {
         self.parts.get(&t).map(|p| &p[..])
@@ -256,7 +270,13 @@ impl More {
                 _ => Some(2),
             }
         };
-        all.iter().filter_map(|t| Some((rank(t)?, std::cmp::Reverse(*t), *t))).max().map(|t| t.2)
+        // What a unit keeps to itself is mostly shown to its tests.
+        let name = |u: u32| self.units.get(u as usize).map_or("", |u| &u.name);
+        let of_mine = |t: &Id| {
+            let there = name(self.unit_of.get(t.0 as usize).copied().unwrap_or(NONE));
+            name(me).strip_prefix(there).filter(|r| r.starts_with('.')).map_or(0, |_| there.len())
+        };
+        all.iter().filter_map(|t| Some((rank(t)?, of_mine(t), std::cmp::Reverse(*t), *t))).max().map(|t| t.3)
     }
 }
 
@@ -280,7 +300,13 @@ impl<'w, 'g> Eval<'w, 'g> {
                 },
                 _ => None,
             },
-            R::Ex(e) => if let E::Name(n, s) = n.exs[e as usize] { Some((n, s)) } else { None },
+            R::Ex(e) => {
+                if let E::Name(n, s) = n.exs[e as usize] {
+                    Some((n, s))
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
         let added = |s: &Self, h: &Hit| matches!(h.what, What::Fun(g) if s.fun((h.file, g)).on.is_some());
@@ -309,7 +335,8 @@ impl<'w, 'g> Eval<'w, 'g> {
             && found.hits.is_empty()
             && found.unknown
         {
-            let hits: Vec<Hit> = self.ways(f, e).0.into_iter().map(|((file, i), env)| Hit { file, what: What::Fun(i), env, private: false }).collect();
+            let hits: Vec<Hit> =
+                self.ways(f, e).0.into_iter().map(|((file, i), env)| Hit { file, what: What::Fun(i), env, private: false }).collect();
             let mut said = Links::default();
             self.misfit(f, i, e, &Found { hits, ..Default::default() }, &mut said);
             out.doubts.extend(said.misfits);
@@ -321,6 +348,24 @@ impl<'w, 'g> Eval<'w, 'g> {
         let more = &self.w.more;
         let old = || more.unit_of.get(self.f as usize).and_then(|u| more.units.get(*u as usize)).is_some_and(|u| u.old);
         self.typ(t).open && more.has.get(&t).is_none_or(|all| all.contains(&n) || old())
+    }
+
+    /// Is all that is not known of what a class is based on interfaces, which add nothing to call it by?
+    pub fn lacks_only_faces(&mut self, up: &Kin) -> bool {
+        up.0.iter().all(|(s, _)| {
+            let n = self.w.nom(s.0);
+            let ty = &n.types[s.1 as usize];
+            ty.bases.iter().all(|b| {
+                let face = |t: Ix| match &n.tys[t as usize] {
+                    T::Path(p, ..) => p.last().and_then(|p| n.words.get(p)).is_some_and(|w| {
+                        let mut c = w.chars();
+                        c.next() == Some('I') && c.next().is_some_and(char::is_uppercase) && w.contains(char::is_lowercase)
+                    }),
+                    _ => false,
+                };
+                matches!(self.ty(s.0, *b), V::Inst(b, _) if !self.w.more.is_twin(s.0, b)) || ty.sort != Sort::Interface && face(*b)
+            })
+        })
     }
 
     /// May library type `t` be a `p` in a way that is not written down?
@@ -375,7 +420,9 @@ impl<'w, 'g> Eval<'w, 'g> {
             let mut first = true;
             loop {
                 let mut l = Level { path: path.clone(), ..Default::default() };
-                l.open = !path.is_empty() && !LEADING.contains(&key(&path)) && unit.is_some_and(|u| u.packages.iter().any(|p| p.iter().zip(&path).all(|(a, b)| a == b)));
+                l.open = !path.is_empty()
+                    && !LEADING.contains(&key(&path))
+                    && unit.is_some_and(|u| u.packages.iter().any(|p| p.iter().zip(&path).all(|(a, b)| a == b)));
                 if std::mem::take(&mut first) {
                     let common = unit.into_iter().flat_map(|u| &u.common).filter(|_| path.is_empty()).map(|(_, i)| i);
                     for im in sp.imports.iter().chain(common) {
@@ -853,9 +900,34 @@ impl<'w, 'g> Eval<'w, 'g> {
         here && self.w.more.nearest(f, &[id]).is_some()
     }
 
-    /// May a function be added under this name by something of which only the name is known, or not even that?
-    fn may_add(&mut self, f: u32, n: Name) -> bool {
-        (0..self.w.nom(f).spaces.len() as u32).any(|s| self.may_bring(f, s, n))
+    /// May a function be added to `v` under this name by something of which only the name is known, or not even that?
+    fn may_add(&mut self, f: u32, n: Name, v: &V) -> bool {
+        if matches!(v, V::Static(_) | V::Space(_)) {
+            return false;
+        }
+        let (ours, apart) = match v {
+            V::Inst(t, _) => {
+                let up = self.supers(*t);
+                let ours = |s: &(Id, Rc<[V]>)| (s.0.0 as usize) < self.w.own || Some(s.0) == self.w.root;
+                (up.2 && up.0.iter().all(ours), up.2 && !up.0.iter().any(|s| self.is_of(s.0, "Microsoft")))
+            }
+            V::Prim(_) | V::Array(_) | V::Tuple(..) => (false, true),
+            _ => (false, false),
+        };
+        let listed = |k: u64| LISTED.get(&k).is_some_and(|l| l.contains(&n));
+        // What packages put in a space of ours or of .NET is not for types they cannot know, or that are not of there.
+        (0..self.w.nom(f).spaces.len() as u32).any(|s| {
+            let v = self.view(f, s);
+            let star = |(k, known): &(u64, bool)| !known && !(apart && LISTED.contains_key(k)) || listed(*k);
+            v.levels.iter().any(|l| l.open && !ours || listed(key(&l.path)) || l.stars.iter().any(star))
+        })
+    }
+
+    /// Is library type `t` in a space that starts so?
+    fn is_of(&self, t: Id, first: &str) -> bool {
+        let n = self.w.nom(t.0);
+        let s = n.scopes[n.types[t.1 as usize].scope as usize].space;
+        t.0 as usize >= self.w.own && parts(&n.spaces[s as usize].path).first() == Some(&name(first))
     }
 
     /// The functions called `n` that are added to types such as that of `v`.
@@ -923,7 +995,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         let v = self.receiver(f, e).unwrap_or(V::Unknown);
         let mut more = self.added(f, name, &v, true);
         // Another may be added by something of which only the name is known.
-        let open = matches!(v, V::Out(_)) || self.may_add(f, name);
+        let open = matches!(v, V::Out(_)) || self.may_add(f, name, &v);
         if more.iter().any(|w| arity(self.fun(w.0), args.len())) {
             more.retain(|w| arity(self.fun(w.0), args.len()));
         }
@@ -935,9 +1007,11 @@ impl<'w, 'g> Eval<'w, 'g> {
     }
 
     /// `x.foo` that is added to the type of `x`: a value, or a function handed on.
-    pub fn added_found(&mut self, f: u32, v: &V, n: Name, found: &mut Found) {
+    pub fn added_found(&mut self, f: u32, e: Ix, v: &V, n: Name, found: &mut Found) {
         if !self.w.more.added.contains_key(&n) {
-            found.absent = found.absent && !self.may_add(f, n);
+            // A function that is not called has no members.
+            let followed = matches!(self.w.nom(f).exs.get(e as usize + 1), Some(E::Member(o, _)) if *o == e);
+            found.absent = found.absent && (followed || !self.may_add(f, n, v));
             return;
         }
         let mut all = self.added(f, n, v, false);
@@ -1411,7 +1485,9 @@ impl<'w, 'g> Eval<'w, 'g> {
             (_, V::Out(l)) if *l == name(LIST) => return self.fit_list(p),
             (V::Inst(_, a), _) if self.is_soft(p) => {
                 return match v {
-                    V::Any(vs) => vs.iter().map(|v| self.fit_more(p, v)).max().flatten().filter(|_| vs.iter().all(|v| self.fit_more(p, v).is_some())),
+                    V::Any(vs) => {
+                        vs.iter().map(|v| self.fit_more(p, v)).max().flatten().filter(|_| vs.iter().all(|v| self.fit_more(p, v).is_some()))
+                    }
                     V::Prim(P::Nil) => Some(SAME),
                     V::Inst(_, b) if self.is_soft(v) => self.fit_more(&a[0], &b[0]),
                     _ => self.fit_more(&a[0], v),
@@ -1614,6 +1690,11 @@ impl<'w, 'g> Eval<'w, 'g> {
         fits
     }
 
+    /// The same type, as far as that is said before the type parameters in `p` stand for anything?
+    pub fn alike_yet(&self, p: &V, t: &V) -> bool {
+        self.alike(p, t) || holes(p) > 0 && matches!((p, t), (V::Inst(a, _), V::Inst(b, _)) if a == b)
+    }
+
     fn fit_lambda(&mut self, p: &V, l: Id) -> bool {
         let Some((params, ret)) = self.taken(p) else {
             // Only one that says what it takes is something by itself.
@@ -1630,7 +1711,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             if let Some(t) = self.w.nom(l.0).vars[*v as usize].ty {
                 let t = self.ty(l.0, t);
                 // One with a name may take more than it is given; it says what it gives.
-                let fits = if lam.ret.is_some() { self.fit(&t, p).is_some() } else { self.alike(p, &t) };
+                let fits = if lam.ret.is_some() { self.fit(&t, p).is_some() } else { self.alike_yet(p, &t) };
                 if !matches!(p, V::Param(..)) && !fits {
                     return false;
                 }
@@ -1697,11 +1778,16 @@ impl<'w, 'g> Eval<'w, 'g> {
                 // `void IFoo.Bar()`: only of that one.
                 let only = m.of.map(|o| self.ty(p.0, o));
                 let mut stray = instead > 0 && supers.2 && !supers.0.iter().any(|s| self.may_have(s.0, m.name));
-                if let Some(V::Inst(i, _)) = &only
-                    && i.0 < own
-                    && self.supers(*i).1
-                {
-                    stray = true;
+                if let Some(V::Inst(i, _)) = &only {
+                    let up = self.supers(*i);
+                    // One interface of the library may be there twice, each time of something else.
+                    let count = |s: &Self, f: u32, what: What| if let What::Fun(g) = what { s.fun((f, g)).params.len() } else { 0 };
+                    let mine = count(self, p.0, m.what);
+                    let has = |s: &Self, up: Id| {
+                        s.may_have(up, m.name)
+                            || up.0 >= own && s.typ(up).members.iter().any(|b| b.name == m.name && count(s, up.0, b.what) == mine)
+                    };
+                    stray = up.2 && (supers.2 || ups.iter().any(|u| u.0 == *i)) && !up.0.iter().any(|s| has(self, s.0));
                 }
                 for (up, env) in &ups {
                     if matches!(&only, Some(V::Inst(i, _)) if i != up && !self.supers(*i).0.iter().any(|s| s.0 == *up)) {
@@ -1772,7 +1858,10 @@ impl<'w, 'g> Eval<'w, 'g> {
                 let Some(member) = need else { continue };
                 let mut named = false;
                 // Another from outside may have it, written down or not.
-                let mut done = supers.0.iter().any(|s| s.0 != *up && s.0.0 >= own && self.typ(s.0).sort != Sort::Interface && self.may_have(s.0, b.name));
+                let mut done = supers
+                    .0
+                    .iter()
+                    .any(|s| s.0 != *up && s.0.0 >= own && self.typ(s.0).sort != Sort::Interface && self.may_have(s.0, b.name));
                 for (s, a) in supers.0.iter().filter(|s| s.0 != *up) {
                     let senv = self.env_of(*s, a);
                     let there = self.typ(*s);

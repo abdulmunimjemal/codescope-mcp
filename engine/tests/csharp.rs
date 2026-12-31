@@ -100,7 +100,10 @@ fn dotnet() -> Repo {
             "src/Shop/Store.cs",
             "namespace Shop;\n\npublic interface IStore\n{\n    int Save(string id, int size = 1);\n    Task<Item> LoadAsync(string id);\n}\n\npublic record Item(string Id, int Size);\n\npublic partial class Store : IStore\n{\n    private readonly Dictionary<string, Item> items = new();\n    public int Save(string id, int size = 1)\n    {\n        items[id] = new Item(id, size);\n        return items.Values.Select(i => i.Size).Sum();\n    }\n    public async Task<Item> LoadAsync(string id) { await Task.Delay(1); return items[id]; }\n}\n",
         ),
-        ("src/Shop/Store.More.cs", "namespace Shop;\n\npublic partial class Store\n{\n    public int Count => items.Count;\n    protected virtual void Grow() { }\n}\n"),
+        (
+            "src/Shop/Store.More.cs",
+            "namespace Shop;\n\npublic partial class Store\n{\n    public int Count => items.Count;\n    protected virtual void Grow() { }\n}\n",
+        ),
         (
             "src/Shop/Text/Words.cs",
             "namespace Shop.Text;\n\npublic static class Words\n{\n    public static string Shorten(this string s, int to) => s.Length > to ? s.Substring(0, to) : s;\n}\n",
@@ -114,7 +117,10 @@ fn dotnet() -> Repo {
             "src/App/Big.cs",
             "using Shop;\n\nnamespace App;\n\npublic class Big : Store\n{\n    protected override void Grow() => base.Grow();\n}\n",
         ),
-        ("test/Shop.Tests/Shop.Tests.csproj", &project("<ProjectReference Include=\"../../src/Shop/Shop.csproj\" /><PackageReference Include=\"xunit\" Version=\"2.9.0\" />")),
+        (
+            "test/Shop.Tests/Shop.Tests.csproj",
+            &project("<ProjectReference Include=\"../../src/Shop/Shop.csproj\" /><PackageReference Include=\"xunit\" Version=\"2.9.0\" />"),
+        ),
         (
             "test/Shop.Tests/StoreTests.cs",
             "using Xunit;\n\nnamespace Shop.Tests;\n\npublic class StoreTests\n{\n    [Fact]\n    public void Saves() => Assert.Equal(1, new Store().Save(\"a\"));\n}\n",
@@ -170,7 +176,10 @@ fn across_units() {
 #[test]
 fn names_of_the_library() {
     let r = Repo::with(&[
-        ("A.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>"),
+        (
+            "A.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>",
+        ),
         (
             "A.cs",
             "using System;\nusing System.Collections.Generic;\nusing System.Linq;\nusing System.Text;\n\nnamespace A\n{\n    public class Names\n    {\n        public string All(IEnumerable<string> names)\n        {\n            var b = new StringBuilder();\n            foreach (var n in names.Where(n => n.Length > 1).OrderBy(n => n)) b.Append(n).AppendLine();\n            return b.ToString().Trim();\n        }\n    }\n}\n",
@@ -179,7 +188,9 @@ fn names_of_the_library() {
         ("Old/B.cs", "using System;\nclass B { }\n"),
     ]);
     // Whoever drops a `using` misses what it brought, on lines nobody touched.
-    for (gone, line) in [("using System.Linq;\n", "A.cs:12"), ("using System.Text;\n", "A.cs:11"), ("using System.Collections.Generic;\n", "A.cs:9")] {
+    for (gone, line) in
+        [("using System.Linq;\n", "A.cs:12"), ("using System.Text;\n", "A.cs:11"), ("using System.Collections.Generic;\n", "A.cs:9")]
+    {
         r.edit("A.cs", gone, "");
         let t = r.check();
         assert!(t.contains(line), "{gone}:\n{t}");
@@ -202,8 +213,14 @@ fn names_of_the_library() {
 #[test]
 fn leaves_generated_parts_alone() {
     let r = Repo::with(&[
-        ("A.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup></Project>"),
-        ("A.cs", "namespace A;\n\npublic partial class Model\n{\n    [ObservableProperty] private string name = \"\";\n    public int Size => 1;\n}\n"),
+        (
+            "A.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup></Project>",
+        ),
+        (
+            "A.cs",
+            "namespace A;\n\npublic partial class Model\n{\n    [ObservableProperty] private string name = \"\";\n    public int Size => 1;\n}\n",
+        ),
         ("B.cs", "namespace A;\n\npublic class B\n{\n    public int Of(Model m) => m.Size;\n}\n"),
     ]);
     quiet(&r.check());
