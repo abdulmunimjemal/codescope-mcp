@@ -516,7 +516,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 edge(out, w.gid(h.class.0, w.fun_at((h.class.0, m.fun)).def));
                 if let Some(to) = w.any_gid(h.class.0, w.fun_at((h.class.0, m.fun)).def) {
                     if let Some(why) = self.shut(&h, Want::Method, within) {
-                        out.misfits.push(Misfit { at: u, to, why, line: None });
+                        if within.1 { &mut out.doubts } else { &mut out.misfits }.push(Misfit { at: u, to, why, line: None });
                     } else if !matches!(w.nom(f).exs[e as usize], E::Own(_, Own::Late)) {
                         self.fits(u, call, (h.class.0, m.fun), to, None, out);
                     }
@@ -526,11 +526,23 @@ impl<'w, 'g> Eval<'w, 'g> {
                 Some(g) => {
                     edge(out, w.gid(g.0, w.fun_at(g).def));
                     let to = w.any_gid(g.0, w.fun_at(g).def);
-                    // One name may be declared in several ways.
-                    let all = w.funs.get(&w.fun_at(g).key).map_or(1, |l| l.len());
-                    if let (Some(to), 1) = (to, all) {
-                        self.fits(u, call, g, to, None, out);
+                    // One name may be declared in several ways: it has to fit none of them.
+                    let mut l = Links::default();
+                    let all = w.funs.get(&w.fun_at(g).key).map_or(std::slice::from_ref(&g), |l| l);
+                    for (i, g) in all.iter().enumerate() {
+                        let Some(to) = to.or(w.any_gid(g.0, w.fun_at(*g).def)) else { continue };
+                        let mut one = Links::default();
+                        self.fits(u, call, *g, to, None, &mut one);
+                        if one.misfits.is_empty() && one.doubts.is_empty() {
+                            l = one;
+                            break;
+                        }
+                        if i == 0 || !one.doubts.is_empty() {
+                            l = one;
+                        }
                     }
+                    out.misfits.extend(l.misfits);
+                    out.doubts.extend(l.doubts);
                 }
                 None if w.no_fun(a, b, f) => out.undeclared.push(u),
                 None => out.inherited.push(u),
@@ -645,7 +657,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
         }
         if let (Some(m), 1) = (shut, found.hits.len()) {
-            if found.soft { out.doubts.push(m) } else { out.misfits.push(m) }
+            if found.soft || within.1 { out.doubts.push(m) } else { out.misfits.push(m) }
         }
         if !found.hits.is_empty() {
             return;
@@ -708,7 +720,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             Want::Const => c.consts[h.at].seen,
         });
         // A closure may be bound to any class.
-        if seen == Seen::Public || within.1 || c.sort == Sort::Trait {
+        if seen == Seen::Public || within.1 && self.w.nom(self.f).binds || c.sort == Sort::Trait {
             return None;
         }
         // `@property` says it can be read all the same.
@@ -978,15 +990,16 @@ impl<'w, 'g> Eval<'w, 'g> {
         if let Some(h) = self.found.get(&(c, want, n)) {
             return h.clone();
         }
-        let h = self.look(c, want, n, 0);
-        self.found.insert((c, want, n), h.clone());
+        // Until it is known, for a class that is above itself.
+        self.found.insert((c, want, n), None);
+        let h = self.look(c, want, n);
+        if h.is_some() {
+            self.found.insert((c, want, n), h.clone());
+        }
         h
     }
 
-    fn look(&mut self, c: Id, want: Want, n: Name, deep: u32) -> Option<Hit> {
-        if deep > 60 {
-            return None;
-        }
+    fn look(&mut self, c: Id, want: Want, n: Name) -> Option<Hit> {
         let w = self.w;
         let class = w.def(c);
         let here = match want {
@@ -1013,7 +1026,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 }
                 let of = class.traits.iter().filter(|t| *of == 0 || t.key == *of);
                 for t in of {
-                    if let Some(mut h) = w.class(c.0, t.key).and_then(|t| self.look(t, want, *old, deep + 1)) {
+                    if let Some(mut h) = w.class(c.0, t.key).and_then(|t| self.find(t, want, *old)) {
                         h.seen = seen.or(h.seen);
                         return Some(h);
                     }
@@ -1024,13 +1037,13 @@ impl<'w, 'g> Eval<'w, 'g> {
             if want == Want::Method && class.instead.contains(&(t.key, n)) {
                 continue;
             }
-            if let Some(h) = w.class(c.0, t.key).and_then(|t| self.look(t, want, n, deep + 1)) {
+            if let Some(h) = w.class(c.0, t.key).and_then(|t| self.find(t, want, n)) {
                 return Some(h);
             }
         }
         for b in class.extends.iter().chain(&class.implements) {
             let up = w.class(c.0, b.key).filter(|u| *u != c);
-            if let Some(h) = up.and_then(|u| self.look(u, want, n, deep + 1)) {
+            if let Some(h) = up.and_then(|u| self.find(u, want, n)) {
                 // A comment there may say more of what this one is based on.
                 return Some(h);
             }
@@ -1043,7 +1056,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             let v = self.ty(c.0, *m, &Around { this: None, env: &env });
             if let V::Inst(m, _) = v
                 && m != c
-                && let Some(h) = self.look(m, want, n, deep + 1)
+                && let Some(h) = self.find(m, want, n)
             {
                 return Some(h);
             }
@@ -1168,15 +1181,12 @@ impl<'w, 'g> Eval<'w, 'g> {
         let below = self.descendants(c);
         // `catch (Throwable $e)`: it may be of any class, also of one that is not here.
         let far = (c.0 as usize) >= w.own && class.sort != Sort::Enum && !w.unit.is_some_and(|u| u.whole);
-        let has = far
-            || below.iter().any(|d| {
-                self.find(*d, want, n).is_some()
-                    || answers.iter().any(|a| self.find(*d, Want::Method, *a).is_some())
-                    || !self.kin(*d).1 && w.def(*d).sort == Sort::Interface
-            });
+        let has = far || below.iter().any(|d| self.find(*d, want, n).is_some() || !self.kin(*d).1 && w.def(*d).sort == Sort::Interface);
+        // It may be one that answers to any name.
+        let some = below.iter().any(|d| answers.iter().any(|a| self.find(*d, Want::Method, *a).is_some()));
         // Of a library not every class was read, and some class made from this one may have it.
-        let soft = matches!(class.sort, Sort::Interface | Sort::Abstract)
-            && if want == Want::Method { w.methods.contains(&n) } else { (c.0 as usize) >= w.own };
+        let open = matches!(class.sort, Sort::Interface | Sort::Abstract);
+        let soft = some || open && if want == Want::Method { w.methods.contains(&n) } else { (c.0 as usize) >= w.own };
         Found { absent: true, below: has, soft, ..Found::default() }
     }
 

@@ -15,6 +15,8 @@ use std::sync::Mutex;
 pub struct Kept {
     files: Mutex<FxHashMap<PathBuf, Option<Arc<FileFacts>>>>,
     stems: Mutex<FxHashMap<PathBuf, Arc<Stems>>>,
+    /// Name of a function -> the files in a `vendor` folder that declare one.
+    makers: Mutex<FxHashMap<PathBuf, Arc<Stems>>>,
 }
 
 /// Name of a file without its end -> the files.
@@ -213,10 +215,10 @@ pub fn add(root: &Path, files: &[File], disk: &Disk, kept: &Kept) -> Vec<(String
             .filter_map(|(n, _, b)| Some(n.names.get(b)?.rsplit('\\').next()?.to_ascii_lowercase()))
             .collect();
         if (1..200).contains(&lost.len()) {
-            let all: Vec<Arc<Stems>> = vendors.iter().map(|v| stems(v, kept)).collect();
-            let all: Vec<&PathBuf> = all.iter().flat_map(|s| s.values()).flatten().filter(|p| !seen.contains(*p)).collect();
-            let has = |p: &&PathBuf| std::fs::read_to_string(p).is_ok_and(|t| declares_one(&t, &lost));
-            let some = all.into_par_iter().filter(has).filter_map(|p| Some((p, one(p, root, disk, kept)?)));
+            let all: Vec<Arc<Stems>> = vendors.iter().map(|v| makers(v, kept)).collect();
+            let mut all: Vec<&PathBuf> = lost.iter().flat_map(|n| all.iter().filter_map(move |m| m.get(n))).flatten().collect();
+            all.retain(|p| seen.insert((*p).clone()));
+            let some = all.into_par_iter().filter_map(|p| Some((p, one(p, root, disk, kept)?)));
             let some: Vec<(String, Arc<FileFacts>)> =
                 some.map(|(p, f)| (slashed(p.strip_prefix(root).unwrap_or(p)).into_owned(), f)).collect();
             out.extend(some);
@@ -235,15 +237,47 @@ pub fn add(root: &Path, files: &[File], disk: &Disk, kept: &Kept) -> Vec<(String
     out
 }
 
-/// Does the text declare a function of one of these names?
-fn declares_one(text: &str, names: &FxHashSet<String>) -> bool {
-    text.match_indices("function ").any(|(i, m)| {
-        let rest = text[i + m.len()..].trim_start_matches(['&', ' ']);
-        let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len());
-        names.contains(&rest[..end].to_ascii_lowercase())
-            && !text[..i].trim_end().ends_with("public")
-            && !text[..i].trim_end().ends_with("static")
-    })
+/// The functions declared in the files of `dir` that are not named like a class.
+fn makers(dir: &Path, kept: &Kept) -> Arc<Stems> {
+    if let Some(s) = kept.makers.lock().expect("makers").get(dir) {
+        return s.clone();
+    }
+    let maybe = |p: &&PathBuf| {
+        let n = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        // Or like its package, as `hamcrest/Hamcrest.php`.
+        !n.contains('.')
+            && (n.starts_with(|c: char| !c.is_uppercase())
+                || p.parent().is_some_and(|d| d.components().any(|c| c.as_os_str().eq_ignore_ascii_case(n))))
+    };
+    let all = stems(dir, kept);
+    let all: Vec<&PathBuf> = all.values().flatten().filter(maybe).collect();
+    let found = all.into_par_iter().filter_map(|p| Some((p, declared(&std::fs::read_to_string(p).ok()?))));
+    let mut out = Stems::default();
+    for (p, names) in found.collect::<Vec<_>>() {
+        for n in names {
+            out.entry(n).or_default().push(p.clone());
+        }
+    }
+    let out = Arc::new(out);
+    kept.makers.lock().expect("makers").insert(dir.to_path_buf(), out.clone());
+    out
+}
+
+/// The names of the functions a text declares, more or less.
+fn declared(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = text
+        .match_indices("function ")
+        .filter_map(|(i, m)| {
+            let rest = text[i + m.len()..].trim_start_matches(['&', ' ']);
+            let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len());
+            let before = text[..i].trim_end();
+            let of_class = ["public", "static", "private", "protected", "abstract", "final"].iter().any(|w| before.ends_with(w));
+            (end > 0 && !of_class).then(|| rest[..end].to_ascii_lowercase())
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 fn one(p: &Path, root: &Path, disk: &Disk, kept: &Kept) -> Option<Arc<FileFacts>> {

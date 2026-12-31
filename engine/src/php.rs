@@ -301,6 +301,8 @@ pub struct Php {
     pub open: bool,
     /// `class_alias($a, $b)`: classes get other names while it runs, as Laravel's `DB`.
     pub renames: bool,
+    /// It binds closures to other classes.
+    pub binds: bool,
     /// Not of a file: what `composer.json` says.
     pub unit: Option<Unit>,
 }

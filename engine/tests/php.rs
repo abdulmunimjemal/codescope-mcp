@@ -601,3 +601,38 @@ fn pest() {
     assert!(all.contains("vendor/bin/pest"), "{all}");
     quiet(&all);
 }
+
+#[test]
+fn a_function_that_is_declared_twice() {
+    let r = Repo::with(&[
+        ("composer.json", r#"{"autoload": {"files": ["a.php"]}}"#),
+        (
+            "a.php",
+            "<?php\nif (PHP_VERSION_ID > 80000) {\n    function pick($a) { return $a; }\n} else {\n    function pick($a, $b = 1) { return $a; }\n}\n",
+        ),
+        ("b.php", "<?php\npick(1);\npick(1, 2);\n"),
+    ]);
+    quiet(&r.check());
+    r.edit("b.php", "pick(1);", "pick();");
+    says(&r, "CALLS THAT DO NOT FIT", &["b.php:2", "pick"]);
+    r.undo();
+    r.edit("b.php", "pick(1);", "pick(2, 3);");
+    quiet(&r.check());
+}
+
+#[test]
+fn a_closure_outside_of_the_class() {
+    let r = shop();
+    r.write("run.php", "<?php\nuse Acme\\Cart;\n\nreturn function (Cart $cart) {\n    return $cart->show();\n};\n");
+    r.commit();
+    r.edit("src/Cart.php", "public function show", "private function show");
+    says(&r, "CALLS THAT DO NOT FIT", &["run.php:5", "private"]);
+    r.undo();
+    r.write(
+        "run.php",
+        "<?php\nuse Acme\\Cart;\n\nreturn \\Closure::bind(function (Cart $cart) {\n    return $cart->show();\n}, null, Cart::class);\n",
+    );
+    r.commit();
+    r.edit("src/Cart.php", "public function show", "private function show");
+    assert!(!section(&r.check(), "CALLS THAT DO NOT FIT").contains("run.php"), "{}", r.check());
+}
