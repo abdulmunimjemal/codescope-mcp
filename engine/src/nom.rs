@@ -12,11 +12,13 @@ use std::sync::Arc;
 use tree_sitter::Node;
 
 pub mod class;
+pub mod clr;
 pub mod csharp;
 pub mod depends;
 pub mod java;
 pub mod link;
 pub mod outside;
+pub mod packages;
 pub mod store;
 pub mod units;
 
@@ -63,9 +65,9 @@ impl Lang {
     /// What its files use and the project did not write: from where it is installed, or
     /// else what is written down of the standard library.
     pub fn outside(self, root: &Path, files: &[File], disk: &Disk, kept: &outside::Kept) -> Vec<(String, Arc<FileFacts>)> {
+        let ours: Vec<(&str, &Arc<FileFacts>)> = files.iter().map(|f| (&f.path[..], &f.facts)).collect();
         match self {
             Lang::Java => {
-                let ours: Vec<(&str, &Arc<FileFacts>)> = files.iter().map(|f| (&f.path[..], &f.facts)).collect();
                 let (known, whole) = outside::java(root, &ours, disk, kept);
                 let mut out = known.to_vec();
                 if !whole {
@@ -73,7 +75,7 @@ impl Lang {
                 }
                 out
             }
-            Lang::CSharp => units::read(root, files, disk).into_iter().chain(library(self)).collect(),
+            Lang::CSharp => outside::csharp(root, &ours, disk, kept),
         }
     }
 
@@ -288,6 +290,16 @@ pub fn library(lang: Lang) -> Vec<(String, Arc<FileFacts>)> {
     let mut all = READ.lock().expect("library");
     let all = all.get_or_insert_with(FxHashMap::default);
     all.entry(lang).or_insert_with(|| lang.library().iter().flat_map(|(p, t)| read_all(lang, p, t)).collect()).clone()
+}
+
+/// The part of it that is nowhere else: what the language itself makes.
+pub fn built_in(lang: Lang) -> Vec<(String, Arc<FileFacts>)> {
+    static READ: std::sync::OnceLock<Vec<(String, Arc<FileFacts>)>> = std::sync::OnceLock::new();
+    let first = |(p, t): &(&'static str, &'static str)| {
+        let end = t[1..].find("\nnamespace ").map_or(t.len(), |e| e + 2);
+        read_all(lang, p, &t[..end])
+    };
+    READ.get_or_init(|| lang.library().iter().flat_map(first).collect()).clone()
 }
 
 /// A library file holds a part for each space, one after the other.
@@ -644,6 +656,16 @@ pub struct Unit {
     pub drops: Vec<Str>,
     /// The symbols it sets.
     pub sets: Vec<Name>,
+    /// What it is compiled with was read from what is installed, and that has all of .NET.
+    pub read: bool,
+    pub known: bool,
+    /// The assemblies it sees besides that, by name.
+    pub libs: Vec<Name>,
+    /// Of the packages, those of which not all is known, and those that add code to it.
+    pub lost: Vec<Str>,
+    /// Of some of them not even what else they bring.
+    pub blind: bool,
+    pub adds: Vec<Str>,
 }
 
 /// What the readers of all these languages share.

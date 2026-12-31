@@ -4,6 +4,9 @@ use codescope::{answer, change, project};
 use std::path::PathBuf;
 use std::process::Command;
 
+/// The packages are in the project itself.
+const NUGET: &str = r#"<configuration><config><add key="globalPackagesFolder" value=".packages" /></config></configuration>"#;
+
 struct Repo(PathBuf);
 
 impl Drop for Repo {
@@ -21,6 +24,11 @@ impl Repo {
         std::fs::create_dir_all(&dir).unwrap();
         let r = Repo(dir.canonicalize().unwrap());
         files.iter().for_each(|(p, t)| r.write(p, t));
+        // What is installed on this machine has no part in it.
+        if !files.iter().any(|f| f.0 == "global.json") {
+            r.write("global.json", r#"{ "sdk": { "paths": [".none"] } }"#);
+            r.write("nuget.config", NUGET);
+        }
         r.git(&["init", "-q", "-b", "main"]);
         // Git for Windows rewrites files it checks out.
         r.git(&["config", "core.autocrlf", "false"]);
@@ -491,4 +499,124 @@ public class Ways
         assert!(section(&t, "WRONG NUMBER OF VALUES").contains(&format!("`{who}` gives a value")), "{to}:\n{t}");
         r.undo();
     }
+}
+
+/// A unit that uses the package made of `tests/dotnet/Parts.cs`, asked for as `asks` says.
+fn packaged(asks: &str, more: &[(&str, &str)]) -> Repo {
+    let project = format!(
+        "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup><ItemGroup>{asks}</ItemGroup></Project>"
+    );
+    let mut files = vec![
+        ("global.json", r#"{ "sdk": { "paths": [".dotnet"] } }"#),
+        ("nuget.config", NUGET),
+        (".gitignore", ".dotnet\n.packages\nobj\n"),
+        ("App.csproj", &project),
+        ("App.cs", APP),
+        (
+            ".packages/whole/2.0.0/whole.nuspec",
+            r#"<package><metadata><id>Whole</id><dependencies><group targetFramework="net8.0"><dependency id="Parts" version="1.2.0" /></group></dependencies></metadata></package>"#,
+        ),
+        (".packages/parts/1.2.0/parts.nuspec", "<package><metadata><id>Parts</id></metadata></package>"),
+    ];
+    files.extend(more);
+    let r = Repo::with(&files);
+    let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/dotnet");
+    for (name, to) in [
+        ("System.Runtime.dll", ".dotnet/packs/Microsoft.NETCore.App.Ref/10.0.0/ref/net10.0"),
+        ("Parts.dll", ".packages/parts/1.2.0/lib/netstandard2.0"),
+    ] {
+        std::fs::create_dir_all(r.0.join(to)).unwrap();
+        std::fs::copy(from.join(name), r.0.join(to).join(name)).unwrap();
+    }
+    r
+}
+
+const APP: &str = r#"using System;
+using System.Collections.Generic;
+using System.Linq;
+using Parts;
+using Parts.More;
+
+namespace App;
+
+public class Mill : Machine, IShelf<Gear>
+{
+    protected override void OnTurn(int by) { }
+    protected override string Say() => Name.Trim();
+    public Gear Take(string name) => new Gear(3);
+    public void Put(string name, Gear it) { }
+
+    public int Run(Gear gear, Box<Gear> box, List<Gear> all)
+    {
+        Turn(1);
+        gear.Turn(2, true);
+        gear.Load("a", 1, 2, 3);
+        gear.Stopped += s => Console.WriteLine(s.Trim());
+        if (gear.TryFind("b", out var found)) found.Oiled().Turn(found);
+        var first = all.Sorted(g => g.Teeth).First();
+        var limit = new Machine.Options { Limit = Machine.Most }.Limit;
+        Console.WriteLine(gear.Size().Label.Trim());
+        Console.WriteLine(gear[0].Name);
+        return box.Take("c").Teeth + box.All.Count + first.Speed + limit + Tools.Rank(g => g.Teeth) + (int)Kind.Small + Get<Gear>().Teeth;
+    }
+}
+"#;
+
+const PARTS: &str = r#"<PackageReference Include="Parts" Version="1.2.0" />"#;
+
+#[test]
+fn what_packages_have() {
+    let r = packaged(PARTS, &[]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    let mut missed = vec![];
+    for (from, to, title, line) in [
+        ("Name.Trim()", "Title.Trim()", "UNDECLARED", 12),
+        ("box.Take(\"c\")", "box.Fetch(\"c\")", "NO SUCH", 27),
+        ("box.Take(\"c\").Teeth", "box.Take(\"c\").Tooth", "NO SUCH", 27),
+        ("found.Oiled().Turn", "found.Oiled().Spin", "NO SUCH", 22),
+        ("found.Oiled()", "found.Cleaned()", "NO SUCH", 22),
+        ("s => Console.WriteLine(s.Trim())", "s => Console.WriteLine(s.Trimmed())", "NO SUCH", 21),
+        ("gear.Size().Label", "gear.Size().Title", "NO SUCH", 25),
+        ("Machine.Most", "Machine.Least", "NO SUCH", 24),
+        ("Kind.Small", "Kind.Tiny", "NO SUCH", 27),
+        ("first.Speed", "first.Pace", "NO SUCH", 27),
+        ("g => g.Teeth).First", "g => g.Tooth).First", "NO SUCH", 23),
+        ("gear[0].Name", "gear[0].Title", "NO SUCH", 26),
+        ("new Machine.Options", "new Machine.Settings", "UNDECLARED", 24),
+        ("gear.Turn(2, true)", "gear.Hidden()", "NO SUCH", 19),
+        ("new Gear(3)", "new Gear(3, 4)", "CALLS THAT DO NOT FIT", 13),
+        ("gear.Turn(2, true)", "gear.Turn(\"2\", true)", "CALLS THAT DO NOT FIT", 19),
+        ("gear.Load(\"a\", 1, 2, 3)", "gear.Load()", "CALLS THAT DO NOT FIT", 20),
+        ("using Parts.More;", "using Parts.Most;", "UNDECLARED", 5),
+        ("protected override void OnTurn(int by) { }", "", "MISSING A MEMBER", 9),
+        ("public void Put(string name, Gear it) { }", "", "MISSING A MEMBER", 9),
+    ] {
+        r.edit("App.cs", from, to);
+        let t = r.check();
+        if !section(&t, title).contains(&format!("App.cs:{line}")) {
+            missed.push(format!("{to}:\n{t}"));
+        }
+        r.undo();
+    }
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
+}
+
+#[test]
+fn where_packages_are_found() {
+    let wrong = |r: &Repo| {
+        assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+        r.edit("App.cs", "gear.Turn(2, true)", "gear.Spin(2, true)");
+        section(&r.check(), "NO SUCH").contains("App.cs:19")
+    };
+    // By way of another, by the version all units share, and by what a restore made of a range.
+    assert!(wrong(&packaged(r#"<PackageReference Include="Whole" Version="2.0.0" />"#, &[])));
+    let all = r#"<Project><ItemGroup><PackageVersion Include="Parts" Version="1.2.0" /></ItemGroup></Project>"#;
+    assert!(wrong(&packaged(r#"<PackageReference Include="Parts" />"#, &[("Directory.Packages.props", all)])));
+    let range = r#"<PackageReference Include="Parts" Version="1.*-*" />"#;
+    let assets = r#"{ "version": 3, "targets": { "net10.0": { "Parts/1.2.0": { "type": "package" } } } }"#;
+    assert!(wrong(&packaged(range, &[("obj/project.assets.json", assets)])));
+    let lock = r#"{ "version": 1, "dependencies": { "net10.0": { "Parts": { "type": "Direct", "resolved": "1.2.0" } } } }"#;
+    assert!(wrong(&packaged(range, &[("packages.lock.json", lock)])));
+    // Another version may have what this one has not, and of one that is not there nothing is known.
+    assert!(!wrong(&packaged(r#"<PackageReference Include="Parts" Version="1.3.0" />"#, &[])));
 }

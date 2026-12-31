@@ -358,6 +358,7 @@ impl Cache {
         let all: Vec<_> = files.filter(|f| f.facts.nom.is_some()).map(|f| (&f.path[..], &f.facts)).collect();
         if !all.is_empty() {
             crate::nom::outside::java(root, &all, &Disk::default(), &self.installed.java);
+            crate::nom::outside::foresee(&all, &self.installed.java);
         }
     }
 }

@@ -117,7 +117,12 @@ impl<'g> World<'g> {
         let made = files[own..].iter().any(|f| nom(f).is_some_and(|n| n.made.is_some()));
         for (i, n) in files.iter().enumerate().filter_map(|(i, f)| Some((i as u32, nom(f)?))).filter(|(_, n)| n.lang == lang) {
             if let Some(m) = &n.made {
-                w.classes.entry(m.key).or_insert((i, 0));
+                // What an assembly speaks of is in one, whatever the project declares by that name.
+                if lang.extends() {
+                    w.classes.insert(m.key, (i, 0));
+                } else {
+                    w.classes.entry(m.key).or_insert((i, 0));
+                }
                 if m.inside {
                     continue;
                 }
@@ -131,7 +136,7 @@ impl<'g> World<'g> {
                 for t in &s.types {
                     let name = n.types[*t as usize].name;
                     // The project's own comes before one of the same name elsewhere.
-                    if n.made.is_none() || !at.types.contains_key(&name) {
+                    if n.made.is_none() || lang.extends() || !at.types.contains_key(&name) {
                         at.types.entry(name).or_default().push((i, *t));
                     }
                     if made && n.made.is_none() {
@@ -180,11 +185,11 @@ impl<'g> World<'g> {
 
     /// Of several declarations of one name, that nearest to `f`: `src/main` and `src/jdk21` may both have it.
     fn nearest(&self, f: u32, all: &[Id]) -> Option<Id> {
+        if self.lang.extends() && (all.len() > 1 || all.first().is_some_and(|t| self.more.is_from(t.0))) {
+            return self.more.nearest(f, all);
+        }
         if all.len() < 2 {
             return all.first().copied();
-        }
-        if self.lang.extends() {
-            return self.more.nearest(f, all);
         }
         let me = &self.files[f as usize].path;
         let shared = |i: &Id| self.files[i.0 as usize].path.bytes().zip(me.bytes()).take_while(|(a, b)| a == b).count();
@@ -1216,6 +1221,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 None => path.last().map_or(V::Unknown, |n| V::Out(*n)),
             },
             T::Class(k, n, args) => match self.w.classes.get(k) {
+                Some(t) if self.w.lang.extends() => self.given(f, *t, args),
                 Some(t) => self.of(f, *t, args),
                 None => V::Out(*n),
             },
@@ -1378,7 +1384,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             V::Array(_) | V::Prim(_) => Found::default(),
             V::Funs(_) | V::Lambda(..) | V::Maker(_) | V::Fn(..) => Found::default(),
             V::Unknown | V::Out(_) => Found { unknown: true, ..Default::default() },
-            V::Tuple(..) => Found::default(),
+            V::Tuple(_, ns) => self.in_tuple(ns, n),
         }
     }
 
@@ -2010,6 +2016,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 (V::Prim(P::Str), _) | (_, V::Prim(P::Str)) => self.fit(a, b),
                 (V::Prim(a), V::Prim(b)) => yes(a == b),
                 (V::Prim(_), V::Unknown) | (V::Unknown, V::Prim(_)) => Some(SAME),
+                (V::Param(..), V::Prim(_)) if self.w.lang.extends() => self.fit(a, b),
                 (V::Prim(_), _) | (_, V::Prim(_)) => None,
                 _ => self.fit(a, b),
             },
@@ -2361,6 +2368,13 @@ impl<'w, 'g> Eval<'w, 'g> {
                 }
             }
             (V::Array(a), V::Array(b)) => self.bind(a, b, own, slots),
+            // What is in a row goes where a part of one is wanted.
+            (V::Inst(t, a), V::Array(b)) if self.w.lang.extends() && self.name_is(*t, &["Span", "ReadOnlySpan"]) => {
+                self.bind(&a[0], b, own, slots);
+            }
+            (V::Inst(t, a), V::Prim(P::Str)) if self.w.lang.extends() && self.name_is(*t, &["ReadOnlySpan"]) => {
+                self.bind(&a[0], &V::Prim(P::Char), own, slots);
+            }
             (V::Tuple(a, _), V::Tuple(b, _)) => a.iter().zip(b.iter()).for_each(|(a, b)| self.bind(a, b, own, slots)),
             (V::Inst(..) | V::Fn(..), V::Lambda(f, l)) => {
                 let Some((_, ret)) = self.taken(p) else { return };

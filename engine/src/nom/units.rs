@@ -3,9 +3,9 @@
 //! units it sees and what all its files import. Nothing is run: properties and simple
 //! conditions are worked out here, and what cannot be is taken as met.
 
+use super::packages::{Ask, For, Needs};
 use super::*;
 use crate::disk::Disk;
-use crate::link::File;
 use std::path::{Path, PathBuf};
 
 const NEWEST: &str = "net10.0";
@@ -17,10 +17,11 @@ Microsoft.Extensions.Logging";
 const WEB: &str = "System.Net.Http.Json Microsoft.AspNetCore.Builder Microsoft.AspNetCore.Hosting Microsoft.AspNetCore.Http \
 Microsoft.AspNetCore.Routing";
 
-pub fn read(root: &Path, files: &[File], disk: &Disk) -> Vec<(String, Arc<FileFacts>)> {
+/// The units, and what each of them needs to be compiled.
+pub fn read<'a>(root: &Path, files: impl Iterator<Item = (&'a str, &'a Arc<FileFacts>)>, disk: &Disk) -> Vec<(String, FileFacts, Needs)> {
     let mut dirs: Vec<&str> = vec![""];
-    for f in files.iter().filter(|f| f.facts.nom.as_ref().is_some_and(|n| n.lang == Lang::CSharp)) {
-        let mut d = &*f.path;
+    for (path, _) in files.filter(|f| f.1.nom.as_ref().is_some_and(|n| n.lang == Lang::CSharp)) {
+        let mut d = path;
         while let Some((up, _)) = d.rsplit_once('/') {
             dirs.push(up);
             d = up;
@@ -29,12 +30,13 @@ pub fn read(root: &Path, files: &[File], disk: &Disk) -> Vec<(String, Arc<FileFa
     dirs.sort_unstable();
     dirs.dedup();
     // The nearest of these files counts for all below.
-    let mut near: FxHashMap<&str, [Option<PathBuf>; 2]> = FxHashMap::default();
+    let mut near: FxHashMap<&str, [Option<PathBuf>; 3]> = FxHashMap::default();
     let mut out = vec![];
+    let most = super::packages::installed(root);
     for dir in dirs {
         let at = root.join(dir);
         let mut shared = match dir.rsplit_once('/') {
-            _ if dir.is_empty() => [None, None],
+            _ if dir.is_empty() => [None, None, None],
             Some((up, _)) => near[up].clone(),
             None => near[""].clone(),
         };
@@ -44,24 +46,34 @@ pub fn read(root: &Path, files: &[File], disk: &Disk) -> Vec<(String, Arc<FileFa
             match &*n.to_ascii_lowercase() {
                 "directory.build.props" => shared[0] = Some(at.join(n)),
                 "directory.build.targets" => shared[1] = Some(at.join(n)),
+                "directory.packages.props" => shared[2] = Some(at.join(n)),
                 l if l.ends_with(".csproj") => projects.push(n.to_owned()),
                 _ => {}
             }
         }
         projects.sort();
         for p in projects {
-            let mut all = Said { disk, props: FxHashMap::default(), parts: vec![], unsure: false };
-            let set = |s: &mut Said, k: &str, v: &str| _ = s.props.insert(k.to_ascii_lowercase(), v.to_owned());
-            set(&mut all, "TargetFramework", NEWEST);
-            set(&mut all, "MSBuildProjectName", p.trim_end_matches(".csproj"));
-            set(&mut all, "MSBuildProjectDirectory", &at.to_string_lossy());
-            let own = at.join(&p);
-            for f in [shared[0].as_deref(), Some(&own), shared[1].as_deref()].into_iter().flatten() {
-                all.take_in(f, 0);
+            let take = |target: &str| {
+                let mut all = Said { disk, props: FxHashMap::default(), parts: vec![], unsure: false };
+                let set = |s: &mut Said, k: &str, v: &str| _ = s.props.insert(k.to_ascii_lowercase(), v.to_owned());
+                set(&mut all, "TargetFramework", target);
+                set(&mut all, "MSBuildProjectName", p.trim_end_matches(".csproj"));
+                set(&mut all, "MSBuildProjectDirectory", &at.to_string_lossy());
+                let own = at.join(&p);
+                for f in [shared[0].as_deref(), shared[2].as_deref(), Some(&own), shared[1].as_deref()].into_iter().flatten() {
+                    all.take_in(f, 0);
+                }
+                all
+            };
+            let mut all = take(NEWEST);
+            // Built for several, it is looked at as it is for the newest.
+            if let Some(t) = all.newest(most) {
+                all = take(&t);
             }
             let name = all.props.get("assemblyname").filter(|n| !n.contains('$')).cloned();
-            let unit = all.unit(root, dir, name.as_deref().unwrap_or(p.trim_end_matches(".csproj")));
-            out.push((if dir.is_empty() { p } else { format!("{dir}/{p}") }, Arc::new(unit)));
+            let (unit, mut needs) = all.unit(root, dir, name.as_deref().unwrap_or(p.trim_end_matches(".csproj")), most);
+            (needs.dir, needs.file) = (at.clone(), p.trim_end_matches(".csproj").into());
+            out.push((if dir.is_empty() { p } else { format!("{dir}/{p}") }, unit, needs));
         }
         near.insert(dir, shared);
     }
@@ -69,17 +81,17 @@ pub fn read(root: &Path, files: &[File], disk: &Disk) -> Vec<(String, Arc<FileFa
 }
 
 /// One tag of a project file: its name, attributes, and whether it closes or stands alone.
-struct Tag<'t> {
-    name: &'t str,
+pub struct Tag<'t> {
+    pub name: &'t str,
     rest: &'t str,
     /// What follows it up to the next tag.
     after: &'t str,
-    ends: bool,
-    alone: bool,
+    pub ends: bool,
+    pub alone: bool,
 }
 
 impl<'t> Tag<'t> {
-    fn get(&self, name: &str) -> Option<&'t str> {
+    pub fn get(&self, name: &str) -> Option<&'t str> {
         let mut at = self.rest;
         while let Some(i) = at.find(name) {
             let value = at[i + name.len()..].trim_start().strip_prefix('=').map(str::trim_start);
@@ -95,7 +107,7 @@ impl<'t> Tag<'t> {
     }
 }
 
-fn tags(text: &str) -> Vec<Tag<'_>> {
+pub fn tags(text: &str) -> Vec<Tag<'_>> {
     let mut out = vec![];
     let mut at = text;
     while let Some(i) = at.find('<') {
@@ -274,7 +286,18 @@ impl Said<'_> {
         });
     }
 
-    fn unit(mut self, root: &Path, dir: &str, name_of: &str) -> FileFacts {
+    /// Of several versions of .NET it is built for, the newest that `most` can build, if that is not the one that
+    /// was taken for it.
+    fn newest(&self, most: Option<u32>) -> Option<String> {
+        let all = self.props.get("targetframeworks")?;
+        let best = For::best_with(all, most)?;
+        let name = all.split(';').map(str::trim).find(|t| For::best(t) == Some(best))?;
+        (!matches!(best, For::Old(_)) && name != NEWEST && self.props.get("targetframework").is_some_and(|t| t == NEWEST))
+            .then(|| name.into())
+    }
+
+    fn unit(mut self, root: &Path, dir: &str, name_of: &str, most: Option<u32>) -> (FileFacts, Needs) {
+        let mut needs = Needs::default();
         let mut r = Reader::new(Lang::CSharp, "");
         let import = |path: &str, name: Option<Name>, members: bool| Import { path: path.into(), name, members };
         let mut common: Vec<Import> = vec![];
@@ -288,16 +311,23 @@ impl Said<'_> {
         let yes = |p: &str| self.props.get(p).is_some_and(|v| v.eq_ignore_ascii_case("true"));
         let sdks: Vec<&str> =
             self.parts.iter().flat_map(|p| p.0.split("Sdk=\"").skip(1).filter_map(|s| s.split(['"', '/']).next())).collect();
+        // Those of before there were SDKs name every part of .NET they use.
+        let has = |w: &str| self.parts.iter().any(|p| p.0.contains(w));
+        let by_hand = sdks.is_empty() && !has("<Sdk ") && has("<Reference Include=\"System\"");
         const KNOWN: [&str; 5] = ["", ".Web", ".Worker", ".Razor", ".BlazorWebAssembly"];
         let mut loose = sdks.iter().any(|s| s.strip_prefix("Microsoft.NET.Sdk").is_none_or(|r| !KNOWN.contains(&r)))
             || ["usemaui", "usewpf", "usewindowsforms", "isaspirehost"].into_iter().any(yes)
             || self.parts.iter().any(|p| p.0.contains("<Sdk "));
+        needs.web = sdks.iter().any(|s| s.contains(".Web") || s.contains(".Razor"));
         for (text, path) in std::mem::take(&mut self.parts) {
+            // Which package the tags inside one speak of.
+            let mut last = String::new();
             self.each(&text, &path, "ItemGroup", |s, t, inside| {
                 if !inside {
                     return;
                 }
                 let list = |a: &str| t.get(a).map(|v| s.fill(v)).unwrap_or_default();
+                ask(&mut needs, t, &mut last, |v| s.fill(v));
                 if t.name == "Compile" {
                     let gone = list("Remove").replace('\\', "/");
                     let gone = gone
@@ -361,9 +391,67 @@ impl Said<'_> {
         let targets = [said("targetframeworks"), said("targetframework")].into_iter().find(|t| !t.is_empty()).unwrap_or("");
         let is_old = |t: &str| t.trim().strip_prefix("net").is_some_and(|v| v.chars().all(|c| c.is_ascii_digit()));
         let old = targets.split(';').filter(|t| !t.trim().is_empty()).all(is_old)
-            || targets == NEWEST && said("targetframeworkversion").starts_with('v');
+            || targets == NEWEST && (said("targetframeworkversion").starts_with('v') || by_hand);
         let sets = said("defineconstants").split([';', ',']).map(|s| name(s.trim())).collect();
-        r.n.unit = Some(Unit { dir: dir.into(), name: name_of.into(), sees, packages, old, loose, drops, sets });
-        r.done()
+        needs.target = For::best_with(targets, most);
+        needs.targets = targets.into();
+        let unit = Unit { dir: dir.into(), name: name_of.into(), sees, packages, old, loose, drops, sets, ..Default::default() };
+        r.n.unit = Some(unit);
+        (r.done(), needs)
+    }
+}
+
+/// Notes what a tag says of the packages a unit needs.
+fn ask(needs: &mut Needs, t: &Tag, last: &mut String, fill: impl Fn(&str) -> String) {
+    let get = |a: &str| t.get(a).map(&fill);
+    let of = |a: Option<String>| -> Vec<String> {
+        a.iter().flat_map(|a| a.split(';')).map(|i| i.trim().to_ascii_lowercase()).filter(|i| !i.is_empty()).collect()
+    };
+    // `runtime; build; analyzers`: is what it is compiled with not among them?
+    let without = |v: &str| {
+        let mut all = v.split([';', ',']).map(|x| x.trim().to_ascii_lowercase());
+        !all.any(|x| x == "all" || x == "compile")
+    };
+    let with = |v: &str| !without(v);
+    match t.name {
+        "PackageReference" | "GlobalPackageReference" => {
+            for id in of(get("Remove")) {
+                needs.asks.retain(|a| a.id != id);
+            }
+            for id in of(get("Include")).into_iter().chain(of(get("Update"))) {
+                let at = needs.asks.iter().position(|a| a.id == id);
+                if at.is_none() && t.get("Update").is_some() {
+                    continue;
+                }
+                let at = at.unwrap_or_else(|| {
+                    needs.asks.push(Ask { id: id.clone(), ..Default::default() });
+                    needs.asks.len() - 1
+                });
+                let a = &mut needs.asks[at];
+                a.version = get("VersionOverride").or(get("Version")).unwrap_or(std::mem::take(&mut a.version));
+                a.hidden |= get("IncludeAssets").is_some_and(|v| without(&v)) || get("ExcludeAssets").is_some_and(|v| with(&v));
+                *last = id;
+            }
+            if t.alone {
+                last.clear();
+            }
+        }
+        "PackageVersion" => {
+            for id in of(get("Include")).into_iter().chain(of(get("Update"))) {
+                needs.central.insert(id, get("Version").unwrap_or_default());
+            }
+        }
+        "FrameworkReference" => needs.web |= get("Include").is_some_and(|i| i == "Microsoft.AspNetCore.App"),
+        "Version" | "VersionOverride" | "IncludeAssets" | "ExcludeAssets" if !last.is_empty() => {
+            let v = fill(t.after.trim());
+            if let Some(a) = needs.asks.iter_mut().find(|a| a.id == *last) {
+                match t.name {
+                    "IncludeAssets" => a.hidden |= without(&v),
+                    "ExcludeAssets" => a.hidden |= with(&v),
+                    _ => a.version = v,
+                }
+            }
+        }
+        _ => {}
     }
 }

@@ -1,9 +1,10 @@
-//! What a Java project uses and did not write, read from the JDK and the jars on this
-//! machine. Of the many thousand classes there only those that code of the project can
+//! What a Java or C# project uses and did not write, read from the JDK and the jars, or
+//! the .NET SDK and the packages, on this machine. Of the many thousand classes there only those that code of the project can
 //! get to are read: the ones it names, what those are based on, and what comes out of
 //! members by a name that is used somewhere in the project.
 
-use super::class::{Asker, Class, Depth, read};
+use super::class::{Asker, Class, Depth, key, read, step};
+use super::clr::Dll;
 use super::depends::{Builds, Wanted};
 use super::store::{Jar, Jdk, hash};
 use super::*;
@@ -20,7 +21,19 @@ pub struct Kept {
     jars: Mutex<FxHashMap<PathBuf, Option<Arc<Jar>>>>,
     wanted: Mutex<Option<(Builds, Arc<Wanted>)>>,
     shelf: Mutex<Option<Arc<Shelf>>>,
-    loaded: Mutex<Option<Loaded>>,
+    loaded: Mutex<Option<Loaded<Shelf>>>,
+    packages: super::packages::Kept,
+    dlls: Mutex<FxHashMap<PathBuf, Option<Arc<Dll>>>>,
+    rack: Mutex<Option<Arc<Rack>>>,
+    sharp: Mutex<Option<Loaded<Rack>>>,
+    /// Names that will be asked for in C#.
+    coming: Mutex<FxHashSet<Name>>,
+}
+
+/// Where classes are read from.
+trait Source: Sync + Send {
+    /// The class that goes by this number, and by this name if there is one.
+    fn class(&self, key: u64, name: &str, asked: &Asks) -> Option<(String, Class)>;
 }
 
 /// The JDK and the jars of one project.
@@ -46,8 +59,10 @@ impl Shelf {
             None => self.jdk.as_ref()?.has(class).then_some(Place::Jdk),
         }
     }
+}
 
-    fn read(&self, class: &str, asked: &Asks) -> Option<(String, Class)> {
+impl Source for Shelf {
+    fn class(&self, _: u64, class: &str, asked: &Asks) -> Option<(String, Class)> {
         let package = hash(class.rsplit_once('/').map_or("", |c| c.0));
         let near = asked.packages.contains(&package);
         let who = |open, whole| Asker { names: &asked.names, near, open, whole };
@@ -79,9 +94,8 @@ struct Asks {
 
 /// What was read, for which files. Reading for one version of the project and then for
 /// the next, only the files that differ have something to ask, and mostly nothing new.
-#[derive(Clone)]
-struct Loaded {
-    shelf: Arc<Shelf>,
+struct Loaded<S> {
+    shelf: Arc<S>,
     asks: Arc<Asks>,
     /// The classes the project declares itself.
     own: FxHashSet<u64>,
@@ -92,7 +106,15 @@ struct Loaded {
     files: Arc<Vec<(String, Arc<FileFacts>)>>,
 }
 
-impl Loaded {
+impl<S> Clone for Loaded<S> {
+    fn clone(&self) -> Self {
+        let Loaded { shelf, asks, own, seen, left, files } = self;
+        let (shelf, asks, left, files) = (shelf.clone(), asks.clone(), left.clone(), files.clone());
+        Loaded { shelf, asks, own: own.clone(), seen: seen.clone(), left, files }
+    }
+}
+
+impl<S> Loaded<S> {
     /// Would reading again for this find nothing new?
     fn covers(&self, a: &Asks) -> bool {
         a.packages.is_subset(&self.asks.packages)
@@ -149,14 +171,28 @@ pub fn java(root: &Path, files: &[(&str, &Arc<FileFacts>)], disk: &Disk, kept: &
     if !whole && shelf.index.is_empty() {
         return (Arc::default(), false);
     }
+    let files = fetch(&kept.loaded, shelf, &ours, own, asks);
+    (files, whole)
+}
+
+type Files = Arc<Vec<(String, Arc<FileFacts>)>>;
+
+/// The classes that these files lead to, going on from what was read before.
+fn fetch<S: Source>(
+    kept: &Mutex<Option<Loaded<S>>>,
+    shelf: Arc<S>,
+    ours: &[(&str, &Arc<FileFacts>)],
+    own: FxHashSet<u64>,
+    asks: impl Fn(&[(&str, &Arc<FileFacts>)], &S, &FxHashSet<u64>) -> Asks,
+) -> Files {
     let place = |f: &Arc<FileFacts>| Arc::as_ptr(f) as usize;
     // Asking goes on from what was asked before, but not for ever.
-    let old = kept.loaded.lock().expect("classes").clone();
+    let old = kept.lock().expect("classes").clone();
     let old = old.filter(|l| Arc::ptr_eq(&l.shelf, &shelf) && own.is_subset(&l.own) && l.seen.len() <= 2 * ours.len() + 100);
     let fresh = ours.iter().filter(|(_, f)| old.as_ref().is_none_or(|l| !l.seen.contains_key(&place(f))));
     let fresh: Vec<(&str, &Arc<FileFacts>)> = fresh.copied().collect();
     if let Some(l) = old.as_ref().filter(|_| fresh.is_empty()) {
-        return (l.files.clone(), whole);
+        return l.files.clone();
     }
     let mut asks = asks(&fresh, &shelf, old.as_ref().map_or(&own, |l| &l.own));
     crate::project::trace("asks");
@@ -177,8 +213,8 @@ pub fn java(root: &Path, files: &[(&str, &Arc<FileFacts>)], disk: &Disk, kept: &
     };
     crate::project::trace("classes");
     let files = l.files.clone();
-    *kept.loaded.lock().expect("classes") = Some(l);
-    (files, whole)
+    *kept.lock().expect("classes") = Some(l);
+    files
 }
 
 /// The classes the project declares itself.
@@ -337,11 +373,12 @@ fn classes(n: &Nom, shelf: &Shelf, own: &FxHashSet<u64>) -> Vec<Str> {
     out
 }
 
-fn load(shelf: Arc<Shelf>, asks: Asks, own: FxHashSet<u64>, seen: FxHashMap<usize, Arc<FileFacts>>) -> Loaded {
+fn load<S: Source>(shelf: Arc<S>, asks: Asks, own: FxHashSet<u64>, seen: FxHashMap<usize, Arc<FileFacts>>) -> Loaded<S> {
     let mut got: FxHashMap<u64, (Depth, Option<(String, Class)>)> = FxHashMap::default();
     let mut todo: Vec<(u64, Str, Depth)> = asks.classes.iter().map(|(h, c)| (*h, c.clone(), Depth::All)).collect();
     while !todo.is_empty() {
-        let read: Vec<_> = todo.into_par_iter().map(|(h, c, d)| (h, d, (!got.contains_key(&h)).then(|| shelf.read(&c, &asks)))).collect();
+        let read: Vec<_> =
+            todo.into_par_iter().map(|(h, c, d)| (h, d, (!got.contains_key(&h)).then(|| shelf.class(h, &c, &asks)))).collect();
         let mut next: FxHashMap<u64, (Str, Depth)> = FxHashMap::default();
         let mut turned: Vec<(u64, Depth)> = vec![];
         for (h, d, c) in read {
@@ -354,8 +391,7 @@ fn load(shelf: Arc<Shelf>, asks: Asks, own: FxHashSet<u64>, seen: FxHashMap<usiz
         }
         for (h, was) in turned {
             let (now, Some((_, c))) = &got[&h] else { continue };
-            let mut want = |c: &Str, d: Depth| {
-                let k = hash(c);
+            let mut want = |k: u64, c: &Str, d: Depth| {
                 if d > got.get(&k).map_or(Depth::None, |g| g.0) {
                     let n = next.entry(k).or_insert_with(|| (c.clone(), d));
                     n.1 = n.1.max(d);
@@ -365,10 +401,10 @@ fn load(shelf: Arc<Shelf>, asks: Asks, own: FxHashSet<u64>, seen: FxHashMap<usiz
                 continue;
             }
             for m in &c.mentions {
-                want(&m.class, if *now == Depth::All { m.kin.max(m.all) } else { m.kin });
+                want(m.key, &m.class, if *now == Depth::All { m.kin.max(m.all) } else { m.kin });
             }
             if *now == Depth::All {
-                c.inner.iter().filter(|(n, _)| asks.names.contains(n)).for_each(|(_, c)| want(c, Depth::All));
+                c.inner.iter().filter(|(n, ..)| asks.names.contains(n)).for_each(|(_, k, c)| want(*k, c, Depth::All));
             }
         }
         todo = next.into_iter().map(|(h, (c, d))| (h, c, d)).collect();
@@ -378,4 +414,285 @@ fn load(shelf: Arc<Shelf>, asks: Asks, own: FxHashSet<u64>, seen: FxHashMap<usiz
     let left = all.iter().flat_map(|(_, c)| c.left.iter().copied().chain(c.inner.iter().map(|i| i.0))).collect::<FxHashSet<_>>();
     let files = all.into_iter().map(|(p, c)| (p, c.facts)).collect::<Vec<_>>();
     Loaded { shelf, asks: asks.into(), own, seen, left: left.into(), files: files.into() }
+}
+
+// ── C# ────────────────────────────────────────────────────────────────────
+
+/// The assemblies a .NET solution is compiled with.
+struct Rack {
+    libs: Vec<super::packages::Lib>,
+    dlls: Vec<Option<Arc<Dll>>>,
+    /// How many of them every unit sees.
+    core: usize,
+    /// Type -> assembly and row; of two assemblies with it, the first.
+    index: FxHashMap<u64, (u32, u32)>,
+    /// Functions added to types elsewhere: the types they are in, with the spaces of those.
+    adds: FxHashMap<Name, Vec<(u64, u64)>>,
+    spaces: FxHashSet<u64>,
+    /// Paths that lead to a space.
+    ways: FxHashSet<u64>,
+    /// A file that has all the spaces, and nothing in them.
+    map: (String, Arc<FileFacts>),
+}
+
+impl Source for Rack {
+    fn class(&self, key: u64, _: &str, asked: &Asks) -> Option<(String, Class)> {
+        let (d, row) = *self.index.get(&key)?;
+        let (dll, lib) = (self.dlls.get(d as usize)?.as_ref()?, self.libs.get(d as usize)?);
+        let from = if (d as usize) < self.core { 0 } else { lib.stem };
+        let who = Asker { names: &asked.names, near: false, open: !lib.sure, whole: false };
+        let c = dll.class(row, from, &who)?;
+        Some((format!("{}/{row}", lib.path.file_name()?.to_string_lossy()), c))
+    }
+}
+
+impl Rack {
+    fn new(found: &super::packages::Found, own: &FxHashSet<Name>, kept: &Kept) -> Arc<Rack> {
+        let open = |l: &super::packages::Lib| -> Option<Arc<Dll>> {
+            // What is made here is not what was made of it before.
+            if own.contains(&l.stem) {
+                return None;
+            }
+            if let Some(d) = kept.dlls.lock().expect("assemblies").get(&l.path) {
+                return d.clone();
+            }
+            let d = Dll::open(&l.path).map(Arc::new);
+            kept.dlls.lock().expect("assemblies").insert(l.path.clone(), d.clone());
+            d
+        };
+        let dlls: Vec<Option<Arc<Dll>>> = found.libs.par_iter().map(open).collect();
+        let same = |r: &Arc<Rack>| {
+            let all = r.dlls.iter().zip(&dlls).all(|(a, b)| a.as_ref().map(Arc::as_ptr) == b.as_ref().map(Arc::as_ptr));
+            r.libs == found.libs && r.core == found.core && all
+        };
+        if let Some(r) = kept.rack.lock().expect("assemblies").as_ref().filter(|r| same(r)) {
+            return r.clone();
+        }
+        let (mut index, mut adds) = (FxHashMap::default(), FxHashMap::<Name, Vec<(u64, u64)>>::default());
+        index.reserve(dlls.iter().flatten().map(|d| d.types.len()).sum());
+        let mut map = Reader::new(Lang::CSharp, "");
+        let (mut spaces, mut ways) = (FxHashSet::default(), FxHashSet::default());
+        for (i, d) in dlls.iter().enumerate().filter_map(|(i, d)| Some((i as u32, d.as_ref()?))) {
+            d.types.iter().for_each(|(k, row)| _ = index.entry(*k).or_insert((i, *row)));
+            for (n, t, s) in &d.adds {
+                let to = adds.entry(*n).or_default();
+                if to.last() != Some(&(*t, *s)) {
+                    to.push((*t, *s));
+                }
+            }
+            for s in &d.spaces {
+                let path = parts(s);
+                if spaces.insert(key(&path)) {
+                    (0..=path.len()).for_each(|k| _ = ways.insert(key(&path[..k])));
+                    map.n.spaces.push(Space { path: s.clone(), ..Default::default() });
+                }
+            }
+        }
+        let map = ("library/spaces.cs".to_string(), Arc::new(map.done().fit()));
+        let r = Arc::new(Rack { libs: found.libs.clone(), dlls, core: found.core, index, adds, spaces, ways, map });
+        *kept.rack.lock().expect("assemblies") = Some(r.clone());
+        r
+    }
+}
+
+/// Types that are part of the language, whether named or not.
+const KNOWN: &str = "System.Object System.String System.ValueType System.Enum System.Array System.Attribute System.Exception System.Type \
+System.Delegate System.MulticastDelegate System.Nullable`1 System.SByte System.Byte System.Int16 System.UInt16 System.Int32 System.UInt32 \
+System.Int64 System.UInt64 System.IntPtr System.UIntPtr System.Single System.Double System.Decimal System.Boolean System.Char System.Index \
+System.Range System.Span`1 System.ReadOnlySpan`1 System.IDisposable System.IAsyncDisposable System.FormattableString System.Tuple \
+System.Collections.IEnumerable System.Collections.IEnumerator System.Collections.IList System.Collections.Generic.IEnumerable`1 \
+System.Collections.Generic.IEnumerator`1 System.Collections.Generic.IAsyncEnumerable`1 System.Collections.Generic.IAsyncEnumerator`1 \
+System.Collections.Generic.IList`1 System.Collections.Generic.ICollection`1 System.Collections.Generic.IReadOnlyList`1 \
+System.Collections.Generic.IReadOnlyCollection`1 System.Collections.Generic.KeyValuePair`2 System.Linq.IQueryable`1 \
+System.Linq.Expressions.Expression`1 System.Linq.Expressions.LambdaExpression System.Threading.Tasks.Task System.Threading.Tasks.Task`1 \
+System.Threading.Tasks.ValueTask System.Threading.Tasks.ValueTask`1";
+
+/// Names that are used without being written.
+const SILENT: [&str; 17] = [
+    "GetAwaiter",
+    "GetResult",
+    "GetEnumerator",
+    "GetAsyncEnumerator",
+    "Current",
+    "MoveNext",
+    "Deconstruct",
+    "this[]",
+    "op_Implicit",
+    "Invoke",
+    "Value",
+    "HasValue",
+    "GetValueOrDefault",
+    "Add",
+    "Dispose",
+    "DisposeAsync",
+    "Length",
+];
+
+fn is_sharp(f: &FileFacts) -> bool {
+    f.nom.as_deref().is_some_and(|n| n.lang == Lang::CSharp)
+}
+
+/// Notes the names in files that will be asked about, so that they are asked for at once.
+pub fn foresee(files: &[(&str, &Arc<FileFacts>)], kept: &Kept) {
+    let all: Vec<&Nom> = files.iter().filter(|f| is_sharp(f.1)).filter_map(|f| f.1.nom.as_deref()).collect();
+    let all: Vec<FxHashSet<Name>> = all.par_iter().map(|n| words(n)).collect();
+    kept.coming.lock().expect("names").extend(all.into_iter().flatten());
+}
+
+/// Every name a file uses for anything.
+fn words(n: &Nom) -> FxHashSet<Name> {
+    let mut names: FxHashSet<Name> = FxHashSet::default();
+    for e in &n.exs {
+        if let E::Name(x, _) | E::Member(_, x) | E::Handle(_, x) | E::Of(x, _) = e {
+            names.insert(*x);
+        }
+    }
+    names.extend(n.tys.iter().flat_map(|t| if let T::Path(p, ..) = t { &p[..] } else { &[] }));
+    names.extend(n.funs.iter().map(|f| f.name));
+    names.extend(n.types.iter().flat_map(|t| t.members.iter().map(|m| m.name)));
+    names.extend(n.spaces.iter().flat_map(|s| &s.imports).chain(&n.common).flat_map(|i| parts(&i.path)));
+    names
+}
+
+/// The units of a .NET solution, and what its files lead to in the assemblies they are compiled
+/// with. What is written down of .NET stands in where that is not installed.
+pub fn csharp(root: &Path, files: &[(&str, &Arc<FileFacts>)], disk: &Disk, kept: &Kept) -> Vec<(String, Arc<FileFacts>)> {
+    let ours: Vec<(&str, &Arc<FileFacts>)> = files.iter().copied().filter(|(_, f)| is_sharp(f)).collect();
+    let (mut units, mut needs) = (vec![], vec![]);
+    for (path, facts, need) in units::read(root, ours.iter().copied(), disk) {
+        units.push((path, facts));
+        needs.push(need);
+    }
+    crate::project::trace("units");
+    let found = super::packages::find(root, &needs, &kept.packages);
+    crate::project::trace("packages");
+    let whole = found.core > 0;
+    // One of ours that comes as a package too may not be as it is here.
+    let names: Vec<Str> = units.iter().filter_map(|u| Some(u.1.nom.as_ref()?.unit.as_ref()?.name.clone())).collect();
+    let made: FxHashSet<Name> = names.iter().map(|n| super::packages::stem_of(n)).collect();
+    for ((_, f), got) in units.iter_mut().zip(&found.units) {
+        let Some(n) = &mut f.nom else { continue };
+        let old = n.unit.as_ref().is_some_and(|u| u.old);
+        // They do so only where the SDK does.
+        if !n.common.is_empty() {
+            n.common.extend(got.uses.iter().map(|p| Import { path: p.clone(), name: None, members: false }));
+        }
+        if let Some(u) = &mut n.unit {
+            (u.read, u.known, u.libs) = (whole, got.known && !old, got.libs.clone());
+            (u.lost, u.adds, u.blind) = (got.lost.clone(), got.adds.clone(), got.blind);
+            u.lost.extend(names.iter().filter(|n| got.libs.contains(&super::packages::stem_of(n))).cloned());
+        }
+    }
+    let units = units.into_iter().map(|(p, f)| (p, Arc::new(f)));
+    if !whole {
+        return units.chain(library(Lang::CSharp)).collect();
+    }
+    let units: Vec<(String, Arc<FileFacts>)> = units.collect();
+    let rack = Rack::new(&found, &made, kept);
+    crate::project::trace("assemblies");
+    // What every file of some unit imports.
+    let all = units.iter().map(|u| &u.1).chain(ours.iter().map(|f| f.1)).filter_map(|f| f.nom.as_deref());
+    let mut common: Vec<Vec<Name>> = all.flat_map(|n| &n.common).map(|i| parts(i.path.trim_start_matches(csharp::ROOT))).collect();
+    common.sort_unstable();
+    common.dedup();
+    let files = fetch(&kept.sharp, rack.clone(), &ours, FxHashSet::default(), |fresh, rack, _| asks_sharp(fresh, rack, &common, kept));
+    units.into_iter().chain(built_in(Lang::CSharp)).chain([rack.map.clone()]).chain(files.iter().cloned()).collect()
+}
+
+fn asks_sharp(ours: &[(&str, &Arc<FileFacts>)], rack: &Rack, common: &[Vec<Name>], kept: &Kept) -> Asks {
+    let noms: Vec<&Nom> = ours.iter().filter_map(|(_, f)| f.nom.as_deref()).collect();
+    let each: Vec<(FxHashSet<Name>, FxHashSet<u64>)> = noms
+        .par_iter()
+        .map(|n| {
+            let names = words(n);
+            let classes = types(n, &names, rack, common);
+            (names, classes)
+        })
+        .collect();
+    let mut a = Asks::default();
+    a.names.extend(SILENT.map(name));
+    a.names.extend(kept.coming.lock().expect("names").iter());
+    let known = KNOWN.split_whitespace().map(|p| key(&parts(p)));
+    a.classes.extend(known.filter(|k| rack.index.contains_key(k)).map(|k| (k, Str::default())));
+    for (names, classes) in each {
+        a.names.extend(names);
+        a.classes.extend(classes.into_iter().map(|k| (k, Str::default())));
+    }
+    a
+}
+
+/// The types outside the project that one of its files may mean.
+fn types(n: &Nom, names: &FxHashSet<Name>, rack: &Rack, common: &[Vec<Name>]) -> FxHashSet<u64> {
+    let mut out: FxHashSet<u64> = FxHashSet::default();
+    // Goes along a path as far as it leads somewhere.
+    let follow = |from: u64, path: &[Name], out: &mut FxHashSet<u64>| {
+        let mut at = from;
+        for p in path {
+            at = step(at, *p);
+            if rack.index.contains_key(&at) {
+                out.insert(at);
+            } else if !rack.ways.contains(&at) {
+                break;
+            }
+        }
+        at
+    };
+    let top = key(&[]);
+    // The spaces around, and those that are imported.
+    let (mut around, mut spaces) = (vec![top], FxHashSet::default());
+    for s in &n.spaces {
+        let path = parts(&s.path);
+        around.extend((1..=path.len()).map(|k| key(&path[..k])));
+    }
+    around.sort_unstable();
+    around.dedup();
+    around.retain(|a| rack.ways.contains(a));
+    spaces.extend(around.iter().copied());
+    let own: Vec<Vec<Name>> = n.spaces.iter().flat_map(|s| &s.imports).map(|i| parts(i.path.trim_start_matches(csharp::ROOT))).collect();
+    for path in own.iter().chain(common) {
+        for a in &around {
+            spaces.insert(follow(*a, path, &mut out));
+        }
+    }
+    spaces.retain(|s| rack.spaces.contains(s));
+    let mut firsts: FxHashSet<Name> = FxHashSet::default();
+    // `System.Text.Encoding.UTF8`: where each part of it leads to.
+    let mut chains: FxHashMap<Ix, Vec<u64>> = FxHashMap::default();
+    for (i, e) in n.exs.iter().enumerate() {
+        let (from, x) = match e {
+            E::Name(x, _) => {
+                firsts.insert(*x);
+                (&around[..], *x)
+            }
+            E::Member(o, x) => match chains.get(o) {
+                Some(c) => (&c[..], *x),
+                None => continue,
+            },
+            _ => continue,
+        };
+        let to: Vec<u64> = from.iter().map(|a| step(*a, x)).collect();
+        out.extend(to.iter().filter(|k| rack.index.contains_key(k)));
+        let to: Vec<u64> = to.into_iter().filter(|k| rack.ways.contains(k)).collect();
+        if !to.is_empty() {
+            chains.insert(i as Ix, to);
+        }
+    }
+    for t in &n.tys {
+        if let T::Path(p, ..) = t
+            && let Some(first) = p.first()
+        {
+            firsts.insert(*first);
+            if p.len() > 1 {
+                around.iter().for_each(|a| _ = follow(*a, p, &mut out));
+            }
+        }
+    }
+    for x in &firsts {
+        out.extend(spaces.iter().map(|s| step(*s, *x)).filter(|k| rack.index.contains_key(k)));
+    }
+    for x in names {
+        let all = rack.adds.get(x).into_iter().flatten();
+        out.extend(all.filter(|(_, s)| spaces.contains(s)).map(|(t, _)| *t));
+    }
+    out
 }

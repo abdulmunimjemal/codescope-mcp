@@ -1686,7 +1686,15 @@ impl<'s> CSharp<'s> {
     fn wants(&mut self, e: Ix, w: Wanted) {
         match self.r.n.exs[e as usize].clone() {
             E::Lambda(f) => self.r.n.funs[f as usize].wanted = Some(w),
-            E::Any(xs) => xs.iter().for_each(|x| self.wants(*x, w)),
+            // `a ? b : new(..)` makes one of what `b` is.
+            E::Any(xs) => {
+                let n = &self.r.n;
+                let made = |x: Ix| matches!(n.exs[x as usize], E::New(t, _) if matches!(n.tys[t as usize], T::Goal(_)));
+                let says = |x: &Ix| !made(*x) && !matches!(n.exs[*x as usize], E::Lambda(_) | E::Prim(P::Nil) | E::As(0)) && *x != 0;
+                let like = xs.iter().copied().find(says).map(Wanted::Like);
+                let all: Vec<Wanted> = xs.iter().map(|x| like.filter(|_| made(*x)).unwrap_or(w)).collect();
+                xs.iter().zip(all).for_each(|(x, w)| self.wants(*x, w));
+            }
             E::Or(a, b) if b != 0 => {
                 self.wants(a, w);
                 self.wants(b, w);
