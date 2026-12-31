@@ -743,7 +743,9 @@ impl<'w, 'a> Names<'w, 'a> {
             }
             match self.may_make(t, n) {
                 Some(true) => out.unknown = true,
-                Some(false) => out.made = true,
+                // Another version of a crate may be made in another way.
+                Some(false) if w.is_own(w.inst(t).file) => out.made = true,
+                Some(false) => out.unknown = true,
                 None => {}
             }
             let all = self.globs(t);

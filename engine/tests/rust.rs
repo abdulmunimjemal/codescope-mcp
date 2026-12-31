@@ -336,7 +336,16 @@ pub fn async_too() -> impl std::future::Future<Output = Option<String>> {
     r.commit();
     r.edit("src/lib.rs", "getter!(Point, made, 7);", "getter!(Point, done, 7);");
     let t = r.check();
-    assert!(!t.contains("built"), "{t}");
+    assert!(t.contains("nothing called `made`") && !t.contains("`built`") && !t.contains("`get`"), "{t}");
+    r.undo();
+
+    // Of two `let`s the one for this machine is meant.
+    r.write(
+        "src/both.rs",
+        "pub struct A;\npub struct B;\nimpl A { pub fn stop(&self, a: u32) {} }\nimpl B { pub fn stop(&self) {} }\npub fn f() {\n    #[cfg(not(windows))]\n    let t = A;\n    #[cfg(windows)]\n    let t = B;\n    #[cfg(not(windows))]\n    t.stop(1);\n    #[cfg(windows)]\n    t.stop();\n}\n",
+    );
+    r.edit("src/lib.rs", "macro_rules! getter", "pub mod both;\nmacro_rules! getter");
+    quiet(&r.check());
     r.undo();
 
     // One form for this build changes, the other stays.

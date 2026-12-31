@@ -2713,8 +2713,15 @@ impl<'w, 'a> Infer<'w, 'a> {
             want
         };
         let mut out = UNIT;
+        // Of a statement with a `#[cfg]`: how many names there were before it, and whether it counts.
+        let mut under: Option<(usize, Option<bool>)> = None;
         for (i, s) in all.iter().enumerate() {
+            let (cond, before) = (under.take(), out);
             match s {
+                Stmt::If(line) => {
+                    under = Some((self.locals.len(), self.w.there(self.f, *line)));
+                    continue;
+                }
                 Stmt::Let { pat, ty, init, or } => {
                     let said = ty.map(|t| self.lower(self.f, t, true));
                     let got = init.map(|e| self.ex(e, said.unwrap_or(UNKNOWN)));
@@ -2752,6 +2759,18 @@ impl<'w, 'a> Infer<'w, 'a> {
                         UNIT
                     };
                 }
+            }
+            if let Some((n, there)) = cond {
+                match there {
+                    Some(true) => {}
+                    Some(false) => self.locals.truncate(n),
+                    None => self.locals[n..].iter_mut().for_each(|l| l.1 = UNKNOWN),
+                }
+                out = match there {
+                    Some(true) => out,
+                    _ if i + 1 == all.len() => UNKNOWN,
+                    _ => before,
+                };
             }
         }
         self.locals.truncate(n);
@@ -3219,7 +3238,7 @@ impl<'w, 'a> Infer<'w, 'a> {
         }
         if let Some(g) = gid(self.w, f)
             && self.w.is_own(f.file)
-            && !(it.dim && self.w.there(f.file, it.line) != Some(true))
+            && self.w.there(f.file, it.line) == Some(true)
         {
             self.out.misfits.push((rf, g, passes(given, takes)));
         }

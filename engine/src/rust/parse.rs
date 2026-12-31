@@ -3262,6 +3262,7 @@ impl<'s> P<'s> {
         if self.i >= end {
             return Ok(());
         }
+        let first = self.t().line;
         if self.at(LET) || self.at(SUPER) && self.at_n(1, LET) {
             self.i += 1 + self.at(SUPER) as usize;
             let pat = self.pattern()?;
@@ -3269,6 +3270,7 @@ impl<'s> P<'s> {
             let init = if self.eat_sign("=") { Some(self.expr()?) } else { None };
             let or = if self.eat(ELSE) { Some(self.block(BlockKind::Plain)?) } else { None };
             self.note_dim(&a);
+            all.extend(a.dim.then_some(Stmt::If(first)));
             all.push(Stmt::Let { pat, ty, init, or });
             return self.want_sign(";");
         }
@@ -3303,6 +3305,7 @@ impl<'s> P<'s> {
         if !semi && self.i < end && self.toks[self.i - 1].k != K::Close(b'}') {
             return self.fail();
         }
+        all.extend(a.dim.then_some(Stmt::If(first)));
         all.push(Stmt::Ex(e, semi || self.i < end));
         Ok(())
     }

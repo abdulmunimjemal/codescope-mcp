@@ -421,6 +421,8 @@ pub enum Stmt {
     },
     /// An expression, and whether a `;` follows.
     Ex(Ix, bool),
+    /// The next one has a `#[cfg]`, and stands on this line.
+    If(u32),
 }
 
 #[derive(Debug, Clone)]
