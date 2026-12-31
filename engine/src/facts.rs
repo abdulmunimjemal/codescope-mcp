@@ -94,6 +94,8 @@ pub enum Ex {
     InView(ExId, Name),
     /// Vue: what markup sees of it, which is the `.value` of a `Ref`.
     Shown(ExId),
+    /// Here it is known to be made by this class: `if (e instanceof Foo) { e }`.
+    Narrowed(ExId, ExId),
     /// One element of an iterable (`for (const x of xs)`).
     Elem(ExId),
     Array(Box<[ExId]>),

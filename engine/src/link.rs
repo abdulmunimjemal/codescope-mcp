@@ -1301,7 +1301,9 @@ impl<'g, 'a> Eval<'g, 'a> {
                 }
                 if absent && !self.opened {
                     out.absent.push((f, i as u32));
-                } else if (!unknown && self.is_inherited(f, r) || facts.py && self.is_only_assigned(f, r)) && !self.is_beside(f, r) {
+                } else if ((!unknown || self.is_on_shared(f, r)) && self.is_inherited(f, r) || facts.py && self.is_only_assigned(f, r))
+                    && !self.is_beside(f, r)
+                {
                     out.inherited.push((f, i as u32));
                 }
             } else if self.is_partial(f, r) {
@@ -2683,6 +2685,13 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let v = self.ex(f, *o);
                 self.elem(v)
             }
+            Ex::Narrowed(o, class) => {
+                let v = self.ex(f, *o);
+                match (v.0, self.ex(f, *class).0) {
+                    (N::Unknown, N::Static(g)) => self.inst(*g, &[]),
+                    _ => v,
+                }
+            }
             Ex::Shown(o) => {
                 let v = self.ex(f, *o);
                 self.shown(v)
@@ -4013,7 +4022,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                     v = self.constructor(g);
                 }
                 let (at, fs) = match *v.0 {
-                    N::Fn(..) => return false,
+                    N::Fn(..) | N::StdFn(Std::Array, PUSH | UNSHIFT, _) => return false,
                     N::Over(g, _) => (g.file, &self.def(g).funcs),
                     N::Shape(f, s, _) => (f, &self.facts(f).shapes[s as usize].calls),
                     N::Inst(g, _) if let Some(s) = self.def(g).shape => (g.file, &self.facts(g.file).shapes[s as usize].calls),
@@ -4257,6 +4266,29 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
     }
 
+    /// Is all that is open about this class that the runtime adds to `Error` and its like?
+    fn is_on_shared(&mut self, f: u32, r: &Ref) -> bool {
+        let Target::Ex(e) = r.target else { return false };
+        let facts = self.facts(f);
+        let Ex::Member(o, _) = facts.exs[e as usize] else { return false };
+        if facts.py || facts.go || self.amb.added_to.is_empty() || self.is_narrowed(f, o) {
+            return false;
+        }
+        let (mut v, mut n) = (self.ex(f, o), 0);
+        while let N::Inst(g, args) = *v.0 {
+            if self.amb.added_to.contains(&g) {
+                return n > 0;
+            }
+            if self.def(g).kind != Kind::Class || n > 8 {
+                return false;
+            }
+            let env = self.bind(g.file, &self.def(g).tparams, args);
+            let [up] = self.bases(g, env)[..] else { return false };
+            (v, n) = (up, n + 1);
+        }
+        false
+    }
+
     fn is_partial(&mut self, f: u32, r: &Ref) -> bool {
         let Target::Ex(e) = r.target else {
             return false;
@@ -4322,6 +4354,13 @@ impl<'g, 'a> Eval<'g, 'a> {
             match facts.exs[at as usize] {
                 Ex::This(c) => break Checked::This(c),
                 Ex::Sym(s) => break Checked::Sym(s),
+                // Here it is known what the check found.
+                Ex::Narrowed(o, _) => {
+                    if *self.ex(f, o).0 == N::Unknown {
+                        return false;
+                    }
+                    at = o;
+                }
                 Ex::Member(o, n) => {
                     at = o;
                     path.push(n);

@@ -1888,3 +1888,25 @@ fn java_methods_that_run_off_their_end() {
         assert!(s.contains(&format!("Bad.java:{line}:")), "{line}: {t}");
     }
 }
+
+/// What a check says a caught error is, and what goes into a list.
+#[test]
+fn typescript_knows_what_a_check_found() {
+    let r = Repo::with(&[
+        ("tsconfig.json", "{\"compilerOptions\":{\"strict\":true}}"),
+        ("errors.ts", "export class Odd extends Error {\n  get more() { return 1 }\n}\nexport interface Block { code: string }\n"),
+        (
+            "a.ts",
+            "import { Block, Odd } from './errors'\nexport function run(s: string, x: unknown, y: any) {\n  const blocks: Block[] = []\n  blocks.push({ code: s })\n  try { s = s.slice(1) } catch (error) {\n    if (error instanceof Odd) { return error.more }\n    return s\n  }\n  Promise.resolve(1).catch((error) => error instanceof Odd && error.more)\n  if (x instanceof Odd) return x.more\n  if (!(y instanceof Odd)) return y.anything\n  return y.more\n}\n",
+        ),
+    ]);
+    r.edit("errors.ts", "get more", "get less");
+    r.edit("errors.ts", "code: string", "code: string; line: number");
+    let t = r.check();
+    let gone = section(&t, "BROKEN");
+    for at in ["a.ts:6", "a.ts:9", "a.ts:10", "a.ts:12"] {
+        assert!(gone.contains(&format!("{at}:")), "{at}: {t}");
+    }
+    assert!(!t.contains("a.ts:11:"), "{t}");
+    assert!(section(&t, "MISSING A MEMBER").contains("a.ts:4"), "{t}");
+}
