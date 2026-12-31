@@ -1758,7 +1758,8 @@ impl<'w, 'g> Eval<'w, 'g> {
                 for (p, v) in params.iter().zip(&lam.params) {
                     if let Some(t) = self.w.nom(f).vars[*v as usize].ty {
                         let t = self.ty(f, t);
-                        if !matches!(p, V::Param(..)) && !self.alike(p, &t) {
+                        // `Predicate<? extends Throwable>` takes `(IOException e) -> ..` too.
+                        if !matches!(p, V::Param(..)) && !self.alike(p, &t) && self.fit(p, &t).is_none() {
                             return None;
                         }
                     }
