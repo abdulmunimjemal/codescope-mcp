@@ -68,6 +68,7 @@ pub fn declarations(path: &str, text: &str) -> FileFacts {
 
 fn usable(mut f: FileFacts) -> FileFacts {
     let mut specs: Vec<Str> = f.stars.clone();
+    specs.extend(f.ambient.iter().filter_map(|(s, _)| s.clone()));
     let mut need = |s: &Str| {
         if !specs.contains(s) {
             specs.push(s.clone());
@@ -96,6 +97,7 @@ fn usable(mut f: FileFacts) -> FileFacts {
             need(s)
         }
     });
+    f.idle = f.specs.iter().filter(|s| s.starts_with('.') && !specs.contains(s)).cloned().collect();
     f.specs = specs;
     f.refs = vec![];
     f.given = vec![];
@@ -166,12 +168,18 @@ fn read(path: &str, text: &str, inner: bool) -> FileFacts {
     };
     x.f.exs.push(Ex::Unknown);
     x.f.exs.push(Ex::Prim);
+    x.f.exs.push(Ex::Num);
+    x.f.exs.push(Ex::Nil);
+    x.f.exs.push(Ex::Sum);
     x.f.tys.push(Ty::Unknown);
     x.f.tys.push(Ty::Prim);
     for c in &program.comments {
         let t = &text[c.span.start as usize..c.span.end as usize];
         if t.contains("@ts-expect-error") || t.contains("@ts-ignore") {
+            // It speaks about the next line of code, past other comments.
             let l = x.line(c.span.end) + 1;
+            let below = text.lines().skip(l as usize - 1).take_while(|l| l.trim().is_empty() || l.trim_start().starts_with("//")).count();
+            let l = l + below as u32;
             x.f.excused.push(l);
         }
         x.f.quiet.push((c.span.start, c.span.end));
@@ -181,6 +189,7 @@ fn read(path: &str, text: &str, inner: bool) -> FileFacts {
             x.f.jsx = s.split_whitespace().next().map(Into::into);
         }
     }
+    x.f.is_module = is_module;
     x.visit_program(program);
     if inner {
         // Everything in there can be imported, said or not, unless `export = x` says what.
@@ -225,6 +234,9 @@ fn line_starts(text: &str) -> Vec<u32> {
 
 const EX_UNKNOWN: ExId = 0;
 const EX_PRIM: ExId = 1;
+const EX_NUM: ExId = 2;
+const EX_NIL: ExId = 3;
+const EX_SUM: ExId = 4;
 const TY_UNKNOWN: TyId = 0;
 const TY_PRIM: TyId = 1;
 
@@ -841,20 +853,18 @@ impl<'s> X<'s> {
         match e {
             Expression::StringLiteral(s) => self.ex(Ex::Lit(nm(js(&s.value)))),
             Expression::TemplateLiteral(_) => self.ex(Ex::Str),
-            Expression::BooleanLiteral(_)
-            | Expression::NullLiteral(_)
-            | Expression::NumericLiteral(_)
-            | Expression::BigIntLiteral(_)
-            | Expression::RegExpLiteral(_)
-            | Expression::BinaryExpression(_)
+            Expression::BooleanLiteral(_) | Expression::NumericLiteral(_) | Expression::BigIntLiteral(_) => EX_NUM,
+            Expression::NullLiteral(_) => EX_NIL,
+            Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => EX_SUM,
+            Expression::BinaryExpression(_) | Expression::UpdateExpression(_) => EX_NUM,
+            Expression::RegExpLiteral(_)
             | Expression::UnaryExpression(_)
-            | Expression::UpdateExpression(_)
             | Expression::PrivateInExpression(_)
             | Expression::JSXElement(_)
             | Expression::JSXFragment(_) => EX_PRIM,
             Expression::Identifier(i) => match self.sym_of(i) {
                 Some(s) => self.ex(Ex::Sym(s)),
-                None if i.name == "undefined" => EX_PRIM,
+                None if i.name == "undefined" => EX_NIL,
                 None => self.ex(Ex::Global(nm(&i.name))),
             },
             Expression::ThisExpression(_) => self.ex(Ex::This(self.this)),

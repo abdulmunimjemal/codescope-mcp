@@ -903,3 +903,112 @@ fn typescript_leaves_unchecked_files_alone() {
     let t = r.check();
     assert!(section(&t, "NO SUCH MEMBER").contains("gone"), "{t}");
 }
+
+/// `atom(1)` is not `atom(read)`, however many signatures there are.
+#[test]
+fn typescript_picks_the_signature_a_plain_value_fits() {
+    let r = Repo::with(&[
+        ("package.json", "{}"),
+        (
+            "a.ts",
+            "export type Read<V> = (get: number) => V\nexport interface Atom<V> { read: Read<V> }\nexport interface Writable<V> extends Atom<V> { write: (v: V) => void }\nexport function atom<V>(read: Read<V>): Atom<V>\nexport function atom<V>(first: V): Writable<V>\nexport function atom(x: any): any { return x }\nexport function set<V>(a: Writable<V>, v: V) { a.write(v) }\ntype Maybe<C extends ((v: number) => number) | undefined> = { name: string } & (C extends undefined ? { cb?: undefined } : { cb: C })\nexport declare function build<C extends ((v: number) => number) | undefined>(o: Maybe<C>): string\n",
+        ),
+        (
+            "b.ts",
+            "import { atom, build, set } from './a'\nconst n = atom(1)\nset(n, 2)\nn.write(3)\nexport const done = build({ name: 'x' })\n",
+        ),
+    ]);
+    r.write("c.ts", "import { atom, build, set } from './a'\nconst n = atom(-1 * 2)\nset(n, 2)\nn.write(3)\nbuild({ name: 'y' })\n");
+    quiet(&r.check());
+    r.write("c.ts", "import { atom } from './a'\natom(1).written\natom((g) => g + 1).write\n");
+    let t = r.check();
+    let s = section(&t, "NO SUCH MEMBER");
+    assert!(s.contains("c.ts:2") && s.contains("c.ts:3"), "{t}");
+}
+
+/// What a library's side file adds to its own module counts.
+#[test]
+fn typescript_follows_what_a_library_adds_to_itself() {
+    let r = Repo::with(&[
+        ("package.json", "{}"),
+        (".gitignore", "node_modules\n"),
+        (
+            "node_modules/tst/package.json",
+            r#"{ "name": "tst", "types": "./dist/index.d.ts", "exports": { ".": { "types": "./dist/index.d.ts" } } }"#,
+        ),
+        (
+            "node_modules/tst/dist/core.d.ts",
+            "interface Expect { (x: unknown): void; any(): void }\ndeclare const expect: Expect;\nexport { Expect, expect };\n",
+        ),
+        (
+            "node_modules/tst/dist/more.d.ts",
+            "import { Expect } from './core.js';\ndeclare function task(): Expect;\ndeclare module \"tst\" {\n\tinterface Expect {\n\t\tsoft(): void\n\t}\n}\nexport { task as t };\n",
+        ),
+        ("node_modules/tst/dist/index.d.ts", "import { t as task } from './more.js';\nexport { Expect, expect } from './core.js';\n"),
+        ("a.ts", "import { expect } from 'tst'\nexpect.any()\n"),
+    ]);
+    r.edit("a.ts", "expect.any()", "expect.any()\nexpect.soft()\nexpect.hard()");
+    let t = r.check();
+    let s = section(&t, "NO SUCH MEMBER");
+    assert!(s.contains("a.ts:4") && !s.contains("a.ts:3"), "{t}");
+}
+
+/// Names in a class body, in the first loop of a comprehension, and as type parameters.
+#[test]
+fn python_scopes() {
+    let r = Repo::with(&[("app/__init__.py", ""), ("app/m.py", "X = 1\n")]);
+    r.write(
+        "app/n.py",
+        "import enum\nfrom app import __doc__\nfrom app.m import X\n\n\nclass Box:\n    COLOURS = {'a': 1}\n    NAMES = {k: X for k in COLOURS}\n\n    class Inner:\n        pass\n\n    class More(Inner):\n        pass\n\n\nE = enum.Enum('E', 'a b')\nprint(E.a, __doc__)\n",
+    );
+    quiet(&r.check());
+    r.write("app/n.py", "class Box:\n    COLOURS = [1]\n    BAD = [COLOURS for k in COLOURS]\n");
+    let t = r.check();
+    assert!(t.contains("app/n.py:3"), "{t}");
+}
+
+/// `x[-1]` and `x[1:]` of a class that says what each gives, and a package that shares its name.
+#[test]
+fn python_subscripts_and_shared_packages() {
+    let r = Repo::with(&[
+        ("pyproject.toml", "[project]\nname = 'acme'\n"),
+        (
+            "src/acme/tools/a.py",
+            "from __future__ import annotations\nfrom typing import overload\n\n\nclass Entry:\n    line = 1\n\n\nclass Trace:\n    @overload\n    def __getitem__(self, key: int) -> Entry: ...\n    @overload\n    def __getitem__(self, key: slice) -> Trace: ...\n    def __getitem__(self, key):\n        return self\n\n    def cut(self):\n        return self\n",
+        ),
+        ("src/acme/json/util.py", "def load():\n    return 1\n"),
+        (
+            "src/acme/b.py",
+            "import json\nfrom acme.tools.a import Trace\n\n\ndef run(t: Trace):\n    return json.dumps(t[-1].line), t[1:].cut()\n",
+        ),
+    ]);
+    r.edit("src/acme/b.py", "import json\n", "import json\nfrom acme.core import thing\n");
+    quiet(&r.check());
+    r.edit("src/acme/b.py", "t[-1].line", "t[-1].cut");
+    let t = r.check();
+    assert!(section(&t, "NO SUCH MEMBER").contains("cut"), "{t}");
+}
+
+/// Named types over interfaces and structs, `new` of a value, and type parameters read off methods.
+#[test]
+fn go_named_types_and_methods() {
+    if !go_is_here() {
+        return;
+    }
+    let r = Repo::with(&[
+        ("go.mod", "module x\n\ngo 1.24\n"),
+        (
+            "a.go",
+            "package x\n\nimport \"io\"\n\ntype Ctx interface{ Path() string }\n\ntype App struct{}\n\nfunc (a *App) Acquire() Ctx { return nil }\n\ntype Pool[C any] interface{ Acquire() C }\n\nfunc Take[C any](p Pool[C]) C { return p.Acquire() }\n\ntype failed error\n\ntype first struct{ io.Reader }\n\ntype second first\n",
+        ),
+        ("b.go", "package x\n\nfunc path() string { return Take(&App{}).Path() }\n"),
+    ]);
+    r.write(
+        "c.go",
+        "package x\n\nimport \"io\"\n\ntype holder struct {\n\terr error\n\tname *string\n}\n\nfunc keep(m any, r io.Reader) (holder, io.Reader) {\n\th := holder{}\n\tother := struct{ name string }{\"n\"}\n\tswitch m := m.(type) {\n\tcase failed:\n\t\th.err = m\n\t}\n\th.name = new(other.name)\n\treturn h, second{r}\n}\n",
+    );
+    quiet(&r.check());
+    r.edit("a.go", "Path() string", "Route() string");
+    let t = r.check();
+    assert!(t.contains("b.go:3"), "{t}");
+}

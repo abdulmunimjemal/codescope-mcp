@@ -68,6 +68,12 @@ pub enum Ex {
     Unknown,
     /// Literals and operators: a value that never has project members.
     Prim,
+    /// A number, or `true` or `false`.
+    Num,
+    /// `null` or `undefined`.
+    Nil,
+    /// `a + b`: a number or a string.
+    Sum,
     Str,
     /// A string literal.
     Lit(Name),
@@ -483,6 +489,10 @@ pub struct FileFacts {
     pub stars: Vec<Str>,
     /// Files a `.d.ts` asks for in its first lines: `./fs.d.ts`, `types:node`.
     pub wants: Vec<Str>,
+    /// Files next to a declaration file that it imports for no type of its own.
+    pub idle: Vec<Str>,
+    /// It has imports or exports, so its `declare module "x"` adds to an `x` that is there.
+    pub is_module: bool,
     /// `@ts-nocheck`
     pub unchecked: bool,
     /// It has JSX, and the package `@jsxImportSource` names, or nothing.

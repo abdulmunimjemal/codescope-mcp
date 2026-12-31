@@ -770,6 +770,33 @@ impl<'s> G<'s> {
         t
     }
 
+    /// Is this surely a value and not a type?
+    fn is_value(&self, e: &E<'s>) -> bool {
+        let named = |n: &Id<'s>| {
+            self.find(n.s).is_some_and(|s| {
+                let s = &self.f.syms[s as usize];
+                let kinds = |k: Kind| matches!(k, Kind::Variable | Kind::Function);
+                !matches!(s.src, SymSrc::Import(..) | SymSrc::TypeParam(..)) && s.defs.iter().all(|d| kinds(self.f.defs[*d as usize].kind))
+            })
+        };
+        match e {
+            E::Num
+            | E::Str
+            | E::Func(..)
+            | E::Lit(..)
+            | E::Slice(..)
+            | E::Assert(..)
+            | E::Same(_)
+            | E::Not(_)
+            | E::Recv(_)
+            | E::Ops(..) => true,
+            E::Name(n) => matches!(n.s, "true" | "false") || named(n),
+            E::Sel(x, _) | E::Index(x, _) | E::Star(x) | E::Paren(x) => self.is_value(x),
+            E::Call(c) => !matches!(&c.f, E::Name(n) if n.s == "new"),
+            _ => false,
+        }
+    }
+
     /// A type without noting that it was mentioned here.
     fn t_quiet(&mut self, e: &E<'s>) -> TyId {
         let n = self.f.refs.len();
@@ -997,7 +1024,11 @@ impl<'s> G<'s> {
             let mut xs = vec![];
             let mut made = None;
             for (i, a) in c.args.iter().enumerate() {
-                if i == 0 && matches!(n.s, "new" | "make") {
+                if i == 0 && n.s == "new" && self.is_value(a) {
+                    // `new(x)` of a value, since Go 1.26: a pointer to a copy.
+                    let v = self.e(a);
+                    made = Some(v);
+                } else if i == 0 && matches!(n.s, "new" | "make") {
                     let t = self.made(a);
                     made = Some(self.ex(Ex::As(t)));
                 } else {

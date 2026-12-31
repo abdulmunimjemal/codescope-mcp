@@ -433,7 +433,7 @@ fn resolve_one(
         packages.iter().find(|(n, _)| spec.strip_prefix(n.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('/')))
     {
         let sub = spec[name.len()..].trim_start_matches('/');
-        for base in [dir.join("src").join(sub), dir.join(sub)] {
+        for base in [dir.join("src").join(sub), dir.join("source").join(sub), dir.join("lib").join(sub), dir.join(sub)] {
             if let Some(i) = probe(&base, index) {
                 return Dest::File(i);
             }

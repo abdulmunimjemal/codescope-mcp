@@ -20,6 +20,7 @@ pub struct Installed {
     files: Mutex<FxHashMap<PathBuf, Slot<Option<Arc<FileFacts>>>>>,
     dirs: Mutex<FxHashMap<PathBuf, Slot<Vec<PathBuf>>>>,
     names: Mutex<FxHashMap<PathBuf, Slot<Arc<FxHashSet<String>>>>>,
+    adding: Mutex<FxHashMap<PathBuf, Slot<bool>>>,
 }
 
 fn once<K: std::hash::Hash + Eq + Clone, T: Clone>(m: &Mutex<FxHashMap<K, Slot<T>>>, k: &K, make: impl FnOnce() -> T) -> T {
@@ -51,6 +52,11 @@ impl Installed {
             let all = std::fs::read_dir(dir).into_iter().flatten().flatten();
             Arc::new(all.filter_map(|e| e.file_name().into_string().ok()).collect())
         })
+    }
+
+    /// Does this declaration file add to a module other than itself?
+    fn adds(&self, p: &PathBuf) -> bool {
+        once(&self.adding, p, || std::fs::read(p).is_ok_and(|t| String::from_utf8_lossy(&t).contains("\ndeclare module ")))
     }
 
     fn facts(&self, p: &PathBuf) -> Option<Arc<FileFacts>> {
@@ -461,7 +467,10 @@ impl Node {
                     let open = f.facts.specs.iter().filter(|s| i >= own || f.dests.get(*s) == Some(&Dest::External));
                     let here = root.join(f.path.split('#').next().unwrap_or(&f.path));
                     let open = open.chain(&f.facts.wants).chain(f.jsx.iter().filter(|s| f.dests.get(*s) == Some(&Dest::External)));
-                    open.filter_map(|s| self.find(&here, s).map(|p| (i as u32, s.clone(), p))).collect::<Vec<_>>()
+                    let mut asks: Vec<_> = open.filter_map(|s| self.find(&here, s).map(|p| (i as u32, s.clone(), p))).collect();
+                    let idle = f.facts.idle.iter().filter(|_| i >= own).filter_map(|s| Some((i as u32, s.clone(), self.find(&here, s)?)));
+                    asks.extend(idle.filter(|(_, _, p)| installed.adds(p)));
+                    asks
                 })
                 .collect();
             // Of a package that declares globals, one version is enough, and two are at odds.
@@ -558,6 +567,16 @@ impl Python {
             found.pop()
         };
         Python { site: own.chain(active).find_map(packages).into_iter().collect() }
+    }
+
+    /// What is installed, by the name it is imported with.
+    pub fn installed(&self) -> FxHashSet<String> {
+        let all = self.site.iter().filter_map(|s| std::fs::read_dir(s).ok()).flatten().flatten();
+        all.filter_map(|e| {
+            let n = e.file_name().into_string().ok()?;
+            Some(n.strip_suffix(".py").unwrap_or(&n).to_string())
+        })
+        .collect()
     }
 
     /// The file of module `dotted` in folder `dir`.

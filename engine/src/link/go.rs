@@ -271,6 +271,21 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
         }
         let env = self.bind(g.file, &self.def(g).tparams, args);
+        // `type A B` has the methods of an interface `B`, and of what a struct `B` embeds.
+        if self.def(g).ty.is_some() {
+            let u = self.under(v);
+            match *u.0 {
+                N::GoError => self.go_methods(u, d + 1, out),
+                N::Inst(b, _) if u != v && self.def(b).kind == Kind::Interface => self.go_methods(u, d + 1, out),
+                N::Inst(b, args) if u != v => {
+                    let env = self.bind(b.file, &self.def(b).tparams, args);
+                    for b in self.bases(b, env) {
+                        self.go_methods(b, d + 1, out);
+                    }
+                }
+                _ => {}
+            }
+        }
         for b in self.bases(g, env) {
             self.go_methods(b, d + 1, out);
         }

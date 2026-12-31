@@ -13,6 +13,13 @@ pub struct Modules<'f> {
     roots: Vec<String>,
     /// First part of every importable name, to tell a missing module from a foreign one.
     tops: FxHashSet<String>,
+    /// Folders with no `__init__.py` that their own files import by name: a package
+    /// that may be shared with others, such as `src/poetry` with `poetry.core`.
+    shared: FxHashSet<String>,
+    /// What is installed next to the project.
+    installed: FxHashSet<String>,
+    /// Every module some file imports by its full name.
+    asked: FxHashSet<&'f str>,
     /// What each file imports.
     specs: FxHashMap<&'f str, &'f [crate::facts::Str]>,
 }
@@ -30,7 +37,17 @@ impl<'f> Modules<'f> {
         let files: FxHashMap<&str, u32> =
             all.iter().enumerate().filter(|(_, f)| f.facts.py).map(|(i, f)| (f.path.as_str(), i as u32)).collect();
         let specs = all.iter().filter(|f| f.facts.py).map(|f| (f.path.as_str(), &f.facts.specs[..])).collect();
-        let mut m = Modules { files, roots: vec![String::new()], tops: FxHashSet::default(), specs };
+        let asked = all.iter().filter(|f| f.facts.py).flat_map(|f| f.facts.specs.iter().map(|s| &**s)).collect();
+        let mut m = Modules {
+            files,
+            roots: vec![String::new()],
+            tops: FxHashSet::default(),
+            shared: FxHashSet::default(),
+            asked,
+            installed: crate::outside::Python::new(root).installed(),
+            specs,
+        };
+        m.shared = m.find_shared();
         let mut dirs: FxHashSet<&str> = FxHashSet::default();
         for p in m.files.keys() {
             let mut d = parent(p);
@@ -67,8 +84,41 @@ impl<'f> Modules<'f> {
         m
     }
 
+    fn find_shared(&self) -> FxHashSet<String> {
+        let mut seen: FxHashSet<(&str, &str)> = FxHashSet::default();
+        let mut out = FxHashSet::default();
+        for (p, specs) in &self.specs {
+            // The folder the outermost package in here lies in.
+            let mut d = parent(p);
+            while self.is_package(d) {
+                d = parent(d);
+            }
+            let name = d.rsplit('/').next().unwrap_or("");
+            if name.is_empty() || out.contains(d) {
+                continue;
+            }
+            for s in specs.iter() {
+                if s.strip_prefix(name).is_some_and(|r| r.starts_with('.')) && seen.insert((d, s)) && self.at(parent(d), s).is_some() {
+                    out.insert(d.to_string());
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     fn is_package(&self, dir: &str) -> bool {
-        !dir.is_empty() && self.files.contains_key(format!("{dir}/__init__.py").as_str())
+        !dir.is_empty() && (self.shared.contains(dir) || self.files.contains_key(format!("{dir}/__init__.py").as_str()))
+    }
+
+    /// `poetry.core` where `poetry` is a folder shared with others, and has no `core` here.
+    fn is_elsewhere(&self, dotted: &str) -> bool {
+        let mut parts = dotted.split('.');
+        let (Some(top), Some(next)) = (parts.next(), parts.next()) else { return false };
+        self.shared.iter().any(|d| {
+            let there = format!("{}/", join(d, next));
+            d.rsplit('/').next() == Some(top) && self.at(d, next).is_none() && !self.files.keys().any(|p| p.starts_with(&there))
+        })
     }
 
     fn at(&self, dir: &str, dotted: &str) -> Option<u32> {
@@ -77,12 +127,13 @@ impl<'f> Modules<'f> {
         self.files.get(package.as_str()).or_else(|| self.files.get(format!("{base}.py").as_str())).copied()
     }
 
-    /// Does this file import its own package by name or by dots? Then it is not run
-    /// from its own folder, and `import redis` in `app/redis.py` means the other one.
+    /// Does this file import its own package by name or by dots, or do others import it
+    /// from there? Then it is not run from its own folder, and `import redis` in `app/redis.py` means the other one.
     fn is_library(&self, from: &str, above: &str) -> bool {
         let top = from[above.len()..].trim_start_matches('/').split('/').next().unwrap_or("");
         let own = |s: &str| s.starts_with('.') || s.strip_prefix(top).is_some_and(|r| r.is_empty() || r.starts_with('.'));
-        self.specs.get(from).is_some_and(|v| v.iter().any(|s| own(s)))
+        let me = from[above.len()..].trim_start_matches('/').trim_end_matches(".py").trim_end_matches("/__init__").replace('/', ".");
+        self.specs.get(from).is_some_and(|v| v.iter().any(|s| own(s))) || me.contains('.') && self.asked.contains(me.as_str())
     }
 
     pub fn resolve(&self, from: &str, spec: &str) -> Dest {
@@ -116,7 +167,9 @@ impl<'f> Modules<'f> {
                 return Dest::File(f);
             }
         }
-        if let Some(f) = self.roots.iter().find_map(|r| self.at(r, dotted)) {
+        // `import build` is the installed one, not some `fixtures/x/build.py`.
+        let theirs = self.installed.contains(top);
+        if let Some(f) = self.roots.iter().filter(|r| !theirs || r.is_empty() || *r == "src").find_map(|r| self.at(r, dotted)) {
             return Dest::File(f);
         }
         // A module beside the file, when a script or test runs with its folder on the path.
@@ -131,7 +184,7 @@ impl<'f> Modules<'f> {
             }
             d = parent(d);
         }
-        if self.tops.contains(top) { Dest::Missing } else { Dest::External }
+        if self.tops.contains(top) && !theirs && !self.is_elsewhere(dotted) { Dest::Missing } else { Dest::External }
     }
 
     /// `(package, submodule name, submodule)` for `package.submodule`.

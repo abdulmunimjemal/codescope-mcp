@@ -73,6 +73,8 @@ enum ScopeKind {
     Class(DefIx),
     Func,
     Comp,
+    /// Type parameters of a class or function.
+    Params,
 }
 
 #[derive(Clone, Debug)]
@@ -353,7 +355,9 @@ impl<'t> P<'t> {
         let key = nm(n);
         let mut same = true;
         for (i, s) in self.scopes.iter().enumerate().rev() {
-            if matches!(s.kind, ScopeKind::Class(_)) && i + 1 != self.scopes.len() {
+            // A class body is seen from right inside it only, or from where its
+            // methods and inner classes have their type parameters.
+            if matches!(s.kind, ScopeKind::Class(_)) && self.scopes[i + 1..].iter().any(|s| s.kind != ScopeKind::Params) {
                 continue;
             }
             if let Some(&ix) = s.names.get(&key) {
@@ -364,7 +368,7 @@ impl<'t> P<'t> {
                     return Some((ix, same));
                 }
             }
-            same &= s.kind == ScopeKind::Comp;
+            same &= matches!(s.kind, ScopeKind::Comp | ScopeKind::Params);
         }
         None
     }
@@ -384,8 +388,8 @@ impl<'t> P<'t> {
         for x in self.scopes.iter().rev() {
             let here = x.names.values().any(|v| *v == s);
             match x.kind {
-                ScopeKind::Comp if here => return true,
-                ScopeKind::Comp => {}
+                ScopeKind::Comp | ScopeKind::Params if here => return true,
+                ScopeKind::Comp | ScopeKind::Params => {}
                 ScopeKind::Func => return here && !self.fixed.contains(&s),
                 _ => return false,
             }
@@ -845,9 +849,12 @@ impl<'t> P<'t> {
     }
 
     fn comp(&mut self, e: &Expr, gens: &[ast::Comprehension], f: impl FnOnce(&mut Self) -> ExId) -> ExId {
+        // The first `in` is read outside: `[x for x in here]`.
+        let mut first = gens.first().map(|g| self.lower(&g.iter));
+        let ver = self.ver.clone();
         self.enter(ScopeKind::Comp);
         for g in gens {
-            let it = self.lower(&g.iter);
+            let it = first.take().unwrap_or_else(|| self.lower(&g.iter));
             let v = self.ex(Ex::Iter(it));
             self.unpack_new(&g.target, v);
             for i in &g.ifs {
@@ -857,12 +864,15 @@ impl<'t> P<'t> {
                     // Only this comprehension's own variables.
                     if self.scopes.last().is_some_and(|x| x.names.values().any(|n| *n == s)) {
                         self.vals.insert(s, vec![v]);
+                    } else if self.path_syms.contains_key(&s) {
+                        self.new_version(s, SymSrc::Init(v));
                     }
                 }
             }
         }
         let v = f(self);
         let s = self.scopes.pop().expect("comprehension scope");
+        self.ver = ver;
         self.kept.insert(e.range(), s);
         v
     }
@@ -890,6 +900,8 @@ impl<'t> P<'t> {
         let first = args.first();
         if let Some((m, n)) = self.origin_of(&c.func) {
             match (m.as_str(), n.as_str(), first) {
+                // `Enum("Colour", "red green")`
+                ("enum", _, Some(_)) if args.len() > 1 => return UNKNOWN,
                 ("builtins", "super", _) => {
                     let cx = match self.class {
                         Some(c) => ThisCtx::Inst(c),
@@ -1435,7 +1447,7 @@ impl<'t> P<'t> {
         let self_var = self.self_var.take();
         let generic = f.type_params.is_some();
         if generic {
-            self.enter(ScopeKind::Comp);
+            self.enter(ScopeKind::Params);
             self.type_params(f.type_params.as_deref());
         }
         if let Some(c) = me {
@@ -1614,7 +1626,7 @@ impl<'t> P<'t> {
         let seen = std::mem::take(&mut self.typevars);
         let cur = std::mem::replace(&mut self.cur, Some(d));
         // `class A[T]`: `T` is visible in the bases and the body.
-        self.enter(ScopeKind::Comp);
+        self.enter(ScopeKind::Params);
         self.type_params(c.type_params.as_deref());
         for b in c.arguments.iter().flat_map(|a| &a.args) {
             let (head, args) = match b {
@@ -2698,15 +2710,21 @@ impl<'a> Visitor<'a> for P<'_> {
             }
             Expr::ListComp(ast::ExprListComp { elt, generators, .. })
             | Expr::SetComp(ast::ExprSetComp { elt, generators, .. })
-            | Expr::Generator(ast::ExprGenerator { elt, generators, .. }) => self.inside(e, |x| {
-                x.generators(generators);
-                x.visit_expr(elt);
-            }),
-            Expr::DictComp(c) => self.inside(e, |x| {
-                x.generators(&c.generators);
-                c.key.iter().for_each(|k| x.visit_expr(k));
-                x.visit_expr(&c.value);
-            }),
+            | Expr::Generator(ast::ExprGenerator { elt, generators, .. }) => {
+                generators.first().iter().for_each(|g| self.visit_expr(&g.iter));
+                self.inside(e, |x| {
+                    x.generators(generators);
+                    x.visit_expr(elt);
+                })
+            }
+            Expr::DictComp(c) => {
+                c.generators.first().iter().for_each(|g| self.visit_expr(&g.iter));
+                self.inside(e, |x| {
+                    x.generators(&c.generators);
+                    c.key.iter().for_each(|k| x.visit_expr(k));
+                    x.visit_expr(&c.value);
+                })
+            }
             Expr::Lambda(l) => {
                 for p in l.parameters.iter().flat_map(|p| p.iter_non_variadic_params()) {
                     p.default.iter().for_each(|d| self.visit_expr(d));
@@ -2742,8 +2760,10 @@ impl P<'_> {
     }
 
     fn generators(&mut self, gens: &[ast::Comprehension]) {
-        for g in gens {
-            self.visit_expr(&g.iter);
+        for (i, g) in gens.iter().enumerate() {
+            if i > 0 {
+                self.visit_expr(&g.iter);
+            }
             g.ifs.iter().for_each(|i| self.condition(i));
         }
     }
