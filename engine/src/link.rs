@@ -465,7 +465,7 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
     let amb = &ambient(files, own, complete);
     // Big files first and in parts, so no thread is left holding one at the end.
     let mut order: Vec<(u32, Part)> = vec![];
-    for f in 0..own as u32 {
+    for f in (0..own as u32).filter(|f| files[*f as usize].facts.nom.is_none()) {
         let n = files[f as usize].facts.refs.len();
         order.extend((0..n.div_ceil(PART)).map(|i| (f, Part::Refs(i * PART, n.min((i + 1) * PART)))));
         order.push((f, Part::Shapes));
@@ -529,6 +529,7 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
         out.failed.extend(p.failed);
     }
     go::implementations(files, own, amb, &mut out);
+    crate::nom::link::link(files, own, &mut out);
     for (t, ps) in amb.adds.iter().filter(|(t, _)| (t.file as usize) < own && files[t.file as usize].facts.go) {
         out.parts.extend(ps.iter().map(|p| (*p, *t)));
     }
@@ -609,6 +610,9 @@ pub fn explain(files: &[File], own: usize, complete: bool, path: &str, line: u32
         return format!("no file {path}");
     };
     let facts = &files[f].facts;
+    if facts.nom.is_some() {
+        return crate::nom::link::explain(files, own, f as u32, line);
+    }
     (ev.py, ev.go) = (facts.py, facts.go);
     for r in facts.refs.iter().filter(|r| r.line == line) {
         ev.start();
@@ -1517,6 +1521,8 @@ impl<'g, 'a> Eval<'g, 'a> {
                 }
                 None => (vec![], false),
             },
+            // The linker in `nom` sees to those.
+            Target::Nom(..) => (vec![], false),
             Target::Prop(c, name) => {
                 let v = self.ex(f, c);
                 if facts.py {

@@ -25,7 +25,6 @@ pub struct Left {
 fn language(ext: &str) -> Option<&'static str> {
     Some(match ext {
         "rs" => "Rust",
-        "java" => "Java",
         "kt" | "kts" => "Kotlin",
         "cs" => "C#",
         "rb" => "Ruby",
@@ -46,7 +45,7 @@ fn language(ext: &str) -> Option<&'static str> {
     })
 }
 
-pub const EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte", "astro", "py", "go"];
+pub const EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte", "astro", "py", "go", "java"];
 /// Bigger files are bundles or generated data, and are reported as skipped.
 const MAX_BYTES: u64 = 2_000_000;
 
@@ -454,13 +453,18 @@ pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, 
         (f.dests, f.jsx, f.lost, f.nowhere) = d;
     }
     let own = files.len();
-    let complete =
-        files.iter().any(|f| !f.facts.go && !f.facts.py) && crate::outside::Node::default().add(root, &mut files, &cache.installed);
+    let complete = files.iter().any(|f| f.facts.is_script()) && crate::outside::Node::default().add(root, &mut files, &cache.installed);
     let wanted: Vec<(String, Vec<String>)> =
         packages.wanted.iter().map(|(d, w)| (rel(root, d), w.iter().map(|(n, _)| n.clone()).collect())).collect();
     crate::auto::find(&mut files, own, &wanted);
     if let Some(m) = &golang {
         crate::outside::Go::new(root, &m.folders()).add(&mut files, &cache.installed);
+    }
+    let mut langs: Vec<crate::nom::Lang> = files[..own].iter().filter_map(|f| Some(f.facts.nom.as_ref()?.lang)).collect();
+    langs.sort_unstable_by_key(|l| *l as u32);
+    langs.dedup();
+    for (path, facts) in langs.into_iter().flat_map(crate::nom::library) {
+        files.push(File { path, facts, dests: FxHashMap::default(), jsx: None, lost: vec![], nowhere: vec![], auto: None });
     }
     if files.iter().any(|f| f.facts.py) {
         crate::outside::Python::new(root).add(&mut files, &cache.installed);

@@ -507,7 +507,7 @@ impl Node {
         while from < files.len() && files.len() - own < MAX_DECLARATIONS {
             let asks: Vec<(u32, Str, PathBuf)> = (from..files.len())
                 .into_par_iter()
-                .filter(|i| !files[*i].facts.go && !files[*i].facts.py)
+                .filter(|i| files[*i].facts.is_script())
                 .flat_map_iter(|i| {
                     let f = &files[i];
                     let open = f.facts.specs.iter().filter(|s| i >= own || f.dests.get(*s) == Some(&Dest::External));
@@ -573,11 +573,11 @@ impl Node {
         let hollow: FxHashSet<u32> = (own..files.len())
             .filter(|i| {
                 let f = &files[*i].facts;
-                !f.py && !f.go && !f.is_module && f.exports.is_empty() && f.stars.is_empty() && !files[*i].path.contains('#')
+                f.is_script() && !f.is_module && f.exports.is_empty() && f.stars.is_empty() && !files[*i].path.contains('#')
             })
             .map(|i| i as u32)
             .collect();
-        for f in files.iter_mut().filter(|f| !f.facts.py && !f.facts.go) {
+        for f in files.iter_mut().filter(|f| f.facts.is_script()) {
             for (s, d) in f.dests.iter_mut() {
                 if let Dest::File(i) = d
                     && hollow.contains(i)
@@ -593,7 +593,7 @@ impl Node {
                 f.dests.entry(s.clone()).or_insert(known(s));
             }
         }
-        for f in files[..own].iter_mut().filter(|f| !f.facts.py && !f.facts.go) {
+        for f in files[..own].iter_mut().filter(|f| f.facts.is_script()) {
             f.dests.iter_mut().filter(|(_, d)| **d == Dest::External).for_each(|(s, d)| *d = known(s));
         }
         !missing

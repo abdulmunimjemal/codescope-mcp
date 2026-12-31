@@ -36,7 +36,7 @@ pub fn find(files: &mut [File], own: usize, wanted: &[(String, Vec<String>)]) {
         for &f in &mine {
             let file = &files[f as usize];
             let path = rel(&file.path);
-            if file.facts.py || file.facts.go || crate::extract::is_test_path(&path) || path.ends_with(".d.ts") {
+            if !file.facts.is_script() || crate::extract::is_test_path(&path) || path.ends_with(".d.ts") {
                 continue;
             }
             let src = ["app/", "src/"].iter().find_map(|s| path.strip_prefix(s)).unwrap_or(&path);

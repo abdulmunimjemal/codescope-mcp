@@ -41,7 +41,7 @@ pub fn ref_name(f: &FileFacts, r: &Ref) -> Option<Name> {
             _ => None,
         },
         Target::Spec(i) => Some(f.spec_refs[i as usize].1),
-        Target::Key(_, n) | Target::Prop(_, n) => Some(n),
+        Target::Key(_, n) | Target::Prop(_, n) | Target::Nom(_, n) => Some(n),
     }
 }
 

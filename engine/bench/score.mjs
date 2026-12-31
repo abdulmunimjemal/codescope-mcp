@@ -11,7 +11,7 @@ const edges1 = edges;
 for (const [f, p, to] of e.proven) { const k = key(f, p); (edges1.get(k) ?? edges1.set(k, []).get(k)).push(to); }
 const possible = new Set(e.possible.map(([f, p]) => key(f, p)));
 const seen = new Set(e.seen.map(([f, p]) => key(f, p)));
-const g = {}; const wrong = [], missed = [];
+const g = {}; const wrong = [], missed = [], part = [];
 const bucket = (s) => (s.kind === "key" ? "keys" : s.kind === "call" || s.kind === "new" || s.kind === "jsx" ? "calls" : s.kind === "type" ? "types" : s.kind === "import" ? "imports" : "uses");
 // Go: a file this machine's build leaves out is one the compiler says nothing about.
 const built = new Set([...o.sites, ...(o.keys ?? [])].flatMap((s) => [s.file, ...s.to.map((t) => t.slice(0, t.lastIndexOf(":")))]));
@@ -28,7 +28,7 @@ for (const s of [...o.sites, ...(o.keys ?? [])]) {
     const hit = s.to.filter((t) => all.has(t)).length;
     const good = got.filter((g) => g.some((l) => s.to.includes(l))).length;
     if (hit === s.to.length && good === got.length) b.right++;
-    else if (hit) b.partial++;
+    else if (hit) { b.partial++; part.push([s, [...got]]); }
     else { b.wrong++; wrong.push([s, [...got]]); }
   } else if (s.kind !== "key" && possible.has(k)) { b.possible++; missed.push([s, "possible"]); }
   else { b.silent++; missed.push([s, seen.has(k) ? "silent" : "no ref"]); }
@@ -46,6 +46,7 @@ console.log(`claims where the compiler sees none: ${extra} (plus ${extraUntyped}
 if (show) {
   const pick = (a) => a.filter((_, i) => i % Math.max(1, Math.floor(a.length / show)) === 0).slice(0, show);
   console.log("\nWRONG"); for (const [s, got] of pick(wrong)) console.log(`  ${s.file}:${s.line}:${s.col} ${s.name} [${s.kind}] want ${s.to} got ${got}`);
+  console.log("\nPARTIAL"); for (const [s, got] of pick(part)) console.log(`  ${s.file}:${s.line}:${s.col} ${s.name} [${s.kind}] want ${s.to} got ${got}`);
   console.log("\nMISSED"); for (const [s, w] of pick(missed)) console.log(`  ${s.file}:${s.line}:${s.col} ${s.name} [${s.kind}] ${w} want ${s.to}`);
   console.log("\nEXTRA"); for (const [k, v] of pick(ex)) console.log(`  ${k} -> ${v}`);
 }

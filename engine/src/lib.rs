@@ -16,6 +16,7 @@ pub mod hook;
 pub mod install;
 pub mod link;
 pub mod markup;
+pub mod nom;
 pub mod outside;
 pub mod project;
 pub mod pyimport;

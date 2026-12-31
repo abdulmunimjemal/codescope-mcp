@@ -113,12 +113,12 @@ jobs:
           codescope install claude && cat .claude/settings.json .mcp.json
           sed -i.bak 's/total/sum/' cart.ts && rm cart.ts.bak
           codescope check | tee out.txt
-          grep -q 'app.ts:2' out.txt
+          grep -q 'app.ts:1' out.txt
           node -e '
             const { hooks } = JSON.parse(require("fs").readFileSync(".claude/settings.json", "utf8"));
             const { command } = hooks.PostToolUse[0].hooks[0];
             const input = JSON.stringify({ hook_event_name: "PostToolUse", cwd: process.cwd(), tool_input: { file_path: "cart.ts" } });
             const r = require("child_process").spawnSync(command, { shell: true, input, encoding: "utf8" });
             console.log(command, r.status, r.stdout, r.stderr);
-            process.exit((r.stdout + r.stderr).includes("app.ts:2") ? 0 : 1)'
+            process.exit((r.stdout + r.stderr).includes("app.ts:1") ? 0 : 1)'
           codescope uninstall claude

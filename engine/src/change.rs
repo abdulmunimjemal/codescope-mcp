@@ -489,7 +489,7 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
                     What::Signature
                 } else if body(ot, a) != body(nt, b) {
                     What::Body
-                } else if !nff.go && !nff.py && a.owner.is_none() && a.exported != b.exported {
+                } else if nff.is_script() && a.owner.is_none() && a.exported != b.exported {
                     if a.exported { What::Hidden } else { What::Shown }
                 } else {
                     continue;
@@ -1069,7 +1069,7 @@ fn global(f: &FileFacts, r: &Ref) -> Option<Name> {
 
 /// Is this a file where something that cannot be found is a mistake? Not in plain JavaScript.
 fn strict(g: &Graph, f: u32) -> bool {
-    g.facts(f).py || g.facts(f).go || !g.facts(f).unchecked && !is_script(g.path(f))
+    !g.facts(f).is_script() || !g.facts(f).unchecked && !is_script(g.path(f))
 }
 
 fn may_be_undeclared(g: &Graph, f: u32, r: &Ref, word: &str) -> bool {
@@ -1099,7 +1099,7 @@ pub fn audit(p: &Project) -> Vec<String> {
             out.push(format!("arguments {}:{} {}: {}", g.path(m.at.0), m.line.unwrap_or(r.line), g.title(m.to), m.why));
         }
     }
-    for (f, file) in p.own().iter().enumerate().filter(|(_, f)| !f.facts.py && !f.facts.go) {
+    for (f, file) in p.own().iter().enumerate().filter(|(_, f)| f.facts.is_script()) {
         let f = f as u32;
         let what = |r: &Ref| if let Target::Spec(s) = r.target { file.facts.spec_refs.get(s as usize) } else { None };
         for (i, r) in file.facts.refs.iter().enumerate() {
