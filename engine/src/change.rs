@@ -29,6 +29,8 @@ pub struct Changed {
     pub def: Gid,
     /// Where a removed definition went, if it only moved.
     pub moved_to: Option<Gid>,
+    /// For something removed: what was added in its place with nearly the same text. A guess.
+    pub likely: Option<Gid>,
 }
 
 pub struct Broken {
@@ -221,6 +223,46 @@ fn words(s: &str, own: &str) -> String {
         }
     }
     out
+}
+
+/// `getDecoderPool` and `getDecoders` share a word of some length; `isBinary` and `hasRules` do not.
+fn related(a: &str, b: &str) -> bool {
+    let parts = |s: &str| -> Vec<String> {
+        let mut out = vec![String::new()];
+        let mut low = false;
+        for c in s.chars() {
+            if !c.is_alphanumeric() || c.is_uppercase() && low {
+                out.push(String::new());
+            }
+            low = c.is_lowercase();
+            if c.is_alphanumeric() {
+                out.last_mut().expect("starts with one").extend(c.to_lowercase());
+            }
+        }
+        out.retain(|w| w.chars().count() > 3);
+        out
+    };
+    let (a, b) = (parts(a), parts(b));
+    a.iter().any(|x| b.iter().any(|y| x.starts_with(y.as_str()) || y.starts_with(x.as_str())))
+}
+
+/// How much of two texts from `words` is the same, from 0 to 1. Too little text says nothing.
+fn alike(a: &str, b: &str) -> f32 {
+    let split = |s: &str| -> FxHashMap<String, i32> {
+        let mut m = FxHashMap::default();
+        for w in s.split_inclusive(|c: char| c == ' ' || c.is_ascii_punctuation() && !matches!(c, '_' | '$')) {
+            // `x ` is a word, `x)` cannot be: words end in a space.
+            *m.entry(w.to_string()).or_insert(0) += 1;
+        }
+        m
+    };
+    let (x, y) = (split(a), split(b));
+    let all = x.values().sum::<i32>() + y.values().sum::<i32>();
+    if all < 24 {
+        return 0.0;
+    }
+    let both: i32 = x.iter().map(|(w, n)| *n.min(y.get(w).unwrap_or(&0))).sum();
+    2.0 * both as f32 / all as f32
 }
 
 /// The identifier that starts at `pos`.
@@ -452,7 +494,7 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
                 } else {
                     continue;
                 };
-                out.push(Changed { what, def: Gid { file: *nf, def: nd }, moved_to: None });
+                out.push(Changed { what, def: Gid { file: *nf, def: nd }, moved_to: None, likely: None });
             }
             if !trivial && top_level_changed(p.change, off, nff, ot, nt) {
                 top_level.push(*nf);
@@ -462,7 +504,7 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
         for (side, known, what) in [(&old, was, What::Removed), (&new, is, What::Added)] {
             let Some((f, _, facts)) = side else { continue };
             for def in (0..facts.defs.len() as u32).filter(|d| !known.contains(d) && !facts.is_part(*d)) {
-                out.push(Changed { what, def: Gid { file: *f, def }, moved_to: None });
+                out.push(Changed { what, def: Gid { file: *f, def }, moved_to: None, likely: None });
             }
         }
     }
@@ -504,6 +546,28 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
             c.moved_to = Some(a);
             added.retain(|x| *x != a);
         }
+    }
+    // Renamed and edited at once: the one added beside it that reads nearly the same.
+    let mut near: Vec<(f32, usize, Gid)> = vec![];
+    for (i, c) in out.iter().enumerate().filter(|(_, c)| c.what == What::Removed && c.moved_to.is_none()) {
+        let d = og.def(c.def);
+        let owner = |f: &FileFacts, d: &Def| d.owner.map(|o| f.defs[o as usize].name.clone());
+        let text = bare(old_text.get(&c.def.file).copied().unwrap_or(""), d);
+        for a in &added {
+            let n = g.def(*a);
+            let beside = pairs.iter().any(|p| p.old.map(|o| o.0) == Some(c.def.file) && p.new.map(|n| n.0) == Some(a.file));
+            if beside && n.kind == d.kind && owner(g.facts(a.file), n) == owner(og.facts(c.def.file), d) {
+                let by = alike(&text, &bare(new_text.get(&a.file).copied().unwrap_or(""), n));
+                near.push((by, i, *a));
+            }
+        }
+    }
+    let clear = |x: &(f32, usize, Gid)| near.iter().all(|y| (x.1, x.2) == (y.1, y.2) || x.1 != y.1 && x.2 != y.2 || y.0 + 0.15 < x.0);
+    // Names with nothing in common need more proof.
+    let enough = |x: &(f32, usize, Gid)| if related(&og.def(out[x.1].def).name, &g.def(x.2).name) { 0.7 } else { 0.85 };
+    let likely: Vec<(usize, Gid)> = near.iter().filter(|x| x.0 >= enough(x) && clear(x)).map(|x| (x.1, x.2)).collect();
+    for (i, a) in likely {
+        out[i].likely = Some(a);
     }
     let gone_to: FxHashSet<Gid> = out.iter().filter_map(|c| c.moved_to).collect();
     out.retain(|c| c.what != What::Added || !gone_to.contains(&c.def));

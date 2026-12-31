@@ -513,7 +513,10 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
                 format!("no longer exported from {}", g.at(n))
             }
             Some(n) => format!("still at {}, but not reachable from here any more", g.at(n)),
-            None => "removed".into(),
+            None => match c.changed.iter().find(|x| x.def == b.was && x.what == What::Removed).and_then(|x| x.likely) {
+                Some(n) => format!("removed, probably renamed to `{}`, {}", g.def(n).name, g.at(n)),
+                None => "removed".into(),
+            },
         };
         gone.add(format!("{} ({}): {now}", og.title(b.was), og.at(b.was)), b.at, String::new());
     }
@@ -646,7 +649,10 @@ pub fn check(c: &Check, all: bool) -> String {
                     format!("renamed to `{}`", g.def(m).name)
                 }
                 (What::Removed, Some(m)) => format!("moved to {}", g.at(m)),
-                (What::Removed, None) => "removed".into(),
+                (What::Removed, None) => match x.likely {
+                    Some(m) => format!("removed, probably renamed to `{}`", g.def(m).name),
+                    None => "removed".into(),
+                },
                 (What::Added, _) => "new".into(),
                 (What::Signature, _) => "signature".into(),
                 (What::Body, _) => "body".into(),
@@ -1048,6 +1054,9 @@ pub fn check_json(c: &Check) -> String {
             v["change"] = format!("{:?}", x.what).to_lowercase().into();
             if let Some(m) = x.moved_to {
                 v["now"] = def(&g, m);
+            }
+            if let Some(m) = x.likely {
+                v["probably_now"] = def(&g, m);
             }
             v
         })

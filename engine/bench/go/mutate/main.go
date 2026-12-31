@@ -287,7 +287,7 @@ func main() {
 			if hit > 0 {
 				s["noticed"]++
 			}
-		} else {
+		} else if len(new) == 0 { // no error of any kind
 			s["quiet"]++
 			if len(got) > 0 {
 				s["cried"]++

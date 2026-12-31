@@ -6029,9 +6029,18 @@ impl<'g, 'a> Eval<'g, 'a> {
             // `const it = new Service(..); return { it }`
             Ex::Sym(s)
                 if let SymSrc::Init(x) = facts.syms[s as usize].src
-                    && matches!(facts.exs[x as usize], Ex::New(..) | Ex::As(_) | Ex::Obj(_)) =>
+                    && matches!(facts.exs[x as usize], Ex::New(..) | Ex::As(_) | Ex::Obj(_) | Ex::Fn(_) | Ex::Array(_)) =>
             {
                 self.ex_with(f, x, env)
+            }
+            // `return [() => state as T, (next: T) => { .. }]`
+            Ex::Array(ref xs) if !xs.is_empty() && xs.len() < 9 => {
+                let vs: Vec<_> = xs.iter().map(|x| self.ex_with(f, *x, env)).collect();
+                self.std(Std::Tuple, &vs)
+            }
+            Ex::OneOf(ref xs) if xs.len() < 9 => {
+                let vs: Vec<_> = xs.iter().map(|x| self.ex_with(f, *x, env)).collect();
+                self.union(vs)
             }
             // `new Service(..)`, where `Service: Constructor<T>` was given.
             Ex::New(c, ..)

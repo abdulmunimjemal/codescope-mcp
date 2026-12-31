@@ -118,7 +118,7 @@ for (let i = 0; i < Number(count); i++) {
   st.told += [...want].filter((k) => soft.has(k)).length;
   const good = [...got.keys()].filter((k) => all.has(k)); st.right += good.length;
   if (want.size && !hits.length) { const k = [...want][0]; detail.push(`UNNOTICED ${e.kind} ${e.f} ${e.name}: ${k} ${all.get(k)[1].replace(/\s+/g, " ").slice(0, 260)}`); }
-  if (want.size) { st.broke++; if (hits.length) st.noticed++; } else { st.quiet++; if (got.size > good.length) st.cried++; }
+  if (want.size) { st.broke++; if (hits.length) st.noticed++; } else if (!all.size) { st.quiet++; if (got.size) st.cried++; } // no error of any kind
   for (const k of want) if (!soft.has(k)) detail.push(`MISS  ${e.kind} ${e.f} ${e.name}: ${k} TS${all.get(k)[0]} ${all.get(k)[1].slice(0, 110)}`);
   for (const k of got.keys()) if (!all.has(k)) detail.push(`FALSE ${e.kind} ${e.f} ${e.name}: ${k} ${got.get(k).problem}`);
   text.set(file, before); version.set(file, version.get(file) + 1); fs.writeFileSync(file, before);

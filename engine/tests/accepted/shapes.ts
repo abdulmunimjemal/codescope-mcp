@@ -85,3 +85,15 @@ declare function derived<T extends object = {}>(
 ): T
 export const ids = derived(() => answer(), []).map((r) => r.id)
 export const more = derived(() => answer().map((r) => ({ id: r.id })), [] as Row[]).some((r) => r.id === 1)
+
+type Held<D> = { data?: D; error?: string }
+const helper = <D, T = Held<D>>(all: Map<string, any>, key: string) => {
+  const put = (v: T) => void all.set(key, v)
+  return [() => (all.get(key) || {}) as T, put] as const
+}
+export function held<Data>(all: Map<string, any>) {
+  const [get, set] = helper<Data, Held<Data> & { _c?: Data }>(all, 'a')
+  const [plain] = helper<Data>(all, 'a')
+  set({ data: get().data, _c: get()._c, error: plain().error })
+  return get().error?.length
+}

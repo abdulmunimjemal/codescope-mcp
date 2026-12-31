@@ -121,6 +121,34 @@ fn nothing_changed() {
 }
 
 #[test]
+fn renamed_and_edited_at_once() {
+    let r = Repo::with(&[
+        ("package.json", "{\"type\":\"module\"}"),
+        (
+            "a.ts",
+            "export class Cart {\n  lines: { price: number; count: number }[] = []\n  total() { return this.lines.reduce((sum, l) => sum + l.price * l.count, 0) }\n  size() { return this.lines.length }\n}\n",
+        ),
+        ("b.ts", "import { Cart } from './a.js'\nexport const f = (c: Cart) => c.total() + c.size()\n"),
+    ]);
+    r.edit("a.ts", "count: number", "quantity: number");
+    r.edit(
+        "a.ts",
+        "total() { return this.lines.reduce((sum, l) => sum + l.price * l.count",
+        "sum() { return this.lines.reduce((sum, l) => sum + l.price * l.quantity",
+    );
+    let t = section(&r.check(), "BROKEN");
+    assert!(t.contains("Cart.total (a.ts:3): removed, probably renamed to `sum`, a.ts:3"), "{t}");
+    // Something else in its place is not a rename.
+    r.edit(
+        "a.ts",
+        "sum() { return this.lines.reduce((sum, l) => sum + l.price * l.quantity, 0) }",
+        "clear() { for (const l of this.lines.splice(0)) console.log(l) }",
+    );
+    let t = section(&r.check(), "BROKEN");
+    assert!(t.contains("Cart.total (a.ts:3): removed") && !t.contains("probably"), "{t}");
+}
+
+#[test]
 fn renamed_method() {
     let r = Repo::new();
     r.edit("src/store.ts", "save(id", "store(id");

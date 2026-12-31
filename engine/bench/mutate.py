@@ -121,7 +121,7 @@ for i in range(count):
         if not want & got.keys():
             k = min(want)
             detail.append(f"UNNOTICED {kind} {f}:{line} {name}: {len(want)} lines, {k[0]}:{k[1]} {new[k][:140]}")
-    else:
+    elif not new:  # no error of any kind
         s["quiet"] += 1
         s["cried"] += bool(got)
     detail += [f"MISS  {kind} {f} {name}: {k[0]}:{k[1]} {new[k][:110]}" for k in sorted(want - soft)]
