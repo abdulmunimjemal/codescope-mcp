@@ -1093,8 +1093,9 @@ fn here() -> usize {
     let x = 0u8;
     std::hint::black_box(&x) as *const u8 as usize
 }
-const MAX_FILE_STEPS: u64 = 400_000;
-const FEW_STEPS: u32 = 2_000;
+/// What is left for each reference once its file has taken this many steps: libraries that
+/// compute with types would take a minute otherwise.
+const LEFT: [(u64, u32); 3] = [(300_000, 300), (100_000, 2_000), (0, MAX_STEPS)];
 /// How often a type alias may be inside itself: types that count do it a lot.
 const MAX_NESTED: usize = 10;
 /// Marks an object literal of which only some members count, see `Eval::upto`.
@@ -2125,7 +2126,8 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     fn enter(&mut self) -> bool {
         self.steps += 1;
-        if self.depth >= MAX_DEPTH || self.steps > (if self.spent > MAX_FILE_STEPS { FEW_STEPS } else { MAX_STEPS }) {
+        let most = LEFT.iter().find(|l| self.spent >= l.0).map_or(MAX_STEPS, |l| l.1);
+        if self.depth >= MAX_DEPTH || self.steps > most {
             self.tainted = true;
             self.limited = true;
             return false;

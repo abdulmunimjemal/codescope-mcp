@@ -386,6 +386,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     let was = Disk::with(was);
 
     let mut unread: Vec<String> = vec![];
+    let configured = changes.iter().any(|c| [&c.old, &c.new].into_iter().flatten().any(|p| says(p)));
     changes.retain(|c| {
         let p = c.new.as_deref().or(c.old.as_deref()).unwrap_or("");
         let ours = supported(p);
@@ -402,6 +403,11 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         skipped.push((p.to_string(), crate::project::why_not(&root, p)));
         false
     });
+
+    // Nothing here can have broken anything, so nothing has to be worked out.
+    if changes.is_empty() && !configured {
+        files.clear();
+    }
 
     let old_paths: Vec<&str> = changes.iter().filter_map(|c| c.old.as_deref()).collect();
     let old_texts: FxHashMap<&str, String> =
