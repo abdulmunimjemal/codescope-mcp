@@ -251,3 +251,35 @@ fn cpp_stays_quiet() {
     r.edit("include/shapes/shape.hpp", "int id() const { return id_; }", "int id() const { return id_; }\n    void id(int to) { id_ = to; }");
     quiet(&r.check());
 }
+
+#[test]
+fn c_what_builds_and_macros_bring() {
+    let r = shelf();
+    // A header made by the build, one name in two systems, functions made by macros.
+    r.write("config.h.in", "#undef HAVE_POLL\n#define VERSION_TEXT \"@VERSION@\"\n");
+    r.write("os/unix/proc.h", "int proc_start(int a, int b);\n");
+    r.write("os/win/proc.h", "int proc_start(int a);\n");
+    r.write(
+        "src/run.c",
+        "#include \"config.h\"\n#include <proc.h>\n#include <stdio.h>\n#define EACH(body) do { body } while (0)\n#define UNUSED(x) x __attribute__((unused))\n#define test_case(name) void name(void)\ntest_case(first_case) {\n    puts(VERSION_TEXT);\n}\nint run(int UNUSED(level)) {\n    EACH({ char *kept = \"a\"; puts(kept); });\n    first_case();\n    return proc_start(1);\n}\n",
+    );
+    quiet(&r.check());
+    let p = project::load(&r.0, None);
+    assert_eq!(change::audit(&p), Vec::<String>::new());
+}
+
+#[test]
+fn cpp_enums_and_errors() {
+    let r = shapes();
+    r.write(
+        "src/way.cpp",
+        "#include <stdexcept>\n#include <string>\n\nenum class Way { Up = 1, Down = 2, Any = Up | Down };\nusing enum Way;\nstatic const std::string QUOTE(\"'\");\n\nclass Lost : public std::runtime_error {\npublic:\n    explicit Lost(const std::string &s) : std::runtime_error(QUOTE + s + QUOTE) {}\n    const char *what() const noexcept override { return \"lost\"; }\n};\n\nint way(Way w) { return w == Up ? 1 : throw Lost(\"way\"); }\n",
+    );
+    r.commit();
+    quiet(&r.check());
+    let p = project::load(&r.0, None);
+    assert_eq!(change::audit(&p), Vec::<String>::new());
+    r.edit("src/way.cpp", "std::string QUOTE(", "std::string MARK(");
+    let t = r.check();
+    assert!(section(&t, "BROKEN").contains("src/way.cpp:10"), "a name in a class based on one of std:\n{t}");
+}
