@@ -201,6 +201,7 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
         in_typeof: false,
         typed: st.is_typescript(),
         docs: vec![],
+        filled: vec![],
         typedefs: vec![],
         var_fn: None,
         cur: None,
@@ -253,6 +254,13 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
     match markup {
         Some(m) => x.component(path, m, program),
         None => x.visit_program(program),
+    }
+    for s in std::mem::take(&mut x.filled) {
+        if let SymSrc::Init(e) = x.f.syms[s as usize].src
+            && let Ex::Obj(shape) = x.f.exs[e as usize]
+        {
+            x.f.shapes[shape as usize].open = true;
+        }
     }
     if inner {
         // Everything in there can be imported, said or not, unless `export = x` says what.
@@ -356,6 +364,8 @@ struct X<'s> {
     typed: bool,
     /// Plain JavaScript: where comments with types in them start and end.
     docs: Vec<(u32, u32)>,
+    /// Plain JavaScript: variables that are given members by names only known when the code runs.
+    filled: Vec<SymIx>,
     /// Those that give a type a name.
     typedefs: Vec<(u32, u32)>,
     /// `const Old = function () {}`: the definition and where its function starts.
@@ -2952,6 +2962,14 @@ impl<'a> Visit<'a> for X<'_> {
     }
 
     fn visit_assignment_expression(&mut self, a: &AssignmentExpression<'a>) {
+        // Plain JavaScript: `result[name] = value` gives an object members nobody lists.
+        if let AssignmentTarget::ComputedMemberExpression(m) = &a.left
+            && !self.typed
+            && let Expression::Identifier(o) = &m.object
+            && let Some(s) = self.sym_of(o)
+        {
+            self.filled.push(s);
+        }
         if let AssignmentTarget::StaticMemberExpression(m) = &a.left {
             let prop = m.property.name.as_str();
             if let Expression::Identifier(_) = &m.object {

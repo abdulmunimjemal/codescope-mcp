@@ -1374,6 +1374,298 @@ fn the_hook_knows_what_was_broken_before() {
     let _ = std::fs::remove_file(std::env::temp_dir().join(format!("codescope-{session}.json")));
 }
 
+/// One session of an agent, as Claude Code tells the hook of it.
+struct Talk<'r>(&'r Repo, String);
+
+impl Drop for Talk<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(std::env::temp_dir().join(format!("codescope-{}.json", self.1)));
+    }
+}
+
+impl Talk<'_> {
+    fn new<'r>(r: &'r Repo, name: &str) -> Talk<'r> {
+        Talk(r, format!("{name}-{}", std::process::id()))
+    }
+
+    fn say(&self, mut v: serde_json::Value) -> Option<String> {
+        v["session_id"] = self.1.as_str().into();
+        v["cwd"] = self.0.0.to_str().unwrap().into();
+        hook::run(&v.to_string())
+    }
+
+    fn start(&self, source: &str) {
+        assert_eq!(self.say(serde_json::json!({ "hook_event_name": "SessionStart", "source": source })), None);
+    }
+
+    fn prompt(&self) {
+        assert_eq!(self.say(serde_json::json!({ "hook_event_name": "UserPromptSubmit", "prompt": "go on" })), None);
+    }
+
+    fn shell(&self) -> Option<String> {
+        self.say(serde_json::json!({ "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": { "command": "sed" }, "tool_response": { "stdout": "" } }))
+    }
+
+    fn edited(&self, file: &str) -> Option<String> {
+        let input = serde_json::json!({ "file_path": self.0.0.join(file) });
+        self.say(serde_json::json!({ "hook_event_name": "PostToolUse", "tool_name": "Edit", "tool_input": input }))
+    }
+
+    fn stop(&self) -> Option<String> {
+        self.say(serde_json::json!({ "hook_event_name": "Stop", "stop_hook_active": false, "background_tasks": [] }))
+    }
+}
+
+#[test]
+fn the_hook_sees_what_a_command_broke() {
+    let r = Repo::new();
+    let t = Talk::new(&r, "shell");
+    t.start("startup");
+    assert_eq!(t.shell(), None);
+    r.edit("src/store.ts", "save(id", "store(id");
+    let said = t.shell().unwrap();
+    assert!(said.contains("src/app.ts:4") && said.contains("after this command"), "{said}");
+    assert_eq!(t.shell(), None, "already said");
+    assert!(t.stop().unwrap().contains("\"block\""));
+    r.undo();
+    assert_eq!(t.stop(), None);
+    // A command that failed, one that ran in the background, and one that also made a commit.
+    r.edit("src/store.ts", "save(id", "store(id");
+    let failed = serde_json::json!({ "hook_event_name": "PostToolUseFailure", "tool_name": "Bash", "tool_input": { "command": "x" }, "error": "Exit code 1" });
+    assert!(t.say(failed).unwrap().contains("\"PostToolUseFailure\""));
+    r.undo();
+    r.edit("src/store.ts", "save(id", "store(id");
+    assert!(t.stop().unwrap().contains("src/app.ts:4"));
+    r.commit();
+    assert!(t.stop().unwrap().contains("src/app.ts:4"), "a commit mends nothing");
+    // What it was asked after that starts from what is there.
+    t.prompt();
+    assert_eq!(t.stop(), None);
+}
+
+#[test]
+fn the_hook_blames_nobody_for_what_others_broke() {
+    let r = Repo::new();
+    let t = Talk::new(&r, "resume");
+    t.start("startup");
+    r.edit("src/store.ts", "save(id", "store(id");
+    t.start("resume");
+    r.edit("src/index.ts", "export * from './store'\n", "export * from './store'\nexport const more = 1\n");
+    assert_eq!(t.edited("src/index.ts"), None);
+    assert_eq!(t.stop(), None);
+    // Its own stays its own when the session goes on, and so does the user's.
+    r.edit("src/app.ts", "helper(3)", "helperr(3)");
+    assert!(t.edited("src/app.ts").unwrap().contains("helperr"));
+    t.start("resume");
+    let said = t.stop().unwrap();
+    assert!(said.contains("helperr") && !said.contains("store.save"), "{said}");
+    r.undo();
+    t.prompt();
+    // By hand between two turns, of which the second does nothing.
+    r.edit("src/store.ts", "save(id", "store(id");
+    t.prompt();
+    assert_eq!(t.stop(), None);
+    // While the conversation is made shorter the work goes on.
+    r.undo();
+    t.prompt();
+    r.edit("src/store.ts", "save(id", "store(id");
+    t.start("compact");
+    assert!(t.stop().is_some());
+}
+
+#[test]
+fn a_hook_put_in_during_the_work_starts_from_what_is_there() {
+    let r = Repo::new();
+    r.edit("src/store.ts", "save(id", "store(id");
+    r.edit("src/index.ts", "export * from './store'\n", "export * from './store'\nexport const more = 1\n");
+    let t = Talk::new(&r, "late");
+    assert_eq!(t.edited("src/index.ts"), None, "somebody else's");
+    assert_eq!(t.stop(), None);
+    let own = Talk::new(&r, "own");
+    assert!(own.edited("src/store.ts").unwrap().contains("src/app.ts:4"), "the edited file did it");
+    let shell = Talk::new(&r, "late-shell");
+    assert_eq!(shell.shell(), None);
+    // Claude Code may say which files a command changed.
+    let told = Talk::new(&r, "told");
+    let diff = serde_json::json!({ "bashEditDiff": { "changedFiles": [r.0.join("src/store.ts")] } });
+    let v = serde_json::json!({ "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": { "command": "x" }, "tool_response": diff });
+    assert!(told.say(v).is_some());
+}
+
+#[test]
+fn the_hook_waits_for_agents_still_at_work() {
+    let r = Repo::new();
+    let t = Talk::new(&r, "busy");
+    t.start("startup");
+    r.edit("src/store.ts", "save(id", "store(id");
+    let stop = |kind: &str| {
+        let tasks = serde_json::json!([{ "id": "1", "type": kind, "status": "running" }]);
+        t.say(serde_json::json!({ "hook_event_name": "Stop", "background_tasks": tasks }))
+    };
+    assert_eq!(stop("subagent"), None);
+    assert!(stop("shell").is_some(), "a server may run for ever");
+}
+
+#[test]
+fn a_file_that_was_not_read_is_named() {
+    let big = format!("export function f() {{ return 1 }}\n//{}\n", "x".repeat(2_100_000));
+    let r =
+        Repo::with(&[("big.ts", &big), ("b.ts", "import { f } from './big'\nexport const x = f()\n"), ("dist/out.js", "exports.a = 1\n")]);
+    r.edit("big.ts", "function f", "function g");
+    let t = r.check();
+    assert!(t.lines().next().unwrap().contains("NOT READ, though changed: big.ts (over 2 MB)"), "{t}");
+    assert!(!t.contains("Nothing changed") && !t.contains("Nothing broken"), "{t}");
+    r.edit("dist/out.js", "a = 1", "b = 1");
+    assert!(r.check().contains("dist/out.js (in a folder for built or installed code)"), "{}", r.check());
+}
+
+#[test]
+fn a_staged_version_that_differs_is_named() {
+    let r = Repo::new();
+    r.edit("src/store.ts", "save(id", "store(id");
+    r.git(&["add", "."]);
+    r.edit("src/store.ts", "store(id", "save(id");
+    let t = r.check();
+    assert!(t.contains("Staged with other contents than on disk: src/store.ts"), "{t}");
+}
+
+#[test]
+fn certain_things_are_not_doubted_and_the_program_comes_before_its_tests() {
+    let r = Repo::new();
+    r.write(
+        "atest/early.test.ts",
+        "import { test } from 'vitest'\nimport { helper } from '../src/store'\ntest('x', () => { helper(1) })\n",
+    );
+    r.commit();
+    r.edit("src/store.ts", "function helper", "function helped");
+    r.edit("src/store.ts", "helper(this", "helped(this");
+    let t = section(&r.check(), "BROKEN");
+    assert!(t.find("src/app.ts").unwrap() < t.find("atest/early").unwrap(), "{t}");
+
+    let r = Repo::with(&[
+        ("a.py", "class A:\n    def save(self):\n        return 1\n"),
+        ("b.py", "from a import A\n\ndef both(x):\n    return A().save() + x.save()\n\ndef one(x):\n    return x.save()\n"),
+    ]);
+    r.edit("a.py", "def save", "def store");
+    let t = r.check();
+    assert!(section(&t, "BROKEN").contains("b.py:4"), "{t}");
+    let open = section(&t, "NEEDS A LOOK");
+    assert!(open.contains("b.py:7") && !open.contains("b.py:4"), "{t}");
+}
+
+#[test]
+fn the_likeliest_tests_are_few_and_come_with_a_command() {
+    let mut files: Vec<(String, String)> = vec![
+        ("package.json".into(), r#"{ "devDependencies": { "vitest": "1" } }"#.into()),
+        (
+            "src/core.ts".into(),
+            "export function parseUrl(a: string) { return a }\nexport function other(a: string) { return parseUrl(a) }\n".into(),
+        ),
+        (
+            "test/zz-parse-url.test.ts".into(),
+            "import { test } from 'vitest'\nimport { other } from '../src/core'\ntest('one', () => { other('a') })\n".into(),
+        ),
+    ];
+    for i in 0..20 {
+        let t =
+            format!("import {{ test }} from 'vitest'\nimport {{ parseUrl }} from '../src/core'\ntest('t{i}', () => {{ parseUrl('a') }})\n");
+        files.push((format!("test/a{i}.test.ts"), t));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let r = Repo::with(&files);
+    r.edit("src/core.ts", "{ return a }", "{ return a + a }");
+    let t = section(&r.check(), "TESTS TO RUN: 21 files");
+    let lines: Vec<&str> = t.lines().collect();
+    assert!(lines[1].contains("zz-parse-url"), "named after what changed\n{t}");
+    assert!(lines[9].starts_with("  and 13 more"), "{t}");
+    assert!(
+        lines.last().unwrap().starts_with("  npx vitest run test/zz-parse-url.test.ts test/a")
+            && lines.last().unwrap().matches(".test.ts").count() == 8,
+        "{t}"
+    );
+}
+
+#[test]
+fn a_python_project_without_pytest_gets_unittest() {
+    let r = Repo::with(&[
+        ("lib.py", "def go():\n    return 1\n"),
+        ("tests/test_lib.py", "import unittest\nfrom lib import go\n\nclass T(unittest.TestCase):\n    def test_go(self):\n        go()\n"),
+    ]);
+    r.edit("lib.py", "return 1", "return 2");
+    assert!(r.check().contains("python -m unittest tests/test_lib.py"), "{}", r.check());
+    r.write("requirements-dev.txt", "pytest\n");
+    assert!(r.check().contains("python -m pytest tests/test_lib.py"), "{}", r.check());
+}
+
+/// Many keep their home folder in git and ignore everything in it.
+#[test]
+fn ignore_rules_above_the_repository_do_not_count() {
+    let r = Repo::new();
+    r.write(".gitignore", "*\n");
+    let inner = Repo(r.0.join("inner"));
+    inner.write("a.ts", "export const a = 1\n");
+    inner.git(&["init", "-q"]);
+    assert_eq!(project::load(&inner.0, None).own().len(), 1);
+}
+
+#[test]
+fn names_mean_what_people_mean() {
+    let r = Repo::with(&[
+        (
+            "J.java",
+            "class Service {\n  Service() {}\n  Service(int a) {}\n  Service(int a, int b) {}\n  Service(int a, int b, int c) {}\n  Service(long a, int b, int c, int d) {}\n}\nclass U {\n  Object o = new Service(1);\n}\n",
+        ),
+        ("lib.py", "def go():\n    return 1\n"),
+        ("test_lib.py", "from lib import go\n\ndef test_goes():\n    go()\n"),
+        ("res.js", "var res = module.exports = {}\nres.sendIt = function sendIt() {\n  return 1\n}\n"),
+        ("sub/in.ts", "export const one = 1\n"),
+    ]);
+    let p = project::load(&r.0, None);
+    let uses = |n: &str| answer::uses_of(&p, n, false);
+    assert!(uses("Service").starts_with("J.java:1 Service (class): 1 use"), "{}", uses("Service"));
+    assert!(uses("go").contains("go()  in test_goes"), "{}", uses("go"));
+    assert!(uses("sendIt").contains(": 0 uses"), "{}", uses("sendIt"));
+    assert!(answer::is_missing(&uses("nothing_of_that_name")) && !answer::is_missing(&uses("go")));
+    let here = |w: &str| project::from_here(&r.0, &r.0.join("sub"), w);
+    assert_eq!(here("../lib.py:go"), "lib.py:go");
+    assert_eq!(here("in.ts:1,go"), "sub/in.ts:1,go");
+    assert_eq!(here("lib.py Service.x"), "lib.py Service.x");
+}
+
+#[test]
+fn a_base_that_is_not_there_says_how_to_get_it() {
+    let r = Repo::new();
+    r.git(&["checkout", "-qb", "feat"]);
+    r.edit("src/store.ts", "n * 2", "n * 3");
+    r.commit();
+    let to = r.0.join("shallow");
+    let from = format!("file://{}", r.0.display());
+    r.git(&["clone", "-q", "--depth", "1", "--branch", "feat", &from, to.to_str().unwrap()]);
+    let r2 = Repo(to.clone());
+    let why = change::check(&to, Some("origin/main"), None).err().unwrap();
+    assert!(why.contains("fetch-depth: 0") && why.contains("git fetch --unshallow"), "{why}");
+    // Its tip alone would show the work of others as undone.
+    r2.git(&["fetch", "-q", "--depth", "1", "origin", "+main:refs/remotes/origin/main"]);
+    assert!(change::check(&to, Some("origin/main"), None).is_err());
+    r2.git(&["fetch", "-q", "--unshallow", "origin", "+refs/heads/main:refs/remotes/origin/main"]);
+    assert!(answer::check(&change::check(&to, Some("origin/main"), None).unwrap(), false).contains("helper"));
+    // A merge names what it merged, as in what GitHub makes of a pull request.
+    r.git(&["checkout", "-q", "main"]);
+    r.write("later.ts", "export const later = 1\n");
+    r.commit();
+    r.git(&["checkout", "-qb", "pr"]);
+    r.git(&["merge", "-q", "--no-ff", "-m", "m", "feat"]);
+    let pr = Repo(r.0.join("pr"));
+    r.git(&["clone", "-q", "--depth", "1", "--branch", "pr", &from, pr.0.to_str().unwrap()]);
+    pr.git(&["fetch", "-q", "--depth", "1", "origin", "+main:refs/remotes/origin/main"]);
+    let t = answer::check(&change::check(&pr.0, Some("origin/main"), None).unwrap(), false);
+    assert!(t.contains("helper") && !t.contains("later"), "{t}");
+    let empty = Repo(std::env::temp_dir().join(format!("codescope-empty-{}", std::process::id())));
+    std::fs::create_dir_all(&empty.0).unwrap();
+    empty.git(&["init", "-q"]);
+    assert!(change::check(&empty.0, None, None).err().unwrap().contains("no commit here yet"));
+}
+
 const PARTS: &[(&str, &str)] = &[
     ("package.json", r#"{ "devDependencies": { "vitest": "1", "vue": "3" } }"#),
     ("src/format.ts", "export function money(n: number, unit: string) {\n  return unit + n\n}\nexport function unused() {}\n"),

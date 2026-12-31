@@ -51,14 +51,17 @@ pub fn ask(args: &Value, dir: &Path, cache: &Cache) -> Result<String, String> {
     if !dir.is_dir() {
         return Err(format!("no such directory: {}", dir.display()));
     }
-    let root = git::toplevel(&dir).unwrap_or(dir);
+    let root = git::toplevel(&dir).unwrap_or(dir.clone());
     let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
-    let what = || text("what").ok_or("`what` is needed: a name, Owner.name, file:name or file:line".to_string());
+    let what = || match text("what") {
+        Some(w) => Ok(crate::project::from_here(&root, &dir, w)),
+        None => Err("`what` is needed: a name, Owner.name, file:name or file:line".to_string()),
+    };
     match text("do") {
         Some("check") => Ok(answer::check(&change::check(&root, text("base"), Some(cache))?, all)),
-        Some("uses") => what().map(|w| answer::uses_of(&load(&root, Some(cache)), w, all)),
-        Some("show") => what().map(|w| answer::show(&load(&root, Some(cache)), w, all)),
-        Some("tests") => what().map(|w| answer::tests_of(&load(&root, Some(cache)), w, all)),
+        Some("uses") => what().map(|w| answer::uses_of(&load(&root, Some(cache)), &w, all)),
+        Some("show") => what().map(|w| answer::show(&load(&root, Some(cache)), &w, all)),
+        Some("tests") => what().map(|w| answer::tests_of(&load(&root, Some(cache)), &w, all)),
         Some(o) => Err(format!("`do` is check, uses, show or tests, not `{o}`")),
         None => Err("`do` is needed: check, uses, show or tests".into()),
     }
@@ -119,6 +122,24 @@ fn answer_to(msg: &Value, dir: &Path, cache: &Cache) -> Value {
     json!({ "result": result })
 }
 
+/// What a message gets back, if anything.
+fn reply(line: &[u8], dir: &Path, cache: &Cache) -> Option<Value> {
+    let (mut r, id) = match serde_json::from_slice::<Value>(line) {
+        Err(e) => (error(-32700, &format!("Parse error: {e}")), Value::Null),
+        // An answer to something we never asked.
+        Ok(m) if m.get("result").is_some() || m.get("error").is_some() => return None,
+        Ok(m) if !m["method"].is_string() => {
+            let id = m.get("id").filter(|i| i.is_string() || i.is_number());
+            (error(-32600, "Invalid Request: a message is an object with a `method`"), id.cloned().unwrap_or_default())
+        }
+        // Without an id it is a notification, which gets no reply.
+        Ok(m) => (answer_to(&m, dir, cache), m.get("id").is_some().then(|| m["id"].clone())?),
+    };
+    r["id"] = id;
+    r["jsonrpc"] = "2.0".into();
+    Some(r)
+}
+
 pub fn serve(dir: PathBuf) {
     let cache = Cache::default();
     let (stdin, mut stdout) = (std::io::stdin().lock(), std::io::stdout());
@@ -127,26 +148,25 @@ pub fn serve(dir: PathBuf) {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let reply = match serde_json::from_slice::<Value>(&line) {
-            Err(e) => {
-                let mut r = error(-32700, &format!("Parse error: {e}"));
-                r["id"] = Value::Null;
-                r
-            }
-            Ok(msg) => {
-                // No id: a notification, which gets no reply. No method: a reply to us.
-                let Some(id) = msg.get("id").filter(|_| msg.get("method").is_some()) else {
-                    continue;
-                };
-                let mut r = answer_to(&msg, &dir, &cache);
-                r["id"] = id.clone();
-                r
-            }
-        };
-        let mut r = reply;
-        r["jsonrpc"] = "2.0".into();
+        let Some(r) = reply(&line, &dir, &cache) else { continue };
         if writeln!(stdout, "{r}").and_then(|_| stdout.flush()).is_err() {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_request_gets_an_answer_and_nothing_else_does() {
+        let of = |m: Value| reply(m.to_string().as_bytes(), Path::new("."), &Cache::default());
+        let none = of(json!({"jsonrpc": "2.0", "id": 1})).unwrap();
+        assert_eq!((&none["error"]["code"], &none["id"]), (&json!(-32600), &json!(1)));
+        assert_eq!(of(json!([1])).unwrap()["id"], Value::Null);
+        assert_eq!(of(json!({"id": 2, "method": "ping"})).unwrap(), json!({"result": {}, "id": 2, "jsonrpc": "2.0"}));
+        assert_eq!(of(json!({"method": "notifications/initialized"})), None);
+        assert_eq!(of(json!({"id": 3, "result": {}})), None);
     }
 }

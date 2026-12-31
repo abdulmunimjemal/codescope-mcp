@@ -9,6 +9,7 @@ use crate::graph::{Graph, Node, ref_name, title};
 use crate::link::{Gid, Misfit, is_script};
 use crate::project::{Cache, Parsed, Project, Times, build, parse_text, read, supported};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -149,6 +150,10 @@ pub struct Check {
     pub unsure: Vec<Unsure>,
     /// Changed files this engine cannot read.
     pub unread: Vec<String>,
+    /// Changed files it could read and did not, and why.
+    pub skipped: Vec<(String, &'static str)>,
+    /// Files staged with other contents than those on disk, which are what was read.
+    pub staged: Vec<String>,
     /// Changed files that do not parse: file, line, what is wrong. The project is
     /// linked with the version before.
     pub syntax: Vec<(String, u32, Str)>,
@@ -295,18 +300,40 @@ struct Pair<'a> {
     change: &'a FileChange,
 }
 
+/// Does this file, which is no source, decide what the sources mean?
+fn says(p: &str) -> bool {
+    let name = p.rsplit('/').next().unwrap_or(p);
+    [".json", ".csproj", ".props", ".targets"].iter().any(|e| p.ends_with(e))
+        || matches!(name, "go.mod" | "go.work")
+        || crate::nom::depends::says(name)
+}
+
+/// Can an answer change when this file does?
+pub fn matters(p: &str) -> bool {
+    supported(p) || says(p)
+}
+
 pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<Check, String> {
     let fresh = Cache::default();
     let cache = cache.unwrap_or(&fresh);
     let root = crate::disk::canonical(root).map_err(|e| e.to_string())?;
     if !git::has_head(&root) {
-        return Err("no git commit here to compare with".into());
+        return Err(match git::toplevel(&root) {
+            Some(_) => "There is no commit here yet, and `check` compares with one. Commit first (`git add -A`, `git commit`), then edit and check.\n\
+                        `uses`, `show` and `tests NAME` work without a commit."
+                .into(),
+            None => format!(
+                "{} is not in a git repository, and `check` compares with the last commit.\n`uses`, `show` and `tests NAME` work without git.",
+                root.display()
+            ),
+        });
     }
     let (mut label, mut commit) = match base {
         Some(b) => (b.to_string(), git::base(&root, b)?),
         None => ("the last commit".to_string(), "HEAD".to_string()),
     };
-    let (read_now, changes) = std::thread::scope(|s| {
+    let (read_now, changes, staged) = std::thread::scope(|s| {
+        let staged = s.spawn(|| if base.is_none() { git::staged(&root) } else { vec![] });
         let c = s.spawn(|| {
             let mut c = git::changes(&root, &commit)?;
             // A clean tree on a branch: the change is the branch.
@@ -322,7 +349,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         });
         let mut times = Times::default();
         let (files, left) = read(&root, Some(cache), &mut times);
-        (((files, left), times), c.join().expect("git thread"))
+        (((files, left), times), c.join().expect("git thread"), staged.join().expect("git thread"))
     });
     let mut changes = changes?;
     let ((mut files, left), times) = read_now;
@@ -330,12 +357,6 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
 
     // The project's folder as it was, for what is looked up there and not in the sources.
     let mut was: FxHashMap<std::path::PathBuf, Option<Vec<u8>>> = FxHashMap::default();
-    let says = |p: &str| {
-        let name = p.rsplit('/').next().unwrap_or(p);
-        [".json", ".csproj", ".props", ".targets"].iter().any(|e| p.ends_with(e))
-            || matches!(name, "go.mod" | "go.work")
-            || crate::nom::depends::says(name)
-    };
     let configs: Vec<&str> = changes.iter().filter_map(|c| c.old.as_deref()).filter(|p| says(p)).collect();
     let texts = git::show(&root, &commit, &configs)?;
     for c in &changes {
@@ -358,7 +379,12 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     });
     // A file the project scan leaves out (ignored, generated, too big) is left out here too.
     let known: FxHashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
-    changes.retain(|c| c.new.as_deref().is_none_or(|p| known.contains(p)));
+    let mut skipped: Vec<(String, &'static str)> = vec![];
+    changes.retain(|c| {
+        let Some(p) = c.new.as_deref().filter(|p| !known.contains(p)) else { return true };
+        skipped.push((p.to_string(), crate::project::why_not(&root, p)));
+        false
+    });
 
     let old_paths: Vec<&str> = changes.iter().filter_map(|c| c.old.as_deref()).collect();
     let old_texts: FxHashMap<&str, String> =
@@ -473,6 +499,8 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         loading_tests,
         unsure,
         unread,
+        skipped,
+        staged: staged.into_iter().filter(|p| supported(p)).collect(),
         syntax,
         files_changed,
         moved_files,
@@ -1767,15 +1795,45 @@ pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestH
             TestHit { file, distance, names, via: if let Node::Def(d) = via { Some(d) } else { None }, silent: None }
         })
         .collect();
-    // `test_parser.py` for a change to `parser.py`, then the nearest, then those with most to say.
-    let stem = |f: u32| {
-        let n = g.path(f).rsplit('/').next().unwrap_or_default();
-        let n = n.split('.').next().unwrap_or_default().to_lowercase();
-        let n = n.strip_prefix("test_").or(n.strip_suffix("_test")).unwrap_or(&n);
-        n.trim_matches('_').to_string()
+    // `test_parser.py` for a change to `parser.py` or to `Parser`, then the nearest, then
+    // those with most to say.
+    let subjects: BTreeSet<Vec<String>> = start
+        .iter()
+        .take(300)
+        .filter(|d| !g.is_test(d.file))
+        .flat_map(|d| {
+            let file = g.path(d.file).rsplit('/').next().unwrap_or_default();
+            let owner = g.def(*d).owner.map(|o| &*g.facts(d.file).defs[o as usize].name);
+            [Some(file.split('.').next().unwrap_or(file)), owner, Some(&*g.def(*d).name)]
+        })
+        .flatten()
+        .map(name_words)
+        .filter(|w| !w.is_empty())
+        .collect();
+    // `telegram/tests/test_notify.py` for `authorize_telegram`: a word few of them have.
+    let paths: FxHashMap<u32, FxHashSet<String>> = out.iter().map(|t| (t.file, name_words(g.path(t.file)).into_iter().collect())).collect();
+    let words: BTreeSet<&String> = subjects.iter().flatten().filter(|w| w.len() > 5).collect();
+    let rare: Vec<&String> =
+        words.into_iter().filter(|w| paths.values().filter(|p| p.contains(*w)).count() <= 1 + out.len() / 10).collect();
+    let named = |t: &TestHit| {
+        let file = g.path(t.file).rsplit('/').next().unwrap_or_default();
+        let file = name_words(file.split('.').next().unwrap_or(file));
+        let own: Vec<Vec<String>> = t.names.iter().map(|n| name_words(n)).collect();
+        let near = |s: &Vec<String>| {
+            let shared = file.iter().filter(|w| s.contains(w)).count();
+            // Of a hundred: how much of both names is the same.
+            let alike = 200 * shared / (file.len() + s.len());
+            // Its tests are called after it: one word says that only if it is a long one.
+            let tells = s.len() > 1 || s[0].len() > 6;
+            if tells && own.iter().any(|n| s.iter().all(|w| n.contains(w))) { alike.max(60) } else { alike }
+        };
+        let by_path = if rare.iter().any(|w| paths[&t.file].contains(*w)) { 55 } else { 0 };
+        subjects.iter().map(near).max().filter(|n| *n > 50).unwrap_or(0).max(by_path)
     };
-    let subjects: FxHashSet<String> = start.iter().map(|d| stem(d.file)).collect();
-    out.sort_by_key(|t| (t.distance > 0 && !subjects.contains(&stem(t.file)), t.distance, std::cmp::Reverse(t.names.len()), t.file));
+    out.sort_by_cached_key(|t| {
+        let named = named(t);
+        (t.distance > 0 && named == 0, t.distance, std::cmp::Reverse((named, t.names.len())), t.file)
+    });
     let sure: FxHashSet<u32> = out.iter().map(|t| t.file).collect();
     // Fixtures and hooks every test beside or below them runs without naming them.
     let mut around: Vec<(u32, Gid)> = seen
@@ -1818,6 +1876,25 @@ pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestH
     loading.sort_unstable();
     loading.dedup();
     (out, loading)
+}
+
+/// `parse`, `url` of `test_parse_url`, `parseUrl.test` and `ParseURLTests`.
+fn name_words(n: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let c: Vec<char> = n.chars().collect();
+    for (i, x) in c.iter().enumerate() {
+        if !x.is_alphanumeric() {
+            out.push(String::new());
+            continue;
+        }
+        let lower = |j: usize| c.get(j).is_some_and(|c| c.is_lowercase());
+        if out.is_empty() || x.is_uppercase() && i > 0 && (lower(i - 1) || c[i - 1].is_uppercase() && lower(i + 1)) {
+            out.push(String::new());
+        }
+        out.last_mut().expect("just made").extend(x.to_lowercase());
+    }
+    out.retain(|w| !w.is_empty() && !matches!(w.as_str(), "test" | "tests" | "spec"));
+    out
 }
 
 /// A file of tests, not a helper or fixture beside them.
