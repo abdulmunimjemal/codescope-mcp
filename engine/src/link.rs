@@ -421,7 +421,7 @@ fn kin(files: &[File], own: usize, amb: &Ambient) -> FxHashMap<Gid, FxHashSet<Na
 }
 
 /// Bytes of values that a thread remembers before it starts afresh.
-const KEPT: usize = 48 << 20;
+const KEPT: usize = 2 << 20;
 
 /// References of one file that a thread takes at a time.
 const PART: usize = 600;
