@@ -4,6 +4,9 @@ use codescope::{answer, change, project};
 use std::path::PathBuf;
 use std::process::Command;
 
+/// The packages are in the project itself.
+const NUGET: &str = r#"<configuration><config><add key="globalPackagesFolder" value=".packages" /></config></configuration>"#;
+
 struct Repo(PathBuf);
 
 impl Drop for Repo {
@@ -21,6 +24,11 @@ impl Repo {
         std::fs::create_dir_all(&dir).unwrap();
         let r = Repo(dir.canonicalize().unwrap());
         files.iter().for_each(|(p, t)| r.write(p, t));
+        // What is installed on this machine has no part in it.
+        if !files.iter().any(|f| f.0 == "global.json") {
+            r.write("global.json", r#"{ "sdk": { "paths": [".none"] } }"#);
+            r.write("nuget.config", NUGET);
+        }
         r.git(&["init", "-q", "-b", "main"]);
         // Git for Windows rewrites files it checks out.
         r.git(&["config", "core.autocrlf", "false"]);
@@ -193,6 +201,19 @@ fn across_units() {
     r.edit("src/Shop/Store.cs", "using System.Text;\n", "");
     let t = section(&r.check(), "UNDECLARED");
     assert!(t.contains("StringBuilder") && !t.contains("`ToString`") && !t.contains("`Append`"), "{t}");
+}
+
+#[test]
+fn what_every_file_imports() {
+    let made = "namespace A;\n\nclass Made\n{\n    public string All()\n    {\n        var b = new StringBuilder();\n        return b.Append(1).ToString();\n    }\n}\n";
+    let r = one("", &[("Usings.cs", "global using System.Text;\nglobal using System.IO;\n"), ("Made.cs", made)]);
+    // It is missed in files that did not change.
+    r.edit("Usings.cs", "global using System.Text;\n", "");
+    let t = r.check();
+    assert!(section(&t, "UNDECLARED").contains("Made.cs:7:"), "{t}");
+    // Said elsewhere it is there as before.
+    r.write("More.cs", "global using System.Text;\n");
+    quiet(&r.check());
 }
 
 #[test]
@@ -491,4 +512,319 @@ public class Ways
         assert!(section(&t, "WRONG NUMBER OF VALUES").contains(&format!("`{who}` gives a value")), "{to}:\n{t}");
         r.undo();
     }
+}
+
+/// A unit that uses the package made of `tests/dotnet/Parts.cs`, asked for as `asks` says.
+fn packaged(asks: &str, more: &[(&str, &str)]) -> Repo {
+    let project = format!(
+        "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup><ItemGroup>{asks}</ItemGroup></Project>"
+    );
+    let mut files = vec![
+        ("global.json", r#"{ "sdk": { "paths": [".dotnet"] } }"#),
+        ("nuget.config", NUGET),
+        (".gitignore", ".dotnet\n.packages\nobj\n"),
+        ("App.csproj", &project),
+        ("App.cs", APP),
+        (
+            ".packages/whole/2.0.0/whole.nuspec",
+            r#"<package><metadata><id>Whole</id><dependencies><group targetFramework="net8.0"><dependency id="Parts" version="1.2.0" /></group></dependencies></metadata></package>"#,
+        ),
+        (".packages/parts/1.2.0/parts.nuspec", "<package><metadata><id>Parts</id></metadata></package>"),
+    ];
+    files.extend(more);
+    let r = Repo::with(&files);
+    let from = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/dotnet");
+    for (name, to) in [
+        ("System.Runtime.dll", ".dotnet/packs/Microsoft.NETCore.App.Ref/10.0.0/ref/net10.0"),
+        ("Parts.dll", ".packages/parts/1.2.0/lib/netstandard2.0"),
+    ] {
+        std::fs::create_dir_all(r.0.join(to)).unwrap();
+        std::fs::copy(from.join(name), r.0.join(to).join(name)).unwrap();
+    }
+    r
+}
+
+const APP: &str = r#"using System;
+using System.Collections.Generic;
+using System.Linq;
+using Parts;
+using Parts.More;
+
+namespace App;
+
+public class Mill : Machine, IShelf<Gear>
+{
+    protected override void OnTurn(int by) { }
+    protected override string Say() => Name.Trim();
+    public Gear Take(string name) => new Gear(3);
+    public void Put(string name, Gear it) { }
+
+    public int Run(Gear gear, Box<Gear> box, List<Gear> all)
+    {
+        Turn(1);
+        gear.Turn(2, true);
+        gear.Load("a", 1, 2, 3);
+        gear.Stopped += s => Console.WriteLine(s.Trim());
+        if (gear.TryFind("b", out var found)) found.Oiled().Turn(found);
+        var first = all.Sorted(g => g.Teeth).First();
+        var limit = new Machine.Options { Limit = Machine.Most }.Limit;
+        Console.WriteLine(gear.Size().Label.Trim());
+        Console.WriteLine(gear[0].Name);
+        return box.Take("c").Teeth + box.All.Count + first.Speed + limit + Tools.Rank(g => g.Teeth) + (int)Kind.Small + Get<Gear>().Teeth;
+    }
+}
+"#;
+
+const PARTS: &str = r#"<PackageReference Include="Parts" Version="1.2.0" />"#;
+
+#[test]
+fn what_packages_have() {
+    let r = packaged(PARTS, &[]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    let mut missed = vec![];
+    for (from, to, title, line) in [
+        ("Name.Trim()", "Title.Trim()", "UNDECLARED", 12),
+        ("box.Take(\"c\")", "box.Fetch(\"c\")", "NO SUCH", 27),
+        ("box.Take(\"c\").Teeth", "box.Take(\"c\").Tooth", "NO SUCH", 27),
+        ("found.Oiled().Turn", "found.Oiled().Spin", "NO SUCH", 22),
+        ("found.Oiled()", "found.Cleaned()", "NO SUCH", 22),
+        ("s => Console.WriteLine(s.Trim())", "s => Console.WriteLine(s.Trimmed())", "NO SUCH", 21),
+        ("gear.Size().Label", "gear.Size().Title", "NO SUCH", 25),
+        ("Machine.Most", "Machine.Least", "NO SUCH", 24),
+        ("Kind.Small", "Kind.Tiny", "NO SUCH", 27),
+        ("first.Speed", "first.Pace", "NO SUCH", 27),
+        ("g => g.Teeth).First", "g => g.Tooth).First", "NO SUCH", 23),
+        ("gear[0].Name", "gear[0].Title", "NO SUCH", 26),
+        ("new Machine.Options", "new Machine.Settings", "UNDECLARED", 24),
+        ("gear.Turn(2, true)", "gear.Hidden()", "NO SUCH", 19),
+        ("new Gear(3)", "new Gear(3, 4)", "CALLS THAT DO NOT FIT", 13),
+        ("gear.Turn(2, true)", "gear.Turn(\"2\", true)", "CALLS THAT DO NOT FIT", 19),
+        ("gear.Load(\"a\", 1, 2, 3)", "gear.Load()", "CALLS THAT DO NOT FIT", 20),
+        ("using Parts.More;", "using Parts.Most;", "UNDECLARED", 5),
+        ("protected override void OnTurn(int by) { }", "", "MISSING A MEMBER", 9),
+        ("public void Put(string name, Gear it) { }", "", "MISSING A MEMBER", 9),
+    ] {
+        r.edit("App.cs", from, to);
+        let t = r.check();
+        if !section(&t, title).contains(&format!("App.cs:{line}")) {
+            missed.push(format!("{to}:\n{t}"));
+        }
+        r.undo();
+    }
+    assert!(missed.is_empty(), "{}", missed.join("\n"));
+}
+
+#[test]
+fn where_packages_are_found() {
+    let wrong = |r: &Repo| {
+        assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+        r.edit("App.cs", "gear.Turn(2, true)", "gear.Spin(2, true)");
+        section(&r.check(), "NO SUCH").contains("App.cs:19")
+    };
+    // By way of another, by the version all units share, and by what a restore made of a range.
+    assert!(wrong(&packaged(r#"<PackageReference Include="Whole" Version="2.0.0" />"#, &[])));
+    let all = r#"<Project><ItemGroup><PackageVersion Include="Parts" Version="1.2.0" /></ItemGroup></Project>"#;
+    assert!(wrong(&packaged(r#"<PackageReference Include="Parts" />"#, &[("Directory.Packages.props", all)])));
+    let range = r#"<PackageReference Include="Parts" Version="1.*-*" />"#;
+    let assets = r#"{ "version": 3, "targets": { "net10.0": { "Parts/1.2.0": { "type": "package" } } } }"#;
+    assert!(wrong(&packaged(range, &[("obj/project.assets.json", assets)])));
+    let lock = r#"{ "version": 1, "dependencies": { "net10.0": { "Parts": { "type": "Direct", "resolved": "1.2.0" } } } }"#;
+    assert!(wrong(&packaged(range, &[("packages.lock.json", lock)])));
+    // Another version may have what this one has not, and of one that is not there nothing is known.
+    assert!(!wrong(&packaged(r#"<PackageReference Include="Parts" Version="1.3.0" />"#, &[])));
+}
+
+#[test]
+fn what_compiles_is_not_doubted() {
+    let own = "namespace Own\n{\n    public class Span { public int Name; }\n    public class Pick { public T One<T>(T[] all) => all[0]; public int Of(Span[] all) => One(all).Name; }\n}\n";
+    let r = packaged(
+        PARTS,
+        &[
+            // An editor's mark comes before the `#`.
+            ("Old.cs", "\u{feff}#if NET4X\nclass Old { void A(Parts.Gear g) { g.Gone(); } }\n#endif\n"),
+            ("Static.cs", "using static Parts.More.GearExtensions;\nclass Static { Parts.Gear A(Parts.Gear g) => g.Oiled(); }\n"),
+            ("Self.cs", "class Self { const string Me = nameof(Me); }\n"),
+            ("Span.cs", own),
+            // A type of a unit that is not seen does not hide the one that is meant.
+            ("Far/Far.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />"),
+            ("Far/Gear.cs", "namespace App.Far { class Gear { } }\nclass Gear { }\n"),
+            ("Made.cs", MADE),
+        ],
+    );
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    // What an older one asks for, a newer one may not; and what is not there may have what one of ours is called like.
+    let old = r#"<PackageReference Include="Parts" Version="3.0.0" /><PackageReference Include="Mongo.Driver" Version="3.0.0" />"#;
+    let more = "using Mongo.Bson;\nnamespace Mongo.Driver { class Ours { ObjectId id; } }\nclass Shelf : Parts.IShelf<int> { }\n";
+    let r = packaged(old, &[("More.cs", more)]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    let ways = r#"using System;
+using System.Threading.Tasks;
+class Ways
+{
+    static int Do(Func<Task> f) => 1;
+    static T Do<T>(Func<Task<T>> f) => default;
+    static async Task<int> All() { await Task.Delay(1); return Do(async () => { await Task.Delay(1); }) + Do(async () => { await Task.Delay(1); return "a"; }).Length; }
+}
+"#;
+    let r = one("", &[("Ways.cs", ways)]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+}
+
+const MADE: &str = r#"using Parts;
+using Parts.More;
+class Loki : ILabelled { public string Label => ""; }
+class Numbers : Reader<int> { public override int Read(string from) => 1; }
+interface IHolds { object Data { get; } }
+interface IHolds<T> : IHolds { new T Data { get; } }
+record Held<T>(T Data) : IHolds<T> { object IHolds.Data => Data; }
+class Weight
+{
+    public static implicit operator int(Weight w) => 1;
+    // What it could be made into is not what is added to.
+    void Do(Weight w) => w.Weighed().Turn(1);
+}
+record Page { public void Deconstruct(out int number, out int size) { number = size = 1; } }
+record Asked(string Name, Gear Of, int Limit) : Page
+{
+    static void Do(Asked a) { var (name, of, limit) = a; of.Turn(1); }
+}
+"#;
+
+#[test]
+fn units_a_pattern_names() {
+    let all = r#"<Project>
+  <PropertyGroup><Inner>$(MSBuildThisFileDirectory)Inner\*.csproj</Inner></PropertyGroup>
+  <ItemGroup Condition="$(MSBuildProjectName.EndsWith('Api'))"><ProjectReference Include="..\Parts\**\Use\*.csproj" /></ItemGroup>
+  <ItemGroup Condition="$(MSBuildProjectFullPath.Contains('Parts$([System.IO.Path]::DirectorySeparatorChar)')) and !$(MSBuildProjectName.EndsWith('Api'))"><ProjectReference Include="$(Inner)" /></ItemGroup>
+</Project>"#;
+    let unit = r#"<Project Sdk="Microsoft.NET.Sdk" />"#;
+    let r = Repo::with(&[
+        ("Directory.Build.targets", all),
+        ("Api/Api.csproj", unit),
+        ("Api/Start.cs", "using One;\nclass Start { void Do(string s) { s.Begin(); } }\n"),
+        ("Parts/One/Use/One.csproj", unit),
+        (
+            "Parts/One/Use/Uses.cs",
+            "namespace One;\npublic static class Uses { public static void Begin(this string s) { Inner.Core.Go(); } }\n",
+        ),
+        ("Inner/Inner.csproj", unit),
+        ("Inner/Core.cs", "namespace Inner;\npublic static class Core { public static void Go() { } }\n"),
+    ]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    r.edit("Inner/Core.cs", "Go()", "Went()");
+    assert!(section(&r.check(), "BROKEN").contains("Uses.cs:2"), "{}", r.check());
+}
+
+#[test]
+fn what_is_missed_on_lines_nobody_touched() {
+    let a = r#"namespace A;
+
+public delegate int Rate(int n);
+
+public class Table
+{
+    public bool ShowHeaders { get; set; } = true;
+
+    public int Of(int a, int b)
+    {
+        var total = a + 1;
+        return total +
+            b;
+    }
+}
+
+public static class TableExtensions
+{
+    public static Table ShowHeaders(this Table table)
+    {
+        table.ShowHeaders = true;
+        return table;
+    }
+
+    public static bool Shown(Table table) => table.ShowHeaders;
+
+    public static int Most(this Table table, Rate by)
+    {
+        if (table.ShowHeaders) return by(1);
+        return table.ShowHeaders ? 1 : 2;
+    }
+
+    public static int All(Table table) => table.ShowHeaders().Most(n => n + 1);
+}
+"#;
+    let r = one("", &[("Table.cs", a)]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    for (from, to, title, lines) in [
+        ("var total", "var sum", "UNDECLARED", &[12][..]),
+        ("int a, int b", "int a", "UNDECLARED", &[13]),
+        // The function of that name is no value.
+        ("bool ShowHeaders {", "bool HeadersShown {", "CALLS THAT DO NOT FIT", &[21, 25, 29, 30]),
+        ("Rate(int n)", "Rate(int n, int m)", "CALLS THAT DO NOT FIT", &[33]),
+    ] {
+        r.edit("Table.cs", from, to);
+        let t = r.check();
+        let said = section(&t, title);
+        assert!(lines.iter().all(|l| said.contains(&format!("Table.cs:{l}:"))), "{to}:\n{t}");
+        r.undo();
+    }
+}
+
+/// A class that says nothing of what it is based on passes nothing to it.
+#[test]
+fn what_a_base_class_takes() {
+    let a = r#"namespace A;
+public class Base { public Base() { } }
+public class Low : Base { }
+public class Mid : Base
+{
+    public Mid(int a) { }
+    public Mid() : this(1) { }
+    public Mid(string s) : base() { }
+    static Mid() { }
+}
+public class Head(int a) : Base { public int A => a; }
+public class Lower : Low { }
+"#;
+    let r = one("", &[("Base.cs", a)]);
+    r.edit("Base.cs", "public Base() { }", "public Base(int n) { }");
+    let t = r.check();
+    let said = section(&t, "CALLS THAT DO NOT FIT");
+    assert!(
+        ["4 places", "Base.cs:3:", "Base.cs:6:", "Base.cs:8:", "Base.cs:11:", "`base()` is implied"].iter().all(|w| said.contains(w)),
+        "{t}"
+    );
+    r.undo();
+    r.edit("Base.cs", "public Base() { }", "public Base(int n = 1) { }");
+    assert!(!r.check().contains("FIT"));
+}
+
+/// What little is known of a package does not hide what was sure before the edit.
+#[test]
+fn what_was_ours_before() {
+    let own = r#"using System;
+using Parts;
+namespace App;
+static class Adds
+{
+    public static Gear Mine(this Gear g) => g;
+    static void Do(Gear g) => g.Mine();
+}
+"#;
+    // One is not there at all: it may add a `Mine` too, but until now it was this one.
+    let asks = format!(r#"{PARTS}<PackageReference Include="Maker" Version="1.0.0" />"#);
+    let r = packaged(&asks, &[("Adds.cs", own)]);
+    r.edit("Adds.cs", "this Gear g)", "this Gear g, int by)");
+    assert!(section(&r.check(), "CALLS THAT DO NOT FIT").contains("Adds.cs:7"), "{}", r.check());
+
+    // And of one that was read in another version, the spaces it has are known.
+    let more = "using System;\nclass Outer\n{\n    object Do() => new Inner();\n    class Inner { }\n}\n";
+    let asks = r#"<PackageReference Include="System.Parts" Version="1.3.0" />"#;
+    let spec = "<package><metadata><id>System.Parts</id></metadata></package>";
+    let r = packaged(asks, &[("App.cs", ""), ("Outer.cs", more), (".packages/system.parts/1.2.0/system.parts.nuspec", spec)]);
+    let to = r.0.join(".packages/system.parts/1.2.0/lib/netstandard2.0");
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::copy(r.0.join(".packages/parts/1.2.0/lib/netstandard2.0/Parts.dll"), to.join("System.Parts.dll")).unwrap();
+    r.edit("Outer.cs", "class Inner", "class Within");
+    let t = r.check();
+    assert!(t.contains("BROKEN: 1 place") && t.contains("Outer.cs:4"), "{t}");
 }

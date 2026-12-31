@@ -969,7 +969,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                     && one(above.key)
                     && one(class.key)
                 {
-                    out.lacking.push(Lack { file: c.0, line: g.line, member, by: w.gid(c.0, class.def), differs: true });
+                    out.lacking.push(Lack { file: c.0, line: g.line, member, by: w.gid(c.0, class.def), differs: true, made: None });
                 }
             }
             if !stands
@@ -1004,7 +1004,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 let has = has || kin.0.iter().any(|(k, _)| w.def(*k).methods.iter().any(|m| m.name == b.name && !m.is_abstract && !m.said));
                 let renamed = || kin.0.iter().any(|(k, _)| w.def(*k).renames.iter().any(|r| r.2 == b.name));
                 if !has && !renamed() {
-                    out.lacking.push(Lack { file: c.0, line: class.line, member, by: w.gid(c.0, class.def), differs: false });
+                    out.lacking.push(Lack { file: c.0, line: class.line, member, by: w.gid(c.0, class.def), differs: false, made: None });
                 }
             }
         }
@@ -1031,7 +1031,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 let Some(member) = w.any_gid(up.0, over.def) else { continue };
                 let by = w.gid(h.class.0, w.def(h.class).def);
                 if !out.lacking.iter().any(|l| l.file == h.class.0 && l.line == g.line && l.member == member) {
-                    out.lacking.push(Lack { file: h.class.0, line: g.line, member, by, differs: true });
+                    out.lacking.push(Lack { file: h.class.0, line: g.line, member, by, differs: true, made: None });
                 }
             }
         }

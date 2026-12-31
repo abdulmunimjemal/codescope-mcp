@@ -124,6 +124,12 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
     if crate::php::is_php(path) {
         return crate::php::read::read(path, text, false);
     }
+    if crate::c::is_c(path) {
+        return crate::c::read(path, text);
+    }
+    if path.ends_with(".rs") {
+        return crate::rust::extract(path, text);
+    }
     if let Some(lang) = crate::nom::Lang::of(path) {
         return lang.read(path, text);
     }
@@ -189,6 +195,9 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
         },
         ex_memo: FxHashMap::default(),
         known: vec![],
+        alias: FxHashMap::default(),
+        compared: vec![],
+        cases: vec![],
         shared: Shared::default(),
         fn_memo: FxHashMap::default(),
         shape_memo: FxHashMap::default(),
@@ -200,6 +209,9 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
         is_dts: [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| path.ends_with(e)),
         in_typeof: false,
         typed: st.is_typescript(),
+        docs: vec![],
+        filled: vec![],
+        typedefs: vec![],
         var_fn: None,
         cur: None,
         this: ThisCtx::None,
@@ -239,9 +251,25 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
         }
     }
     x.f.is_module = is_module;
+    if !x.typed {
+        let says = |t: &str| t.starts_with("/**") && ["@param", "@type", "@return"].iter().any(|w| t.contains(w));
+        let all = program.comments.iter().map(|c| (c.span.start, c.span.end));
+        x.typedefs = all
+            .clone()
+            .filter(|c| ["@typedef", "@callback", "@template"].iter().any(|w| text[c.0 as usize..c.1 as usize].contains(w)))
+            .collect();
+        x.docs = all.filter(|c| says(&text[c.0 as usize..c.1 as usize])).collect();
+    }
     match markup {
         Some(m) => x.component(path, m, program),
         None => x.visit_program(program),
+    }
+    for s in std::mem::take(&mut x.filled) {
+        if let SymSrc::Init(e) = x.f.syms[s as usize].src
+            && let Ex::Obj(shape) = x.f.exs[e as usize]
+        {
+            x.f.shapes[shape as usize].open = true;
+        }
     }
     if inner {
         // Everything in there can be imported, said or not, unless `export = x` says what.
@@ -319,7 +347,13 @@ struct X<'s> {
     f: FileFacts,
     ex_memo: FxHashMap<(u32, u32), ExId>,
     /// Names a check has just said the class of, and that class.
-    known: Vec<(SymIx, ExId)>,
+    known: Vec<(SymIx, Fact)>,
+    /// `const { kind } = x`, `const kind = x.kind`: to ask that is to ask `x`.
+    alias: FxHashMap<SymIx, (SymIx, Name)>,
+    /// Names whose members were compared, in the order of the text.
+    compared: Vec<SymIx>,
+    /// What each `case` still to be read says of the name in its `switch`, last first.
+    cases: Vec<Vec<(SymIx, Cond)>>,
     shared: Shared,
     fn_memo: FxHashMap<u32, FnIx>,
     shape_memo: FxHashMap<u32, ShapeIx>,
@@ -337,6 +371,12 @@ struct X<'s> {
     in_typeof: bool,
     /// TypeScript: classes declare their members.
     typed: bool,
+    /// Plain JavaScript: where comments with types in them start and end.
+    docs: Vec<(u32, u32)>,
+    /// Plain JavaScript: variables that are given members by names only known when the code runs.
+    filled: Vec<SymIx>,
+    /// Those that give a type a name.
+    typedefs: Vec<(u32, u32)>,
     /// `const Old = function () {}`: the definition and where its function starts.
     var_fn: Option<(DefIx, u32)>,
     cur: Option<DefIx>,
@@ -357,7 +397,95 @@ struct X<'s> {
     declared_fns: Vec<(DefIx, u32, bool)>,
 }
 
+/// What is known of a name for a while.
+enum Fact {
+    /// It was made by this class.
+    Made(ExId),
+    /// This holds of its members, or does not.
+    Held(Cond, bool),
+}
+
 impl<'s> X<'s> {
+    /// The comment that speaks of what starts at `pos`: between the two there is only
+    /// the head of a declaration, `export const load = async`.
+    fn doc(&self, pos: u32) -> Option<&'s str> {
+        let (from, to) = *self.docs[..self.docs.partition_point(|d| d.1 <= pos)].last()?;
+        let between = self.text.get(to as usize..pos as usize).filter(|b| b.len() < 300)?;
+        let head =
+            |c: char| c.is_alphanumeric() || c.is_whitespace() || matches!(c, '_' | '$' | '=' | '.' | ':' | '*' | '#' | '"' | '\'' | '-');
+        between.chars().all(head).then(|| &self.text[from as usize..to as usize])
+    }
+
+    /// The type a comment says, if all of it is understood.
+    fn said(&mut self, t: &str) -> Option<TyId> {
+        Some(self.doc_ty(&crate::jsdoc::parse(t), 0)).filter(|t| *t != TY_UNKNOWN)
+    }
+
+    fn doc_ty(&mut self, t: &crate::jsdoc::Doc, depth: u32) -> TyId {
+        use crate::jsdoc::Doc;
+        let many = |x: &mut Self, v: &[Doc]| -> Box<[TyId]> { v.iter().map(|t| x.doc_ty(t, depth)).collect() };
+        match t {
+            Doc::Unknown => TY_UNKNOWN,
+            Doc::Prim => TY_PRIM,
+            Doc::Str => self.ty(Ty::Str),
+            Doc::List(t) => {
+                let t = self.doc_ty(t, depth);
+                self.ty(Ty::Array(t))
+            }
+            Doc::Any(v) => {
+                let v = many(self, v);
+                if v.contains(&TY_UNKNOWN) { TY_UNKNOWN } else { self.ty(Ty::Union(v)) }
+            }
+            Doc::Import(from, name) => {
+                let s = self.spec(from);
+                self.ty(Ty::Module(s, name.map(nm)))
+            }
+            Doc::Name(n, args) => {
+                // `@typedef {import("./cart").Cart} Cart`, or a type written out, which is not read.
+                let here = self.docs_all().find_map(|c| {
+                    let made = |tag| crate::jsdoc::tagged(c, tag).find(|(_, r)| crate::jsdoc::named(r) == Some(n)).map(|(t, _)| t);
+                    made("@typedef").or_else(|| {
+                        (c.contains("@callback") || c.contains("@template") || c.contains("@typedef")).then_some("*").filter(|_| {
+                            c.split(['@', '\n']).any(|l| {
+                                ["callback ", "template ", "typedef "].iter().any(|w| {
+                                    l.strip_prefix(w)
+                                        .is_some_and(|l| l.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).any(|w| w == *n))
+                                })
+                            })
+                        })
+                    })
+                });
+                if let Some(t) = here {
+                    return if depth > 3 { TY_UNKNOWN } else { self.doc_ty(&crate::jsdoc::parse(t), depth + 1) };
+                }
+                let args = many(self, args);
+                match self.sc.get_root_binding((*n).into()) {
+                    Some(s) => self.ty(Ty::Sym(s.index() as u32, args)),
+                    None => self.ty(Ty::Global(nm(n), args)),
+                }
+            }
+        }
+    }
+
+    /// Every comment that may name a type.
+    fn docs_all(&self) -> impl Iterator<Item = &'s str> + use<'s, '_> {
+        self.typedefs.iter().map(|(a, b)| &self.text[*a as usize..*b as usize])
+    }
+
+    /// `/** @type {Cart} */`
+    fn doc_type(&mut self, pos: u32) -> Option<TyId> {
+        let doc = self.doc(pos)?;
+        let (t, _) = crate::jsdoc::tagged(doc, "@type").next()?;
+        self.said(t)
+    }
+
+    /// `@returns {Cart}`
+    fn doc_ret(&mut self, pos: u32) -> Option<TyId> {
+        let doc = self.doc(pos)?;
+        let (t, _) = crate::jsdoc::tagged(doc, "@returns").chain(crate::jsdoc::tagged(doc, "@return")).next()?;
+        self.said(t)
+    }
+
     fn line(&self, pos: u32) -> u32 {
         self.lines.partition_point(|&s| s <= pos) as u32
     }
@@ -405,6 +533,7 @@ impl<'s> X<'s> {
                 self.sort(&b.left);
                 self.sort(&b.right);
             }
+            Expression::Identifier(_) | Expression::StaticMemberExpression(_) | Expression::ChainExpression(_) => self.sort(e),
             _ => {}
         }
     }
@@ -423,11 +552,124 @@ impl<'s> X<'s> {
                     && self.is_open(s)
                 {
                     let class = self.lower(&b.right);
-                    self.known.push((s, class));
+                    self.known.push((s, Fact::Made(class)));
                 }
             }
             _ => {}
         }
+    }
+
+    /// What `x.kind === "a"` says of each `x` compared since `from`.
+    fn hold(&mut self, e: &Expression, yes: bool, from: usize) {
+        for s in self.compared_since(from) {
+            let c = self.cond(e, s);
+            if !matches!(c, Cond::Other) {
+                self.known.push((s, Fact::Held(c, yes)));
+            }
+        }
+    }
+
+    fn compared_since(&self, from: usize) -> Vec<SymIx> {
+        let mut all = self.compared[from..].to_vec();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
+
+    /// From here on nothing can be said about those compared since `from`.
+    fn unclear(&mut self, from: usize) {
+        for s in self.compared_since(from) {
+            self.known.push((s, Fact::Held(Cond::Unclear, true)));
+        }
+    }
+
+    /// What condition `e` asks of the members of `s`.
+    fn cond(&self, e: &Expression, s: SymIx) -> Cond {
+        // `s.m`, `s?.m`
+        let member = |e: &Expression| -> Option<Name> {
+            let m = match strip(e) {
+                Expression::Identifier(i) => return self.alias.get(&self.sym_of(i)?).filter(|a| a.0 == s).map(|a| a.1),
+                Expression::StaticMemberExpression(m) => m,
+                Expression::ChainExpression(c) => match &c.expression {
+                    ChainElement::StaticMemberExpression(m) => m,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            matches!(strip(&m.object), Expression::Identifier(i) if self.sym_of(i) == Some(s)).then(|| nm(m.property.name.as_str()))
+        };
+        match strip(e) {
+            Expression::LogicalExpression(l) if l.operator != LogicalOperator::Coalesce => {
+                let both = [self.cond(&l.left, s), self.cond(&l.right, s)];
+                if both.iter().all(|c| matches!(c, Cond::Other)) {
+                    Cond::Other
+                } else if l.operator.is_and() {
+                    Cond::Both(Box::new(both))
+                } else {
+                    Cond::Either(Box::new(both))
+                }
+            }
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => match self.cond(&u.argument, s) {
+                Cond::Other => Cond::Other,
+                c => Cond::Not(Box::new(c)),
+            },
+            Expression::BinaryExpression(b) if b.operator.is_equality() => {
+                let one = |m: &Expression, v: &Expression| {
+                    let m = member(m)?;
+                    Some(match strip(v) {
+                        Expression::StringLiteral(v) => Cond::Is(m, nm(js(&v.value))),
+                        Expression::BooleanLiteral(v) => Cond::Flag(m, v.value),
+                        _ => return None,
+                    })
+                };
+                match one(&b.left, &b.right).or_else(|| one(&b.right, &b.left)) {
+                    Some(c) if matches!(b.operator, BinaryOperator::Inequality | BinaryOperator::StrictInequality) => {
+                        Cond::Not(Box::new(c))
+                    }
+                    Some(c) => c,
+                    None if self.names(e, s) => Cond::Unclear,
+                    None => Cond::Other,
+                }
+            }
+            // `x && x.kind`: that it is there is known of every half.
+            e @ Expression::Identifier(_) => member(e).map_or(Cond::Other, Cond::Has),
+            e => match member(e) {
+                Some(m) => Cond::Has(m),
+                None if self.names(e, s) => Cond::Unclear,
+                None => Cond::Other,
+            },
+        }
+    }
+
+    /// Is the name of `s` in there?
+    fn names(&self, e: &Expression, s: SymIx) -> bool {
+        struct Seek<'n>(&'n str, bool);
+        impl<'a> Visit<'a> for Seek<'_> {
+            fn visit_identifier_reference(&mut self, i: &IdentifierReference<'a>) {
+                self.1 |= i.name == self.0;
+            }
+        }
+        let mut seek = Seek(&self.f.syms[s as usize].name, false);
+        seek.visit_expression(e);
+        seek.1
+    }
+
+    /// `s` with all that is known of it here; `None` when that is not clear.
+    fn sorted(&mut self, s: SymIx, plain: ExId) -> Option<ExId> {
+        if !self.f.syms[s as usize].sorted
+            || s as usize >= self.sc.symbols_len()
+            || self.sc.symbol_is_mutated(SymbolId::from_usize(s as usize))
+        {
+            return None;
+        }
+        let mut all = vec![];
+        for (_, k) in self.known.iter().filter(|k| k.0 == s) {
+            match k {
+                Fact::Held(Cond::Unclear, _) | Fact::Made(_) => return None,
+                Fact::Held(c, yes) => all.push((c.clone(), *yes)),
+            }
+        }
+        Some(self.ex(Ex::Sorted(plain, all.into())))
     }
 
     /// A name that is given a value once, of which no type is said.
@@ -443,26 +685,74 @@ impl<'s> X<'s> {
         }
     }
 
-    fn while_known<R>(&mut self, test: &Expression, yes: bool, inner: impl FnOnce(&mut Self) -> R) -> R {
+    fn while_known<R>(&mut self, test: &Expression, yes: bool, from: usize, inner: impl FnOnce(&mut Self) -> R) -> R {
         let n = self.known.len();
         self.learn(test, yes);
+        self.hold(test, yes, from);
         let r = inner(self);
         self.known.truncate(n);
         r
     }
 
     /// `x.kind` is compared with something.
-    fn sort(&mut self, e: &Expression) {
+    fn sort(&mut self, whole: &Expression) {
+        let e = whole;
         let mut e = strip(e);
         let mut inside = false;
-        while let Some(m) = e.as_member_expression() {
+        loop {
+            let m = match e {
+                Expression::ChainExpression(c) => c.expression.as_member_expression(),
+                e => e.as_member_expression(),
+            };
+            let Some(m) = m else { break };
             (e, inside) = (strip(m.object()), true);
         }
+        if matches!(e, Expression::ThisExpression(_)) && inside {
+            return self.sort_this(whole);
+        }
         if let Expression::Identifier(i) = e
-            && inside
             && let Some(s) = self.sym_of(i)
+            && let Some(s) = if inside { Some(s) } else { self.alias.get(&s).map(|a| a.0) }
         {
             self.f.syms[s as usize].sorted = true;
+            self.compared.push(s);
+        }
+    }
+
+    /// `this.x.kind` is compared with something: that is about `this.x`.
+    fn sort_this(&mut self, e: &Expression) {
+        let Some(m) = strip(e).as_member_expression() else { return };
+        if strip(m.object()).as_member_expression().is_some() {
+            self.narrow(m.object(), By::Member);
+        }
+    }
+
+    /// `const { kind } = x`, `const kind = x.kind`
+    fn alias(&mut self, v: &VariableDeclarator) {
+        if v.type_annotation.is_some() {
+            return;
+        }
+        let of = |x: &Self, e: &Expression| match strip(e) {
+            Expression::Identifier(i) => x.sym_of(i),
+            _ => None,
+        };
+        match (&v.id, v.init.as_ref().map(strip)) {
+            (BindingPattern::ObjectPattern(p), Some(e)) => {
+                let Some(s) = of(self, e) else { return };
+                for p in &p.properties {
+                    if let (Some(k), BindingPattern::BindingIdentifier(b)) = (key_name(&p.key), &p.value)
+                        && let Some(b) = Self::sym_ix(b)
+                    {
+                        self.alias.insert(b, (s, nm(&k)));
+                    }
+                }
+            }
+            (BindingPattern::BindingIdentifier(b), Some(Expression::StaticMemberExpression(m))) => {
+                if let (Some(s), Some(b)) = (of(self, &m.object), Self::sym_ix(b)) {
+                    self.alias.insert(b, (s, nm(m.property.name.as_str())));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -749,6 +1039,9 @@ impl<'s> X<'s> {
         let d = self.class_def(c, None);
         self.f.defs[d as usize].body = Some(c.body.span.start);
         let shape = self.f.defs[d as usize].shape.unwrap();
+        if c.r#abstract {
+            self.f.abstracts.entry(d).or_default();
+        }
         for t in &c.implements {
             let args = self.lower_targs(&t.type_arguments);
             let b = self.lower_tn(&t.expression, args);
@@ -772,6 +1065,10 @@ impl<'s> X<'s> {
                     if let Some(b) = &m.value.body {
                         self.f.defs[md as usize].body = Some(b.span.start);
                     }
+                    self.keep(md, m.accessibility);
+                    if m.r#type.is_abstract() {
+                        self.f.abstracts.entry(d).or_default().push(md);
+                    }
                     let fx = self.func_at(m.value.span.start);
                     if !matches!(m.kind, MethodDefinitionKind::Set) {
                         self.add_func(md, fx, m.value.body.is_some());
@@ -794,11 +1091,16 @@ impl<'s> X<'s> {
                         continue;
                     };
                     let prev = std::mem::replace(&mut self.this, if p.r#static { ThisCtx::Static(d) } else { ThisCtx::Inst(d) });
-                    let ty = p.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation));
+                    let ty =
+                        p.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation)).or_else(|| self.doc_type(p.key.span().start));
                     let ex = p.value.as_ref().map(|v| self.lower(v));
                     self.this = prev;
                     let kind = if p.value.as_ref().is_some_and(is_fn_like) { Kind::Method } else { Kind::Property };
                     let pd = self.side_def(shape, &name, kind, p.key.span(), p.span, p.r#static);
+                    self.keep(pd, p.accessibility);
+                    if p.r#type.is_abstract() {
+                        self.f.abstracts.entry(d).or_default().push(pd);
+                    }
                     if let (Some(t), Some(e)) = (ty, ex) {
                         self.give(e, Ctx::Ty(t), p.key.span().start);
                     }
@@ -821,6 +1123,45 @@ impl<'s> X<'s> {
         let prev = std::mem::replace(&mut self.this, ThisCtx::Inst(d));
         self.with_def(Some(d), |x| walk::walk_class(x, c));
         self.this = prev;
+    }
+
+    /// Notes `const id = id("a")`, where a function called `id` was meant.
+    fn early(&mut self, v: &VariableDeclarator) {
+        struct Seek<'s>(&'s Scoping, Vec<SymbolId>, Vec<(u32, String)>);
+        impl<'a> Visit<'a> for Seek<'_> {
+            // What stands in those runs later, when there is a value.
+            fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+            fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+            fn visit_class(&mut self, _: &Class<'a>) {}
+            fn visit_ts_type(&mut self, _: &TSType<'a>) {}
+            fn visit_ts_type_parameter_instantiation(&mut self, _: &TSTypeParameterInstantiation<'a>) {}
+            fn visit_identifier_reference(&mut self, i: &IdentifierReference<'a>) {
+                let s = i.reference_id.get().and_then(|r| self.0.get_reference(r).symbol_id());
+                if s.is_some_and(|s| self.1.contains(&s)) {
+                    self.2.push((i.span.start, i.name.to_string()));
+                }
+            }
+        }
+        let Some(e) = &v.init else { return };
+        let names = v.id.get_binding_identifiers();
+        let mine = names.iter().filter_map(|b| b.symbol_id.get());
+        // Not a `var`: `var app = app || {}`.
+        let mine = mine.filter(|s| self.sc.symbol_flags(*s).is_block_scoped()).collect();
+        let mut seek = Seek(&self.sc, mine, vec![]);
+        seek.visit_expression(e);
+        for (pos, n) in seek.2 {
+            let line = self.line(pos);
+            self.f.early.push((line, format!("`{n}` is the one being declared here, and has no value yet")));
+        }
+    }
+
+    /// Notes `private` and `protected`. Of several declarations of one member the last counts.
+    fn keep(&mut self, d: DefIx, a: Option<TSAccessibility>) {
+        match a {
+            Some(TSAccessibility::Private) => self.f.kept.insert(d, true),
+            Some(TSAccessibility::Protected) => self.f.kept.insert(d, false),
+            _ => self.f.kept.remove(&d),
+        };
     }
 
     fn push_ref(&mut self, target: Target, kind: RefKind, pos: u32) {
@@ -918,14 +1259,19 @@ impl<'s> X<'s> {
         ix
     }
 
-    fn params(&mut self, fx: FnIx, params: &FormalParameters) {
+    fn params(&mut self, fx: FnIx, from: u32, params: &FormalParameters) {
         let mut out = Vec::with_capacity(params.items.len());
+        let doc = if self.docs.is_empty() { None } else { self.doc(from) };
         for (i, p) in params.items.iter().enumerate() {
-            let ty = p.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation));
+            let mut ty = p.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation));
             let pat = match &p.pattern {
                 BindingPattern::AssignmentPattern(a) => &a.left,
                 other => other,
             };
+            if let (Some(doc), BindingPattern::BindingIdentifier(b)) = (doc, pat) {
+                let said = crate::jsdoc::tagged(doc, "@param").find(|(_, r)| crate::jsdoc::named(r) == Some(b.name.as_str()));
+                ty = ty.or_else(|| self.said(said?.0));
+            }
             let sym = match pat {
                 BindingPattern::BindingIdentifier(b) => Self::sym_ix(b),
                 _ => None,
@@ -1310,7 +1656,8 @@ impl<'s> X<'s> {
             Expression::Identifier(i) => match self.sym_of(i) {
                 Some(s) => {
                     let e = self.ex(Ex::Sym(s));
-                    if let Some((_, class)) = self.known.iter().rfind(|k| k.0 == s).copied() {
+                    if let Some((_, Fact::Made(class))) = self.known.iter().rfind(|k| k.0 == s && matches!(k.1, Fact::Made(_))) {
+                        let class = *class;
                         return self.ex(Ex::Narrowed(e, class));
                     }
                     if self.in_vue(i.span.start) { self.ex(Ex::Shown(e)) } else { e }
@@ -1362,15 +1709,21 @@ impl<'s> X<'s> {
                 self.ex(Ex::As(t))
             }
             Expression::ConditionalExpression(c) => {
-                let a = self.while_known(&c.test, true, |x| x.lower(&c.consequent));
-                let b = self.while_known(&c.test, false, |x| x.lower(&c.alternate));
+                let from = self.compared.len();
+                self.guards(&c.test);
+                let a = self.while_known(&c.test, true, from, |x| x.lower(&c.consequent));
+                let b = self.while_known(&c.test, false, from, |x| x.lower(&c.alternate));
                 self.ex(Ex::OneOf(Box::new([a, b])))
             }
             Expression::LogicalExpression(l) => {
                 let left = self.lower(&l.left);
                 let right = match l.operator {
                     LogicalOperator::Coalesce => self.lower(&l.right),
-                    op => self.while_known(&l.left, op.is_and(), |x| x.lower(&l.right)),
+                    op => {
+                        let from = self.compared.len();
+                        self.guards(&l.left);
+                        self.while_known(&l.left, op.is_and(), from, |x| x.lower(&l.right))
+                    }
                 };
                 let mut v = Box::new([left, right]);
                 if l.operator.is_and() {
@@ -1459,7 +1812,10 @@ impl<'s> X<'s> {
         if let Some(&id) = self.ex_memo.get(&(m.span.start, m.span.end)) {
             return id;
         }
-        let o = self.lower(&m.object);
+        let mut o = self.lower(&m.object);
+        if let Ex::Sym(s) = self.f.exs[o as usize] {
+            o = self.sorted(s, o).unwrap_or(o);
+        }
         let id = self.ex(Ex::Member(o, nm(&m.property.name.as_str())));
         self.ex_memo.insert((m.span.start, m.span.end), id);
         id
@@ -1512,6 +1868,11 @@ impl<'s> X<'s> {
             TSType::TSLiteralType(l) => match &l.literal {
                 TSLiteral::StringLiteral(s) => self.ty(Ty::Lit(nm(js(&s.value)))),
                 TSLiteral::TemplateLiteral(_) => self.ty(Ty::Str),
+                TSLiteral::BooleanLiteral(b) => {
+                    let t = self.ty(Ty::Prim);
+                    self.f.truths.insert(t, b.value);
+                    t
+                }
                 _ => TY_PRIM,
             },
             TSType::TSBigIntKeyword(_)
@@ -1645,7 +2006,7 @@ impl<'s> X<'s> {
             }
             TSType::TSFunctionType(f) => {
                 let fx = self.func_at(f.span.start);
-                self.params(fx, &f.params);
+                self.params(fx, f.span.start, &f.params);
                 let r = self.lower_ty(&f.return_type.type_annotation);
                 let tparams = self.tparams(&f.type_parameters);
                 let func = &mut self.f.funcs[fx as usize];
@@ -1762,7 +2123,7 @@ impl<'s> X<'s> {
                     };
                     let d = self.member_def(shape, &name, Kind::Method, m.key.span(), m.span);
                     let fx = self.func_at(m.span.start);
-                    self.params(fx, &m.params);
+                    self.params(fx, m.span.start, &m.params);
                     let ret = m.return_type.as_ref().map(|t| self.lower_ty(&t.type_annotation));
                     self.f.funcs[fx as usize].ret = ret;
                     self.f.funcs[fx as usize].tparams = self.tparams(&m.type_parameters);
@@ -1788,7 +2149,7 @@ impl<'s> X<'s> {
                 }
                 TSSignature::TSCallSignatureDeclaration(c) => {
                     let fx = self.func_at(c.span.start);
-                    self.params(fx, &c.params);
+                    self.params(fx, c.span.start, &c.params);
                     let ret = c.return_type.as_ref().map(|t| self.lower_ty(&t.type_annotation));
                     self.f.funcs[fx as usize].ret = ret;
                     self.f.funcs[fx as usize].tparams = self.tparams(&c.type_parameters);
@@ -1796,7 +2157,7 @@ impl<'s> X<'s> {
                 }
                 TSSignature::TSConstructSignatureDeclaration(c) => {
                     let fx = self.func_at(c.span.start);
-                    self.params(fx, &c.params);
+                    self.params(fx, c.span.start, &c.params);
                     let ret = c.return_type.as_ref().map(|t| self.lower_ty(&t.type_annotation));
                     self.f.funcs[fx as usize].ret = ret;
                     self.f.funcs[fx as usize].tparams = self.tparams(&c.type_parameters);
@@ -1953,6 +2314,7 @@ pub fn is_test_path(p: &str) -> bool {
         || file.ends_with("_test.py")
         || file == "conftest.py"
         || dirs.split('/').any(|d| matches!(d, "test" | "tests" | "__tests__" | "e2e" | "spec" | "testing"))
+        || crate::c::is_c(file) && crate::c::is_test(file, dirs)
         || file.ends_with(".cs") && (file.ends_with("Tests.cs") || dirs.split('/').any(|d| d.ends_with("Tests") || d.ends_with(".Test")))
         || crate::php::is_php(file) && (file.ends_with("Test.php") || dirs.split('/').any(|d| d == "Tests"))
 }
@@ -2012,8 +2374,8 @@ impl<'a> Visit<'a> for X<'_> {
             }
             def = Some(d);
         }
-        self.params(fx, &f.params);
-        let ret = f.return_type.as_ref().map(|t| self.lower_ty(&t.type_annotation));
+        self.params(fx, f.span.start, &f.params);
+        let ret = f.return_type.as_ref().map(|t| self.lower_ty(&t.type_annotation)).or_else(|| self.doc_ret(f.span.start));
         let func = &mut self.f.funcs[fx as usize];
         func.ret = ret;
         func.is_async = f.r#async;
@@ -2039,8 +2401,8 @@ impl<'a> Visit<'a> for X<'_> {
 
     fn visit_arrow_function_expression(&mut self, f: &ArrowFunctionExpression<'a>) {
         let fx = self.func_at(f.span.start);
-        self.params(fx, &f.params);
-        let ret = f.return_type.as_ref().map(|t| self.lower_ty(&t.type_annotation));
+        self.params(fx, f.span.start, &f.params);
+        let ret = f.return_type.as_ref().map(|t| self.lower_ty(&t.type_annotation)).or_else(|| self.doc_ret(f.span.start));
         let func = &mut self.f.funcs[fx as usize];
         func.ret = ret;
         func.is_async = f.r#async;
@@ -2048,6 +2410,16 @@ impl<'a> Visit<'a> for X<'_> {
         self.f.funcs[fx as usize].tparams = self.tparams(&f.type_parameters);
         self.fns.push(fx);
         if let Some(e) = f.body.as_expression() {
+            let from = self.compared.len();
+            if ret.is_none()
+                && let Some(BindingPattern::BindingIdentifier(p)) = f.params.items.first().map(|p| &p.pattern)
+                && let Some(s) = Self::sym_ix(p)
+            {
+                self.guards(e);
+                let tells = Some(self.cond(e, s)).filter(|c| !matches!(c, Cond::Other));
+                self.f.funcs[fx as usize].tells = tells.map(Box::new);
+            }
+            self.compared.truncate(from);
             let v = self.lower(e);
             self.f.funcs[fx as usize].rets.push(v);
             self.give(v, Ctx::Ret(fx), e.span().start);
@@ -2224,11 +2596,13 @@ impl<'a> Visit<'a> for X<'_> {
         if self.bind_require(v) {
             return;
         }
+        self.alias(v);
+        self.early(v);
         // `const isLine = isLineElement(x)`, asked later.
         if let (BindingPattern::BindingIdentifier(_), Some(e)) = (&v.id, &v.init) {
             self.guards(e);
         }
-        let ty = v.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation));
+        let ty = v.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation)).or_else(|| self.doc_type(v.span.start));
         let mut def = None;
         if let BindingPattern::BindingIdentifier(b) = &v.id {
             let sym = Self::sym_ix(b);
@@ -2650,6 +3024,14 @@ impl<'a> Visit<'a> for X<'_> {
     }
 
     fn visit_assignment_expression(&mut self, a: &AssignmentExpression<'a>) {
+        // Plain JavaScript: `result[name] = value` gives an object members nobody lists.
+        if let AssignmentTarget::ComputedMemberExpression(m) = &a.left
+            && !self.typed
+            && let Expression::Identifier(o) = &m.object
+            && let Some(s) = self.sym_of(o)
+        {
+            self.filled.push(s);
+        }
         if let AssignmentTarget::StaticMemberExpression(m) = &a.left {
             let prop = m.property.name.as_str();
             if let Expression::Identifier(_) = &m.object {
@@ -2744,16 +3126,66 @@ impl<'a> Visit<'a> for X<'_> {
     // ── References ────────────────────────────────────────────────────────
 
     fn visit_switch_statement(&mut self, s: &SwitchStatement<'a>) {
+        let from = self.compared.len();
         self.sort(&s.discriminant);
+        // `switch (true) { case x.kind === "a": .. }`
+        s.cases.iter().filter_map(|c| c.test.as_ref()).for_each(|t| self.guards(t));
+        let on = self.compared_since(from);
+        let of = match on[..] {
+            [s0] => match self.cond(&s.discriminant, s0) {
+                Cond::Has(m) => Some((s0, m)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let label = |c: &SwitchCase, m: Name| match c.test.as_ref().map(strip) {
+            Some(Expression::StringLiteral(v)) => Cond::Is(m, nm(js(&v.value))),
+            Some(Expression::BooleanLiteral(v)) => Cond::Flag(m, v.value),
+            _ => Cond::Unclear,
+        };
+        let mut cases = vec![];
+        for i in 0..s.cases.len() {
+            let mut first = i;
+            while first > 0 && s.cases[first - 1].consequent.is_empty() {
+                first -= 1;
+            }
+            // What comes before may go on into this one.
+            let alone = first == 0 || s.cases[first - 1].consequent.last().is_some_and(exits);
+            let group = first..=i;
+            let known = match of {
+                Some((s0, m)) if alone => {
+                    let last = s.cases[group.clone()].iter().any(|c| c.test.is_none());
+                    let not = |j: &usize| s.cases[*j].test.is_some() && !group.contains(j);
+                    let c = if last {
+                        Cond::Not(Box::new(Cond::Either((0..s.cases.len()).filter(not).map(|j| label(&s.cases[j], m)).collect())))
+                    } else {
+                        Cond::Either(s.cases[group].iter().map(|c| label(c, m)).collect())
+                    };
+                    vec![(s0, c)]
+                }
+                _ => on.iter().map(|s| (*s, Cond::Unclear)).collect(),
+            };
+            cases.push(known);
+        }
+        cases.reverse();
+        let before = std::mem::replace(&mut self.cases, cases);
         walk::walk_switch_statement(self, s);
+        self.cases = before;
     }
 
     fn visit_if_statement(&mut self, s: &IfStatement<'a>) {
+        let from = self.compared.len();
         self.guards(&s.test);
+        // Those compared in the test, however often.
+        let to = self.compared.len();
         self.visit_expression(&s.test);
-        self.while_known(&s.test, true, |x| x.visit_statement(&s.consequent));
+        self.compared.truncate(to);
+        self.while_known(&s.test, true, from, |x| x.visit_statement(&s.consequent));
         if let Some(b) = &s.alternate {
-            self.while_known(&s.test, false, |x| x.visit_statement(b));
+            // What the first half compared is not known in the second.
+            let inner = self.compared.split_off(to);
+            self.while_known(&s.test, false, from, |x| x.visit_statement(b));
+            self.compared.extend(inner);
         }
     }
 
@@ -2761,36 +3193,61 @@ impl<'a> Visit<'a> for X<'_> {
     fn visit_statements(&mut self, list: &ArenaVec<'a, Statement<'a>>) {
         let n = self.known.len();
         for s in list {
+            let from = self.compared.len();
             self.visit_statement(s);
             if let Statement::IfStatement(i) = s
                 && i.alternate.is_none()
                 && exits(&i.consequent)
             {
                 self.learn(&i.test, false);
+                self.hold(&i.test, false, from);
+            } else if self.compared.len() > from && may_tell(s) {
+                self.unclear(from);
             }
         }
         self.known.truncate(n);
     }
 
+    fn visit_switch_case(&mut self, c: &SwitchCase<'a>) {
+        let n = self.known.len();
+        if let Some(t) = &c.test {
+            self.visit_expression(t);
+        }
+        for (s, c) in self.cases.pop().unwrap_or_default() {
+            self.known.push((s, Fact::Held(c, true)));
+        }
+        self.visit_statements(&c.consequent);
+        self.known.truncate(n);
+    }
+
     fn visit_conditional_expression(&mut self, e: &ConditionalExpression<'a>) {
+        let from = self.compared.len();
         self.guards(&e.test);
+        let to = self.compared.len();
         self.visit_expression(&e.test);
-        self.while_known(&e.test, true, |x| x.visit_expression(&e.consequent));
-        self.while_known(&e.test, false, |x| x.visit_expression(&e.alternate));
+        self.compared.truncate(to);
+        self.while_known(&e.test, true, from, |x| x.visit_expression(&e.consequent));
+        self.while_known(&e.test, false, from, |x| x.visit_expression(&e.alternate));
     }
 
     fn visit_logical_expression(&mut self, e: &LogicalExpression<'a>) {
+        let from = self.compared.len();
         self.guards(&e.left);
+        let to = self.compared.len();
         self.visit_expression(&e.left);
+        self.compared.truncate(to);
         match e.operator {
             LogicalOperator::Coalesce => self.visit_expression(&e.right),
-            op => self.while_known(&e.left, op.is_and(), |x| x.visit_expression(&e.right)),
+            op => self.while_known(&e.left, op.is_and(), from, |x| x.visit_expression(&e.right)),
         }
     }
 
     fn visit_while_statement(&mut self, s: &WhileStatement<'a>) {
+        let (n, from) = (self.known.len(), self.compared.len());
         self.guards(&s.test);
+        self.unclear(from);
         walk::walk_while_statement(self, s);
+        self.known.truncate(n);
     }
 
     fn visit_expression_statement(&mut self, s: &ExpressionStatement<'a>) {
@@ -2893,6 +3350,7 @@ impl<'a> Visit<'a> for X<'_> {
             let ex = self.ex(Ex::Member(o, nm(&js(&s.value))));
             let kind = self.role(m.span);
             self.push_ref(Target::Ex(ex), kind, s.span.start);
+            self.f.quoted.push(s.span.start);
         }
         walk::walk_computed_member_expression(self, m);
     }
@@ -3090,6 +3548,8 @@ impl X<'_> {
         }
         let kind = if is_fn_like(value) { Kind::Method } else { Kind::Property };
         let d = self.member_def(shape, name, kind, m.property.span, a.span);
+        let ty = self.doc_type(a.span.start);
+        self.f.defs[d as usize].ty = ty;
         self.f.defs[d as usize].init = Some(ex);
         self.f.defs[d as usize].body = Some(value_body(value));
         self.f.shapes[shape as usize].members.push(Member {
@@ -3098,7 +3558,7 @@ impl X<'_> {
             accessor: false,
             optional: false,
             def: Some(d),
-            ty: None,
+            ty,
             ex: Some(ex),
         });
         Some(d)
@@ -3187,6 +3647,45 @@ impl X<'_> {
                 ex,
             });
         }
+    }
+}
+
+/// After this statement, may a comparison in it still say something?
+fn may_tell(s: &Statement) -> bool {
+    struct Seek(bool);
+    impl<'a> Visit<'a> for Seek {
+        fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+        fn visit_class(&mut self, _: &Class<'a>) {}
+        fn visit_return_statement(&mut self, _: &ReturnStatement<'a>) {
+            self.0 = true;
+        }
+        fn visit_throw_statement(&mut self, _: &ThrowStatement<'a>) {
+            self.0 = true;
+        }
+        fn visit_break_statement(&mut self, _: &BreakStatement<'a>) {
+            self.0 = true;
+        }
+        fn visit_continue_statement(&mut self, _: &ContinueStatement<'a>) {
+            self.0 = true;
+        }
+        // `fail(x)` may never come back, and `assert(x.kind === "a")` comes back only if so.
+        fn visit_expression_statement(&mut self, s: &ExpressionStatement<'a>) {
+            self.0 |= matches!(strip(&s.expression), Expression::CallExpression(_) | Expression::AwaitExpression(_));
+        }
+    }
+    match s {
+        Statement::ReturnStatement(_) | Statement::FunctionDeclaration(_) | Statement::ClassDeclaration(_) => false,
+        // `const isText = x.kind === "text"`, asked later.
+        Statement::VariableDeclaration(v) => v.declarations.iter().filter_map(|d| d.init.as_ref()).any(|e| {
+            matches!(strip(e), Expression::BinaryExpression(_) | Expression::LogicalExpression(_) | Expression::UnaryExpression(_))
+        }),
+        Statement::IfStatement(_) | Statement::BlockStatement(_) | Statement::ExpressionStatement(_) => {
+            let mut seek = Seek(false);
+            seek.visit_statement(s);
+            seek.0
+        }
+        _ => true,
     }
 }
 

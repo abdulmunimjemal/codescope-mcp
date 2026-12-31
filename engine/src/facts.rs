@@ -96,6 +96,9 @@ pub enum Ex {
     Shown(ExId),
     /// Here it is known to be made by this class: `if (e instanceof Foo) { e }`.
     Narrowed(ExId, ExId),
+    /// A name with a type, and what is known here of its members: `if (x.kind === "a") { x }`.
+    /// Each condition holds, or does not.
+    Sorted(ExId, Box<[(Cond, bool)]>),
     /// One element of an iterable (`for (const x of xs)`).
     Elem(ExId),
     Array(Box<[ExId]>),
@@ -130,6 +133,8 @@ pub enum Ex {
     Op(Box<[ExId]>, Name, Name),
     /// What the pytest fixture of that name provides.
     Fixture(Name),
+    /// Django: the class a text names, `"Check"` or `"api.Check"`: all of it, and the last word.
+    Called(Name, Name),
     /// `.0` if anything is known about it, else `.1`.
     Known(ExId, ExId),
     /// `.0` if that is an object of some class, else `.1`, its declared type.
@@ -219,6 +224,8 @@ pub enum Kind {
     Variable,
     Property,
     Namespace,
+    /// C: `#define`
+    Macro,
     /// `test("name", ...)`, named by its title.
     Test,
 }
@@ -236,6 +243,7 @@ impl Kind {
             Kind::Variable => "variable",
             Kind::Property => "property",
             Kind::Namespace => "namespace",
+            Kind::Macro => "macro",
             Kind::Test => "test",
         }
     }
@@ -335,6 +343,8 @@ pub struct Func {
     /// How many leading parameters a call must provide.
     pub required: u32,
     pub ctx: Option<CtxIx>,
+    /// `x => x.kind === "a"`: what it says of its first parameter.
+    pub tells: Option<Box<Cond>>,
 }
 
 /// `isFoo(x)`, `x instanceof Foo`, `"a" in x`
@@ -353,6 +363,24 @@ pub enum Checked {
     This(ThisCtx),
 }
 
+/// A condition, as far as it tells the halves of a union apart.
+#[derive(Debug, Clone)]
+pub enum Cond {
+    /// `x.kind === "a"`
+    Is(Name, Name),
+    /// `x.ok === true`
+    Flag(Name, bool),
+    /// `x.kind`
+    Has(Name),
+    Not(Box<Cond>),
+    Both(Box<[Cond; 2]>),
+    Either(Box<[Cond]>),
+    /// It is about something else.
+    Other,
+    /// It may tell something that is not understood here.
+    Unclear,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum By {
     /// The function asked.
@@ -360,6 +388,8 @@ pub enum By {
     Class(ExId),
     /// It has a member of this name, if that is known.
     In(Option<Name>),
+    /// A member of it is something: that may leave less of a union, not more.
+    Member,
 }
 
 #[derive(Debug, Clone)]
@@ -457,6 +487,17 @@ pub struct Given {
     pub line: u32,
 }
 
+/// Django: `check = ForeignKey(Check, related_name="pings")` in a class.
+#[derive(Debug, Clone)]
+pub struct Points {
+    pub from: DefIx,
+    pub to: ExId,
+    /// What the other class calls its way back: `pings`, or `ping_set` where nothing is said.
+    pub back: Name,
+    /// `OneToOneField`: one object, and not a manager of many.
+    pub one: bool,
+}
+
 /// Python: one parameter, and how it can be given.
 #[derive(Debug, Clone)]
 pub struct PyParam {
@@ -499,6 +540,10 @@ pub struct PyClass {
     pub odd: bool,
     /// Its metaclass, unless that is `ABCMeta`.
     pub meta: Option<ExId>,
+    /// Based on `ABC` or `Protocol` itself: Python makes no object of it while something is left out.
+    pub strict: bool,
+    /// Its `@abstractmethod`s.
+    pub asks: Vec<Name>,
     /// Decorators to look at, and the class as their argument.
     pub remade: Vec<(ExId, Box<[ExId]>)>,
     /// `__init__` is written by `@dataclass` or `NamedTuple` from the fields.
@@ -530,6 +575,12 @@ pub struct FileFacts {
     pub autouse: Vec<DefIx>,
     /// Where a `#name` is used that no class around it declares.
     pub no_private: Vec<u32>,
+    /// TypeScript: members that are `private`, or `protected` (false).
+    pub kept: rustc_hash::FxHashMap<DefIx, bool>,
+    /// TypeScript: abstract classes, and those of their members that are abstract.
+    pub abstracts: rustc_hash::FxHashMap<DefIx, Vec<DefIx>>,
+    /// Where a member is named as text, `x["get"]`: that way private ones may be used.
+    pub quoted: Vec<u32>,
     /// Lines the author marked as errors on purpose: `@ts-expect-error`.
     pub excused: Vec<u32>,
     pub exs: Vec<Ex>,
@@ -568,9 +619,13 @@ pub struct FileFacts {
     pub specs: Vec<Str>,
     pub py: bool,
     pub go: bool,
+    /// Of a file of C or C++: what it says.
+    pub c: Option<Box<crate::c::C>>,
     /// Of a language in `nom`: what it says.
     pub nom: Option<Box<crate::nom::Nom>>,
     pub php: Option<Box<crate::php::Php>>,
+    /// Of a Rust file: what it says.
+    pub rust: Option<Box<crate::rust::Rs>>,
     /// Of a Vue, Svelte or Astro file: the component, and where its scripts are. The rest is markup.
     pub component: Option<DefIx>,
     /// What it takes, as a value with a member for each.
@@ -595,6 +650,8 @@ pub struct FileFacts {
     pub call_at: rustc_hash::FxHashMap<ExId, u32>,
     /// Where a value may turn out to be more than its type says.
     pub checks: Vec<Check>,
+    /// The types `true` and `false`.
+    pub truths: rustc_hash::FxHashMap<TyId, bool>,
     /// Object literals that are one way of several, `a ? b : {..}`, and all of those.
     pub either: rustc_hash::FxHashMap<ShapeIx, ExId>,
     /// `f.on = ..`: names of members given to something later.
@@ -605,12 +662,16 @@ pub struct FileFacts {
     pub tuples: Vec<DefIx>,
     /// Classes anything with the same members fits.
     pub protocols: Vec<DefIx>,
+    /// Django: fields that refer to another class.
+    pub points: Vec<Points>,
     /// pytest fixtures.
     pub fixtures: Vec<(Name, DefIx)>,
     /// `(a, b)` of `from a import b` -> `a.b`, which may be a module.
     pub subs: rustc_hash::FxHashMap<(Str, Name), Str>,
     /// What parses and is wrong all the same, with its line: a name declared twice in one place.
     pub twice: Vec<(u32, String)>,
+    /// `const id = id("a")`: the name stands for the one being declared, which has no value yet.
+    pub early: Vec<(u32, String)>,
     /// Go: a function with a result that can end without a return, `return a, b` where one is
     /// given, `a, b := 1`.
     pub miscounts: Vec<(u32, String)>,
@@ -660,7 +721,7 @@ impl Shared {
 impl FileFacts {
     /// Is it TypeScript or JavaScript, alone or in markup?
     pub fn is_script(&self) -> bool {
-        !self.py && !self.go && self.nom.is_none() && self.php.is_none()
+        !self.py && !self.go && self.nom.is_none() && self.php.is_none() && self.c.is_none() && self.rust.is_none()
     }
 
     /// Gives back what the vectors took for growing.

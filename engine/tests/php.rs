@@ -572,7 +572,7 @@ fn what_only_a_comment_says() {
     );
     let all = r.check();
     quiet(&all);
-    assert!(section(&all, "CANNOT TELL").contains("centz"), "{all}");
+    assert!(section(&all, "NEEDS A LOOK").contains("centz"), "{all}");
 }
 
 #[test]
@@ -673,7 +673,7 @@ fn a_package_that_is_not_installed() {
     r.edit("src/A.php", "return 1;", "return strlenn('a') + new \\Other\\Tool();");
     let all = r.check();
     quiet(&all);
-    assert!(section(&all, "CANNOT TELL").contains("`strlenn`, but it may be of a package"), "{all}");
+    assert!(section(&all, "NEEDS A LOOK").contains("`strlenn`, but it may be of a package"), "{all}");
     r.undo();
     r.edit("src/A.php", "return 1;", "return new \\Acme\\Tol();");
     let all = r.check();
@@ -759,7 +759,7 @@ fn an_example_with_packages_of_its_own() {
     r.edit("src/A.php", "return 1;", "return strlenn('a');");
     r.edit("examples/run.php", "return 1;", "return strlenn('a');");
     let all = r.check();
-    assert!(section(&all, "UNDECLARED").contains("src/A.php") && section(&all, "CANNOT TELL").contains("examples/run.php"), "{all}");
+    assert!(section(&all, "UNDECLARED").contains("src/A.php") && section(&all, "NEEDS A LOOK").contains("examples/run.php"), "{all}");
 }
 
 #[test]
@@ -777,7 +777,7 @@ fn a_package_in_more_than_one_version() {
     r.edit("src/A.php", "\\Amp\\Loop", "\\Amp\\Futur");
     let all = r.check();
     quiet(&all);
-    assert!(section(&all, "CANNOT TELL").contains("Futur"), "{all}");
+    assert!(section(&all, "NEEDS A LOOK").contains("Futur"), "{all}");
     r.edit("composer.json", "^2 || ^3", "^3");
     r.commit();
     r.edit("src/A.php", "\\Amp\\Futur", "\\Amp\\Futre");

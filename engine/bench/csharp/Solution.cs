@@ -21,7 +21,7 @@ class Unit {
 
     public Unit(string root, string path) {
         Path = path; Dir = System.IO.Path.GetDirectoryName(path); Name = System.IO.Path.GetFileNameWithoutExtension(path);
-        props["TargetFramework"] = "net10.0"; props["MSBuildProjectDirectory"] = Dir; props["MSBuildProjectName"] = Name; props["Configuration"] = "Debug";
+        props["TargetFramework"] = "net10.0"; props["MSBuildProjectDirectory"] = Dir; props["MSBuildProjectName"] = Name; props["MSBuildProjectFullPath"] = path; props["Configuration"] = "Debug";
         var parts = new List<(XElement, string)>();
         Load(Above(root, "Directory.Build.props"), parts); Load(path, parts); Load(Above(root, "Directory.Build.targets"), parts);
         Name = props.GetValueOrDefault("AssemblyName") is { Length: > 0 } n && !n.Contains('$') ? n : Name;
@@ -53,7 +53,7 @@ class Unit {
                 var not = All("Exclude").SelectMany(Glob).ToHashSet();
                 foreach (var f in All("Include")) files.UnionWith(Glob(f).Where(f => !not.Contains(f)));
                 break;
-            case "ProjectReference": Sees.AddRange(All("Include").Select(Full)); break;
+            case "ProjectReference": Sees.AddRange(All("Include").SelectMany(Glob)); break;
             // It may be a unit of this very project.
             case "PackageReference": Sees.AddRange(All("Include")); break;
             case "AssemblyAttribute" when i.Value.Length > 0: Friends.Add(i.Elements().First().Value.Trim().Split(',')[0]); break;
@@ -71,7 +71,7 @@ class Unit {
         string dir = p[..p.IndexOf('*')]; dir = dir[..dir.LastIndexOf('/')];
         if (!Directory.Exists(dir)) return [];
         var r = new Regex("^" + Regex.Escape(p).Replace("\\*\\*/", "(.*/)?").Replace("\\*\\*", ".*").Replace("\\*", "[^/]*") + "$");
-        return Directory.EnumerateFiles(dir, "*.cs", SearchOption.AllDirectories).Where(f => r.IsMatch(f));
+        return Directory.EnumerateFiles(dir, "*" + System.IO.Path.GetExtension(p), SearchOption.AllDirectories).Where(f => r.IsMatch(f));
     }
 
     string Above(string root, string name) {
@@ -103,7 +103,15 @@ class Unit {
         return null;
     }
 
-    string Fill(string s) => Regex.Replace(s, @"\$\((\w+)\)", m => props.GetValueOrDefault(m.Groups[1].Value, ""));
+    string Fill(string s) {
+        s = s.Replace("$([System.IO.Path]::DirectorySeparatorChar)", "/");
+        // `$(MSBuildProjectName.EndsWith('Tests'))`
+        s = Regex.Replace(s, @"\$\((\w+)\.(EndsWith|StartsWith|Contains)\((['`""])([^'`""]*)\3\)\)", m => {
+            string v = props.GetValueOrDefault(m.Groups[1].Value, ""), w = m.Groups[4].Value;
+            return (m.Groups[2].Value switch { "EndsWith" => v.EndsWith(w, StringComparison.Ordinal), "StartsWith" => v.StartsWith(w, StringComparison.Ordinal), _ => v.Contains(w) }).ToString();
+        });
+        return Regex.Replace(s, @"\$\((\w+)\)", m => props.GetValueOrDefault(m.Groups[1].Value, ""));
+    }
 
     bool Holds(XElement e) => e.Attribute("Condition") is not { } c || new Cond(Fill(c.Value), Dir).Is();
 
@@ -163,7 +171,7 @@ class Solution {
         // The project's own code counts, not its package.
         foreach (var u in units) dlls.Remove(u.Name + ".dll");
         dlls.Remove("System.Runtime.Serialization.Formatters.dll");
-        refs = [.. dlls.Values.Select(p => MetadataReference.CreateFromFile(p))];
+        refs = [.. dlls.Values.Where(File.Exists).Select(p => MetadataReference.CreateFromFile(p))];
         Parallel.ForEach(Text, new ParallelOptions { MaxDegreeOfParallelism = 4 }, t => { var tree = Parse(t.Key, t.Value); lock (trees) trees[t.Key] = tree; });
         foreach (var u in units) made[u.Path] = null;
         foreach (var u in units) Make(u);

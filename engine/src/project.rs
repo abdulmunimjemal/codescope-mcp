@@ -24,12 +24,9 @@ pub struct Left {
 
 fn language(ext: &str) -> Option<&'static str> {
     Some(match ext {
-        "rs" => "Rust",
         "kt" | "kts" => "Kotlin",
         "rb" => "Ruby",
         "swift" => "Swift",
-        "c" | "h" => "C",
-        "cc" | "cpp" | "cxx" | "hpp" | "hh" => "C++",
         "m" | "mm" => "Objective-C",
         "scala" => "Scala",
         "ex" | "exs" => "Elixir",
@@ -43,8 +40,10 @@ fn language(ext: &str) -> Option<&'static str> {
     })
 }
 
-pub const EXTS: &[&str] =
-    &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte", "astro", "py", "go", "java", "cs", "php", "phtml"];
+pub const EXTS: &[&str] = &[
+    "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte", "astro", "py", "go", "java", "cs", "php", "phtml", "c", "h",
+    "cc", "cpp", "cxx", "hh", "hpp", "hxx", "ipp", "tpp", "tcc", "inl", "rs",
+];
 /// Bigger files are bundles or generated data, and are reported as skipped.
 const MAX_BYTES: u64 = 2_000_000;
 
@@ -79,6 +78,9 @@ impl Project {
     /// Does `(module, name)` in file `f` ask a project file for something it does not export?
     pub fn is_missing(&self, f: u32, (spec, name): &(Str, Name)) -> bool {
         let file = &self.files[f as usize];
+        if file.facts.c.is_some() {
+            return false;
+        }
         if file.facts.go {
             return matches!(file.dests.get(spec), Some(Dest::Missing));
         }
@@ -209,11 +211,27 @@ fn is_output(p: &Path) -> bool {
         Some("go" | "php" | "phtml") => has(&["vendor"]),
         // What the compiler makes of a project goes beside it.
         Some("cs") => has(&["obj", "bin"]),
+        // `src/build`, `src/out` are modules like others.
+        Some("rs") => has(&["target"]),
         // `setup.py build` copies the package to `build/lib`.
         Some("py" | "pyi") => p.components().zip(p.components().skip(1)).any(|(a, b)| {
             a.as_os_str() == "build" && b.as_os_str().to_str().is_some_and(|b| b.starts_with("lib") || b.starts_with("bdist"))
         }),
+        Some(_) if crate::c::is_c(&p.to_string_lossy()) => has(&["dist", "build", "out"]) || crate::c::paths::is_vendored(p),
         _ => !is_typescript(p) && has(&["dist", "build", "coverage", "out", "vendor"]),
+    }
+}
+
+/// Why a source file was not read with the rest.
+pub fn why_not(root: &Path, p: &str) -> &'static str {
+    let path = Path::new(p);
+    let is_dir_noise = |a: &Path| a.file_name().is_some_and(|n| is_noise(&n.to_string_lossy()));
+    match std::fs::metadata(root.join(p)) {
+        Ok(m) if !m.is_file() => "not a plain file",
+        Ok(_) if is_output(path) || path.ancestors().skip(1).any(is_dir_noise) => "in a folder for built or installed code",
+        Ok(m) if m.len() > MAX_BYTES => "over 2 MB",
+        Ok(_) if std::fs::symlink_metadata(root.join(p)).is_ok_and(|m| m.is_symlink()) => "a link",
+        _ => "unreadable",
     }
 }
 
@@ -221,6 +239,12 @@ fn is_typescript(p: &Path) -> bool {
     let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
     [".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte", ".astro"].iter().any(|e| n.ends_with(e))
         && ![".d.ts", ".d.mts", ".d.cts"].iter().any(|e| n.ends_with(e))
+}
+
+/// If so, ignore rules from above the repository say nothing about it: a home folder
+/// kept in git often ignores everything. Without git every rule found counts.
+pub fn in_git(root: &Path) -> bool {
+    root.ancestors().any(|a| a.join(".git").exists())
 }
 
 fn walk(root: &Path) -> (Vec<PathBuf>, Left) {
@@ -231,7 +255,7 @@ fn walk(root: &Path) -> (Vec<PathBuf>, Left) {
     });
     ignore::WalkBuilder::new(root)
         .hidden(false)
-        .require_git(false)
+        .require_git(in_git(root))
         .filter_entry(|e| {
             !(e.file_type().is_some_and(|t| t.is_dir())
                 && e.depth() > 0
@@ -359,9 +383,12 @@ impl Cache {
     /// Reads what files of both the project as it is and as it was use of libraries, so
     /// that building the two does not do it twice.
     pub fn prepare<'a>(&self, root: &Path, files: impl Iterator<Item = &'a Parsed>) {
-        let all: Vec<_> = files.filter(|f| f.facts.nom.is_some()).map(|f| (&f.path[..], &f.facts)).collect();
+        let files: Vec<&Parsed> = files.collect();
+        crate::rust::cargo::outside(root, files.iter().map(|f| (&f.path[..], &f.facts)), &Disk::default(), &self.installed.rust);
+        let all: Vec<_> = files.into_iter().filter(|f| f.facts.nom.is_some()).map(|f| (&f.path[..], &f.facts)).collect();
         if !all.is_empty() {
             crate::nom::outside::java(root, &all, &Disk::default(), &self.installed.java);
+            crate::nom::outside::foresee(&all, &self.installed.java);
         }
     }
 }
@@ -418,6 +445,33 @@ pub fn parse_text(path: &str, text: &str) -> Parsed {
     Parsed { path: path.to_string(), facts: roomy().install(|| Arc::new(extract(path, text).fit())) }
 }
 
+/// A file named the way a shell in `here` names it, as the project names it. The rest
+/// of a question (`:name`, `:12`) stays, and so does what is no file.
+pub fn from_here(root: &Path, here: &Path, what: &str) -> String {
+    let real = |p: &Path| crate::disk::canonical(p).ok().filter(|p| p.is_file());
+    let Some(top) = crate::disk::canonical(root).ok() else { return what.into() };
+    let one = |w: &str| {
+        let (file, rest) = match w.rsplit_once(':') {
+            Some((f, _)) if !f.is_empty() && !w[f.len() + 1..].contains(['/', '\\']) => (f, &w[f.len()..]),
+            _ => (w, ""),
+        };
+        let p = Path::new(file);
+        let dotted = file.starts_with("./") || file.starts_with("../");
+        // Answers name files from the top, so that comes first.
+        if !file.contains(['/', '\\', '.']) || !dotted && !p.is_absolute() && root.join(p).is_file() {
+            return w.to_string();
+        }
+        let found = real(&here.join(p)).and_then(|f| Some(rel(&top, f.strip_prefix(&top).ok()?)));
+        found.map_or(w.to_string(), |f| f + rest)
+    };
+    what.split_inclusive([',', ' '])
+        .map(|w| {
+            let bare = w.trim_end_matches([',', ' ']);
+            one(bare) + &w[bare.len()..]
+        })
+        .collect()
+}
+
 /// Is this a file the engine can read?
 pub fn supported(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(_, e)| EXTS.contains(&e))
@@ -439,6 +493,9 @@ pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, 
     let dests: Vec<Found> = files
         .par_iter()
         .map(|f| {
+            if f.facts.c.is_some() {
+                return Default::default();
+            }
             if let (true, Some(m)) = (f.facts.py, &python) {
                 return (f.facts.specs.iter().map(|s| (s.clone(), m.resolve(&f.path, s))).collect(), None, vec![], vec![]);
             }
@@ -460,6 +517,9 @@ pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, 
                     (s.clone(), to)
                 };
                 return (f.facts.specs.iter().map(one).collect(), None, lost, vec![]);
+            }
+            if f.facts.rust.is_some() {
+                return Default::default();
             }
             let abs = root.join(&f.path);
             let jsx = jsx_module(&res, f, &abs, &configs);
@@ -484,6 +544,7 @@ pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, 
         (f.dests, f.jsx, f.lost, f.nowhere) = d;
     }
     let own = files.len();
+    crate::c::paths::resolve(root, &mut files, own, disk);
     let complete = files.iter().any(|f| f.facts.is_script()) && crate::outside::Node::default().add(root, &mut files, &cache.installed);
     let wanted: Vec<(String, Vec<String>)> =
         packages.wanted.iter().map(|(d, w)| (rel(root, d), w.iter().map(|(n, _)| n.clone()).collect())).collect();
@@ -499,6 +560,7 @@ pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, 
     if files[..own].iter().any(|f| f.facts.php.is_some()) {
         known.extend(crate::php::composer::add(root, &files[..own], disk, &cache.installed.php));
     }
+    known.extend(crate::rust::cargo::outside(root, files[..own].iter().map(|f| (&f.path[..], &f.facts)), disk, &cache.installed.rust));
     for (path, facts) in known {
         files.push(File { path, facts, dests: FxHashMap::default(), jsx: None, lost: vec![], nowhere: vec![], auto: None });
     }

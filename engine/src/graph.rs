@@ -32,7 +32,13 @@ pub fn ref_name(f: &FileFacts, r: &Ref) -> Option<Name> {
     match r.target {
         Target::Ex(e) => match &f.exs[e as usize] {
             Ex::Sym(s) => Some(name(&f.syms[*s as usize].name)),
-            Ex::Member(_, n) | Ex::InView(_, n) | Ex::Global(n) | Ex::IndexBy(_, n) | Ex::Fixture(n) | Ex::Field(_, n) => Some(*n),
+            Ex::Member(_, n)
+            | Ex::InView(_, n)
+            | Ex::Global(n)
+            | Ex::IndexBy(_, n)
+            | Ex::Fixture(n)
+            | Ex::Called(_, n)
+            | Ex::Field(_, n) => Some(*n),
             _ => None,
         },
         Target::Ty(t) => match &f.tys[t as usize] {
@@ -100,6 +106,11 @@ impl<'p> Graph<'p> {
         self.p.links.edges[a as usize..b as usize].iter().map(|e| (e.file, e.rf))
     }
 
+    /// C: the definition that a declaration in a header stands for, which has the uses.
+    pub fn meant(&self, g: Gid) -> Gid {
+        self.p.links.parts.get(&g).copied().filter(|_| self.facts(g.file).c.is_some()).unwrap_or(g)
+    }
+
     /// What a reference means.
     /// All proven references of file `f`: (file, ref, definition), in order.
     pub fn targets_of(&self, f: u32) -> &[(u32, u32, Gid)] {
@@ -137,6 +148,10 @@ impl<'p> Graph<'p> {
         self.possible.get(&if of.0.by_text(of.1) { !n } else { n }).cloned().unwrap_or_default()
     }
 
+    pub fn possible_word(&self, word: &str) -> Vec<(u32, u32)> {
+        self.possible.get(&name(word)).cloned().unwrap_or_default()
+    }
+
     pub fn is_possible(&self, f: u32, r: u32) -> bool {
         self.p.links.possible.binary_search(&(f, r)).is_ok()
     }
@@ -163,6 +178,17 @@ impl<'p> Graph<'p> {
     pub fn kind(&self, g: Gid) -> &'static str {
         match self.def(g).kind {
             Kind::Class if self.facts(g.file).go => "struct",
+            Kind::Class if let Some(c) = self.facts(g.file).c.as_deref().filter(|c| !c.cpp) => {
+                let union = c.recs.iter().any(|r| r.union && r.decl.is_some_and(|d| c.decls[d as usize].def == Some(g.def)));
+                if union { "union" } else { "struct" }
+            }
+            k if self.facts(g.file).rust.is_some() => match k {
+                Kind::Class => "struct",
+                Kind::Interface => "trait",
+                Kind::Namespace => "module",
+                Kind::Property => "field",
+                _ => k.label(),
+            },
             k => k.label(),
         }
     }
@@ -184,12 +210,16 @@ impl<'p> Graph<'p> {
     /// Definitions a user might mean by `what`: `name`, `Owner.name`, `file:name`,
     /// `file:line`, or a file. Best matches only.
     pub fn find(&self, what: &str) -> Vec<Gid> {
-        // PHP: `App\Store::save`, `Store::$items`, `$store->save`
-        let plain = what.trim().trim_end_matches("()").replace("::", ".").replace("->", ".").replace('$', "");
+        // PHP: `App\Store::save`, `Store::$items`, `$store->save`. `Foo::bar` of C++ and Rust is told
+        // apart from `file:bar`; pytest writes its names so too, with the file before them.
+        let what = what.trim().trim_end_matches("()");
+        let plain = if what.contains(".py::") { what.into() } else { what.replace("::", ".").replace("->", ".").replace('$', "") };
         let what = match plain.rsplit_once('\\') {
             Some((_, last)) if self.p.own().iter().any(|f| f.facts.php.is_some()) => last,
             _ => &plain,
         };
+        let what = what.trim_start_matches('.');
+        let what = what.strip_prefix("crate.").unwrap_or(what);
         let (file, rest) = match what.rsplit_once(':') {
             Some((f, r)) if !f.is_empty() && !r.is_empty() => (Some(f), r),
             _ => (None, what),
@@ -215,6 +245,10 @@ impl<'p> Graph<'p> {
                         continue;
                     }
                     let g = Gid { file: f as u32, def: i as u32 };
+                    // In C, what a header declares and a source defines is one thing.
+                    if file.facts.c.is_some() && self.p.links.parts.contains_key(&g) {
+                        continue;
+                    }
                     if parts.len() == 1 || ends_with_parts(&title(&file.facts, i as u32), &parts, fold) {
                         best.push(g);
                     }
@@ -223,6 +257,15 @@ impl<'p> Graph<'p> {
             if !best.is_empty() {
                 break;
             }
+        }
+        // A class and its constructors are of one name, and the class is meant.
+        if best.len() > 1 && parts.len() == 1 {
+            let classes: FxHashSet<Gid> = best.iter().copied().filter(|g| self.def(*g).kind == Kind::Class).collect();
+            best.retain(|g| {
+                let d = self.def(*g);
+                let owner = d.owner.map(|def| Gid { file: g.file, def });
+                d.kind == Kind::Class || !owner.is_some_and(|o| classes.contains(&o) && self.def(o).name == d.name)
+            });
         }
         // Module-level and exported things first, tests last.
         best.sort_by_key(|g| (self.is_test(g.file), !self.def(*g).exported, self.def(*g).parent.is_some(), *g));
@@ -289,9 +332,9 @@ impl<'p> Graph<'p> {
     pub fn reach(&self, from: &[Gid]) -> Reached {
         let mut seen: Reached = FxHashMap::default();
         let mut q: VecDeque<Node> = VecDeque::new();
-        for g in from {
-            if seen.insert(Node::Def(*g), (0, None)).is_none() {
-                q.push_back(Node::Def(*g));
+        for g in from.iter().flat_map(|g| [*g, self.meant(*g)]) {
+            if seen.insert(Node::Def(g), (0, None)).is_none() {
+                q.push_back(Node::Def(g));
             }
         }
         while let Some(n) = q.pop_front() {
@@ -414,6 +457,14 @@ pub fn title(f: &FileFacts, d: DefIx) -> String {
             None => def.name.to_string(),
         };
     }
+    // `tests::saves`, as cargo writes it.
+    if f.rust.is_some() && def.kind == Kind::Test {
+        let up = std::iter::successors(def.parent, |p| f.defs[*p as usize].parent).map(|p| &f.defs[p as usize]);
+        let mut parts: Vec<&str> = up.filter(|d| d.kind == Kind::Namespace).map(|d| &*d.name).collect();
+        parts.reverse();
+        parts.push(&def.name);
+        return parts.join("::");
+    }
     let mut parts = vec![&*def.name];
     let mut at = if def.kind == Kind::Test { def.parent } else { def.owner.or(def.parent) };
     while let Some(p) = at {
@@ -425,10 +476,18 @@ pub fn title(f: &FileFacts, d: DefIx) -> String {
         at = if def.kind == Kind::Test { up.parent } else { up.owner.or(up.parent) };
     }
     parts.reverse();
-    parts.join(if def.kind == Kind::Test { " > " } else { "." })
+    let cpp = || f.c.as_ref().is_some_and(|c| c.cpp);
+    parts.join(if def.kind == Kind::Test {
+        " > "
+    } else if cpp() {
+        "::"
+    } else {
+        "."
+    })
 }
 
 fn ends_with_parts(title: &str, parts: &[&str], fold: bool) -> bool {
+    let title = title.replace("::", ".");
     let t: Vec<&str> = title.split('.').collect();
     t.len() >= parts.len()
         && t[t.len() - parts.len()..].iter().zip(parts).all(|(a, b)| if fold { a.eq_ignore_ascii_case(b) } else { a == b })

@@ -14,6 +14,8 @@ pub struct Made {
     pub inside: bool,
     /// Every type of its package is known: what was not found is not there.
     pub whole: bool,
+    /// The assembly it is in; 0 for one that everything sees.
+    pub from: Name,
 }
 
 /// How much of a class is needed.
@@ -28,6 +30,8 @@ pub enum Depth {
 
 /// Another class a class speaks of.
 pub struct Mention {
+    pub key: u64,
+    /// Its name, where that is needed to find it.
     pub class: Str,
     /// How much of it is needed when only the kin of this one is, and when all is.
     pub kin: Depth,
@@ -38,7 +42,7 @@ pub struct Class {
     pub facts: Arc<FileFacts>,
     pub mentions: Vec<Mention>,
     /// Classes inside it that others can see.
-    pub inner: Vec<(Name, Str)>,
+    pub inner: Vec<(Name, u64, Str)>,
     /// Members nobody asked for, and so left out.
     pub left: Vec<Name>,
 }
@@ -247,7 +251,7 @@ pub fn read(path: &str, b: &[u8], who: &Asker) -> Option<Class> {
     c.r.n.spaces[0].types.push(t);
     c.r.n.scopes.push(Scope { space: 0, ty: Some(t), fun: None, head: false });
     c.r.scope = 1;
-    c.r.n.made = Some(Made { key: key(&c.path(me)), inside: mine.is_some() || last.contains('$'), whole: who.whole });
+    c.r.n.made = Some(Made { key: key(&c.path(me)), inside: mine.is_some() || last.contains('$'), whole: who.whole, from: 0 });
 
     // What it is based on.
     (c.kin, c.all) = (Depth::Kin, Depth::All);
@@ -359,14 +363,14 @@ pub fn read(path: &str, b: &[u8], who: &Asker) -> Option<Class> {
     let inner = nested
         .iter()
         .filter(|(_, (o, _, f))| *o == me && f & SYNTHETIC == 0 && (f & SEEN != 0 || near && f & PRIVATE == 0))
-        .map(|(c, (_, n, _))| (nm(n), Str::from(*c)))
+        .map(|(c, (_, n, _))| (nm(n), nm(c), Str::from(*c)))
         .collect();
     left.sort_unstable();
     left.dedup();
     Some(Class { facts, mentions, inner, left })
 }
 
-fn def(name: &str, kind: Kind, owner: Option<DefIx>) -> Def {
+pub fn def(name: &str, kind: Kind, owner: Option<DefIx>) -> Def {
     Def {
         name: name.into(),
         kind,
@@ -429,7 +433,7 @@ impl Reads<'_> {
     fn class(&mut self, class: &str, args: Vec<Ix>) -> Ix {
         if self.all > Depth::None {
             let i = *self.at.entry(nm(class)).or_insert_with(|| {
-                self.mentions.push(Mention { class: class.into(), kin: Depth::None, all: Depth::None });
+                self.mentions.push(Mention { key: nm(class), class: class.into(), kin: Depth::None, all: Depth::None });
                 self.mentions.len() as u32 - 1
             });
             let m = &mut self.mentions[i as usize];
