@@ -447,18 +447,24 @@ impl<'w, 'g> Eval<'w, 'g> {
         self.w.more.own_ways.contains(&at) || path.first().is_some_and(|n| self.w.more.own_ways.contains(&key(&[*n])))
     }
 
+    /// The unit that compiles file `f`.
+    fn unit_for(&self, f: u32) -> Option<&'w At> {
+        let more = &self.w.more;
+        // One that units take in from a folder of none.
+        let guest = || {
+            let dir = self.w.files[f as usize].path.rsplit_once('/')?.0;
+            more.units.iter().find(|u| u.guests.iter().any(|d| dir == &**d))
+        };
+        more.unit_of.get(f as usize).and_then(|u| more.units.get(*u as usize)).or_else(guest)
+    }
+
     fn view(&mut self, f: u32, space: Ix) -> Rc<View> {
         if let Some(v) = self.views.get(&(f, space)) {
             return v.clone();
         }
         let n = self.w.nom(f);
         let more = &self.w.more;
-        let unit = more.unit_of.get(f as usize).and_then(|u| more.units.get(*u as usize));
-        // A file that units take in from a folder of none.
-        let guest = || {
-            more.units.iter().find(|u| u.guests.iter().any(|d| self.w.files[f as usize].path.rsplit_once('/').is_some_and(|p| p.0 == &**d)))
-        };
-        let unit = if (f as usize) < self.w.own { unit.or_else(guest) } else { None };
+        let unit = if (f as usize) < self.w.own { self.unit_for(f) } else { None };
         let mut levels = vec![];
         let mut at = Some(space);
         while let Some(s) = at {
@@ -534,12 +540,19 @@ impl<'w, 'g> Eval<'w, 'g> {
         self.view(f, space).levels.iter().any(|l| listed(key(&l.path)) || l.stars.iter().any(|s| listed(s.0)))
     }
 
+    /// Is `t` in another unit, where it is not known which ones that of `f` sees?
+    fn is_far(&self, f: u32, t: Id) -> bool {
+        let of = |f: u32| self.w.more.unit_of.get(f as usize).copied().filter(|u| *u != NONE);
+        of(t.0).is_some_and(|u| of(f).is_some_and(|me| me != u && self.w.more.units[me as usize].sees.is_none()))
+    }
+
     /// Type `n`, going by the spaces around and what they take in.
     pub fn find_around(&mut self, f: u32, space: Ix, n: Name) -> Option<Id> {
         let v = self.view(f, space);
         for l in &v.levels {
             if let Some(t) = self.w.type_in(f, key(&l.path), n) {
-                return Some(t);
+                // Of a unit that is maybe not seen, and .NET has one too.
+                return Some(t).filter(|t| !self.is_far(f, *t) || !self.is_listed(f, space, n));
             }
             if let Some(a) = l.alias.iter().find(|a| a.0 == n) {
                 return a.2;
@@ -949,18 +962,19 @@ impl<'w, 'g> Eval<'w, 'g> {
         Some(self.ex(f, *o))
     }
 
-    /// Leaves out what is said of lines that not every build has, or of a file that was not understood.
+    /// Leaves out what is said of lines that not every build has, or of a file that was not
+    /// understood or that nothing says who compiles.
     pub fn calm(&self, f: u32, out: &mut Links) {
         let n = self.w.nom(f);
-        let more = &self.w.more;
-        let unit = more.unit_of.get(f as usize).and_then(|u| more.units.get(*u as usize));
+        let unit = self.unit_for(f);
+        let stray = unit.is_none() && !self.w.more.units.is_empty();
         let dim: Vec<_> = n.dim.iter().filter(|d| d.3 != unit.is_some_and(|u| u.sets.contains(&d.2))).collect();
-        if !n.broken && dim.is_empty() {
+        if !n.broken && !stray && dim.is_empty() {
             return;
         }
         let facts = &self.w.files[f as usize].facts;
         // Where the wrong branch was read, what it brings is missed anywhere.
-        let ok = |l: u32| !n.broken && !dim.iter().any(|d| !d.3 || d.0 <= l && l <= d.1);
+        let ok = |l: u32| !n.broken && !stray && !dim.iter().any(|d| !d.3 || d.0 <= l && l <= d.1);
         let at = |r: u32| ok(facts.refs[r as usize].line);
         out.undeclared.retain(|r| at(r.1));
         out.absent.retain(|r| at(r.1));
@@ -1119,13 +1133,14 @@ impl<'w, 'g> Eval<'w, 'g> {
     pub fn ways_added(&mut self, f: u32, e: Ix, ways: Vec<Way>, found: Found) -> (Vec<Way>, Found) {
         let bare = |found: Found| Found { hits: vec![], ..found };
         let n = self.w.nom(f);
-        let E::Call(c, args, _) = &n.exs[e as usize] else { return (ways, bare(found)) };
+        let E::Call(c, args, types) = &n.exs[e as usize] else { return (ways, bare(found)) };
         let E::Member(_, name) = n.exs[*c as usize] else { return (ways, bare(found)) };
         let known = self.w.more.added.contains_key(&name);
         if !ways.is_empty() && !known || ways.is_empty() && !found.hits.is_empty() && !(known && self.is_no_function(f, *c)) {
             return (ways, bare(found));
         }
-        let fits: Vec<Way> = ways.iter().filter(|w| arity(self.fun(w.0), args.len())).cloned().collect();
+        let typed = |w: &&Way| types.is_empty() || self.fun(w.0).tparams.len() == types.len();
+        let fits: Vec<Way> = ways.iter().filter(typed).filter(|w| arity(self.fun(w.0), args.len())).cloned().collect();
         if !fits.is_empty() {
             let given: Vec<V> = args.iter().map(|a| self.ex(f, *a)).collect();
             if n.named.contains_key(&e) || !self.closest(&fits, &given).is_empty() {
@@ -1144,6 +1159,8 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
         if more.is_empty() || !ways.is_empty() && !more.iter().any(|w| arity(self.fun(w.0), args.len())) {
             let absent = found.absent && !open;
+            // Neither what it gives nor which one it is can be told.
+            let ways = if !fits.is_empty() && self.may_take(f, name, &v) { vec![] } else { ways };
             return (ways, Found { absent, open: true, ..bare(found) });
         }
         (more, Found { absent: false, open, ..bare(found) })

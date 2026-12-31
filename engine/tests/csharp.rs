@@ -336,6 +336,7 @@ fn what_other_overloads_take() {
             "A.cs",
             r#"using System.Numerics;
 using System.Globalization;
+using System.Reflection;
 
 namespace A;
 
@@ -354,6 +355,10 @@ public static class Use
     static int Sum(ReadOnlySpan<int> s) => 1;
     static void Put(Mark m) { }
     static void Made(Func<string, int> f) { }
+    static void Seen(Type t)
+    {
+        foreach (var a in t.GetCustomAttributes<ObsoleteAttribute>(false)) Len(a.Message!.Replace("a", "b"));
+    }
     public static void All(string name, int open, IQueryable<string> q, ArraySegment<int> part, Mark? mark)
     {
         On(w => Console.WriteLine(w.Width));
@@ -373,7 +378,7 @@ public static class Use
     );
     assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
     r.edit("A.cs", "static int Len(string s) => s.Length;", "static int Len(string s, int k) => s.Length;");
-    assert!(section(&r.check(), "CALLS THAT DO NOT FIT").contains("A.cs:26"), "{}", r.check());
+    assert!(section(&r.check(), "CALLS THAT DO NOT FIT").contains("A.cs:31"), "{}", r.check());
 }
 
 #[test]

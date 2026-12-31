@@ -464,6 +464,8 @@ impl<'w, 'g> Eval<'w, 'g> {
             || self.may_bring(f, at, path[0])
             || self.alias(f, scope, path[0]).is_some()
             || self.supplied(f, path[0])
+            // A space of that name in a unit not seen may hide it here, and not there.
+            || self.w.lang.extends() && self.space_named(f, scope, path[0]).is_some()
         {
             return false;
         }
@@ -484,7 +486,8 @@ impl<'w, 'g> Eval<'w, 'g> {
         let up = &path[..upto as usize - 1];
         let Some(V::Static(o)) = self.find_type(f, *scope, up) else { return false };
         let last = path[upto as usize - 1];
-        self.w.is_full(o) && !self.typ(o).open && self.closed(o, last) && self.inner(o, last).is_none()
+        let more = self.w.lang.extends() && self.may_have(o, last);
+        self.w.is_full(o) && !more && !self.typ(o).open && self.closed(o, last) && self.inner(o, last).is_none()
     }
 
     /// May this import bring along something called `n` that is not known?
@@ -909,8 +912,10 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// Type `n` declared inside `t` or what that is based on.
     fn inner(&mut self, t: Id, n: Name) -> Option<Id> {
         self.supers(t).0.iter().find_map(|(s, _)| {
+            // In C# one that a base class keeps to itself is passed over.
+            let kept = self.w.lang.extends() && self.w.more.whole(*s) != self.w.more.whole(t);
             let own = self.typ(*s).members.iter().find_map(|m| match m.what {
-                What::Type(i) if m.name == n => Some((s.0, i)),
+                What::Type(i) if m.name == n && !(kept && m.private) => Some((s.0, i)),
                 _ => None,
             });
             own.or_else(|| self.beside(*s, n))
