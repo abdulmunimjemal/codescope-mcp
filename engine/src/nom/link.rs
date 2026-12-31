@@ -229,6 +229,8 @@ struct Eval<'w, 'g> {
     /// What lambdas do is looked at only in arguments before this one: what it is given itself
     /// is still being worked out.
     shy: Option<usize>,
+    /// The type parameters of what is called are filled in: one that is left is a type of its own.
+    strict: bool,
     none: Env,
     views: FxHashMap<Id, Rc<more::View>>,
 }
@@ -253,6 +255,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             loose: false,
             unsure: false,
             shy: None,
+            strict: false,
             none: Rc::new([]),
             views: FxHashMap::default(),
         }
@@ -370,7 +373,11 @@ impl<'w, 'g> Eval<'w, 'g> {
         };
         let at = n.scopes[scope as usize].space;
         let space = &n.spaces[at as usize];
-        if space.imports.iter().any(|im| self.brings(im, path[0])) || self.may_bring(f, at, path[0]) || self.supplied(f, path[0]) {
+        if space.imports.iter().any(|im| self.brings(im, path[0]))
+            || self.may_bring(f, at, path[0])
+            || self.alias(f, scope, path[0]).is_some()
+            || self.supplied(f, path[0])
+        {
             return false;
         }
         let around = self.around(f, scope);
@@ -1246,10 +1253,10 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
         self.memo.insert((f, e), V::Unknown);
         self.depth += 1;
-        let shy = self.shy.take();
+        let (shy, strict) = (self.shy.take(), std::mem::take(&mut self.strict));
         let v = self.work_out(f, e);
         let v = if self.w.lang.extends() { self.from_here(f, v) } else { v };
-        self.shy = shy;
+        (self.shy, self.strict) = (shy, strict);
         self.depth -= 1;
         self.memo.insert((f, e), v.clone());
         v
@@ -1380,7 +1387,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 if let V::Tuple(vs, ns) = &v {
                     return part_named(vs, ns, *name);
                 }
-                let found = self.member(&v, *name);
+                let found = self.member_on(f, *o, &v, *name);
                 if found.hits.is_empty() {
                     if self.w.lang.extends()
                         && let Some(r) = self.added_value(f, *o, *name, &v)
@@ -1492,7 +1499,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             E::Call(c, ..) => match &n.exs[*c as usize] {
                 E::Member(o, name) => {
                     let v = self.ex(f, *o);
-                    self.member(&v, *name)
+                    self.member_on(f, *o, &v, *name)
                 }
                 E::Name(name, scope) => self.named(f, *scope, *name, true),
                 // `this(..)` and `super(..)` in a constructor.

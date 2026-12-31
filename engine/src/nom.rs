@@ -489,6 +489,8 @@ pub struct Fun {
     pub is_async: bool,
     /// Which parameters it gives something back through, by bit.
     pub outs: u64,
+    /// Only types based on its own see it (and may tell, unlike in Java).
+    pub kept: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -673,6 +675,7 @@ impl<'s> Reader<'s> {
             same: None,
             is_async: false,
             outs: 0,
+            kept: false,
         });
         self.n.funs.len() as u32 - 1
     }

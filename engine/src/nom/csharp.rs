@@ -286,6 +286,9 @@ struct Mods {
     seen: bool,
     /// Said not to be.
     private: bool,
+    /// Only for types based on its own, unless `shared` with all of the unit.
+    kept: bool,
+    shared: bool,
 }
 
 /// The children that say something, `this` and `base` among them.
@@ -486,7 +489,8 @@ impl<'s> CSharp<'s> {
                     "extern" => m.is_extern = true,
                     "override" => m.is_override = true,
                     "new" => m.is_new = true,
-                    "public" | "internal" | "protected" => m.seen = true,
+                    "protected" => (m.seen, m.kept) = (true, !m.shared),
+                    "public" | "internal" => (m.seen, m.kept, m.shared) = (true, false, true),
                     "private" => m.private = true,
                     _ => {}
                 },
@@ -622,7 +626,7 @@ impl<'s> CSharp<'s> {
                     }
                 }
                 let home = match n.kind() {
-                    _ if c.library || sort == Sort::Interface => None,
+                    _ if c.library && mods.whole || sort == Sort::Interface => None,
                     "enum_declaration" => Some("Enum"),
                     _ if c.r.n.types[t as usize].value => Some("ValueType"),
                     _ => None,
@@ -758,6 +762,9 @@ impl<'s> CSharp<'s> {
         let private = !in_interface && !mods.seen && of.is_none() && !self.library;
         let Some(m) = self.r.n.types[t as usize].members.last_mut() else { return };
         (m.private, m.of, m.needed) = (private, of, needed);
+        if let What::Fun(f) = m.what {
+            self.r.n.funs[f as usize].kept = mods.kept;
+        }
         if mods.is_override && matches!(m.what, What::Var(_)) {
             m.instead = line;
         }
@@ -1148,7 +1155,8 @@ impl<'s> CSharp<'s> {
                 if let Some(r) = field(n, "rank") {
                     kids(r).into_iter().for_each(|x| _ = self.expr(x));
                 }
-                self.r.ty(T::Array(t))
+                // `T[,]` is not a row of anything.
+                if field(n, "rank").is_some_and(|r| self.r.say(r).contains(',')) { 0 } else { self.r.ty(T::Array(t)) }
             }
             "tuple_type" => {
                 let parts: Vec<(Ix, Name)> = children(n)
