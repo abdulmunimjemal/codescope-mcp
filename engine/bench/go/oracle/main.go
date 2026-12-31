@@ -32,7 +32,7 @@ type Site struct {
 func main() {
 	root, _ := filepath.EvalSymlinks(os.Args[1])
 	root, _ = filepath.Abs(root)
-	out := map[string][]Site{"sites": {}, "keys": {}, "untyped": {}}
+	out := map[string][]Site{"sites": {}, "keys": {}, "untyped": {}, "local": {}}
 	seen := map[string]bool{}
 	errs := 0
 	var mods []string
@@ -141,6 +141,10 @@ func one(fset *token.FileSet, root string, p *packages.Package, f *ast.File, out
 			return true
 		}
 		if !field && (obj.Pkg() == nil || obj.Parent() != obj.Pkg().Scope()) {
+			// Something of one function: no claim about this line can be judged.
+			if obj.Pkg() != nil {
+				out["local"] = append(out["local"], Site{File: file, Pos: q.Offset, Line: q.Line, Col: q.Column, Name: id.Name, Kind: "use"})
+			}
 			return true
 		}
 		to, tq := rel(obj.Pos())

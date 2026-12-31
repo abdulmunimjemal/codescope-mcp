@@ -33,11 +33,12 @@ const add = (m, k, v) => (m.get(k) ?? m.set(k, []).get(k)).push(v);
 // Both tools as: "file:line" -> [{covers(decl)}]
 const them = new Map(), us = new Map();
 const claims = { them: [], us: [] };
-for (const r of d.prepare(`select s.file_path f, e.line l, e.kind k, t.name n, t.kind tk, t.file_path tf, t.start_line a, t.end_line z
+for (const r of d.prepare(`select s.file_path f, e.line l, e.kind k, e.provenance g, t.name n, t.kind tk, t.file_path tf, t.start_line a, t.end_line z
   from edges e join nodes s on s.id = e.source join nodes t on t.id = e.target where e.line is not null and e.kind not in ('contains')`).all()) {
   const c = { f: r.f, l: r.l, k: r.k, n: r.n, whole: r.tk === "file", covers: (to) => { const i = to.lastIndexOf(":"); const l = +to.slice(i + 1); return to.slice(0, i) === r.tf && l >= r.a && l <= r.z; }, at: `${r.tf}:${r.a}` };
   add(them, `${r.f}:${r.l}`, c);
-  if (r.k === "calls" || r.k === "instantiates") claims.them.push(c);
+  // What it marks as a guess can help it find things, but is not held against it.
+  if ((r.k === "calls" || r.k === "instantiates") && r.g !== "heuristic") claims.them.push(c);
 }
 for (const [f, p, to, call] of e.proven) {
   const l = lineOf(f, p), have = new Set(to);
@@ -58,7 +59,7 @@ for (const [w, m] of [["them", them], ["us", us]]) {
 }
 // Of the calls each tool claims, how many does the referee confirm? Lines where the
 // referee has no type for something are left out.
-const byLine = new Map(), vague = new Set(o.untyped.map((s) => `${s.file}:${s.line}`));
+const byLine = new Map(), vague = new Set([...o.untyped, ...(o.local ?? [])].map((s) => `${s.file}:${s.line}`));
 for (const s of o.sites) add(byLine, `${s.file}:${s.line}`, s);
 for (const w of ["them", "us"]) {
   let n = 0, ok = 0; const bad = [];
