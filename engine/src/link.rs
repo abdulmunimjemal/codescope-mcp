@@ -879,6 +879,7 @@ fn says_this(f: &FileFacts, t: TyId, d: u32) -> bool {
                 a.iter().any(|t| says_this(f, *t, d + 1))
             }
             Ty::Array(t) => says_this(f, *t, d + 1),
+            Ty::Cond(t) => t.iter().any(|t| says_this(f, *t, d + 1)),
             _ => false,
         }
 }
