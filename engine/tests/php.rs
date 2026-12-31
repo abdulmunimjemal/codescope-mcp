@@ -636,3 +636,20 @@ fn a_closure_outside_of_the_class() {
     r.edit("src/Cart.php", "public function show", "private function show");
     assert!(!section(&r.check(), "CALLS THAT DO NOT FIT").contains("run.php"), "{}", r.check());
 }
+
+#[test]
+fn a_function_named_by_a_text() {
+    let r = Repo::with(&[
+        (
+            "plugin.php",
+            "<?php\nfunction shop_boot() {}\nclass Shop {\n    function __construct() { add_action('init', [$this, 'start']); }\n    function start() {}\n}\n",
+        ),
+        ("hooks.php", "<?php\nadd_action('init', 'shop_boot');\n"),
+    ]);
+    r.edit("plugin.php", "shop_boot", "shop_start");
+    says(&r, "CANNOT TELL", &["the text 'shop_boot'", "hooks.php:2"]);
+    quiet(&r.check());
+    r.undo();
+    r.edit("plugin.php", "function start", "function begin");
+    says(&r, "CANNOT TELL", &["start", "plugin.php:4"]);
+}

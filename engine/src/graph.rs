@@ -113,10 +113,16 @@ impl<'p> Graph<'p> {
         self.targets[i..].iter().take_while(move |t| (t.0, t.1) == (f, r)).map(|t| t.2)
     }
 
+    /// PHP: a function that may be called by its name in a text.
+    pub fn by_text(&self, g: Gid) -> bool {
+        let d = self.def(g);
+        self.facts(g.file).php.is_some() && d.owner.is_none() && d.kind == Kind::Function
+    }
+
     /// References that name `g` on a value whose type is not known.
     pub fn possible(&self, g: Gid) -> &[(u32, u32)] {
         let d = self.def(g);
-        if self.facts(g.file).php.is_some() && d.owner.is_none() && d.kind == Kind::Function {
+        if self.by_text(g) {
             return self.possible.get(&!name(&d.name)).map_or(&[], |v| v);
         }
         if d.owner.is_none() && d.kind != Kind::Method {
@@ -125,8 +131,10 @@ impl<'p> Graph<'p> {
         self.possible.get(&name(&d.name)).map_or(&[], |v| v)
     }
 
-    pub fn possible_named(&self, n: &str) -> Vec<(u32, u32)> {
-        self.possible.get(&name(n)).cloned().unwrap_or_default()
+    /// The same for what is not there any more; `of` is where it was.
+    pub fn possible_named(&self, of: (&Graph, Gid)) -> Vec<(u32, u32)> {
+        let n = name(&of.0.def(of.1).name);
+        self.possible.get(&if of.0.by_text(of.1) { !n } else { n }).cloned().unwrap_or_default()
     }
 
     pub fn is_possible(&self, f: u32, r: u32) -> bool {

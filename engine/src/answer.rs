@@ -280,8 +280,12 @@ pub fn uses_of(p: &Project, what: &str, all: bool) -> String {
         let maybe = g.possible(*d);
         if !maybe.is_empty() && !maybe_shown {
             maybe_shown = true;
-            let _ =
-                writeln!(out, "Possible: {} of `.{}` on a value whose type could not be worked out", plural(maybe.len(), "use"), def.name);
+            let what = if g.by_text(*d) {
+                format!("the text '{}'", def.name)
+            } else {
+                format!("`.{}` on a value whose type could not be worked out", def.name)
+            };
+            let _ = writeln!(out, "Possible: {} of {what}", plural(maybe.len(), "use"));
             let mut m = maybe.to_vec();
             m.sort_by_key(|u| (g.is_test(u.0), u.0, g.rf(*u).pos));
             list(&mut out, &g, &t, &m, if all { usize::MAX } else { 10 });
@@ -732,11 +736,12 @@ pub fn check(c: &Check, all: bool) -> String {
             let gone = c.changed.iter().any(|x| x.what == What::Removed && x.def == *d);
             let graph = if gone { &og } else { &g };
             let v: Vec<String> = at.iter().take(4).map(|u| format!("{}:{}", g.path(u.0), g.rf(*u).line)).collect();
+            let name = &graph.def(*d).name;
+            let what = if graph.by_text(*d) { format!("the text '{name}'") } else { format!("`.{name}` on untyped values") };
             let _ = writeln!(
                 out,
-                "  {} of `.{}` on untyped values may be {}: {}{}",
+                "  {} of {what} may be {}: {}{}",
                 plural(at.len(), "use"),
-                graph.def(*d).name,
                 graph.title(*d),
                 v.join(", "),
                 if at.len() > 4 { ", …" } else { "" }

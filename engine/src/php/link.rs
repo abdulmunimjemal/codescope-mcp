@@ -560,11 +560,8 @@ impl<'w, 'g> Eval<'w, 'g> {
                 Some(g) => edge(out, w.gid(g.0, w.nom(g.0).consts[g.1 as usize].1)),
                 None => out.inherited.push(u),
             },
-            R::Word(k) => {
-                if w.funs.get(&k).is_some_and(|l| l.iter().any(|g| (g.0 as usize) < w.own)) {
-                    out.possible.push(u);
-                }
-            }
+            // It may name a function, also one that is not there any more.
+            R::Word(_) => out.possible.push(u),
             R::ByName(..) => out.possible.push(u),
             R::Method(o, m, call) | R::SMethod(o, m, call) => {
                 let v = self.ex(f, o);

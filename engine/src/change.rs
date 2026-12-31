@@ -421,11 +421,9 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         .iter()
         .filter(|c| c.what != What::Added)
         .filter_map(|c| {
-            let graph = if c.what == What::Removed { &og } else { &g };
             // For something removed, only what the current code still says matters.
-            let name = &graph.def(c.def).name;
             let at: Vec<(u32, u32)> = if c.what == What::Removed {
-                if og.possible(c.def).is_empty() { vec![] } else { g.possible_named(name) }
+                if og.possible(c.def).is_empty() { vec![] } else { g.possible_named((&og, c.def)) }
             } else {
                 g.possible(c.def).to_vec()
             };
