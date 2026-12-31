@@ -1515,12 +1515,12 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
         let all = &g.p.links.undeclared;
         for &at in all[all.partition_point(|u| u.0 < f)..].iter().take_while(|u| u.0 == f) {
             let r = g.rf(at);
-            let Some(n) = nom_word(r).filter(|n| !told.contains(&at) && !usual.contains(n)) else { continue };
-            let had = || p.old.is_some_and(|o| og.facts(o.0).refs.iter().any(|r| nom_word(r) == Some(n)));
-            if fresh(p.change, r.line) || had() {
-                let word = word_at(text, r.pos);
-                names.push((at, word.to_string(), g.find_exported(word)));
+            if told.contains(&at) || nom_word(r).is_none_or(|n| usual.contains(&n)) {
+                continue;
             }
+            // On a line nobody touched it had a meaning before, if only as a local.
+            let word = word_at(text, r.pos);
+            names.push((at, word.to_string(), g.find_exported(word)));
         }
     }
     names.sort_by_key(|n| (n.0.0, g.rf(n.0).line));

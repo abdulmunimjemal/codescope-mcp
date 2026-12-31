@@ -413,6 +413,25 @@ impl<'w, 'g> Eval<'w, 'g> {
                 }
             } else if let R::Call(e) | R::New(e) = what {
                 self.misfit(f, i, e, &found, out);
+            } else if let R::Ex(e) = what
+                && self.w.lang.extends()
+                && !found.open
+                && !found.unknown
+                // Added to a type, it may be read as a property is.
+                && found.hits.iter().all(|h| matches!(h.what, What::Fun(i) if self.fun((h.file, i)).required < u32::MAX))
+                && self.is_value(f, e)
+            {
+                match found.hits.iter().find_map(|h| self.def_of(h)).filter(|g| g.file < own) {
+                    Some(to) => out.misfits.push(Misfit { at: (f, i), to, why: "is a method, not a value".into(), line: None }),
+                    None => out.absent.push((f, i)),
+                }
+            } else if let R::Ex(e) = what
+                && !self.w.lang.extends()
+                && matches!(n.exs[e as usize], E::Handle(..))
+            {
+                if let Ok(at) = n.aims.binary_search_by_key(&e, |a| a.0) {
+                    self.one_for_many(f, n.aims[at].1, r.line, out);
+                }
             } else if matches!(what, R::Ex(_))
                 && found.hits.iter().all(|h| h.private)
                 && let Some(to) = found.hits.iter().find_map(|h| self.def_of(h)).filter(|g| g.file < own)
@@ -426,6 +445,41 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
         if self.w.lang.extends() {
             self.calm(f, out);
+            return;
+        }
+        for g in n.funs.iter().filter(|g| g.line > 0) {
+            self.steps = 0;
+            if let Some(w) = g.wanted {
+                self.one_for_many(f, w, g.line, out);
+            }
+        }
+    }
+
+    /// Notes a function that stands for an interface with more than one to write.
+    fn one_for_many(&mut self, f: u32, aim: Wanted, line: u32, out: &mut Links) {
+        let v = match aim {
+            // Of several to call, one may have been left out for this very reason.
+            Wanted::Arg(e, i) => {
+                let (ways, found) = self.ways(f, e);
+                let [(id, _)] = &ways[..] else { return };
+                let fun = self.fun(*id);
+                if found.open || i as usize >= fun.params.len() || fun.rest {
+                    return;
+                }
+                self.param(*id, i as usize)
+            }
+            _ => self.goal(f, aim),
+        };
+        let V::Inst(t, a) = v else { return };
+        if t.0 >= self.w.own as u32 || self.typ(t).sort != Sort::Interface || !self.supers(t).1 || self.steps >= MAX_STEPS {
+            return;
+        }
+        let all = self.unwritten(t, &a);
+        let kind = |w: &Way| (self.fun(w.0).name, self.fun(w.0).params.len());
+        if all.iter().any(|w| kind(w) != kind(&all[0]))
+            && let Some(def) = self.typ(t).def
+        {
+            out.lacking.push(Lack { file: f, line, member: Gid { file: t.0, def }, by: None, differs: false });
         }
     }
 
@@ -2159,9 +2213,21 @@ impl<'w, 'g> Eval<'w, 'g> {
         if self.typ(t).sort != Sort::Interface {
             return None;
         }
+        let all = self.unwritten(t, args);
+        let (f, env) = all.first()?.clone();
+        if all.iter().any(|g| self.fun(g.0).name != self.fun(f).name) {
+            return None;
+        }
+        let params = (0..self.fun(f).params.len()).map(|i| self.param(f, i)).collect::<Vec<_>>();
+        let ret = self.fun(f).ret.map_or(V::Unknown, |r| self.ty(f.0, r));
+        Some((params.iter().map(|p| self.fill(p, &env)).collect(), self.fill(&ret, &env)))
+    }
+
+    /// The methods of an interface that whoever stands for it has to write.
+    fn unwritten(&mut self, t: Id, args: &Rc<[V]>) -> Vec<Way> {
         let env = self.env_of(t, args);
         let supers = self.supers(t);
-        let mut one: Option<(Id, Env)> = None;
+        let mut out: Vec<Way> = vec![];
         for (s, a) in supers.0.iter().filter(|s| Some(s.0) != self.w.root) {
             for m in self.typ(*s).members.iter().filter(|m| !m.is_static) {
                 let What::Fun(i) = m.what else { continue };
@@ -2179,20 +2245,12 @@ impl<'w, 'g> Eval<'w, 'g> {
                         })
                     })
                 });
-                if given {
-                    continue;
-                }
-                match &one {
-                    None => one = Some(((s.0, i), self.env_of(*s, &a.iter().map(|v| self.fill(v, &env)).collect()))),
-                    Some((o, _)) if self.fun(*o).name == m.name => {}
-                    _ => return None,
+                if !given {
+                    out.push(((s.0, i), self.env_of(*s, &a.iter().map(|v| self.fill(v, &env)).collect())));
                 }
             }
         }
-        let (f, env) = one?;
-        let params = (0..self.fun(f).params.len()).map(|i| self.param(f, i)).collect::<Vec<_>>();
-        let ret = self.fun(f).ret.map_or(V::Unknown, |r| self.ty(f.0, r));
-        Some((params.iter().map(|p| self.fill(p, &env)).collect(), self.fill(&ret, &env)))
+        out
     }
 
     /// What a value wanted here takes and gives, if it is a function.

@@ -1092,6 +1092,22 @@ impl<'w, 'g> Eval<'w, 'g> {
         out.lacking.retain(|l| ok(l.line));
     }
 
+    /// Is this used where no function can be?
+    pub fn is_value(&mut self, f: u32, e: Ix) -> bool {
+        let n = self.w.nom(f);
+        // The names of the parts of a tuple may have been lost.
+        if let E::Member(o, _) = n.exs[e as usize]
+            && matches!(self.ex(f, o), V::Tuple(..) | V::Unknown | V::Out(_) | V::Any(_))
+        {
+            return false;
+        }
+        if n.values.binary_search(&e).is_ok() {
+            return true;
+        }
+        let Ok(at) = n.aims.binary_search_by_key(&e, |a| a.0) else { return false };
+        matches!(self.goal(f, n.aims[at].1), V::Prim(p) if p != P::Nil && p != P::Void)
+    }
+
     /// `User.Name` in a class based on something unknown: `User` may be a member it has from there.
     pub fn may_be_member(&mut self, f: u32, r: R) -> bool {
         let n = self.w.nom(f);

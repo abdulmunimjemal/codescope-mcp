@@ -529,6 +529,8 @@ pub struct Fun {
     pub instead: u32,
     /// Types declared inside it.
     pub types: Vec<Ix>,
+    /// Of a lambda: the line it starts on.
+    pub line: u32,
     /// Of a lambda: the call it is given to and its place there, or the type wanted.
     pub wanted: Option<Wanted>,
     /// It is called as if a member of this type: `x.foo()` for `foo(x)`.
@@ -598,6 +600,8 @@ pub struct Nom {
     pub refs: Vec<R>,
     /// Where functions passed on by name (`Foo::bar`) go, in order of the expression.
     pub aims: Vec<(Ix, Wanted)>,
+    /// Names and members of which the value is used right there, so that they are no functions.
+    pub values: Vec<Ix>,
     /// The types and other names on their own in it, in full.
     pub words: FxHashMap<Name, Str>,
     /// Imports that every file of the same unit sees.
@@ -748,6 +752,7 @@ impl<'s> Reader<'s> {
     /// Room for a function that is filled in later.
     pub fn fun(&mut self, n: Name, def: Option<DefIx>) -> Ix {
         self.n.funs.push(Fun {
+            line: 0,
             name: n,
             def,
             scope: self.scope,

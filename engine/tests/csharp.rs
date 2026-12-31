@@ -650,3 +650,57 @@ class Ways
     let r = one("", &[("Ways.cs", ways)]);
     assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
 }
+
+#[test]
+fn what_is_missed_on_lines_nobody_touched() {
+    let a = r#"namespace A;
+
+public delegate int Rate(int n);
+
+public class Table
+{
+    public bool ShowHeaders { get; set; } = true;
+
+    public int Of(int a, int b)
+    {
+        var total = a + 1;
+        return total +
+            b;
+    }
+}
+
+public static class TableExtensions
+{
+    public static Table ShowHeaders(this Table table)
+    {
+        table.ShowHeaders = true;
+        return table;
+    }
+
+    public static bool Shown(Table table) => table.ShowHeaders;
+
+    public static int Most(this Table table, Rate by)
+    {
+        if (table.ShowHeaders) return by(1);
+        return table.ShowHeaders ? 1 : 2;
+    }
+
+    public static int All(Table table) => table.ShowHeaders().Most(n => n + 1);
+}
+"#;
+    let r = one("", &[("Table.cs", a)]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    for (from, to, title, lines) in [
+        ("var total", "var sum", "UNDECLARED", &[12][..]),
+        ("int a, int b", "int a", "UNDECLARED", &[13]),
+        // The function of that name is no value.
+        ("bool ShowHeaders {", "bool HeadersShown {", "CALLS THAT DO NOT FIT", &[21, 25, 29, 30]),
+        ("Rate(int n)", "Rate(int n, int m)", "CALLS THAT DO NOT FIT", &[33]),
+    ] {
+        r.edit("Table.cs", from, to);
+        let t = r.check();
+        let said = section(&t, title);
+        assert!(lines.iter().all(|l| said.contains(&format!("Table.cs:{l}:"))), "{to}:\n{t}");
+        r.undo();
+    }
+}

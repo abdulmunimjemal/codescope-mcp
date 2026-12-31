@@ -1007,6 +1007,7 @@ impl<'s> Java<'s> {
             }
             "lambda_expression" => {
                 let f = self.r.fun(nm("(lambda)"), None);
+                self.r.n.funs[f as usize].line = n.start_position().row as u32 + 1;
                 let scope = Scope { fun: Some(f), ..self.r.at() };
                 self.inside(scope, |j| {
                     j.r_block(|j| {
