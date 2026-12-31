@@ -226,7 +226,7 @@ pub struct File<'s> {
     pub package: Option<Id<'s>>,
     pub decls: Vec<Decl<'s>>,
     pub comments: Vec<(u32, u32)>,
-    pub errors: u32,
+    pub errors: Errors,
 }
 
 fn keyword(s: &str) -> T {
@@ -261,7 +261,23 @@ fn keyword(s: &str) -> T {
 }
 
 /// Text to tokens, with the semicolons Go puts at line ends.
-fn lex(text: &str, comments: &mut Vec<(u32, u32)>, errors: &mut u32, surface: bool) -> Vec<Tok> {
+/// How many places do not read as Go, and where the first is.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Errors {
+    pub count: u32,
+    pub first: u32,
+}
+
+impl Errors {
+    fn add(&mut self, pos: u32) {
+        if self.count == 0 {
+            self.first = pos;
+        }
+        self.count += 1;
+    }
+}
+
+fn lex(text: &str, comments: &mut Vec<(u32, u32)>, errors: &mut Errors, surface: bool) -> Vec<Tok> {
     let b = text.as_bytes();
     let mut out: Vec<Tok> = Vec::with_capacity(b.len() / 4);
     let mut i = 0;
@@ -347,7 +363,7 @@ fn lex(text: &str, comments: &mut Vec<(u32, u32)>, errors: &mut u32, surface: bo
                     j += if b[j] == b'\\' { 2 } else { 1 };
                 }
                 if b.get(j) != Some(&c) {
-                    *errors += 1;
+                    errors.add(i as u32);
                     one(T::Str, j.min(b.len()) - i)
                 } else {
                     one(if c == b'"' { T::Str } else { T::Num }, j + 1 - i)
@@ -389,7 +405,7 @@ fn lex(text: &str, comments: &mut Vec<(u32, u32)>, errors: &mut u32, surface: bo
                     (b'-', ..) => one(T::Minus, 1),
                     (b'^', ..) => one(T::Caret, 1),
                     _ => {
-                        *errors += 1;
+                        errors.add(i as u32);
                         1
                     }
                 }
@@ -463,7 +479,7 @@ struct P<'s> {
     /// Below zero in the head of `if`, `for` and `switch`, where `T {` starts the block.
     lev: i32,
     depth: u32,
-    errors: u32,
+    errors: Errors,
     /// Function bodies are passed over.
     surface: bool,
 }
@@ -482,7 +498,7 @@ pub fn parse_surface(text: &str) -> File<'_> {
 
 fn parse_as(text: &str, surface: bool) -> File<'_> {
     let mut f = File::default();
-    let mut errors = 0;
+    let mut errors = Errors::default();
     let toks = lex(text, &mut f.comments, &mut errors, surface);
     let mut p = P { text, toks, i: 0, lev: 0, depth: 0, errors, surface };
     p.file(&mut f);
@@ -522,10 +538,15 @@ impl<'s> P<'s> {
         yes
     }
 
+    fn bad(&mut self) {
+        let pos = self.toks[self.i].pos;
+        self.errors.add(pos);
+    }
+
     fn want(&mut self, t: T) -> bool {
         let yes = self.eat(t);
         if !yes {
-            self.errors += 1;
+            self.bad();
         }
         yes
     }
@@ -533,7 +554,7 @@ impl<'s> P<'s> {
     fn id(&mut self) -> Option<Id<'s>> {
         let k = self.toks[self.i];
         if k.t != T::Name {
-            self.errors += 1;
+            self.bad();
             return None;
         }
         self.next();
@@ -545,7 +566,7 @@ impl<'s> P<'s> {
         if matches!(self.t(), T::RParen | T::RBrace | T::Eof) || self.eat(T::Semi) {
             return;
         }
-        self.errors += 1;
+        self.bad();
         let mut depth = 0;
         loop {
             match self.t() {
@@ -590,7 +611,7 @@ impl<'s> P<'s> {
             if self.i == at {
                 // Nothing here starts a declaration.
                 if self.t() != T::Semi {
-                    self.errors += 1;
+                    self.bad();
                 }
                 self.next();
                 while self.t() != T::Eof && !(self.at_edge() && matches!(self.t(), T::Func | T::Type | T::Var | T::Const | T::Import)) {
@@ -613,7 +634,7 @@ impl<'s> P<'s> {
             out.extend(one(self));
             self.done();
             if self.i == at {
-                self.errors += 1;
+                self.bad();
                 self.next();
             }
         }
@@ -813,7 +834,7 @@ impl<'s> P<'s> {
     fn deeper(&mut self) -> bool {
         self.depth += 1;
         if self.depth > MAX_DEPTH {
-            self.errors += 1;
+            self.bad();
             self.depth -= 1;
             return false;
         }
@@ -897,7 +918,7 @@ impl<'s> P<'s> {
             T::Struct => self.struct_ty(),
             T::Interface => self.iface(),
             _ => {
-                self.errors += 1;
+                self.bad();
                 return None;
             }
         })
@@ -924,7 +945,7 @@ impl<'s> P<'s> {
                     _ => false,
                 },
                 _ => {
-                    self.errors += 1;
+                    self.bad();
                     self.next();
                     continue;
                 }
@@ -1062,7 +1083,7 @@ impl<'s> P<'s> {
             }
             T::LBrack | T::Map | T::Chan | T::Struct | T::Interface | T::Arrow => self.ty().unwrap_or(E::Bad),
             _ => {
-                self.errors += 1;
+                self.bad();
                 E::Bad
             }
         }
@@ -1155,7 +1176,7 @@ impl<'s> P<'s> {
             if !self.eat(T::Comma) {
                 if self.t() != T::RBrace {
                     // A missing comma at the end of a line.
-                    self.errors += 1;
+                    self.bad();
                     if !self.eat(T::Semi) && self.i == at {
                         self.next();
                     }
@@ -1215,7 +1236,7 @@ impl<'s> P<'s> {
             let at = self.i;
             if self.at_edge() && matches!(self.t(), T::Func | T::Type) && self.peek(1) == T::Name {
                 // A declaration at the left edge: a brace is missing above.
-                self.errors += 1;
+                self.bad();
                 break;
             }
             match self.stmt() {

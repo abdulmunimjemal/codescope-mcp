@@ -127,8 +127,10 @@ fn keep_public(decls: &mut Vec<Decl>) {
 fn lower(is_test: bool, text: &str, mut file: goparse::File) -> FileFacts {
     let mut lines = vec![0];
     lines.extend(text.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i as u32 + 1));
+    let bad = (file.errors.count > 0).then_some(file.errors.first);
+    let first_error = bad.map(|p| (lines.partition_point(|l| *l <= p) as u32, "not valid Go here".into()));
     let mut g = G {
-        f: FileFacts { go: true, parse_errors: file.errors, ..FileFacts::default() },
+        f: FileFacts { go: true, parse_errors: file.errors.count, first_error, ..FileFacts::default() },
         lines,
         is_test,
         scopes: vec![FxHashMap::default()],

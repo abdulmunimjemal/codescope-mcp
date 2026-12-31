@@ -660,3 +660,80 @@ fn python_package_in_several_folders() {
     let a = r.check();
     assert!(a.contains("use.py:5") && a.contains("use.py:6") && a.contains("kept") && !a.contains("use.py:7"), "{a}");
 }
+
+#[test]
+fn a_syntax_error_is_one_problem_not_many() {
+    let r = Repo::new();
+    r.edit("src/store.ts", "return n * 2\n}", "return n * * 2\n");
+    let t = r.check();
+    quiet(&t);
+    assert!(section(&t, "SYNTAX ERRORS").contains("src/store.ts:8"), "{t}");
+    // Everything else is still checked against the version before.
+    r.edit("src/app.ts", "store.save('a')", "store.explode('a')");
+    let t = r.check();
+    assert!(section(&t, "NO SUCH MEMBER").contains("src/app.ts:4"), "{t}");
+
+    let r = Repo::with(&[
+        ("a.py", "def f(a):\n    return a\n"),
+        ("b.py", "from a import f\nf(1)\n"),
+        ("go.mod", "module x\n"),
+        ("c.go", "package x\n\nfunc F() {}\n"),
+        ("d.go", "package x\n\nfunc G() { F() }\n"),
+    ]);
+    r.write("a.py", "def g(a:\n    return a\n");
+    r.write("c.go", "package x\n\nfunc H( {}\n");
+    let t = r.check();
+    quiet(&t);
+    let s = section(&t, "SYNTAX ERRORS");
+    assert!(s.contains("a.py:1") && s.contains("c.go:3"), "{t}");
+}
+
+#[test]
+fn typescript_knows_the_platform() {
+    let r = Repo::with(&[
+        ("package.json", "{}"),
+        ("tsconfig.json", "{ \"compilerOptions\": { \"strict\": true } }"),
+        (".gitignore", "node_modules\n"),
+        (
+            "a.ts",
+            "import { join } from 'node:path'\nimport { Duplex } from 'stream'\nclass Pipe extends Duplex { go() { return this.pause() } }\nexport const at = () => {\n  process.exit(1)\n  const u = new URL('x')\n  return join('a', u.host) + new Pipe().go()\n}\n",
+        ),
+    ]);
+    r.write("node_modules/typescript/package.json", "{ \"name\": \"typescript\" }");
+    r.write(
+        "node_modules/typescript/lib/lib.es5.d.ts",
+        "interface Error { name: string; message: string }\ninterface ErrorConstructor { new (m?: string): Error }\ndeclare var Error: ErrorConstructor;\n",
+    );
+    r.write(
+        "node_modules/typescript/lib/lib.dom.d.ts",
+        "interface URL { host: string }\ndeclare var URL: { prototype: URL; new (url: string): URL };\n",
+    );
+    r.write("node_modules/@types/node/package.json", "{ \"name\": \"@types/node\", \"types\": \"index.d.ts\" }");
+    r.write(
+        "node_modules/@types/node/index.d.ts",
+        "/// <reference path=\"globals.d.ts\" />\n/// <reference path=\"process.d.ts\" />\n/// <reference path=\"rest.d.ts\" />\n",
+    );
+    r.write(
+        "node_modules/@types/node/globals.d.ts",
+        "declare var process: NodeJS.Process;\ndeclare namespace NodeJS { interface CallSite { line: number } }\n",
+    );
+    r.write(
+        "node_modules/@types/node/process.d.ts",
+        "declare module \"process\" {\n  global {\n    var process: NodeJS.Process;\n    namespace NodeJS { interface Process { exit(code?: number): never; pid: number } }\n  }\n  export = process;\n}\ndeclare module \"node:process\" { import process = require(\"process\"); export = process; }\n",
+    );
+    r.write(
+        "node_modules/@types/node/rest.d.ts",
+        "declare module \"path\" {\n  namespace path { interface P { join(...parts: string[]): string } }\n  const path: path.P;\n  export = path;\n}\ndeclare module \"node:path\" { import path = require(\"path\"); export = path; }\ndeclare module \"stream\" {\n  class Readable { pause(): this }\n  class Duplex extends Readable { end(): this }\n  export { Readable, Duplex };\n}\n",
+    );
+    r.edit("a.ts", "process.exit(1)", "process.exitNow(1)");
+    r.edit("a.ts", "u.host", "u.hosts");
+    r.edit("a.ts", "this.pause()", "this.hold()");
+    let t = r.check();
+    let s = section(&t, "NO SUCH MEMBER");
+    for (name, line) in [("hold", 3), ("exitNow", 5), ("hosts", 7)] {
+        assert!(s.contains(name) && s.contains(&format!("a.ts:{line}")), "{name}:\n{t}");
+    }
+    r.git(&["checkout", "-q", "a.ts"]);
+    r.edit("a.ts", "return join(", "process.pid\n  return join(");
+    quiet(&r.check());
+}

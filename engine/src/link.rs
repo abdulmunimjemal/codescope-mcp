@@ -93,6 +93,8 @@ struct Ambient {
     first: FxHashMap<Gid, Gid>,
     /// Nothing that declares globals is missing.
     complete: bool,
+    /// Outside files -> the global namespaces they add to.
+    spaces: FxHashMap<u32, Vec<Name>>,
     /// `declare module "x"` for a module outside the project.
     modules: FxHashMap<(Str, Name), Vec<Gid>>,
     /// Interface -> the declarations elsewhere that add to it.
@@ -217,7 +219,12 @@ fn ambient(files: &[File], own: usize) -> Ambient {
             let g = Gid { file: i as u32, def: *def };
             let name = nm(&f.facts.defs[*def as usize].name);
             match spec {
-                None if i >= own => out.lib.entry(name).or_default().push(g),
+                None if i >= own => {
+                    out.lib.entry(name).or_default().push(g);
+                    if f.facts.defs[*def as usize].kind == Kind::Namespace {
+                        out.spaces.entry(i as u32).or_default().push(name);
+                    }
+                }
                 None => {
                     out.globals.entry(name).or_default().push(g);
                     // `declare global { interface Window {} }` adds to the real one.
@@ -432,30 +439,6 @@ pub fn exports(files: &[File], f: u32, name: Name) -> bool {
 
 /// What the engine believes about every reference on a line. For debugging.
 pub fn explain(files: &[File], own: usize, path: &str, line: u32) -> String {
-    if std::env::var_os("SHOW_EXPORTS").is_some() {
-        for f in files.iter().filter(|f| f.path.ends_with(path)) {
-            eprintln!(
-                "{} errors {} exports {} stars {:?} dests {:?} ambient {}",
-                f.path,
-                f.facts.parse_errors,
-                f.facts.exports.len(),
-                f.facts.stars,
-                f.dests,
-                f.facts.ambient.len()
-            );
-            for (n, e) in f.facts.exports.iter().take(12) {
-                eprintln!(
-                    "  {n} {e:?} {}",
-                    match e {
-                        Export::Def(d) => f.facts.defs[*d as usize].name.to_string(),
-                        Export::Ex(e) => format!("{:?}", f.facts.exs[*e as usize]),
-                        Export::Sym(s) => format!("{:?}", f.facts.syms[*s as usize]),
-                        _ => String::new(),
-                    }
-                );
-            }
-        }
-    }
     use std::fmt::Write;
     let (amb, arena) = (ambient(files, own), Bump::new());
     let mut ev = Eval::new(files, &amb, &arena);
@@ -489,6 +472,9 @@ pub fn explain(files: &[File], own: usize, path: &str, line: u32) -> String {
                 s = format!("{a}<{} in {}>{c}", files[i].facts.defs[d].name, files[i].path);
             }
             let _ = write!(out, "\n    on {:?}\n    = {}", facts.exs[o as usize], s.chars().take(700).collect::<String>());
+            if let Some(w) = ev.not_closed(v, 0) {
+                let _ = write!(out, "\n    open: {w}");
+            }
         }
         out.push('\n');
     }
@@ -852,6 +838,7 @@ names! {
     GO_STRING = "string"; GO_ANY = "any"; GO_ERROR = "error"; GO_ERROR_METHOD = "Error"; GO_TRUE = "true"; GO_FALSE = "false"; GO_NIL = "nil"; GO_IOTA = "iota"; INIT = "__init__"; DUNDER_NEW = "__new__"; GETATTR = "__getattr__"; GETATTRIBUTE = "__getattribute__"; DUNDER_GET = "__get__"; ITER = "__iter__"; AITER = "__aiter__"; NEXT = "__next__"; ANEXT = "__anext__"; ENTER = "__enter__"; AENTER = "__aenter__";
     GETITEM = "__getitem__"; DUNDER_CALL = "__call__"; DUNDER_CLASS = "__class__"; ITEMS = "items"; SETDEFAULT = "setdefault"; COPY = "copy"; SEND = "send";
     DEFAULT = "default"; EXPORTS = "exports"; MODULE = "module"; MODULE_EXPORTS = "module.exports"; THEN = "then"; CATCH = "catch"; FINALLY = "finally";
+    ARGUMENTS = "arguments"; I_ARGUMENTS = "IArguments";
     N_NAME = "name"; PROTOTYPE = "prototype"; LENGTH = "length"; BIND = "bind"; CALL = "call"; APPLY = "apply"; TO_STRING = "toString";
     POP_LEFT = "popleft"; FIND = "find"; FIND_LAST = "findLast"; POP = "pop"; SHIFT = "shift"; AT = "at"; FILTER = "filter"; SLICE = "slice";
     REVERSE = "reverse"; SORT = "sort"; TO_SORTED = "toSorted"; TO_REVERSED = "toReversed"; SPLICE = "splice"; VALUES = "values";
@@ -1154,12 +1141,18 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn lacks(&mut self, file: u32, line: u32, need: Vec<(Name, Gid)>, have: V<'a>, out: &mut Links) {
-        let by = match *have.0 {
-            N::Inst(g, _) => Some(g),
-            N::Shape(..) => None,
+        let (by, keys) = match *have.0 {
+            N::Inst(g, _) => (Some(g), self.keys(have, 0)),
+            N::Shape(..) => (None, self.keys(have, 0)),
+            // `const run: Task = () => {}`, where a `Task` also has members.
+            N::Fn(..) => {
+                let mut ks = vec![N_NAME, LENGTH, PROTOTYPE, BIND, CALL, APPLY, nm("arguments"), nm("caller")];
+                ks.sort_unstable();
+                (None, Some(ks))
+            }
             _ => return,
         };
-        let Some(keys) = self.keys(have, 0) else { return };
+        let Some(keys) = keys else { return };
         if self.limited || self.tainted {
             return;
         }
@@ -1380,7 +1373,14 @@ impl<'g, 'a> Eval<'g, 'a> {
         match (m.ex.map(|e| (e, &self.facts(at).exs[e as usize])), m.def) {
             // `{ load }` or `{ load: loadAll }`: what matters is what it names.
             (Some((_, Ex::Sym(s))), _) => self.sym_target_in(at, *s, seen),
-            (_, Some(def)) => Exported::Defs(vec![Gid { file: at, def }]),
+            // A class and an interface of that name are both in there.
+            (_, Some(_)) => Exported::Defs(
+                sh.members
+                    .iter()
+                    .filter(|m| m.name == name && m.is_static == on_type)
+                    .filter_map(|m| Some(Gid { file: at, def: m.def? }))
+                    .collect(),
+            ),
             (Some((e, _)), None) => Exported::Ex(at, e),
             _ => Exported::Missing,
         }
@@ -1524,6 +1524,25 @@ impl<'g, 'a> Eval<'g, 'a> {
         e
     }
 
+    /// `name` in a global namespace this file adds to: inside it needs no prefix.
+    fn beside(&mut self, f: u32, name: Name) -> Vec<Gid> {
+        let amb = self.amb;
+        for s in amb.spaces.get(&f).into_iter().flatten() {
+            let mut out = vec![];
+            for g in amb.lib.get(s).into_iter().flatten() {
+                if self.def(*g).kind != Kind::Namespace {
+                    continue;
+                }
+                let v = self.v(N::Static(*g));
+                out.extend(self.member_defs(v, name).0);
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        vec![]
+    }
+
     fn qualified(&mut self, f: u32, left: TyId, name: Name) -> Exported {
         let facts = self.facts(f);
         let m = match &facts.tys[left as usize] {
@@ -1539,7 +1558,18 @@ impl<'g, 'a> Eval<'g, 'a> {
         let m = self.named_by(m);
         match m {
             Exported::Module(d) => self.export(d, name),
-            Exported::Defs(ds) => {
+            Exported::Defs(mut ds) => {
+                // A global namespace is spread over many files.
+                if let Some(g) = ds.first().copied().filter(|g| self.def(*g).kind == Kind::Namespace) {
+                    let n = nm(&self.def(g).name);
+                    for all in [self.amb.globals.get(&n), self.amb.lib.get(&n)].into_iter().flatten() {
+                        if all.contains(&g) || self.amb.globals.get(&n).is_some_and(|o| o.contains(&g)) {
+                            ds.extend(all.iter().filter(|o| **o != g));
+                        }
+                    }
+                    ds.sort_unstable();
+                    ds.dedup();
+                }
                 let mut out = vec![];
                 for g in ds {
                     if matches!(self.def(g).kind, Kind::Namespace | Kind::Enum) {
@@ -2053,6 +2083,10 @@ impl<'g, 'a> Eval<'g, 'a> {
                 None => self.unknown,
             },
             Ex::Global(EXPORTS) if is_script(&self.files[f as usize].path) => self.v(N::Module(f)),
+            Ex::Global(ARGUMENTS) if self.amb.lib.contains_key(&I_ARGUMENTS) => {
+                let ds = self.amb.lib[&I_ARGUMENTS].clone();
+                self.named(&ds, &[])
+            }
             Ex::Global(n) => match self.amb.globals.get(n).or_else(|| self.amb.lib.get(n)) {
                 Some(ds) => {
                     let v = self.exported_value(Exported::Defs(ds.clone()));
@@ -2371,6 +2405,10 @@ impl<'g, 'a> Eval<'g, 'a> {
                             Some(ds) if v == self.ext && ds.iter().any(|g| self.def(*g).kind != Kind::Type || a.is_empty()) => {
                                 self.named(ds, &a)
                             }
+                            _ if v == self.ext => match self.beside(f, *n) {
+                                ds if ds.is_empty() => v,
+                                ds => self.named(&ds, &a),
+                            },
                             _ => v,
                         }
                     }
@@ -3089,6 +3127,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             {
                 return false;
             }
+            Target::Ex(_) if facts.no_private.contains(&r.pos) => return true,
             Target::Ex(e) => {
                 if let Ex::Field(on, name) = facts.exs[e as usize] {
                     let v = self.ex(f, on);
@@ -3145,7 +3184,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                     return !self.amb.globals.contains_key(&g)
                         && !self.on_any_object.contains(&name)
                         && !matches!(name, N_NAME | PROTOTYPE | LENGTH | BIND | CALL | APPLY)
-                        && match self.amb.lib.get(&g) {
+                        && match self.amb.lib.get(if g == ARGUMENTS { &I_ARGUMENTS } else { &g }) {
                             Some(_) => {
                                 let v = self.ex(f, o);
                                 self.has_not(v, name) && !self.limited && !self.tainted
@@ -3156,7 +3195,10 @@ impl<'g, 'a> Eval<'g, 'a> {
                 // A check may have narrowed it to a type that has this, if any does.
                 if self.is_narrowed(f, o) {
                     let v = self.ex(f, o);
-                    if self.amb.members.contains(&name) || !self.is_ours(v, 0) {
+                    // Whatever is checked, a string stays one.
+                    let text = |v: &V| matches!(v.0, N::Str | N::Lit(_));
+                    let is_text = !facts.py && !facts.go && (text(&v) || matches!(v.0, N::Union(u) if u.iter().all(text)));
+                    if self.amb.members.contains(&name) || !is_text && !self.is_ours(v, 0) {
                         return false;
                     }
                 }
@@ -3368,6 +3410,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                 self.has_not(v, name)
             }
             N::Std(..) | N::Str | N::Lit(_) if self.py => self.builtin_lacks(v, name) == Some(true),
+            N::Static(g) => !self.on_function(name) && self.static_keys(g, 0).is_some_and(|k| !k.contains(&name)),
             N::Std(s, _) if s != Std::Record => {
                 !matches!(self.digits.get(&name), Some(_)) && self.lib.members.get(&s).is_some_and(|m| !m.contains(&name))
             }
@@ -3376,9 +3419,71 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
     }
 
+    fn on_function(&self, name: Name) -> bool {
+        matches!(name, N_NAME | PROTOTYPE | LENGTH | BIND | CALL | APPLY | TO_STRING) || name == nm("arguments") || name == nm("caller")
+    }
+
+    /// What a class or enum itself has, when all of it is known.
+    fn static_keys(&mut self, g: Gid, d: u32) -> Option<Vec<Name>> {
+        let def = self.def(g);
+        let facts = self.facts(g.file);
+        // Together with a namespace or a function it is more than its own.
+        let mixed = |s: &Sym| {
+            s.defs.contains(&g.def)
+                && s.defs.iter().any(|d| !matches!(facts.defs[*d as usize].kind, Kind::Class | Kind::Enum | Kind::Interface))
+        };
+        if d > 16 || !matches!(def.kind, Kind::Class | Kind::Enum) || self.amb.outside.contains(&g) || facts.syms.iter().any(mixed) {
+            return None;
+        }
+        let is_space = |g: &Gid| self.def(*g).kind == Kind::Namespace;
+        if self.amb.adds.get(&g).is_some_and(|a| a.iter().any(is_space)) {
+            return None;
+        }
+        let sh = &facts.shapes[def.shape? as usize];
+        if sh.open || sh.index.is_some() || !sh.spreads.is_empty() {
+            return None;
+        }
+        let mut out: Vec<Name> = sh.members.iter().filter(|m| m.is_static || def.kind == Kind::Enum).map(|m| m.name).collect();
+        if let Some(e) = def.extends {
+            let N::Static(b) = *self.ex(g.file, e).0 else { return None };
+            out.extend(self.static_keys(b, d + 1)?);
+        }
+        Some(out)
+    }
+
+    /// For `explain`: the part of `v` that keeps its members from all being known.
+    fn not_closed(&mut self, v: V<'a>, d: u32) -> Option<String> {
+        if d > 8 || self.keys(v, 0).is_some() {
+            return None;
+        }
+        let parts: Vec<(String, V<'a>)> = match *v.0 {
+            N::Inst(g, a) => {
+                let more = self.amb.adds.get(&g).cloned().unwrap_or_default();
+                let mut out = vec![];
+                for g in std::iter::once(g).chain(more) {
+                    let env = self.bind(g.file, &self.def(g).tparams, a);
+                    let at = format!("{} in {}:{}", self.def(g).name, self.files[g.file as usize].path, self.def(g).line);
+                    out.extend(self.bases(g, env).into_iter().map(|b| (at.clone(), b)));
+                }
+                out
+            }
+            N::Inter(u) | N::Union(u) => u.iter().map(|v| (String::new(), *v)).collect(),
+            _ => vec![],
+        };
+        for (at, p) in parts {
+            if self.keys(p, 0).is_none() {
+                return Some(format!(
+                    "{at} > {}",
+                    self.not_closed(p, d + 1).unwrap_or_else(|| format!("{p:?}").chars().take(200).collect())
+                ));
+            }
+        }
+        Some("its own members".into())
+    }
+
     /// Names of the members of `v`, when all of them are known.
     fn keys(&mut self, v: V<'a>, d: u32) -> Option<Vec<Name>> {
-        if d > 8 {
+        if d > 16 {
             return None;
         }
         let own = |x: &mut Self, f: u32, s: ShapeIx| {
@@ -4062,7 +4167,11 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn member_value_new(&mut self, v: V<'a>, name: Name) -> V<'a> {
-        let l = self.lookup(v, name);
+        let mut l = self.lookup(v, name);
+        // `class Duplex` and `interface Duplex` in one namespace: the value is the class.
+        if l.hits.len() > 1 && !self.go && !self.py {
+            l.hits.retain(|(ds, _)| ds.is_empty() || ds.iter().any(|g| !matches!(self.def(*g).kind, Kind::Interface | Kind::Type)));
+        }
         let mut vs = l.values;
         for (_, h) in l.hits {
             let v = match h {
@@ -4347,7 +4456,9 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             match ok {
                 Some(true) => {
-                    self.tainted |= !self.go && maybe.is_some() || outside && !sure;
+                    if !self.go && maybe.is_some() || outside && !sure {
+                        self.tainted |= !(outside && typing.is_none() && self.same_result(cf, fs, env, args.len()));
+                    }
                     return Some(*fx);
                 }
                 None => {
@@ -4358,12 +4469,31 @@ impl<'g, 'a> Eval<'g, 'a> {
                 Some(false) => {}
             }
         }
+        if outside && (maybe.is_some() || fs.iter().filter(arity).count() != 1) {
+            self.tainted |= !(typing.is_none() && self.same_result(cf, fs, env, args.len()));
+        }
         if maybe.is_some() {
-            self.tainted |= outside;
             return maybe;
         }
-        self.tainted |= outside && fs.iter().filter(arity).count() != 1;
         fs.iter().find(arity).or(fs.last()).copied()
+    }
+
+    /// Do all signatures that take this many arguments give the same?
+    fn same_result(&mut self, cf: u32, fs: &'g [FnIx], env: Env<'a>, n: usize) -> bool {
+        let mut one = None;
+        for fx in fs {
+            let fun = &self.facts(cf).funcs[*fx as usize];
+            if n < fun.required as usize || !fun.rest && n > fun.params.len() {
+                continue;
+            }
+            let Some(t) = fun.ret.filter(|_| fun.tparams.is_empty()) else { return false };
+            let v = self.ty(cf, t, env);
+            if one.is_some_and(|o| o != v) {
+                return false;
+            }
+            one = Some(v);
+        }
+        one.is_some()
     }
 
     /// Can a value of type `a` be passed as `p`? `None`: only if an outside type allows it.

@@ -16,6 +16,12 @@ const files = git("ls-files", "*.ts", "*.tsx", "*.mts").split("\n").filter((f) =
 const cfgPath = path.join(root, "tsconfig.json");
 const cfg = fs.existsSync(cfgPath) ? ts.parseJsonConfigFileContent(ts.readConfigFile(cfgPath, ts.sys.readFile).config, ts.sys, root) : { options: {} };
 const options = { ...cfg.options, noEmit: true, strict: true, skipLibCheck: true, allowJs: false, checkJs: false, noUnusedLocals: false, noUnusedParameters: false, composite: false, incremental: false, allowImportingTsExtensions: true, jsx: cfg.options.jsx ?? ts.JsxEmit.Preserve, lib: undefined, target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, isolatedDeclarations: false };
+// Packages of the same repository are read from their source, not from a build that is not there.
+for (const f of git("ls-files", "package.json", "*/package.json").split("\n").filter(Boolean)) {
+  const dir = path.join(root, path.dirname(f)), { name } = JSON.parse(fs.readFileSync(path.join(root, f), "utf8"));
+  const main = name && ["src/index.ts", "src/index.tsx", "src/index.mts"].map((m) => path.join(dir, m)).find((m) => fs.existsSync(m));
+  if (main) options.paths = { [name]: [main], [`${name}/*`]: [path.join(dir, "src/*")], ...options.paths };
+}
 const text = new Map(), version = new Map();
 const abs = (f) => path.join(root, f);
 for (const f of files) text.set(abs(f), fs.readFileSync(abs(f), "utf8")), version.set(abs(f), 0);
@@ -32,13 +38,14 @@ const ours = new Set([2304, 2552, 2503, 2305, 2614, 2724, 2613, 2459, 2460, 2307
 const flat = (m) => typeof m === "string" ? m : ts.flattenDiagnosticMessageText(m, " ");
 const errors = () => {
   const program = svc.getProgram(), out = new Map();
-  for (const f of text.keys()) for (const d of program.getSemanticDiagnostics(program.getSourceFile(f))) {
-    // 2345 only counts when it is about a missing member.
+  for (const f of text.keys()) for (const d of [...program.getSyntacticDiagnostics(program.getSourceFile(f)), ...program.getSemanticDiagnostics(program.getSourceFile(f))]) {
+    // Has to be found only when it is about a missing member; right to report either way.
     const msg = flat(d.messageText);
-    if (d.code === 2345 && !/is missing (in|the following)/.test(msg)) continue;
+    const code = d.code === 2345 && !/is missing (in|the following)/.test(msg) ? 0 : d.code;
     const line = d.file.getLineAndCharacterOfPosition(d.start).line + 1;
     const k = `${path.relative(root, f)}:${line}`;
-    if (!out.has(k) || ours.has(d.code)) out.set(k, [d.code, msg]);
+    if (!out.has(k)) out.set(k, []);
+    out.get(k).push([code, msg]);
   }
   return out;
 };
@@ -53,7 +60,11 @@ for (const f of src) {
     const top = n.parent === sf || ts.isVariableDeclaration(n) && n.parent.parent.parent === sf;
     if (id && (top || ts.isClassElement(n) || ts.isTypeElement(n)) && !ts.isParameter(n)) {
       put("rename", id.text, id.getStart(), id.end, id.text + "Renamed");
-      if (ts.isTypeElement(n) || ts.isClassElement(n)) put("delete member", id.text, n.getStart(), n.end, "");
+      if (ts.isTypeElement(n) || ts.isClassElement(n)) {
+        // In an object literal the comma goes too.
+        const comma = ts.isObjectLiteralExpression(n.parent) && /^\s*,/.exec(t.slice(n.end));
+        put("delete member", id.text, n.getStart(), n.end + (comma ? comma[0].length : 0), "");
+      }
     }
     if (n.parent === sf && n.modifiers?.[0]?.kind === ts.SyntaxKind.ExportKeyword && n.modifiers[1]?.kind !== ts.SyntaxKind.DefaultKeyword)
       put("unexport", id?.text ?? n.declarationList?.declarations[0].name.getText() ?? "?", n.modifiers[0].getStart(), n.modifiers[0].end + 1, "");
@@ -82,18 +93,25 @@ for (let i = 0; i < Number(count); i++) {
   // Lines at and after the edit keep their number unless the edit adds lines.
   const added = e.by.split("\n").length - before.slice(e.at, e.end).split("\n").length, el = before.slice(0, e.at).split("\n").length;
   const back = (k) => { const [f, l] = k.split(/:(?=\d+$)/); return f === e.f && Number(l) > el ? `${f}:${l - added}` : k; };
-  const all = new Map([...errors()].filter(([k]) => !base.has(back(k))));
+  // A line that was wrong before counts when something else is wrong with it now.
+  const all = new Map();
+  for (const [k, v] of errors()) {
+    const was = new Set((base.get(back(k)) ?? []).map((e) => e[1])), now = v.filter((e) => !was.has(e[1]));
+    if (now.length) all.set(k, now.find((e) => ours.has(e[0])) ?? now[0]);
+  }
   const want = new Set([...all].filter(([, v]) => ours.has(v[0])).map(([k]) => k));
   const t0 = performance.now();
   const r = JSON.parse(execFileSync(bin, ["check", "--json", "--root", root], { encoding: "utf8", maxBuffer: 1 << 28 }));
   ms += performance.now() - t0;
-  const got = new Map(r.problems.filter((p) => p.problem !== "follows").map((p) => [`${p.file}:${p.line}`, p]));
+  // The compiler does not look at JavaScript here, so it cannot judge claims there.
+  const got = new Map([...r.problems, ...r.syntax_errors.map((e) => ({ ...e, problem: "syntax" }))].filter((p) => p.problem !== "follows" && text.has(abs(p.file))).map((p) => [`${p.file}:${p.line}`, p]));
   const soft = new Set([...r.problems, ...r.unsure].map((p) => `${p.file}:${p.line}`));
   const st = (score[e.kind] ??= { edits: 0, broke: 0, noticed: 0, want: 0, hit: 0, told: 0, said: 0, right: 0, quiet: 0, cried: 0 });
   st.edits++; st.want += want.size; st.said += got.size;
   const hits = [...want].filter((k) => got.has(k)); st.hit += hits.length;
   st.told += [...want].filter((k) => soft.has(k)).length;
   const good = [...got.keys()].filter((k) => all.has(k)); st.right += good.length;
+  if (want.size && !hits.length) { const k = [...want][0]; detail.push(`UNNOTICED ${e.kind} ${e.f} ${e.name}: ${k} ${all.get(k)[1].replace(/\s+/g, " ").slice(0, 260)}`); }
   if (want.size) { st.broke++; if (hits.length) st.noticed++; } else { st.quiet++; if (got.size) st.cried++; }
   for (const k of want) if (!soft.has(k)) detail.push(`MISS  ${e.kind} ${e.f} ${e.name}: ${k} TS${all.get(k)[0]} ${all.get(k)[1].slice(0, 110)}`);
   for (const k of got.keys()) if (!all.has(k)) detail.push(`FALSE ${e.kind} ${e.f} ${e.name}: ${k} ${got.get(k).problem}`);

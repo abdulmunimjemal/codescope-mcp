@@ -454,6 +454,8 @@ pub struct FileFacts {
     pub open: bool,
     /// Fixtures every test nearby uses without naming them, and pytest hooks.
     pub autouse: Vec<DefIx>,
+    /// Where a `#name` is used that no class around it declares.
+    pub no_private: Vec<u32>,
     /// Lines the author marked as errors on purpose: `@ts-expect-error`.
     pub excused: Vec<u32>,
     pub exs: Vec<Ex>,
@@ -506,6 +508,8 @@ pub struct FileFacts {
     /// `(a, b)` of `from a import b` -> `a.b`, which may be a module.
     pub subs: rustc_hash::FxHashMap<(Str, Name), Str>,
     pub parse_errors: u32,
+    /// Line of the first syntax error, and what is wrong.
+    pub first_error: Option<(u32, Str)>,
     /// The parser gave up: this file's facts are incomplete.
     pub panicked: bool,
 }

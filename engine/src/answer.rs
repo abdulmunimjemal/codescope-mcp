@@ -524,8 +524,11 @@ pub fn check(c: &Check, all: bool) -> String {
     };
 
     if !c.syntax.is_empty() {
-        let v: Vec<&str> = c.syntax.iter().map(|f| g.path(*f)).collect();
-        let _ = writeln!(out, "\nSYNTAX ERRORS in {}. Fix these first: answers about them are incomplete.", some(&v, 8));
+        out.push_str("\nSYNTAX ERRORS, fix these first: what these files break is checked once they parse\n");
+        for (f, line, what) in c.syntax.iter().take(limit) {
+            let _ = writeln!(out, "  {f}:{line}  {what}");
+        }
+        more(&mut out, c.syntax.len());
     }
     let problems = problems(c, &g, &og, &t, limit);
     let count: usize = problems.iter().map(|p| p.1.len()).sum();
@@ -866,13 +869,21 @@ fn keys_of(s: &Section) -> Vec<String> {
 
 pub fn problem_keys(c: &Check) -> std::collections::BTreeSet<String> {
     let (g, og, t) = (Graph::new(&c.now), Graph::new(&c.old), Texts::new(&c.now));
-    problems(c, &g, &og, &t, 10).iter().flat_map(|(_, s)| keys_of(s)).collect()
+    let syntax = c.syntax.iter().map(syntax_key);
+    problems(c, &g, &og, &t, 10).iter().flat_map(|(_, s)| keys_of(s)).chain(syntax).collect()
+}
+
+fn syntax_key((f, _, what): &(String, u32, crate::facts::Str)) -> String {
+    format!("{f} {what}")
 }
 
 /// Only what is worth interrupting for, or nothing. Leaves out what was `told`.
 pub fn urgent(c: &Check, told: Option<&std::collections::BTreeSet<String>>) -> Option<String> {
     let (g, og, t) = (Graph::new(&c.now), Graph::new(&c.old), Texts::new(&c.now));
     let mut out = String::new();
+    for e in c.syntax.iter().filter(|e| !told.is_some_and(|t| t.contains(&syntax_key(e)))) {
+        let _ = writeln!(out, "Syntax error at {}:{}  {}", e.0, e.1, e.2);
+    }
     for (title, mut s) in problems(c, &g, &og, &t, 10) {
         if let Some(told) = told {
             let mut keys = keys_of(&s).into_iter();
@@ -931,7 +942,7 @@ pub fn check_json(c: &Check) -> String {
         "unsure": c.broken.iter().filter(|b| b.unsure).map(|b| at(b.at)).chain(c.doubtful.iter().map(|d| at(d.0))).collect::<Vec<_>>(),
         "tests": tests,
         "loading_tests": c.loading_tests.iter().map(|f| g.path(*f)).collect::<Vec<_>>(),
-        "syntax_errors": c.syntax.iter().map(|f| g.path(*f)).collect::<Vec<_>>(),
+        "syntax_errors": c.syntax.iter().map(|(f, l, w)| json!({ "file": f, "line": l, "message": **w })).collect::<Vec<_>>(),
         "not_analysed": c.unread,
     })
     .to_string()

@@ -443,6 +443,7 @@ impl Node {
         // `declare module "x"` -> its own file.
         let mut modules: FxHashMap<Str, u32> = FxHashMap::default();
         let (mut everywhere, missing) = self.everywhere(root, files);
+        let mut versions: FxHashMap<String, String> = FxHashMap::default();
         let mut from = 0;
         while from < files.len() && files.len() - own < MAX_DECLARATIONS {
             let asks: Vec<(u32, Str, PathBuf)> = (from..files.len())
@@ -456,8 +457,19 @@ impl Node {
                     open.filter_map(|s| self.find(&here, s).map(|p| (i as u32, s.clone(), p))).collect::<Vec<_>>()
                 })
                 .collect();
+            // Of a package that declares globals, one version is enough, and two are at odds.
+            let mut one = |p: PathBuf| {
+                let s = p.to_string_lossy();
+                let Some(at) = s.rfind("/node_modules/@types/").map(|i| i + 21) else { return p };
+                let Some((name, rest)) = s[at..].split_once('/').filter(|(n, _)| is_global(n)) else { return p };
+                let dir = s[..at + name.len()].to_string();
+                let first = versions.entry(name.to_string()).or_insert(dir);
+                PathBuf::from(format!("{first}/{rest}"))
+            };
+            let first: Vec<PathBuf> = std::mem::take(&mut everywhere).into_iter().map(&mut one).collect();
+            let asks: Vec<(u32, Str, PathBuf)> = asks.into_iter().map(|(f, s, p)| (f, s, one(p))).collect();
             let mut new: Vec<PathBuf> = vec![];
-            for p in std::mem::take(&mut everywhere).iter().chain(asks.iter().map(|a| &a.2)) {
+            for p in first.iter().chain(asks.iter().map(|a| &a.2)) {
                 if !at.contains_key(p) {
                     at.insert(p.clone(), None);
                     new.push(p.clone());

@@ -101,8 +101,9 @@ pub struct Check {
     pub unsure: Vec<(Gid, Vec<(u32, u32)>)>,
     /// Changed files this engine cannot read.
     pub unread: Vec<String>,
-    /// Changed files with syntax errors: their answers are incomplete.
-    pub syntax: Vec<u32>,
+    /// Changed files that do not parse: file, line, what is wrong. The project is
+    /// linked with the version before.
+    pub syntax: Vec<(String, u32, Str)>,
     pub files_changed: usize,
     /// Files that only got a new path: (before, now).
     pub moved_files: Vec<(String, String)>,
@@ -236,7 +237,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         (((files, skipped), times), c.join().expect("git thread"))
     });
     let mut changes = changes?;
-    let ((files, skipped), times) = read_now;
+    let ((mut files, skipped), times) = read_now;
 
     let mut unread: Vec<String> = vec![];
     changes.retain(|c| {
@@ -260,6 +261,22 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         .map(|p| (p, std::fs::read(root.join(p)).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()))
         .collect();
 
+    // Half an edit says nothing about the rest of the project: a file that does not
+    // parse any more counts as it was until it does.
+    let mut syntax = vec![];
+    let set_aside = |c: &FileChange| {
+        let Some(f) = c.new.as_deref().and_then(|p| files.iter_mut().find(|f| f.path == p)) else { return false };
+        let Some((line, what)) = f.facts.first_error.clone() else { return false };
+        syntax.push((f.path.clone(), line, what));
+        let Some(was) = c.old.as_deref().and_then(|p| Some(parse_text(&f.path, old_texts.get(p)?))) else { return false };
+        if was.facts.parse_errors > 0 {
+            return false;
+        }
+        f.facts = was.facts;
+        true
+    };
+    let aside: Vec<bool> = changes.iter().map(set_aside).collect();
+
     // The project as it was: every unchanged file is shared with the current one.
     let changed_now: FxHashSet<&str> = changes.iter().filter_map(|c| c.new.as_deref()).collect();
     let mut old_files: Vec<Parsed> = files.iter().filter(|f| !changed_now.contains(f.path.as_str())).cloned().collect();
@@ -272,7 +289,9 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     let (now_ix, old_ix) = (ix(&now), ix(&old));
     let pairs: Vec<Pair> = changes
         .iter()
-        .map(|c| Pair {
+        .zip(&aside)
+        .filter(|(_, aside)| !**aside)
+        .map(|(c, _)| Pair {
             old: c.old.as_deref().and_then(|p| Some((*old_ix.get(p)?, old_texts.get(p)?.as_str()))),
             new: c.new.as_deref().and_then(|p| Some((*now_ix.get(p)?, new_texts.get(p)?.as_str()))),
             change: c,
@@ -281,9 +300,9 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
 
     let (g, og) = (Graph::new(&now), Graph::new(&old));
     let (mut changed, survives, top_level) = compare(&g, &og, &pairs);
-    let bad_calls = bad_calls(&g, &og, &changed, &pairs);
-    let lacks = lacks(&g, &og, &pairs, &now_ix);
-    let (broken, retargeted) = broken(&g, &og, &pairs, &now_ix, &survives, &changed, &bad_calls);
+    let mut bad_calls = bad_calls(&g, &og, &changed, &pairs);
+    let mut lacks = lacks(&g, &og, &pairs, &now_ix);
+    let (mut broken, mut retargeted) = broken(&g, &og, &pairs, &now_ix, &survives, &changed, &bad_calls);
     let (no_member, undeclared) = invented(&g, &og, &pairs, &broken);
     let doubtful = no_members(&g, &og, &pairs, &broken, |l| &l.doubtful);
     prune(&g, &og, &mut changed);
@@ -304,10 +323,19 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
             (!at.is_empty()).then_some((c.def, at))
         })
         .collect();
-    let syntax = pairs.iter().filter_map(|p| p.new).map(|n| n.0).filter(|f| g.facts(*f).parse_errors > 0).collect();
     let files_changed = changes.len();
     let moved_files = changes.iter().filter_map(|c| Some((c.old.clone()?, c.new.clone()?))).filter(|(a, b)| a != b).collect();
     drop(pairs);
+    // Lines of a file that counts as it was are not the lines on disk.
+    let as_was: FxHashSet<u32> =
+        changes.iter().zip(&aside).filter(|(_, a)| **a).filter_map(|(c, _)| now_ix.get(c.new.as_deref()?).copied()).collect();
+    if !as_was.is_empty() {
+        let shown = |f: u32| !as_was.contains(&f);
+        broken.retain(|b| shown(b.at.0));
+        retargeted.retain(|r| shown(r.at.0));
+        bad_calls.retain(|b| shown(b.at.0));
+        lacks.retain(|l| shown(l.at.0));
+    }
     Ok(Check {
         base: label,
         changed,
@@ -1038,7 +1066,8 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
                 .get_or_insert_with(|| og.p.own().iter().flat_map(|f| f.facts.refs.iter().filter_map(|r| global(&f.facts, r))).collect());
             // In Python a name belongs to its file; elsewhere it may be anyone's.
             let before = || p.old.is_some_and(|o| og.facts(o.0).refs.iter().any(|r| global(og.facts(o.0), r) == Some(n)));
-            if if facts.py || facts.go { before() } else { known.contains(&n) } {
+            // Declared here until now, it was this file's own.
+            if if facts.py || facts.go || had.contains(word_at(text, r.pos)) { before() } else { known.contains(&n) } {
                 continue;
             }
             let word = word_at(text, r.pos);
@@ -1054,7 +1083,8 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
             }
         }
     }
-    names.dedup_by(|a, b| (a.0.0, &a.1) == (b.0.0, &b.1));
+    names.sort_by_key(|n| (n.0.0, g.rf(n.0).line));
+    names.dedup_by(|a, b| (a.0.0, g.rf(a.0).line, &a.1) == (b.0.0, g.rf(b.0).line, &b.1));
     (no_members(g, og, pairs, broken, |l| &l.absent), names)
 }
 

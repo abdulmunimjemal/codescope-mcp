@@ -10,7 +10,7 @@ fn main() {
     let mut out = String::new();
     for (p, f) in &trees {
         let n: Vec<String> = goparse::names(f).iter().map(|n| n.to_string()).collect();
-        out += &format!("{p} {} {}\n", f.errors, n.join(","));
+        out += &format!("{p} {} {}\n", f.errors.count, n.join(","));
     }
     print!("{out}");
     eprintln!("{} files, {bytes} bytes in {took:?}: {:.0} MB/s on one thread", trees.len(), bytes as f64 / 1e6 / took.as_secs_f64());
