@@ -12,17 +12,17 @@ const LEGACY: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"
 const MODERN: &str = "2026-07-28";
 
 const INSTRUCTIONS: &str = "Answers come from the files as they are now; there is no index to build or refresh. \
-After editing TypeScript, JavaScript, Python or Go, call codescope with do=check: it says what the edits broke and which tests to run. \
+After editing TypeScript, JavaScript, Python, Go, Java or C#, call codescope with do=check: it says what the edits broke and which tests to run. \
 Before changing something shared, do=uses says who depends on it.";
 
 fn tool() -> Value {
     json!({
         "name": "codescope",
         "title": "CodeScope",
-        "description": "Follows code by meaning, not text: real imports, scopes and types (TypeScript, JavaScript, Python, Go). \
+        "description": "Follows code by meaning, not text: real imports, scopes and types (TypeScript, JavaScript, Python, Go, Java, C#). \
     Always reads the current files.\n\
     - check: compare the working tree with git and report what your edits broke (renamed or removed things still in use, \
-    wrong imports, members that do not exist, wrong argument counts, names declared twice), what they affect, and which tests to run. Use after editing.\n\
+    wrong imports, members that do not exist, wrong numbers of arguments or values, names declared twice, missing returns), what they affect, and which tests to run. Use after editing.\n\
     - uses: everything that uses a function, method, type, field or constant, with the code of each line. \
     Use before changing it, instead of grep.\n\
     - show: source of one or more definitions with what they use and who uses them; or the outline of a file.\n\
