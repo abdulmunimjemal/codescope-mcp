@@ -66,7 +66,7 @@ struct Uses {
 
 /// Proven uses, without imports and re-exports, one per line of code.
 fn uses(g: &Graph, d: Gid) -> Uses {
-    let mut all: Vec<_> = g.uses(d).filter(|u| !matches!(g.rf(*u).kind, RefKind::Import | RefKind::Export)).collect();
+    let mut all: Vec<_> = g.uses(g.meant(d)).filter(|u| !matches!(g.rf(*u).kind, RefKind::Import | RefKind::Export)).collect();
     all.sort_by_key(|u| (g.is_test(u.0), u.0, g.rf(*u).pos));
     all.dedup_by_key(|u| (u.0, g.rf(*u).line));
     let mut files: Vec<u32> = all.iter().map(|u| u.0).collect();

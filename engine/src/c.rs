@@ -327,6 +327,8 @@ pub struct C {
     pub main: bool,
     /// Not all of it is C or C++.
     pub strange: bool,
+    /// It stands for a header that the build makes, whose macros are not known.
+    pub config: bool,
     /// Of the file that stands for the build files: every word in them.
     pub build: Option<rustc_hash::FxHashSet<Name>>,
 }

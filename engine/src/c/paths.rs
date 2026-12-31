@@ -72,9 +72,11 @@ fn slashed(p: &Path) -> String {
 }
 
 /// Folders and words a build file speaks of.
-fn read_build(at: &Path, text: &str, dirs: &mut Vec<(PathBuf, PathBuf)>, words: &mut FxHashSet<Name>) {
+fn read_build(at: &Path, text: &str, dirs: &mut Vec<(PathBuf, PathBuf)>, words: &mut FxHashSet<Name>, made: &mut FxHashSet<String>) {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     words.extend(text.split(|c| !word(c)).filter(|w| w.len() > 1 && !w.starts_with(|c: char| c.is_ascii_digit())).map(name));
+    let part = |c: char| word(c) || c == '-' || c == '.';
+    made.extend(text.split(|c| !part(c)).filter(|w| w.ends_with(".h") && w.contains("config")).map(str::to_string));
     let mut add = |d: &str| {
         let mut d = d.trim_matches(['"', '\'', ',', ')', '(', ']', '[']);
         for v in ["CMAKE_CURRENT_SOURCE_DIR", "PROJECT_SOURCE_DIR", "CMAKE_SOURCE_DIR", "CMAKE_CURRENT_LIST_DIR", "srcdir", "top_srcdir"] {
@@ -173,7 +175,18 @@ impl Includes<'_> {
         let fits = |i: &&u32| format!("/{}", files[**i as usize].path).ends_with(&tail);
         let all: Vec<u32> = self.named.get(file).into_iter().flatten().filter(fits).copied().collect();
         let best = all.iter().max_by_key(|i| (shared(i), std::cmp::Reverse(**i)));
-        best.map(|i| (*i, all.len() > 1)).ok_or(None)
+        if let Some(i) = best {
+            return Ok((*i, all.len() > 1));
+        }
+        // What the build makes it from, if that is all there is to it.
+        places.push(self.root.join("cmake").join(file));
+        let from = |end: &str| places.iter().map(|p| PathBuf::from(format!("{}{end}", p.display()))).collect::<Vec<_>>();
+        for p in [".in", ".cmake", ".cmake.in", ".cmakein"].iter().flat_map(|e| from(e)) {
+            if p.starts_with(&self.root) && self.is_there(&p) && self.disk.text(&p).is_ok_and(|t| !t.lines().any(|l| l.trim_start().starts_with('@'))) {
+                return Err(Some(p));
+            }
+        }
+        Err(None)
     }
 }
 
@@ -197,12 +210,12 @@ pub fn resolve(root: &Path, files: &mut Vec<File>, own: usize, disk: &Disk) {
         }
     }
     folders.sort_unstable();
-    let (mut dirs, mut words) = (vec![], FxHashSet::default());
+    let (mut dirs, mut words, mut made) = (vec![], FxHashSet::default(), FxHashSet::default());
     for d in &folders {
         let at = plain(&root.join(d));
         for b in BUILDS {
             if let Ok(t) = disk.text(&at.join(b)) {
-                read_build(&at, &t, &mut dirs, &mut words);
+                read_build(&at, &t, &mut dirs, &mut words, &mut made);
             }
         }
     }
@@ -211,7 +224,7 @@ pub fn resolve(root: &Path, files: &mut Vec<File>, own: usize, disk: &Disk) {
             if e.file_name().to_string_lossy().ends_with(".cmake")
                 && let Ok(t) = disk.text(&e.path())
             {
-                read_build(&d, &t, &mut dirs, &mut words);
+                read_build(&d, &t, &mut dirs, &mut words, &mut made);
             }
         }
     }
@@ -227,6 +240,11 @@ pub fn resolve(root: &Path, files: &mut Vec<File>, own: usize, disk: &Disk) {
         inc.at.insert(plain(&root.join(&f.path)), i as u32);
         inc.named.entry(f.path.rsplit('/').next().unwrap_or(&f.path).to_string()).or_default().push(i as u32);
     }
+    let blank = |path: &str, c: C| {
+        let facts = Arc::new(FileFacts { c: Some(Box::new(c)), ..FileFacts::default() });
+        File { path: path.into(), facts, dests: FxHashMap::default(), jsx: None, lost: vec![], nowhere: vec![], auto: None }
+    };
+    let mut config = None;
     let mut i = 0;
     let mut found: FxHashMap<(PathBuf, Str), Dest> = FxHashMap::default();
     let mut unsure: FxHashSet<(PathBuf, Str)> = FxHashSet::default();
@@ -266,6 +284,14 @@ pub fn resolve(root: &Path, files: &mut Vec<File>, own: usize, disk: &Disk) {
                         Dest::File(n)
                     }
                     Err(None) if s.starts_with('<') || libc::is_known(&s[1..]) => Dest::External,
+                    Err(None) if made.contains(s[1..].rsplit('/').next().unwrap_or(s)) => {
+                        let n = *config.get_or_insert(files.len() as u32);
+                        if n as usize == files.len() {
+                            let c = C { config: true, ..C::default() };
+                            files.push(blank("(made by the build)", c));
+                        }
+                        Dest::File(n)
+                    }
                     Err(None) => Dest::Missing,
                 },
             };
@@ -278,16 +304,7 @@ pub fn resolve(root: &Path, files: &mut Vec<File>, own: usize, disk: &Disk) {
         i += 1;
     }
     // What the build files say, as a file of its own.
-    let facts = FileFacts { c: Some(Box::new(C { build: Some(words), ..C::default() })), ..FileFacts::default() };
-    files.push(File {
-        path: "(build)".into(),
-        facts: Arc::new(facts),
-        dests: FxHashMap::default(),
-        jsx: None,
-        lost: vec![],
-        nowhere: vec![],
-        auto: None,
-    });
+    files.push(blank("(build)", C { build: Some(words), ..C::default() }));
 }
 
 /// The tests that `CMakeLists.txt` makes of a source file, as patterns of their names.

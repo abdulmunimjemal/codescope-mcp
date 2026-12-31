@@ -57,6 +57,8 @@ struct View {
     odd: FxHashSet<Name>,
     /// One of them is only the likeliest of several.
     doubt: bool,
+    /// One is made by the build, for macros.
+    config: bool,
 }
 
 impl View {
@@ -88,7 +90,8 @@ struct World<'g> {
     /// Asked about in some `#if`.
     asked: FxHashSet<Name>,
     spaces: std::sync::OnceLock<FxHashSet<u64>>,
-    called: std::sync::OnceLock<FxHashSet<Name>>,
+    called: std::sync::OnceLock<FxHashMap<Name, Vec<Id>>>,
+    in_macros: std::sync::OnceLock<FxHashSet<Name>>,
     inlines: FxHashMap<u64, u64>,
     /// A macro opens some namespace: what is in it does not seem to be.
     hazy: bool,
@@ -119,6 +122,7 @@ impl<'g> World<'g> {
             asked: files.iter().filter_map(c).flat_map(|c| &c.refs).filter_map(|p| if let R::Cond(n) = p.r { Some(n) } else { None }).collect(),
             spaces: std::sync::OnceLock::new(),
             called: std::sync::OnceLock::new(),
+            in_macros: std::sync::OnceLock::new(),
             hazy: files.iter().filter_map(c).any(|c| c.cpp && c.macros.iter().any(|m| m.opens)),
             inlines: files.iter().filter_map(c).flat_map(|c| c.inlines.iter().copied()).collect(),
             views: (0..files.len()).map(|_| std::sync::OnceLock::new()).collect(),
@@ -206,6 +210,7 @@ impl<'g> World<'g> {
             // By `#if`: how many of its branches have one that is not known.
             let mut forks: Vec<((u32, u32), Vec<u32>)> = vec![];
             let c = self.c(f);
+            v.config |= c.config;
             let mut miss = |v: &mut View, i: &Include| {
                 v.odd.extend(c.about.get(i.cond as usize).into_iter().flatten());
                 match i.fork {
@@ -513,7 +518,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 let alone = matches!(place.r, R::Ex(_) | R::Call(_) | R::Ty(_, 1)) && !place.soft && !self.is_member(place.r);
                 // `friend class Foo;` is a word on `Foo` in itself.
                 let first = self.cpp && matches!(place.r, R::Ty(t, _) if matches!(me.tys[t as usize], T::Path { tag: true, .. }));
-                if alone && !first && !(self.cpp && super::libc::is_std(n)) && self.wide.is_some() && !found.hits.iter().any(|h| self.near.has(h.0)) && !super::libc::may_have(word) && self.is_missed(&found.hits) {
+                if alone && !first && !self.is_way(f, place.r, n) && !(self.cpp && super::libc::is_std(n)) && self.wide.is_some() && !found.hits.iter().any(|h| self.near.has(h.0)) && !super::libc::may_have(word) && self.is_missed(&found.hits) {
                     out.undeclared.push((f, i));
                 }
                 continue;
@@ -860,7 +865,8 @@ impl<'w, 'g> Eval<'w, 'g> {
             let v = match x.around {
                 Around::Rec(r) => Some(V::Rec((f, r), [].into())),
                 Around::Out(t) => Some(self.ty(f, t)),
-                Around::Made(t) if !self.part(f, t, 1).hits.is_empty() => Some(self.ty(f, t)),
+                // Only a name for the test, if it is no class.
+                Around::Made(t) => Some(self.ty(f, t)).filter(|v| matches!(v, V::Rec(..))),
                 _ => None,
             };
             if v.is_some_and(|v| !self.is_known(&v)) {
@@ -945,6 +951,8 @@ impl<'w, 'g> Eval<'w, 'g> {
             return top.to_vec();
         }
         let mut at = Some(s);
+        // One that some file that includes this one may have seen: another further out can be nearer.
+        let mut far: Vec<Id> = vec![];
         while let Some(i) = at {
             let x = &self.w.c(f).scopes[i as usize];
             let hits = match x.around {
@@ -969,8 +977,11 @@ impl<'w, 'g> Eval<'w, 'g> {
                 Around::Space(k) => self.look_through(k, n, &mut vec![]),
                 Around::File => self.look_through(0, n, &mut vec![]),
             };
-            if !hits.is_empty() {
+            if hits.iter().any(|h| self.near.has(h.0)) || !hits.is_empty() && self.wide.is_none() {
                 return hits;
+            }
+            if far.is_empty() {
+                far = hits;
             }
             // `using namespace` inside a function.
             if !x.usings.is_empty() && !matches!(x.around, Around::File | Around::Space(_)) {
@@ -981,7 +992,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
             at = x.up;
         }
-        vec![]
+        far
     }
 
     /// The class around a class.
@@ -997,6 +1008,25 @@ impl<'w, 'g> Eval<'w, 'g> {
     fn space(&mut self, f: u32, t: Ix) -> Option<u64> {
         let T::Path { segs, scope, global, .. } = &self.w.c(f).tys[t as usize] else { return None };
         self.space_at(f, segs, *scope, *global)
+    }
+
+    /// Is it a namespace here, that a path goes through?
+    fn is_way(&self, f: u32, r: R, n: Name) -> bool {
+        let R::Ty(t, 1) = r else { return false };
+        let T::Path { segs, scope, .. } = &self.w.c(f).tys[t as usize] else { return false };
+        let mut k = Some(space_of(self.w.c(f), *scope));
+        let mut at = Some(*scope);
+        while let (Some(i), true) = (at, segs.len() > 1) {
+            let x = &self.w.c(f).scopes[i as usize];
+            if let Around::Space(s) = x.around {
+                k = Some(s);
+            }
+            if k.is_some_and(|k| self.is_space(self.inner(k, n))) || self.is_space(self.inner(0, n)) {
+                return true;
+            }
+            at = x.up;
+        }
+        false
     }
 
     fn is_space(&self, k: u64) -> bool {
@@ -1894,18 +1924,27 @@ impl<'w, 'g> Eval<'w, 'g> {
             return if seen || self.cpp || at.soft || self.is_given(at) { Claim::None } else { Claim::Sure };
         }
         let loud = word.to_uppercase() == word;
-        if self.w.build.is_some_and(|b| b.contains(&n)) && loud || self.w.asked.contains(&n) {
+        let config = self.near.config || self.wide.as_ref().is_some_and(|w| w.config);
+        if self.w.build.is_some_and(|b| b.contains(&n)) && (loud || config) || loud && config || self.w.asked.contains(&n) {
             return Claim::None;
         }
         // A header that nobody includes, or not in a way that can be seen. A source with nothing to go by.
         let apart = self.wide.is_none() && (!is_source(&self.w.files[self.f as usize].path) || me.includes.is_empty());
         // In a branch of an `#if`, only what is nowhere at all.
         let apart_from = |v: &View| me.about.get(at.cond as usize).is_some_and(|a| !a.is_empty() && !a.iter().any(|w| v.odd.contains(w)));
-        let soft = at.soft && !(at.cond != 0 && !self.w.names.contains_key(&(0, n)) && apart_from(&self.near) && self.wide.as_ref().is_none_or(apart_from));
+        // A word that can only be a macro, and there is none.
+        let macros = |d: DefIx| me.decls.iter().any(|x| x.def == Some(d) && x.mac.is_some());
+        let bare = loud && at.cond == 0 && matches!(at.r, R::Word(_, false)) && word.len() > 3 && !self.w.names.contains_key(&(0, n)) && !r.from.is_some_and(macros);
+        let soft = at.soft && !bare && !(at.cond != 0 && !self.w.names.contains_key(&(0, n)) && apart_from(&self.near) && self.wide.as_ref().is_none_or(apart_from));
         if apart || self.elsewhere || soft || me.strange || !self.is_seen(n) || self.is_given(at) {
             return Claim::Likely;
         }
         if self.is_made_up(n, word) {
+            return Claim::Likely;
+        }
+        // A macro that makes a test may name something for it.
+        let test = |d: DefIx| self.w.files[self.f as usize].facts.defs[d as usize].kind == Kind::Test;
+        if self.cpp && r.from.is_some_and(test) && self.w.in_macros().contains(&n) {
             return Claim::Likely;
         }
         // `FOR_EACH(x, list)` may declare `x`.
@@ -1920,7 +1959,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 return Claim::None;
             }
             // A function is found by what it is given, too, wherever that is from.
-            return if matches!(at.r, R::Call(_)) && self.w.called().contains(&n) { Claim::Likely } else { self.in_reach() };
+            return if matches!(at.r, R::Call(_)) && self.w.called().contains_key(&n) { Claim::Likely } else { self.in_reach() };
         }
         Claim::Sure
     }
@@ -1959,7 +1998,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             return self.is_whole() && !self.is_doubtful();
         }
         // What is nowhere at all is not there in another build either.
-        let nowhere = if self.cpp { !self.w.called().contains(&n) } else { !self.w.names.contains_key(&(0, n)) };
+        let nowhere = if self.cpp { !self.w.called().contains_key(&n) } else { !self.w.names.contains_key(&(0, n)) };
         self.near.whole && !self.near.doubt && self.by.iter().any(|s| {
             let v = self.w.seen(*s);
             v.whole && !v.doubt && (v.is_firm(self.f) || nowhere)
@@ -2092,7 +2131,20 @@ impl<'w, 'g> Eval<'w, 'g> {
             self.misbuilt(i, &v, call, out);
             return self.whole(&v, out);
         }
-        if let Some(n) = c.argc.filter(|_| !self.is_several(&c.args)) {
+        // A class around it that is not known in full may have one of its own.
+        let hidden = self.cpp && match self.w.c(f).exs[c.callee as usize] {
+            E::Name(n, s) => {
+                let d = self.w.decl(found.hits[0]);
+                // Or the namespace of what it is given has.
+                let of_rec = |d: &Decl, f: u32| matches!(self.w.c(f).scopes[d.scope as usize].around, Around::Rec(_));
+                let all = self.w.called().get(&n).filter(|a| !c.args.is_empty() && a.len() < 200).cloned().unwrap_or_default();
+                let all: Vec<Id> = all.into_iter().filter(|h| !of_rec(self.w.decl(*h), h.0)).collect();
+                let other = all.iter().any(|h| c.argc.is_none_or(|n| self.fits(*h, n).is_ok()));
+                other || !matches!(self.w.c(found.hits[0].0).scopes[d.scope as usize].around, Around::Rec(_)) && self.is_vague(f, s)
+            }
+            _ => false,
+        };
+        if let Some(n) = c.argc.filter(|_| !hidden && !self.is_several(&c.args)) {
             let mut why = None;
             for h in &found.hits {
                 match self.fits(*h, n) {
@@ -2304,10 +2356,28 @@ impl Rec {
 
 impl World<'_> {
     /// C++: the names of all functions there are.
-    fn called(&self) -> &FxHashSet<Name> {
+    fn called(&self) -> &FxHashMap<Name, Vec<Id>> {
         self.called.get_or_init(|| {
-            let all = self.files.iter().filter_map(c).flat_map(|c| &c.decls);
-            all.filter(|d| matches!(d.sort, Sort::Fun | Sort::Macro)).map(|d| d.name).collect()
+            let mut out: FxHashMap<Name, Vec<Id>> = FxHashMap::default();
+            for (i, c) in self.files.iter().enumerate().filter_map(|(i, f)| Some((i as u32, c(f)?))) {
+                for (n, d) in c.decls.iter().enumerate().filter(|(_, d)| matches!(d.sort, Sort::Fun | Sort::Macro)) {
+                    out.entry(d.name).or_default().push((i, n as Ix));
+                }
+            }
+            out
+        })
+    }
+
+    /// The names that macros use.
+    fn in_macros(&self) -> &FxHashSet<Name> {
+        self.in_macros.get_or_init(|| {
+            let mut out = FxHashSet::default();
+            for (f, c) in self.files.iter().filter_map(|f| Some((f, c(f)?))) {
+                let macros: FxHashSet<DefIx> = c.decls.iter().filter(|d| d.mac.is_some()).filter_map(|d| d.def).collect();
+                let all = f.facts.refs.iter().filter(|r| r.from.is_some_and(|d| macros.contains(&d)));
+                out.extend(all.filter_map(|r| if let Target::Nom(_, n) = r.target { Some(n) } else { None }));
+            }
+            out
         })
     }
 

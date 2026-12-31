@@ -533,7 +533,8 @@ pub fn lex(text: &str, cpp: bool) -> Lexed {
                         done.push(g);
                     }
                 }
-                "undef" => {
+                // The other two: what a header is made from.
+                "undef" | "cmakedefine" | "cmakedefine01" | "mesondefine" => {
                     let r = l.rest(cond);
                     l.out.asked.extend(r.into_iter().filter(|t| t.k == k::ID));
                 }

@@ -98,6 +98,11 @@ impl<'p> Graph<'p> {
         self.p.links.edges[a as usize..b as usize].iter().map(|e| (e.file, e.rf))
     }
 
+    /// C: the definition that a declaration in a header stands for, which has the uses.
+    pub fn meant(&self, g: Gid) -> Gid {
+        self.p.links.parts.get(&g).copied().filter(|_| self.facts(g.file).c.is_some()).unwrap_or(g)
+    }
+
     /// What a reference means.
     /// All proven references of file `f`: (file, ref, definition), in order.
     pub fn targets_of(&self, f: u32) -> &[(u32, u32, Gid)] {
@@ -281,9 +286,9 @@ impl<'p> Graph<'p> {
     pub fn reach(&self, from: &[Gid]) -> Reached {
         let mut seen: Reached = FxHashMap::default();
         let mut q: VecDeque<Node> = VecDeque::new();
-        for g in from {
-            if seen.insert(Node::Def(*g), (0, None)).is_none() {
-                q.push_back(Node::Def(*g));
+        for g in from.iter().flat_map(|g| [*g, self.meant(*g)]) {
+            if seen.insert(Node::Def(g), (0, None)).is_none() {
+                q.push_back(Node::Def(g));
             }
         }
         while let Some(n) = q.pop_front() {

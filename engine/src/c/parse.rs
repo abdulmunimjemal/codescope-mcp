@@ -615,6 +615,8 @@ impl<'s> Px<'s> {
             k::ID if self.k(1) == OPEN && self.maker(at) => {}
             // A macro on a line of its own.
             k::ID if self.nl(self.i + 1) && self.loud(self.i) && (self.k(1) == k::EXTERN && self.k(2) == k::STR || matches!(self.k(1), k::NAMESPACE | k::TEMPLATE | k::USING)) => self.word_ref(),
+            // `END_TEST` and then `START_TEST(b) {`
+            k::ID if self.k(1) == k::ID && self.k(2) == OPEN && self.nl(self.i) && self.nl(self.i + 1) && self.loud(self.i) && self.loud(self.i + 1) => self.word_ref(),
             _ => self.decl(at),
         }
         if self.i == start {
@@ -676,6 +678,14 @@ impl<'s> Px<'s> {
         }
         if word.contains("TEST_SUITE") {
             // `BOOST_FIXTURE_TEST_SUITE(name, Class)`: every test up to its end is of that class.
+            // And in a namespace of that name.
+            let up = self.c.scopes[self.scope as usize].up;
+            if self.k(2) == k::ID {
+                let key = step(self.key(), name(self.say(self.i + 2)));
+                self.scope = self.scope_in(Around::Space(key));
+            } else if let (true, Some(up)) = (word.ends_with("_END"), up) {
+                self.scope = up;
+            }
             self.suite = (self.i + 2..end).rev().find(|_| word.contains("FIXTURE")).filter(|i| self.t[*i].k == k::ID);
         }
         let words = (self.i + 2..end).filter(|i| self.t[*i].k == k::ID).map(|i| self.say(i).into()).collect();
@@ -709,7 +719,7 @@ impl<'s> Px<'s> {
             _ => self.text[self.t[at_name].s as usize..self.t[end].e as usize].split_whitespace().collect::<Vec<_>>().join(" "),
         };
         let sure = matches!(word, "TEST_F" | "TEST_P" | "TYPED_TEST" | "TYPED_TEST_P");
-        let nth = if word.contains("FIXTURE") { args.last() } else { self.suite.as_ref().or(args.first()) };
+        let nth = if word.contains("FIXTURE") { args.get(1).filter(|i| self.t[**i].k == k::ID).or(args.first()) } else { self.suite.as_ref().or(args.first()) };
         let fixture = nth.copied().filter(|i| self.cpp && test && self.t[*i].k == k::ID);
         let words = args.iter().filter(|i| self.t[**i].k == k::ID).map(|i| self.say(*i).into()).collect();
         self.c.makers.push((name(word), words));
@@ -1070,7 +1080,7 @@ impl<'s> Px<'s> {
             return 0;
         }
         // `T::value_type`
-        let first = (segs.len() > 1 && !global).then(|| self.local_type(segs[0])).flatten();
+        let first = (!tag && !global).then(|| self.local_type(segs[0])).flatten();
         let alias = first.map(|d| &self.c.decls[d as usize]).filter(|d| d.sort == Sort::Alias);
         if let Some(T::Path { segs: on, .. }) = alias.map(|d| &self.c.tys[d.ty as usize]) {
             // `using a::b;` before `b::c`
@@ -2688,6 +2698,22 @@ impl<'s> Px<'s> {
             }
             k::NAMESPACE => self.namespace(),
             k::ID if self.k(1) == COLON && self.k(2) != COLON => self.i += 2,
+            // `BENCHMARK_ADVANCED("x")(Meter m) {`
+            k::ID if self.cpp && self.k(1) == OPEN && self.loud(self.i) && {
+                let end = self.end_of(self.i + 1);
+                self.at(end + 1) == OPEN && self.at(self.end_of(end + 1) + 1) == CURL
+            } =>
+            {
+                let end = self.end_of(self.i + 1);
+                self.word_ref();
+                self.soup(self.i + 1, end);
+                self.i = end + 1;
+                self.params();
+                let shown = std::mem::take(&mut self.shown);
+                self.blocks.push(shown);
+                self.block();
+                self.blocks.pop();
+            }
             _ if self.is_decl() => self.decl(At::Block),
             _ => {
                 self.comma();
