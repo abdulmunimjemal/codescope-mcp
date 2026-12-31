@@ -226,6 +226,9 @@ struct Eval<'w, 'g> {
     loose: bool,
     /// A fit since this was last cleared was a guess.
     unsure: bool,
+    /// What lambdas do is looked at only in arguments before this one: what it is given itself
+    /// is still being worked out.
+    shy: Option<usize>,
     none: Env,
     views: FxHashMap<Id, Rc<more::View>>,
 }
@@ -249,6 +252,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             f: 0,
             loose: false,
             unsure: false,
+            shy: None,
             none: Rc::new([]),
             views: FxHashMap::default(),
         }
@@ -682,6 +686,11 @@ impl<'w, 'g> Eval<'w, 'g> {
                 if self.w.lang.extends() && found.hits.len() > 1 && found.hits.iter().all(|h| matches!(h.what, What::Fun(_))) {
                     found.hits = self.aimed(f, e, &V::Unknown, found.hits);
                 }
+                if self.w.lang.extends()
+                    && let E::Name(name, _) = n.exs[e as usize]
+                {
+                    self.or_its_type(f, e, name, &mut found);
+                }
                 // A field and a method may go by the same name.
                 if found.hits.iter().any(|h| matches!(h.what, What::Var(_))) {
                     found.hits.retain(|h| matches!(h.what, What::Var(_)));
@@ -941,8 +950,14 @@ impl<'w, 'g> Eval<'w, 'g> {
         let parts = w.more.parts(t).unwrap_or(&whole);
         let (mut known, mut kin) = (!parts.iter().any(|p| self.typ(*p).open), true);
         parts.iter().filter(|p| **p != t).for_each(|p| all.push((*p, all[0].1.clone())));
-        for (p, b) in parts.iter().flat_map(|p| w.nom(p.0).types[p.1 as usize].bases.iter().map(|b| (p.0, *b))) {
-            match self.ty(p, b) {
+        let bases = parts.iter().flat_map(|p| w.nom(p.0).types[p.1 as usize].bases.iter().map(|b| (p.0, *b)));
+        let mut bases: Vec<V> = bases.map(|(p, b)| self.ty(p, b)).collect();
+        if w.lang.extends() {
+            // A part may say the interfaces, and another the class.
+            bases.sort_by_key(|b| matches!(b, V::Inst(t, _) if self.typ(*t).sort == Sort::Interface));
+        }
+        for b in bases {
+            match b {
                 V::Inst(b, args) if b != t => {
                     let up = self.supers(b);
                     known &= up.1;
@@ -1063,7 +1078,12 @@ impl<'w, 'g> Eval<'w, 'g> {
         for (s, a) in &supers.0 {
             // Those of one type are all different; one of a type it is based on may be the same again.
             let below = hits.len();
-            let alone = *s != t && self.typ(*s).sort == Sort::Interface && !self.w.lang.passes_on_static();
+            let face = *s != t && self.typ(*s).sort == Sort::Interface;
+            // What a class has for an interface it has itself, or shows only as that.
+            if face && self.w.lang.extends() && (t.0 as usize) < self.w.own && self.typ(t).sort != Sort::Interface {
+                continue;
+            }
+            let alone = face && !self.w.lang.passes_on_static();
             for m in self.typ(*s).members.iter().filter(|m| m.name == n && m.of.is_none()) {
                 if alone && m.is_static && matches!(m.what, What::Fun(_)) {
                     continue;
@@ -1214,7 +1234,9 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
         self.memo.insert((f, e), V::Unknown);
         self.depth += 1;
+        let shy = self.shy.take();
         let v = self.work_out(f, e);
+        self.shy = shy;
         self.depth -= 1;
         self.memo.insert((f, e), v.clone());
         v
@@ -1872,12 +1894,12 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     /// Of an interface a function can stand for: what that takes and gives.
     fn single(&mut self, t: Id, args: &Rc<[V]>) -> Option<(Vec<V>, V)> {
-        if self.typ(t).sort != Sort::Interface {
-            return None;
-        }
         if self.w.lang.extends() && !self.typ(t).delegate {
             // `Expression<Func<..>>` is written as the function is.
-            return if self.w.lang.extends() && self.name_is(t, &["Expression"]) { self.taken(args.first()?) } else { None };
+            return if self.name_is(t, &["Expression"]) { self.taken(args.first()?) } else { None };
+        }
+        if self.typ(t).sort != Sort::Interface {
+            return None;
         }
         let env = self.env_of(t, args);
         let supers = self.supers(t);
@@ -1932,6 +1954,11 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     /// What lambda `g` is to take and give where it stands.
     fn wanted(&mut self, f: u32, g: Ix) -> Option<(Vec<V>, V)> {
+        if let Some(Wanted::Arg(e, i)) = self.fun((f, g)).wanted
+            && self.w.lang.extends()
+        {
+            return self.given_to(f, e, i);
+        }
         self.aim(f, self.fun((f, g)).wanted?)
     }
 
@@ -2026,7 +2053,8 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
         }
         // `Comparator<Foo> c = comparing(x -> ..)`: the place it goes to says the rest.
-        if slots.iter().any(|s| s.is_none())
+        if !self.w.lang.extends()
+            && slots.iter().any(|s| s.is_none())
             && let Some(ret) = fun.ret
             && let Ok(at) = self.w.nom(f).aims.binary_search_by_key(&e, |a| a.0)
         {
@@ -2051,8 +2079,12 @@ impl<'w, 'g> Eval<'w, 'g> {
     fn bind(&mut self, p: &V, v: &V, own: Own, slots: &mut [Option<V>]) {
         match (p, v) {
             (_, V::Unknown) => {}
+            (V::Inst(_, a), _) if self.is_soft(p) && !self.is_soft(v) => self.bind(&a[0], v, own, slots),
             (V::Param(o, i), _) if *o == own && p != v => {
                 let s = &mut slots[*i as usize];
+                if self.w.lang.extends() {
+                    return self.learn(s, v);
+                }
                 if matches!(v, V::Prim(P::Nil | P::Void)) {
                     return;
                 }

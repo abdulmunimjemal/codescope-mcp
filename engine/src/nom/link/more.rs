@@ -54,6 +54,28 @@ pub struct View {
     levels: Vec<Level>,
 }
 
+/// A way to call something that takes what is passed.
+struct Can {
+    way: Way,
+    /// The type of the place of each argument, with that of the object last.
+    takes: Vec<V>,
+    unsure: bool,
+    /// Between two that take the same: is it for any type, does it take any number, is
+    /// something left out, how much of it goes by a type parameter?
+    last: (bool, bool, usize, bool, usize),
+    level: usize,
+}
+
+/// How often a type parameter of a function is in it.
+fn holes(v: &V) -> usize {
+    match v {
+        V::Param(Own::F(_), _) => 1,
+        V::Inst(_, a) | V::Any(a) | V::All(a) | V::Tuple(a, _) => a.iter().map(holes).sum(),
+        V::Array(e) => holes(e),
+        _ => 0,
+    }
+}
+
 #[derive(Default)]
 struct Level {
     path: Vec<Name>,
@@ -452,11 +474,19 @@ impl<'w, 'g> Eval<'w, 'g> {
         match v {
             V::Prim(P::Num(_) | P::Bool | P::Char) | V::Tuple(..) => true,
             V::Inst(t, _) => self.typ(*t).value,
+            V::Param(o, i) => {
+                let (f, b) = match o {
+                    Own::T(t) | Own::W(t) => (t.0, self.typ(*t).tparams.get(*i as usize)),
+                    Own::F(t) => (t.0, self.fun(*t).tparams.get(*i as usize)),
+                };
+                let said = b.and_then(|b| b.1).map(|b| &self.w.nom(f).tys[b as usize]);
+                matches!(said, Some(T::Path(p, ..)) if p.last() == Some(&name("ValueType")))
+            }
             _ => false,
         }
     }
 
-    fn is_soft(&self, v: &V) -> bool {
+    pub fn is_soft(&self, v: &V) -> bool {
         matches!(v, V::Inst(t, _) if Some(*t) == self.known("Nullable`1"))
     }
 
@@ -666,6 +696,10 @@ impl<'w, 'g> Eval<'w, 'g> {
         for (id, at) in w.more.added.get(&n).into_iter().flatten() {
             let fun = self.fun(*id);
             let Some(on) = fun.on.filter(|_| (fun.required != u32::MAX) == called) else { continue };
+            let main = (id.0, fun.same.unwrap_or(id.1));
+            if self.is_private(main) && !self.is_inside(main) {
+                continue;
+            }
             if !self.is_seen(f, *id, *at) {
                 continue;
             }
@@ -693,7 +727,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         let E::Call(c, args, _) = &n.exs[e as usize] else { return (ways, bare(found)) };
         let E::Member(_, name) = n.exs[*c as usize] else { return (ways, bare(found)) };
         let known = self.w.more.added.contains_key(&name);
-        if !ways.is_empty() && !known || ways.is_empty() && !found.hits.is_empty() {
+        if !ways.is_empty() && !known || ways.is_empty() && !found.hits.is_empty() && !(known && self.is_no_function(f, *c)) {
             return (ways, bare(found));
         }
         let fits: Vec<Way> = ways.iter().filter(|w| arity(self.fun(w.0), args.len())).cloned().collect();
@@ -726,6 +760,28 @@ impl<'w, 'g> Eval<'w, 'g> {
         found.hits = all.into_iter().map(|((file, i), env)| Hit { file, what: What::Fun(i), env, private: false }).collect();
     }
 
+    /// `Color.Red` where something is called `Color` that is a `Color`: the type is meant if
+    /// what follows is one of its own.
+    pub fn or_its_type(&mut self, f: u32, e: Ix, n: Name, found: &mut Found) {
+        // What a dot follows is read right before the whole.
+        let Some(E::Member(o, next)) = self.w.nom(f).exs.get(e as usize + 1) else { return };
+        if *o != e || !found.hits.iter().any(|h| matches!(h.what, What::Var(_))) {
+            return;
+        }
+        let V::Inst(t, _) = self.ex(f, e) else { return };
+        if self.typ(t).name != n {
+            return;
+        }
+        let member = self.in_type(t, &Rc::from([]), *next);
+        let shared = |s: &Self, h: &Hit| match h.what {
+            What::Type(_) => true,
+            w => s.w.nom(h.file).types.iter().any(|t| t.members.iter().any(|m| m.is_static && m.what == w)),
+        };
+        if member.hits.first().is_some_and(|h| shared(self, h)) {
+            found.hits = vec![Hit { file: t.0, what: What::Type(t.1), env: self.none.clone(), private: false }];
+        }
+    }
+
     /// The value of `x.foo`, where `foo` is added to the type of `x`.
     pub fn added_value(&mut self, f: u32, _: Ix, n: Name, v: &V) -> Option<V> {
         if !self.w.more.added.contains_key(&n) {
@@ -751,7 +807,16 @@ impl<'w, 'g> Eval<'w, 'g> {
             return None;
         }
         let found = self.meaning(f, R::Ex(*c));
-        (!found.hits.is_empty() && found.hits.iter().all(|h| matches!(h.what, What::Var(_)))).then_some(found)
+        let held = !found.hits.is_empty() && found.hits.iter().all(|h| matches!(h.what, What::Var(_)));
+        (held && !self.is_no_function(f, *c)).then_some(found)
+    }
+
+    /// Surely nothing that can be called, so that `x.foo()` means another `foo` than the property.
+    fn is_no_function(&mut self, f: u32, e: Ix) -> bool {
+        match self.ex(f, e) {
+            v @ (V::Inst(..) | V::Prim(_) | V::Array(_) | V::Tuple(..)) => self.taken(&v).is_none(),
+            _ => false,
+        }
     }
 
     /// What calling a value gives.
@@ -810,6 +875,8 @@ impl<'w, 'g> Eval<'w, 'g> {
         out.misfits.push(Misfit { at: (f, r), to, why, line: None });
     }
 
+    /// Those meant by what the call passes, going by the rules of the language: of all that
+    /// take it, the one that is better for some argument and worse for none.
     pub fn pick_more(&mut self, f: u32, e: Ix, mut ways: Vec<Way>) -> Vec<Way> {
         let n = self.w.nom(f);
         let (args, targs): (&[Ix], &[Ix]) = match &n.exs[e as usize] {
@@ -825,49 +892,240 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
         let named = n.named.contains_key(&e);
         let count = args.len();
-        let mut fits: Vec<Way> =
-            ways.iter().filter(|w| if named { self.names_fit(f, e, count, w.0) } else { arity(self.fun(w.0), count) }).cloned().collect();
-        // What a type parameter is has to come from something.
-        let given = |s: &Self, w: &Way| {
-            let fun = s.fun(w.0);
-            !targs.is_empty() || fun.tparams.is_empty() || !fun.params.is_empty() || fun.on.is_some()
-        };
-        if fits.iter().any(|w| given(self, w)) {
-            fits.retain(|w| given(self, w));
+        let fits = |s: &Self, w: &Way| if named { s.names_fit(f, e, count, w.0) } else { arity(s.fun(w.0), count) };
+        let all: Vec<Way> = ways.iter().filter(|w| fits(self, w)).cloned().collect();
+        if all.len() < 2 {
+            return if all.is_empty() { ways } else { all };
         }
-        if fits.len() < 2 {
-            return if fits.is_empty() { ways } else { fits };
+        let mut given: Vec<V> = args.iter().map(|a| self.ex(f, *a)).collect();
+        let on = if all.iter().any(|w| self.fun(w.0).on.is_some()) { self.receiver(f, e) } else { None };
+        let mut can: Vec<Can> = all.iter().filter_map(|w| self.can(f, e, w, &given, !targs.is_empty(), on.as_ref())).collect();
+        if can.is_empty() {
+            return all;
         }
-        let values: Vec<V> = args.iter().map(|a| self.ex(f, *a)).collect();
-        let best = if named {
-            let ok = |s: &mut Self, w: &Way| {
-                values.iter().enumerate().all(|(i, v)| {
-                    let at = s.place(f, e, w.0, i);
-                    let p = s.takes_at(w, at, false);
-                    s.fit(&p, v).is_some()
-                })
+        given.extend(on);
+        // What a type has itself comes before what it is based on.
+        let nearest = can.iter().map(|c| c.level).min();
+        can.retain(|c| Some(c.level) == nearest);
+        // One that surely takes them, and says more than that anything will do.
+        if can.iter().any(|c| c.unsure) {
+            let says = |c: &Can| {
+                !c.unsure
+                    && c.takes
+                        .iter()
+                        .all(|t| !matches!(t, V::Unknown | V::Param(..)) && !matches!(t, V::Inst(t, _) if Some(*t) == self.w.root))
             };
-            let mut can: Vec<Way> = fits.iter().filter(|w| ok(self, w)).cloned().collect();
-            let least = can.iter().map(|w| self.left_out(w, count)).min();
-            can.retain(|w| Some(self.left_out(w, count)) == least);
-            can
-        } else {
-            self.closest(&fits, &values)
-        };
-        let mut best = if best.is_empty() { fits } else { best };
-        // Of those added to several types, that for the nearest.
-        if best.len() > 1
-            && best.iter().all(|w| self.fun(w.0).on.is_some())
-            && let Some(v) = self.receiver(f, e)
-        {
-            let on: Vec<V> = best.iter().map(|w| self.fun(w.0).on.map_or(V::Unknown, |t| self.ty(w.0.0, t))).collect();
-            let near: Vec<bool> = (0..on.len()).map(|a| (0..on.len()).all(|b| a == b || self.closer(&on[a], &on[b], &v))).collect();
-            if near.contains(&true) {
-                let mut near = near.into_iter();
-                best.retain(|_| near.next() == Some(true));
+            if can.iter().any(says) {
+                can.retain(says);
             }
         }
-        best
+        let beats = |s: &mut Self, a: &Can, b: &Can| {
+            let mut better = false;
+            for ((p, q), v) in a.takes.iter().zip(&b.takes).zip(&given) {
+                match s.nearer(p, q, v) {
+                    Some(true) => better = true,
+                    Some(false) => {}
+                    None => return false,
+                }
+            }
+            better || a.last <= b.last
+        };
+        let best: Vec<usize> = (0..can.len()).filter(|a| (0..can.len()).all(|b| *a == b || beats(self, &can[*a], &can[b]))).collect();
+        match best[..] {
+            [i, ..] => vec![can.swap_remove(i).way],
+            [] => can.into_iter().map(|c| c.way).collect(),
+        }
+    }
+
+    /// Can it be called like this, and what does it take then?
+    fn can(&mut self, f: u32, e: Ix, w: &Way, given: &[V], told: bool, on: Option<&V>) -> Option<Can> {
+        let fun = self.fun(w.0);
+        let own = Own::F((w.0.0, fun.same.unwrap_or(w.0.1)));
+        let env = self.told(f, e, w, self.shy.unwrap_or(usize::MAX));
+        if !fun.tparams.is_empty() {
+            // What a type parameter is has to come from something it takes.
+            let mut from: Vec<V> = (0..fun.params.len()).map(|i| self.param(w.0, i)).collect();
+            from.extend(fun.on.map(|t| self.ty(w.0.0, t)));
+            if !told && (0..fun.tparams.len() as u32).any(|i| !from.iter().any(|v| self.has_param(v, own, i))) {
+                return None;
+            }
+            // And be what is asked of it.
+            for (i, t) in fun.tparams.iter().enumerate() {
+                let is = self.fill(&V::Param(own, i as u32), &env);
+                if let Some(b) = t.1
+                    && !matches!(is, V::Unknown | V::Param(..) | V::Lambda(..) | V::Funs(_))
+                {
+                    let b = self.ty(w.0.0, b);
+                    let b = self.fill(&b, &env);
+                    if self.fit(&b, &is).is_none() || matches!(&is, V::Prim(P::Str)) && self.is_values(&b) {
+                        return None;
+                    }
+                }
+            }
+        }
+        let last = fun.params.len().saturating_sub(1);
+        let forms: &[bool] = match (fun.rest, given.len() == fun.params.len()) {
+            (false, _) => &[false],
+            (true, true) => &[false, true],
+            (true, false) => &[true],
+        };
+        for each in forms {
+            let was = std::mem::take(&mut self.unsure);
+            let mut takes = vec![];
+            for (i, v) in given.iter().enumerate() {
+                let at = self.place(f, e, w.0, i);
+                let p = self.param(w.0, at);
+                let p = if *each && at >= last { self.one_of(p) } else { p };
+                let p = self.fill(&p, &env);
+                if self.fit(&p, v).is_none() {
+                    break;
+                }
+                takes.push(p);
+            }
+            let unsure = std::mem::replace(&mut self.unsure, was);
+            if takes.len() < given.len() {
+                continue;
+            }
+            if let (Some(t), Some(_)) = (fun.on, on) {
+                let t = self.ty(w.0.0, t);
+                takes.push(self.fill(&t, &env));
+            }
+            let left = fun.params.len().saturating_sub(given.len() + fun.rest as usize);
+            let loose = (0..fun.params.len()).map(|i| self.param(w.0, i)).map(|p| holes(&p)).sum();
+            let last = (!fun.tparams.is_empty(), *each, if *each { usize::MAX - fun.params.len() } else { 0 }, left > 0, loose);
+            return Some(Can { way: w.clone(), takes, unsure, last, level: self.level(w.0) });
+        }
+        None
+    }
+
+    /// How far up it is declared, counted from the types that have none above them: an override
+    /// is where what it stands for is.
+    fn level(&mut self, id: Id) -> usize {
+        let fun = self.fun(id);
+        let ty = |s: &Self, id: Id| s.w.nom(id.0).scopes[s.fun(id).scope as usize].ty.map(|t| s.w.more.whole((id.0, t)));
+        let Some(t) = ty(self, id).filter(|_| fun.on.is_none() && !fun.is_new) else { return 0 };
+        if self.typ(t).sort == Sort::Interface {
+            return 0;
+        }
+        let mut at = t;
+        if fun.instead > 0 {
+            let none = self.none.clone();
+            let up = self.supers(t);
+            for (s, a) in up.0.iter().skip(1) {
+                let env = self.env_of(*s, a);
+                let same = |s2: &mut Self, m: &Member| match m.what {
+                    What::Fun(j) if m.name == fun.name => s2.fun((s.0, j)).instead == 0 && s2.same_signature(id, &none, (s.0, j), &env),
+                    _ => false,
+                };
+                if self.typ(*s).sort != Sort::Interface && self.typ(*s).members.iter().any(|m| same(self, m)) {
+                    at = self.w.more.whole(*s);
+                }
+            }
+        }
+        let up = self.supers(at);
+        // The further down, the more is above it.
+        let above = up.0.iter().filter(|s| self.typ(s.0).sort != Sort::Interface && self.w.more.whole(s.0) == s.0).count();
+        64 - above.min(64)
+    }
+
+    /// Is type parameter `i` of `own` in it?
+    fn has_param(&self, v: &V, own: Own, i: u32) -> bool {
+        match v {
+            V::Param(o, j) => *o == own && *j == i,
+            V::Inst(_, a) | V::Any(a) | V::All(a) | V::Tuple(a, _) => a.iter().any(|v| self.has_param(v, own, i)),
+            V::Array(e) => self.has_param(e, own, i),
+            _ => false,
+        }
+    }
+
+    /// `where T : struct`
+    fn is_values(&self, v: &V) -> bool {
+        matches!(v, V::Inst(t, _) if Some(*t) == self.known("ValueType"))
+    }
+
+    /// Of two types that both take `v`: `Some(true)` if `p` says more, `Some(false)` if they are the
+    /// same, `None` if `q` may be better.
+    fn nearer(&mut self, p: &V, q: &V, v: &V) -> Option<bool> {
+        if p == q {
+            return Some(false);
+        }
+        if p == v {
+            return Some(true);
+        }
+        if q == v || matches!(v, V::Unknown) {
+            return None;
+        }
+        if let V::Lambda(..) | V::Funs(_) = v {
+            let (Some((_, r)), Some((_, s))) = (self.taken(p), self.taken(q)) else { return None };
+            if r == s {
+                return Some(false);
+            }
+            let is_async = matches!(v, V::Lambda(f, l) if self.fun((*f, *l)).is_async);
+            let gives = self.gives(v).filter(|g| self.shy.is_none() && *g != V::Unknown);
+            let gives = gives.map(|g| if is_async { self.awaitable(&r, g) } else { g });
+            return match (&r, &s) {
+                (_, V::Prim(P::Void)) => Some(true),
+                (V::Prim(P::Void), _) => None,
+                _ if gives.as_ref() == Some(&r) => Some(true),
+                _ if gives.as_ref() == Some(&s) => None,
+                _ => self.nearer(&r, &s, &V::Prim(P::Nil)),
+            };
+        }
+        let was = std::mem::take(&mut self.unsure);
+        let there = self.fit(q, p).is_some() && !self.unsure;
+        let back = self.fit(p, q).is_some() && !self.unsure;
+        self.unsure = was;
+        // `int` before `uint`, as neither goes into the other.
+        let signed = |v: &V| if let V::Prim(P::Num(n)) = v { Some(matches!(n, 0 | 2 | 4 | 6 | 8)) } else { None };
+        match (there, back) {
+            (true, false) => Some(true),
+            (true, true) => Some(false),
+            _ if signed(p) == Some(true) && signed(q) == Some(false) => Some(true),
+            _ => None,
+        }
+    }
+
+    /// The types of the parameters of the lambda at place `i` of call `e`. What it does with
+    /// them is not looked at, as that depends on them.
+    pub fn given_to(&mut self, f: u32, e: Ix, i: u32) -> Option<(Vec<V>, V)> {
+        let was = self.shy.replace(i as usize);
+        let (ways, _) = self.ways(f, e);
+        let mut out: Option<(Vec<V>, V)> = None;
+        for w in self.pick_more(f, e, ways) {
+            let env = self.told(f, e, &w, i as usize);
+            let at = self.place(f, e, w.0, i as usize);
+            let fun = self.fun(w.0);
+            let p = self.param(w.0, at);
+            let p = if fun.rest && at + 1 >= fun.params.len() { self.one_of(p) } else { p };
+            let p = self.fill(&p, &env);
+            let Some(one) = self.taken(&p) else { continue };
+            match &mut out {
+                None => out = Some(one),
+                // They may take different things.
+                Some(o) if o.0.len() == one.0.len() => {
+                    o.0.iter_mut().zip(one.0).filter(|(a, b)| **a != *b).for_each(|(a, _)| *a = V::Unknown)
+                }
+                Some(_) => out = None,
+            }
+        }
+        self.shy = was;
+        out
+    }
+
+    /// Adds what is known of a type parameter: of two, the one the other goes into.
+    pub fn learn(&mut self, slot: &mut Option<V>, v: &V) {
+        if matches!(v, V::Lambda(..) | V::Funs(_) | V::Maker(_) | V::Prim(P::Nil | P::Void) | V::Unknown) {
+            return;
+        }
+        let keep = match slot {
+            Some(was) if !matches!(was, V::Unknown) => {
+                was == v || self.fit(&was.clone(), v).is_some() || self.fit(v, &was.clone()).is_none()
+            }
+            _ => false,
+        };
+        if !keep {
+            *slot = Some(v.clone());
+        }
     }
 
     /// Of two that take the same, the one that says more: fewer parameters left out,
@@ -915,26 +1173,58 @@ impl<'w, 'g> Eval<'w, 'g> {
                     None
                 }
             }
+            (V::Inst(a, x), V::Inst(b, y)) if a == b && !x.is_empty() && x.iter().zip(y.iter()).any(|(x, y)| self.is_apart(x, y)) => None,
             _ => self.fit_as(p, v),
         };
         match r {
             Some(BOXED) => Some(SAME),
-            None if self.converts(p) || self.converts(v) => self.maybe(true),
+            None if matches!(p, V::Out(_)) || matches!(v, V::Out(_)) => self.maybe(true),
+            None if self.converts(p, v) => Some(SAME),
             r => r,
         }
     }
 
-    /// May it be turned into another type, or made of one, by its own account?
-    fn converts(&mut self, v: &V) -> bool {
-        match v {
-            V::Out(_) => true,
-            V::Inst(t, _) => {
-                let up = self.supers(*t);
-                let word = name("op_Implicit");
-                !up.1 && !self.typ(*t).delegate || up.0.iter().any(|(s, _)| self.typ(*s).members.iter().any(|m| m.name == word))
-            }
-            _ => false,
+    /// Are these surely not the same, nor one a kind of the other?
+    fn is_apart(&mut self, a: &V, b: &V) -> bool {
+        let open = |v: &V| matches!(v, V::Param(..) | V::Unknown | V::Out(_));
+        if a == b || open(a) || open(b) {
+            return false;
         }
+        let was = (self.unsure, self.loose);
+        let apart = self.fit(a, b).is_none() && self.fit(b, a).is_none();
+        (self.unsure, self.loose) = was;
+        apart
+    }
+
+    /// Is there an `implicit operator`, of either of them, that makes a `p` of a `v`?
+    fn converts(&mut self, p: &V, v: &V) -> bool {
+        let word = name("op_Implicit");
+        for of in [p, v] {
+            let V::Inst(t, a) = of else { continue };
+            let env = self.env_of(*t, a);
+            for (s, a) in self.supers(*t).0.iter() {
+                let a: Rc<[V]> = a.iter().map(|x| self.fill(x, &env)).collect();
+                let env = self.env_of(*s, &a);
+                for m in self.typ(*s).members.iter().filter(|m| m.name == word) {
+                    let What::Fun(i) = m.what else { continue };
+                    let (from, to) = (self.param((s.0, i), 0), self.fun((s.0, i)).ret.map_or(V::Unknown, |r| self.ty(s.0, r)));
+                    let (from, to) = (self.fill(&from, &env), self.fill(&to, &env));
+                    if self.fit_plain(&from, v) && self.fit_plain(p, &to) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Does it go there as it is?
+    fn fit_plain(&mut self, p: &V, v: &V) -> bool {
+        if self.is_soft(p) && !self.is_soft(v) {
+            let V::Inst(_, a) = p else { return false };
+            return self.fit_plain(&a[0].clone(), v);
+        }
+        p == v || self.fit_as(p, v).is_some()
     }
 
     fn fit_lambda(&mut self, p: &V, l: Id) -> bool {
@@ -962,9 +1252,22 @@ impl<'w, 'g> Eval<'w, 'g> {
         if void {
             return lam.does || lam.throws;
         }
+        if self.shy.is_some() {
+            return true;
+        }
         let e = lam.gives.first().copied().unwrap_or(0);
-        let nothing = self.ex(l.0, e) == V::Prim(P::Void);
-        if lam.is_async { nothing == bare || bare && lam.does } else { !nothing }
+        let v = self.ex(l.0, e);
+        let nothing = v == V::Prim(P::Void);
+        if lam.is_async {
+            return nothing == bare || bare && lam.does;
+        }
+        if nothing || matches!(ret, V::Param(..) | V::Unknown) {
+            return !nothing;
+        }
+        let was = std::mem::take(&mut self.unsure);
+        let fits = self.fit(&ret, &v).is_some();
+        self.unsure = was;
+        fits
     }
 
     // ── What a type has to have ───────────────────────────────────────────
