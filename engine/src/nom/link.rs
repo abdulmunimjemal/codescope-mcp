@@ -92,6 +92,8 @@ struct World<'g> {
     text: Option<Id>,
     each: Option<Id>,
     boxes: Vec<(P, Id)>,
+    /// The types of the library that are asked for all the time.
+    homely: FxHashMap<Name, Option<Id>>,
     more: more::More,
 }
 
@@ -112,6 +114,7 @@ impl<'g> World<'g> {
             text: None,
             each: None,
             boxes: vec![],
+            homely: FxHashMap::default(),
             more: more::More::default(),
         };
         let made = files[own..].iter().any(|f| nom(f).is_some_and(|n| n.made.is_some()));
@@ -156,6 +159,12 @@ impl<'g> World<'g> {
             w.more.note_twins(w.spaces.values().flat_map(|s| s.types.values()));
         }
         w.root = lang.root().and_then(|(s, t)| w.spaces.get(&key(&parts(s)))?.types.get(&name(t))?.first().copied());
+        if lang.extends() {
+            const OFTEN: [&str; 9] =
+                ["Nullable`1", "Array`1", "ValueTask`1", "Task`1", "Task", "ValueType", "Enum", "IQueryable`1", "IEnumerable`1"];
+            let boxed = (0..lang.numbers().len()).map(|i| P::Num(i as u8)).chain([P::Bool, P::Char]).filter_map(|p| lang.boxed(p));
+            w.homely = OFTEN.into_iter().chain(boxed).map(|n| (name(n), w.known(n))).collect();
+        }
         w.text = w.known("String");
         w.each = w.known(lang.many());
         let plain = (0..lang.numbers().len()).map(|i| P::Num(i as u8)).chain([P::Bool, P::Char]);
@@ -166,6 +175,9 @@ impl<'g> World<'g> {
     /// Library class `n` that every file sees.
     fn known(&self, n: &str) -> Option<Id> {
         let n = name(n);
+        if let Some(t) = self.homely.get(&n) {
+            return *t;
+        }
         self.lang.homes().iter().find_map(|p| match self.lang.extends() {
             true => self.of_library(p, n),
             false => self.type_in(0, key(&parts(p)), n),

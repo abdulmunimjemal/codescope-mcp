@@ -56,6 +56,8 @@ pub struct More {
     inner: FxHashSet<Id>,
     /// Types in parts of which one alone is here, or read from a file that was not understood.
     lone: FxHashSet<Id>,
+    /// Types with an `implicit operator`.
+    casts: FxHashSet<Id>,
     /// Functions called as members of a type that is there already, and the space they are in.
     added: FxHashMap<Name, Vec<(Id, u64)>>,
     /// The unit of each file.
@@ -173,6 +175,7 @@ struct Level {
 
 impl More {
     pub fn new(w: &World) -> More {
+        let cast = name("op_Implicit");
         let mut m = More::default();
         let noms = || w.files.iter().enumerate().filter_map(|(i, f)| Some((i as u32, nom(f)?))).filter(|(_, n)| n.lang == w.lang);
         // Two project files in one folder share its files.
@@ -319,6 +322,9 @@ impl More {
             let misread = n.dim.iter().any(|d| !d.3 && m.units.get(to as usize).is_some_and(|u| u.sets.contains(&d.2)));
             for (t, ty) in n.types.iter().enumerate() {
                 let id = (i, t as Ix);
+                if ty.members.iter().any(|m| m.name == cast) {
+                    m.casts.insert(id);
+                }
                 if mine && (n.broken || misread) {
                     m.lone.insert(id);
                 }
@@ -2072,7 +2078,7 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     /// Is there an `implicit operator`, of either of them, that makes a `p` of a `v`?
     fn converts(&mut self, p: &V, v: &V) -> bool {
-        let word = name("op_Implicit");
+        let (word, w) = (name("op_Implicit"), self.w);
         // One made for a `T` is there for a `T?` too.
         let inner = match v {
             V::Inst(_, a) if self.is_soft(v) => a.first().cloned(),
@@ -2083,7 +2089,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             let whole = if let V::Prim(P::Str) = of { self.w.text.map(|t| V::Inst(t, Rc::from([]))) } else { self.object(of) };
             let V::Inst(t, a) = whole.unwrap_or(of.clone()) else { continue };
             let env = self.env_of(t, &a);
-            for (s, a) in self.supers(t).0.iter() {
+            for (s, a) in self.supers(t).0.iter().filter(|s| w.more.casts.contains(&s.0)) {
                 let a: Rc<[V]> = a.iter().map(|x| self.fill(x, &env)).collect();
                 let env = self.env_of(*s, &a);
                 for m in self.typ(*s).members.iter().filter(|m| m.name == word) {
