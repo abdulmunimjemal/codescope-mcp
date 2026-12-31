@@ -307,7 +307,9 @@ impl Src {
 
     /// The same, or a mark for the constant that stands there, see [`Find::told`].
     fn given_or(&self, c: &Call, word: &str) -> Option<String> {
-        let i = self.given_at(c, word)?;
+        let mut i = self.given_at(c, word)?;
+        // `value = ["/x"]` of Kotlin, `value = {"/x"}` of Java
+        i += usize::from(self.l == Lang::Java && matches!(self.t[i].k, Tok::Mark(b'[' | b'{')));
         match self.quoted(i) {
             Some(t) => Some(t.to_string()),
             None => self.constant(i, c.close),
@@ -380,6 +382,17 @@ impl Src {
     fn given_at(&self, c: &Call, word: &str) -> Option<usize> {
         let i = (c.open + 1..c.close).find(|i| self.s(*i) == word && matches!(self.t[i + 1].k, Tok::Mark(b'=' | b':')))?;
         (i + 1..c.close).find(|x| !matches!(self.t[*x].k, Tok::Mark(b'=' | b':' | b'>')))
+    }
+
+    /// `["/a", "/b"]` as the first argument, or after one of these words.
+    fn listed(&self, c: &Call, words: &[&str]) -> Vec<String> {
+        let at = words.iter().find_map(|w| self.given_at(c, w)).or(c.args.first().map(|a| a.0));
+        let Some(at) = at.filter(|a| matches!(self.t[*a].k, Tok::Mark(b'[' | b'{'))) else { return vec![] };
+        (at + 1..c.close)
+            .take_while(|x| !matches!(self.t[*x].k, Tok::Mark(b']' | b'}')))
+            .filter_map(|x| self.quoted(x))
+            .map(str::to_string)
+            .collect()
     }
 
     /// `methods=["GET", "POST"]`
@@ -479,6 +492,8 @@ struct Said {
     classes: Vec<(u32, String)>,
     /// Nest: `app.setGlobalPrefix("api")`
     all: Option<String>,
+    /// C#: attributes this file knows nothing of: where, name, and what they are given.
+    own: Vec<(u32, String, Vec<String>)>,
 }
 
 impl Said {
@@ -543,7 +558,12 @@ fn read(path: &str, src: &Src) -> Said {
                         out.classes
                             .push((pos, s.given_or(c, "path").or(s.first_or(c).filter(|_| !s.is(c.open + 1, b'{'))).unwrap_or_default()));
                     } else if let Some(v) = verb(w).filter(|_| w.starts_with(|c: char| c.is_ascii_uppercase()) && c.words.len() == 1) {
-                        route(v, &s.first_or(c).unwrap_or_default(), "", None, None);
+                        let many = s.listed(c, &["path"]);
+                        if many.len() < 2 {
+                            route(v, &s.first_or(c).unwrap_or_default(), "", None, None);
+                        } else {
+                            many.iter().for_each(|p| route(v, p, "", None, None));
+                        }
                     }
                     continue;
                 }
@@ -699,8 +719,14 @@ fn read(path: &str, src: &Src) -> Said {
                     continue;
                 }
                 let named = (c.open..c.close).any(|i| s.is(i, b'='));
-                let p = s.given_or(c, "value").or(s.given_or(c, "path")).or(s.first_or(c).filter(|_| !named)).unwrap_or_default();
+                let p = s
+                    .given_or(c, "value")
+                    .or(s.given_or(c, "path"))
+                    .or(s.first_or(c).filter(|_| !named || c.args[0].1 == c.args[0].0 + 1))
+                    .unwrap_or_default();
                 let p = p.as_str();
+                // `@GetMapping("/a", "/b")`, `value = ["/a", "/b"]`
+                let more: Vec<String> = s.listed(c, &["value", "path"]).into_iter().skip(1).collect();
                 match w {
                     "RequestMapping" => {
                         let v = s.verbs(c, "method");
@@ -736,6 +762,7 @@ fn read(path: &str, src: &Src) -> Said {
                     _ => {
                         if let Some(v) = w.strip_suffix("Mapping").and_then(verb) {
                             route(v, p, "", None, None);
+                            more.iter().for_each(|p| route(v, p, "", None, None));
                         }
                     }
                 }
@@ -746,6 +773,13 @@ fn read(path: &str, src: &Src) -> Said {
                         out.classes.push((pos, s.first_or(c).unwrap_or_default()));
                     } else if let Some(v) = w.strip_prefix("Http").and_then(verb) {
                         route(v, &s.first_or(c).unwrap_or_default(), "", None, None);
+                    } else if !matches!(
+                        w,
+                        "ApiController" | "Authorize" | "Fact" | "Theory" | "InlineData" | "FromBody" | "FromQuery" | "FromRoute"
+                    ) {
+                        let given =
+                            c.args.iter().map(|a| s.text[s.t[a.0].s as usize..s.t[a.1 - 1].e as usize].trim_matches('"').to_string());
+                        out.own.push((pos, w.trim_end_matches("Attribute").to_string(), given.collect()));
                     }
                 } else if let (Some(v), Some(p), Some(h)) = (w.strip_prefix("Map").and_then(verb), first, handler) {
                     route(
@@ -917,7 +951,9 @@ fn read(path: &str, src: &Src) -> Said {
                     }
                     "nest" | "mount" | "nest_service" if c.args.len() > 1 => {
                         let (a, b) = span(c.args[1]);
-                        out.mounts.push(Mount { prefix: p.into(), recv: on.into(), pos, target: Onto::Said(a, b) });
+                        for target in [Onto::Within(a, b), Onto::Said(a, b)] {
+                            out.mounts.push(Mount { prefix: p.into(), recv: on.into(), pos, target });
+                        }
                     }
                     "scope" => {
                         // Everything the chain goes on with, up to the end of the argument it is.
@@ -1149,6 +1185,20 @@ pub fn web(p: &Project, g: &Graph, text: &(dyn Fn(&str) -> Option<String> + Sync
             (s, said)
         })
         .collect();
+    let made = Attributes::of(p, g, &all);
+    if !made.0.is_empty() {
+        for (_, said) in all.iter_mut() {
+            for (pos, name, given) in std::mem::take(&mut said.own) {
+                match made.says(&name, &given, 0) {
+                    Some((Some(verb), path)) => {
+                        said.routes.push(Local { verb, path, recv: String::new(), pos, by: None, method: None, marks: true });
+                    }
+                    Some((None, path)) => said.classes.push((pos, path)),
+                    None => {}
+                }
+            }
+        }
+    }
     // Names of routers, those of a whole package in Go.
     let var = |m: &Mount| if let Onto::Var(v) = &m.target { Some(v.clone()) } else { None };
     let place = |f: usize| -> (&str, usize) {
@@ -1183,6 +1233,107 @@ pub fn web(p: &Project, g: &Graph, text: &(dyn Fn(&str) -> Option<String> + Sync
     Web { routes, asked }
 }
 
+/// C#: `class RestDeleteByIdAttribute : HttpDeleteAttribute { .. : base("{id}") }`, and those that
+/// say their `Template` themselves.
+struct Attributes(FxHashMap<String, Attribute>);
+
+struct Attribute {
+    base: String,
+    /// Names and defaults of what it takes.
+    takes: Vec<(String, Option<String>)>,
+    /// What it hands to the one it is based on.
+    hands: Vec<String>,
+    template: Option<String>,
+    verb: Option<String>,
+    constants: Vec<(String, String)>,
+}
+
+impl Attributes {
+    fn of(p: &Project, g: &Graph, all: &[(Src, Said)]) -> Attributes {
+        let mut out = FxHashMap::default();
+        for (f, _) in p.own().iter().enumerate().filter(|(_, f)| f.path.ends_with(".cs")) {
+            for d in g.facts(f as u32).defs.iter().filter(|d| d.kind == Kind::Class) {
+                let Some(name) = d.name.strip_suffix("Attribute") else { continue };
+                let read;
+                let text = match all[f].0.text.as_str() {
+                    "" => {
+                        read = std::fs::read_to_string(p.root.join(&p.files[f].path)).unwrap_or_default();
+                        &read
+                    }
+                    t => t,
+                };
+                let Some(text) = text.get(d.name_pos as usize..d.end as usize) else { continue };
+                let (head, body) = text.split_once('{').unwrap_or((text, ""));
+                let Some(base) = head.split_once(':').map(|h| h.1.split([',', '<', '(']).next().unwrap_or("").trim()) else { continue };
+                let quoted = |t: &str| -> Option<String> { t.split('"').nth(1).map(str::to_string) };
+                let list = |t: &str| -> Vec<String> { t.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect() };
+                // `public Name(int a, string b = "x") : base(3, b)`
+                let made = body.find(&format!("{}(", d.name)).map(|n| &body[n + d.name.len() + 1..]);
+                let takes = made.and_then(|m| m.split_once(')')).map_or(vec![], |m| list(m.0));
+                let takes = takes.iter().map(|t| {
+                    let (t, or) = t.split_once('=').map_or((t.as_str(), None), |(t, d)| (t.trim(), Some(d.trim().to_string())));
+                    (t.rsplit(' ').next().unwrap_or("").to_string(), or)
+                });
+                let hands = made
+                    .and_then(|m| m.split_once(')')?.1.trim_start().strip_prefix(':')?.trim_start().strip_prefix("base(")?.split_once(')'));
+                let template = body.match_indices("Template").find_map(|(at, w)| {
+                    let rest = body[at + w.len()..].trim_start();
+                    let rest = rest.strip_prefix("=>").or_else(|| rest.strip_prefix('='))?;
+                    quoted(rest.split(';').next()?)
+                });
+                let verb = body.split_once("HttpMethods").and_then(|m| quoted(m.1)).and_then(|v| verb(&v).map(str::to_string));
+                let constants = body.match_indices("const string ").filter_map(|(at, w)| {
+                    let (name, value) = body[at + w.len()..].split(';').next()?.split_once('=')?;
+                    Some((name.trim().to_string(), quoted(value)?))
+                });
+                let one = Attribute {
+                    base: base.trim_end_matches("Attribute").to_string(),
+                    takes: takes.collect(),
+                    hands: hands.map_or(vec![], |h| list(h.0)),
+                    template,
+                    verb,
+                    constants: constants.collect(),
+                };
+                out.insert(name.to_string(), one);
+            }
+        }
+        Attributes(out)
+    }
+
+    /// The method, if it says one, and the address.
+    fn says(&self, name: &str, given: &[String], deep: u8) -> Option<(Option<String>, String)> {
+        if deep > 5 {
+            return None;
+        }
+        let Some(a) = self.0.get(name) else {
+            let path = given.first().cloned().unwrap_or_default();
+            return match name.strip_prefix("Http").and_then(verb) {
+                Some(v) if deep > 0 => Some((Some(v.to_string()), path)),
+                _ => (name == "Route" && deep > 0).then_some((None, path)),
+            };
+        };
+        let value = |w: &str| -> String {
+            let at = a.takes.iter().position(|t| t.0.eq_ignore_ascii_case(w));
+            let v = at.and_then(|i| given.get(i).cloned().or(a.takes[i].1.clone())).unwrap_or(w.to_string());
+            let said = a.constants.iter().find(|c| c.0 == v).map(|c| c.1.clone());
+            said.unwrap_or(v).trim_matches('"').to_string()
+        };
+        if let Some(t) = &a.template {
+            let mut out = String::new();
+            let mut rest = t.as_str();
+            while let Some((before, after)) = rest.split_once('{') {
+                let (word, more) = after.split_once('}').unwrap_or((after, ""));
+                let known = a.takes.iter().any(|t| t.0.eq_ignore_ascii_case(word));
+                out += before;
+                out += &if known { value(word) } else { format!("{{{word}}}") };
+                rest = more;
+            }
+            return Some((a.verb.clone(), out + rest));
+        }
+        self.says(&a.base, &a.hands.iter().map(|h| value(h)).collect::<Vec<_>>(), deep + 1)
+    }
+}
+
 struct Find<'a, 'p> {
     p: &'p Project,
     g: &'a Graph<'p>,
@@ -1197,6 +1348,7 @@ struct Find<'a, 'p> {
     kept: FxHashMap<(&'p str, Name), (u32, usize)>,
     /// What a class is based on.
     above: FxHashMap<Gid, Gid>,
+    below: FxHashMap<Gid, Vec<Gid>>,
     /// What stands before what is on a name, for each place it was asked for.
     known: Mutex<FxHashMap<Asking, Vec<String>>>,
 }
@@ -1218,6 +1370,7 @@ impl<'a, 'p> Find<'a, 'p> {
             known: Default::default(),
             kept: Default::default(),
             above: Default::default(),
+            below: Default::default(),
         };
         let marked = |f: &u32| !all[*f as usize].1.classes.is_empty() || all[*f as usize].1.routes.iter().any(|r| r.marks);
         for file in (0..all.len() as u32).filter(marked) {
@@ -1230,6 +1383,7 @@ impl<'a, 'p> Find<'a, 'p> {
                     && let Some((i, _)) = on.max_by_key(|(_, d)| d.start)
                 {
                     f.above.insert(Gid { file, def: i as u32 }, *to);
+                    f.below.entry(*to).or_default().push(Gid { file, def: i as u32 });
                 }
             }
         }
@@ -1246,7 +1400,14 @@ impl<'a, 'p> Find<'a, 'p> {
                 let here = (file as u32, i);
                 match &m.target {
                     Onto::Said(a, b) => {
-                        let to = f.named(file as u32, *a, *b);
+                        // What is named in a mount inside of this one is that one's.
+                        let mut to = vec![];
+                        for (pos, d) in f.named_at(file as u32, *a, *b) {
+                            let nearer = |x: &Mount| matches!(x.target, Onto::Said(c, e) if (c..e).contains(&pos) && c >= *a && e <= *b && (c, e) != (*a, *b));
+                            if s.l != Lang::Rust || !said.mounts.iter().any(nearer) {
+                                to.push(d);
+                            }
+                        }
                         for d in &to {
                             f.on_def.entry(d.file).or_default().push((*d, here));
                         }
@@ -1273,11 +1434,47 @@ impl<'a, 'p> Find<'a, 'p> {
                 }
             }
         }
+        f.pass_on();
         f
+    }
+
+    /// Rust: `fn service() -> Router { users::service().layer(x) }` has the routes of the other one.
+    fn pass_on(&mut self) {
+        let mut todo: Vec<(Gid, (u32, usize))> =
+            self.on_def.values().flatten().filter(|x| self.all[x.0.file as usize].0.l == Lang::Rust).copied().collect();
+        for _ in 0..4 {
+            let mut next = vec![];
+            for (d, m) in todo {
+                let def = self.g.def(d);
+                if !matches!(def.kind, Kind::Function | Kind::Method) {
+                    continue;
+                }
+                let mounts = &self.all[d.file as usize].1.mounts;
+                for (pos, x) in self.named_at(d.file, def.body.unwrap_or(def.start), def.end) {
+                    let put = mounts.iter().any(|m| matches!(m.target, Onto::Said(a, b) if (a..b).contains(&pos)));
+                    let to = self.g.def(x);
+                    let head = &self.all[x.file as usize].0.text;
+                    let gives = matches!(to.kind, Kind::Function | Kind::Method)
+                        && head
+                            .get(to.start as usize..to.body.unwrap_or(to.start) as usize)
+                            .is_some_and(|h| h.split("->").nth(1).is_some_and(|r| r.contains("Router") || r.contains("Scope")));
+                    let has = self.on_def.get(&x.file).is_some_and(|v| v.contains(&(x, m)));
+                    if x != d && !put && gives && !has {
+                        self.on_def.entry(x.file).or_default().push((x, m));
+                        next.push((x, m));
+                    }
+                }
+            }
+            todo = next;
+        }
     }
 
     /// Definitions of the project named between here and there.
     fn named(&self, f: u32, a: u32, b: u32) -> Vec<Gid> {
+        self.named_at(f, a, b).into_iter().map(|x| x.1).collect()
+    }
+
+    fn named_at(&self, f: u32, a: u32, b: u32) -> Vec<(u32, Gid)> {
         let facts = self.g.facts(f);
         let mut v: Vec<(u32, Gid)> = self
             .g
@@ -1288,7 +1485,7 @@ impl<'a, 'p> Find<'a, 'p> {
             .collect();
         v.sort_unstable();
         v.dedup();
-        v.into_iter().map(|x| x.1).collect()
+        v
     }
 
     /// What is said there, with constants as what they are. One that is not known stays a hole.
@@ -1305,7 +1502,8 @@ impl<'a, 'p> Find<'a, 'p> {
             let word = &self.all[f as usize].0.text[a as usize..b as usize];
             let said = |d: &Gid| {
                 let (def, s) = (self.g.def(*d), &self.all[d.file as usize].0);
-                let v = matches!(def.kind, Kind::Variable | Kind::Property | Kind::Enum);
+                let v =
+                    matches!(def.kind, Kind::Variable | Kind::Property | Kind::Enum) && !(s.l == Lang::Go && def.kind == Kind::Property);
                 let mut near = s.t.iter().filter(|t| t.s > def.name_pos && t.s < def.end.max(def.name_pos + 1));
                 near.find(|t| matches!(t.k, Tok::Text)).filter(|_| v).map(|t| s.text[t.s as usize..t.e as usize].to_string())
             };
@@ -1314,7 +1512,9 @@ impl<'a, 'p> Find<'a, 'p> {
                 let all: Vec<String> = self.g.find(word.rsplit('.').next().unwrap_or(word)).iter().filter_map(said).collect();
                 all.first().filter(|x| all.iter().all(|y| y == *x)).cloned()
             };
-            out += &named.or_else(by_name).unwrap_or_else(|| format!("/{{{word}}}"));
+            // Before everything else it is mostly how a program is set up.
+            let setup = matches!(out.as_str(), "" | "/") && p.rsplit('\u{1}').next().is_some_and(|rest| rest.contains('/'));
+            out += &named.or_else(by_name).unwrap_or_else(|| if setup { String::new() } else { format!("/{{{word}}}") });
         }
         out
     }
@@ -1455,6 +1655,21 @@ impl<'a, 'p> Find<'a, 'p> {
             }
             None
         };
+        // Those that are a kind of it and say where they are, when it does not say so itself.
+        let heirs = |d: Gid| -> Vec<(String, String)> {
+            let Some(o) = g.def(d).owner else { return vec![] };
+            let (mut todo, mut out) = (vec![Gid { file: f, def: o }], vec![]);
+            while let Some(c) = todo.pop().filter(|_| out.len() < 200) {
+                for h in self.below.get(&c).into_iter().flatten() {
+                    let said = &self.all[h.file as usize].1;
+                    match said.classes.iter().find(|c| self.next(h.file, c.0) == Some(*h)) {
+                        Some(c) => out.push((self.told(h.file, &c.1), g.def(*h).name.to_string())),
+                        None => todo.push(*h),
+                    }
+                }
+            }
+            out
+        };
         let mut out = vec![];
         for r in &said.routes {
             let line = src.line(r.pos);
@@ -1513,6 +1728,17 @@ impl<'a, 'p> Find<'a, 'p> {
                     continue;
                 }
                 let class = class_path(d);
+                let heirs = if class.is_none() { heirs(d) } else { vec![] };
+                if !heirs.is_empty() {
+                    for (class, name) in heirs {
+                        let path = join(&class, &path)
+                            .replace("[controller]", &name.trim_end_matches("Controller").to_lowercase())
+                            .replace("[action]", &g.def(d).name);
+                        let first = if src.l == Lang::Js { self.everywhere.clone().unwrap_or_default() } else { String::new() };
+                        out.push(Route { verb: r.verb.clone(), path: join(&first, &path), file: f, line, by, calls: vec![] });
+                    }
+                    continue;
+                }
                 if src.l == Lang::Js && class.is_none() {
                     continue;
                 }
