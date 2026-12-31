@@ -1,97 +1,62 @@
 # Contributing to codescope
 
-Thanks for considering a contribution — codescope is small, well-tested, and
-designed to be easy to extend. This guide gets you from clone to merged PR.
+The most useful thing you can send is **a line codescope got wrong**: something it called broken that
+is not, or something broken that it missed. A few lines of code that show it are enough.
 
-## Quick start
+## Setting up
+
+You need a stable Rust toolchain. Some tests also use Go, a JDK or .NET if they are installed, and are
+skipped if they are not. Nothing else is needed: no clang, no PHP.
 
 ```bash
 git clone https://github.com/abdulmunimjemal/codescope-mcp.git
 cd codescope-mcp
-pnpm install
-pnpm test          # 100+ vitest tests, no network
-pnpm typecheck     # tsc --noEmit (strict)
-pnpm build         # tsup → dist/
+cargo build --profile fast      # a quick build. `--release` is smaller and a little faster
+cargo test --profile fast
+cargo fmt
 ```
 
-Requires Node ≥ 18 and pnpm. That's the whole setup — there's no service to run,
-no API key, no database to provision. Tests never touch the network, a real
-agent, or real git: they use in-memory SQLite and code fixtures.
-
-Dogfood your change against a real repo:
+Try it on any project:
 
 ```bash
-node dist/cli.js index .         # build the graph
-node dist/cli.js search <name>   # query it
-node bench/run.mjs .             # performance numbers
+target/fast/codescope check --root ../some-project
+target/fast/codescope debug ../some-project --explain src/file.ts:12   # why it thinks what it thinks
+target/fast/codescope debug ../some-project --audit                    # everything it would object to
 ```
 
-## Project layout
+`--audit` on a project that compiles should print nothing. Anything it prints is a bug in codescope, or
+now and then in the project.
+
+## Where things are
 
 | Path | What it is |
-|------|-----------|
-| `src/parser.ts` | tree-sitter walk → symbols + references |
-| `src/languages.ts` | per-language config tables (defs / calls / imports) |
-| `src/store.ts` | SQLite graph + queries (search, callers, neighborhood, …) |
-| `src/indexer.ts` | repo walk, content-hash gating, parallel parse pool |
-| `src/parse-pool.ts` / `parse-worker.ts` | worker-thread parsing |
-| `src/watcher.ts` | chokidar incremental re-index |
-| `src/mcp.ts` | the MCP server + tools |
-| `src/affected.ts` / `install.ts` | test-impact and agent auto-install |
-| `src/cli.ts` | the `codescope` command |
-| `bench/` | reproducible benchmarks (incl. `vs-codegraph.mjs`, `accuracy.mjs`) |
+|---|---|
+| `src/extract.rs`, `markup.rs` | TypeScript, JavaScript, Vue, Svelte, Astro -> facts |
+| `src/python.rs`, `src/goparse.rs`, `src/golang.rs` | Python and Go -> facts |
+| `src/nom.rs`, `src/nom/` | Java and C#: languages where every type is declared |
+| `src/c.rs`, `src/c/` | C and C++: includes, macros, `#if`, templates |
+| `src/rust.rs`, `src/rust/` | Rust: crates, traits, inferred types |
+| `src/php.rs`, `src/php/` | PHP: classes as Composer finds them, types from comments |
+| `src/facts.rs` | What is kept of a file: definitions, references, scopes, types |
+| `src/link.rs` | Which definition does each reference mean? |
+| `src/outside.rs`, `src/nom/depends.rs` | Installed packages and standard libraries |
+| `src/change.rs` | The project as it was against the project as it is |
+| `src/answer.rs` | What is printed |
+| `src/hook.rs`, `serve.rs`, `install.rs` | Agents |
+| `bench/` | What measures it, see [BENCHMARKS.md](./BENCHMARKS.md) |
 
-## Adding a language (a great first contribution)
+## Rules worth knowing
 
-Languages are **pure configuration** — no new parser code. Most additions are a
-single object in `src/languages.ts` plus a test case.
-
-1. **Check the grammar loads.** codescope uses `web-tree-sitter@0.24.x`, which
-   supports tree-sitter ABI 13–14. Grammars from `tree-sitter-wasms` that target
-   ABI 12 or 15 will throw or crash — probe in an isolated process first:
-
-   ```bash
-   node -e "(async()=>{const P=require('web-tree-sitter');await P.init();await P.Language.load(require.resolve('tree-sitter-wasms/out/tree-sitter-LANG.wasm'));console.log('ok')})()"
-   ```
-
-2. **Inspect the AST** for a sample file to learn the node-type names:
-
-   ```bash
-   node -e "(async()=>{const P=require('web-tree-sitter');await P.init();const L=await P.Language.load(require.resolve('tree-sitter-wasms/out/tree-sitter-LANG.wasm'));const p=new P();p.setLanguage(L);console.log(p.parse('YOUR SAMPLE').rootNode.toString())})()"
-   ```
-
-3. **Add a `LanguageConfig`** mapping definition node types → symbol kinds, and
-   describing how calls and imports are shaped. The name-extraction strategies
-   (`field`, `first_typed`, `c_declarator`) cover grammars with and without a
-   `name` field. Add the file extensions to `EXT_TO_LANG`.
-
-4. **Add a test case** to `test/languages.test.ts` asserting the expected
-   symbols (and calls/imports where the grammar exposes them).
-
-Definitions are the bar — calls/imports are best-effort per grammar. A language
-that only extracts definitions is still a useful, mergeable contribution.
+- **Proven or silent.** A claim that is wrong costs more than one that is missing. If a value cannot be
+  followed for certain, it is `Unknown`, and nothing is said about it.
+- **No special cases for a project or a library.** If a fix only helps one, it is the wrong fix.
+- **Measure a change to `link.rs`** with the breakage test for that language before and after.
+- A new language needs a judge: a compiler or type checker to compare with. Without one, nobody can say
+  whether it is right.
 
 ## Pull requests
 
-- **One concern per PR.** A bugfix, a language, or a feature — not all three.
-- **Keep it tested.** Add or update tests; `pnpm test`, `pnpm typecheck`, and
-  `pnpm build` must all pass (CI runs the same).
-- **Match the surrounding style** — the code is strict TypeScript with terse,
-  purposeful comments. No reformatting unrelated code.
-- **Commit messages**: conventional-commit style (`feat:`, `fix:`, `docs:`,
-  `perf:`, `test:`, `chore:`), imperative mood, lowercase summary.
-- Describe *what* and *why* in the PR; link an issue if one exists.
+One thing for each. Add a test to `tests/` that fails without the change. Commit messages start with
+`feat:`, `fix:`, `docs:`, `perf:`, `test:`, `bench:` or `chore:`.
 
-## Good places to start
-
-- **Add a language** (see above) — the most self-contained contribution.
-- **Improve call/import extraction** for a language that currently does
-  definitions only (Lua, Bash, OCaml, Kotlin calls).
-- **Cross-file resolution** — resolve an imported callee to its specific
-  definition file to raise precision (see the roadmap in the README).
-- Pick up anything labelled [`good first issue`](https://github.com/abdulmunimjemal/codescope-mcp/labels/good%20first%20issue).
-
-## Code of Conduct
-
-This project follows the [Contributor Covenant](./CODE_OF_CONDUCT.md). By
-participating you agree to uphold it.
+By taking part you agree to the [Code of Conduct](./CODE_OF_CONDUCT.md).

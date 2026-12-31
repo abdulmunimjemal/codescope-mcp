@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "codescope"
-version = "1.0.0-beta.1"
+version = "1.0.0"
 dependencies = [
  "bumpalo",
  "ignore",

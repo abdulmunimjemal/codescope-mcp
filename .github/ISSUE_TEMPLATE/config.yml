@@ -2,4 +2,4 @@ blank_issues_enabled: true
 contact_links:
   - name: Documentation
     url: https://oss.munim.io/codescope/
-    about: Full docs — quick start, MCP tools, languages, benchmarks, and API.
+    about: How to set it up, every command, what it can and cannot see.

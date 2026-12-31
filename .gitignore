@@ -1,10 +1,6 @@
-node_modules/
+target/
 dist/
+node_modules/
 *.log
 .DS_Store
-coverage/
 .codescope/
-*.codescope.db
-
-# Rust engine build output
-engine/target/

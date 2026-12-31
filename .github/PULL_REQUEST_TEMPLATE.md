@@ -1,23 +1,7 @@
-<!-- One concern per PR. Thanks for contributing to codescope! -->
+## What and why
 
-## What & why
+<!-- What does this change, and why? Link an issue if there is one. -->
 
-<!-- What does this change, and why? Link any related issue (e.g. Closes #12). -->
-
-## Type
-
-- [ ] Bug fix
-- [ ] New language
-- [ ] Feature
-- [ ] Docs
-- [ ] Performance
-- [ ] Other
-
-## Checklist
-
-- [ ] `pnpm test` passes
-- [ ] `pnpm typecheck` passes
-- [ ] `pnpm build` passes
-- [ ] Added/updated tests for the change
-- [ ] Matched the surrounding code style; no unrelated reformatting
-- [ ] (New language) added a case to `test/languages.test.ts`
+- [ ] `cargo test --profile fast` and `cargo fmt --check` pass
+- [ ] There is a test that fails without this change
+- [ ] For a change to what codescope claims: the breakage test of that language, before and after

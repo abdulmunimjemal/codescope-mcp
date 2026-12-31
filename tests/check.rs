@@ -2046,7 +2046,7 @@ fn java_functions_for_an_interface_of_two() {
     let use_ = "package shop;\n\nclass Uses {\n  interface Rate {\n    int of(int n);\n  }\n\n  interface Half extends Rate {\n    default int of(int n) {\n      return n / 2;\n    }\n\n    int less();\n  }\n\n  static int twice(int n) {\n    return n * 2;\n  }\n\n  static int with(Rate r) {\n    return r.of(1);\n  }\n\n  int all(int a, int b) {\n    Rate one = n -> n;\n    Rate two = Uses::twice;\n    Half three = () -> 1;\n    int total = with(n -> 3);\n    return total + one.of(a) + two.of(3) +\n        three.less() + b;\n  }\n}\n";
     r.write("core/src/main/java/shop/Uses.java", use_);
     r.commit();
-    let mut after = |from: &str, to: &str| {
+    let after = |from: &str, to: &str| {
         assert!(use_.contains(from));
         r.write("core/src/main/java/shop/Uses.java", &use_.replace(from, to));
         r.check()
