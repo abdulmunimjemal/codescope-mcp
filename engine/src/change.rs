@@ -1223,6 +1223,9 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
             if !may_be_undeclared(g, f, r, word) {
                 continue;
             }
+            if provided(g, f, r, text, word) && !had.contains(word) {
+                continue;
+            }
             // Exported somewhere here, or declared in this file until now.
             let there = fresh(p.change, r.line).then(|| g.find_exported(word)).flatten();
             // In TypeScript a name nobody declares and nobody used before is a mistake.
@@ -1235,6 +1238,24 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
     names.sort_by_key(|n| (n.0.0, g.rf(n.0).line));
     names.dedup_by(|a, b| (a.0.0, g.rf(a.0).line, &a.1) == (b.0.0, g.rf(b.0).line, &b.1));
     (no_members(g, og, pairs, broken, |l| &l.absent), names)
+}
+
+/// May a compiler or a build tool put this name there?
+fn provided(g: &Graph, f: u32, r: &Ref, text: &str, word: &str) -> bool {
+    if g.p.files[f as usize].auto.is_some() {
+        return true;
+    }
+    let facts = g.facts(f);
+    if facts.component.is_none() {
+        return false;
+    }
+    const OWN: &[&str] =
+        &["Astro", "Fragment", "withDefaults", "defineProps", "defineEmits", "defineSlots", "defineModel", "defineExpose", "defineOptions"];
+    // Svelte: `$: twice = n * 2` declares it. Vue: anything can be registered for all markup.
+    let assigned = || {
+        text.match_indices(word).any(|(p, _)| text[p + word.len()..].trim_start().starts_with('=') && text[..p].trim_end().ends_with(':'))
+    };
+    OWN.contains(&word) || word.starts_with('$') || facts.in_markup(r.pos) && g.path(f).ends_with(".vue") || assigned()
 }
 
 /// Go: the name that is a key of a map literal.

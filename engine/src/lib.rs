@@ -1,6 +1,7 @@
 //! CodeScope: what does a change to this code really affect?
 
 pub mod answer;
+pub mod auto;
 pub mod change;
 pub mod disk;
 pub mod extract;
@@ -14,6 +15,7 @@ pub mod graph;
 pub mod hook;
 pub mod install;
 pub mod link;
+pub mod markup;
 pub mod outside;
 pub mod project;
 pub mod pyimport;

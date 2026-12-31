@@ -78,6 +78,11 @@ impl Repo {
         self.write(path, &t.replace(from, to));
     }
 
+    fn undo(&self) {
+        self.git(&["checkout", "-q", "--", "."]);
+        self.git(&["clean", "-fdq"]);
+    }
+
     fn check(&self) -> String {
         answer::check(&change::check(&self.0, None, None).unwrap(), false)
     }
@@ -1236,4 +1241,120 @@ fn the_hook_knows_what_was_broken_before() {
     let said = event("Stop", "").unwrap();
     assert!(said.contains("saave") && !said.contains("`helperr`"), "{said}");
     let _ = std::fs::remove_file(std::env::temp_dir().join(format!("codescope-{session}.json")));
+}
+
+const PARTS: &[(&str, &str)] = &[
+    ("package.json", r#"{ "devDependencies": { "vitest": "1", "vue": "3" } }"#),
+    ("src/format.ts", "export function money(n: number, unit: string) {\n  return unit + n\n}\nexport function unused() {}\n"),
+    (
+        "src/Price.vue",
+        "<script setup lang=\"ts\">\nimport { money } from '@/format'\nconst props = defineProps<{ amount: number, unit?: string }>()\nconst emit = defineEmits<{ pick: [number] }>()\nfunction pick(n: number) {\n  emit('pick', n)\n}\n</script>\n\n<template>\n  <!-- money is shown -->\n  <b :class=\"{ big: amount > 9 }\" @click=\"pick(amount)\">{{ money(amount, '$') }}</b>\n</template>\n\n<style>b { color: red }</style>\n",
+    ),
+    (
+        "src/Cart.vue",
+        "<script>\nimport Price from './Price.vue'\nexport default {\n  components: { Price },\n  props: { items: Array },\n  computed: { total() { return this.items.length } },\n  methods: {\n    clear() { this.total }\n  }\n}\n</script>\n<template>\n  <div v-for=\"i in items\">\n    <price :amount=\"i.amount\" unit=\"e\" @pick=\"clear\" />\n  </div>\n  {{ total }}\n</template>\n",
+    ),
+    (
+        "src/lib/Row.svelte",
+        "<script lang=\"ts\">\n  import { money } from '../format';\n  let { amount, onpick }: { amount: number; onpick: () => void } = $props();\n  function twice() { return amount * 2 }\n</script>\n\n<button onclick={onpick}>{money(twice(), 'x')}</button>\n",
+    ),
+    (
+        "src/List.svelte",
+        "<script>\n  import Row from '$lib/Row.svelte';\n  export let rows = [];\n</script>\n{#each rows as r (r.id)}\n  <Row amount={r.n} onpick={() => {}} />\n{/each}\n",
+    ),
+    (
+        "src/Page.astro",
+        "---\nimport { money } from './format';\nconst all = [1, 2];\nif (!all) return;\n---\n<ul>{all.map((n) => <li>it's <br>{money(n, 'a')}</li>)}</ul>\n",
+    ),
+    (
+        "test/price.test.ts",
+        "import { test } from 'vitest'\nimport { mount } from '@vue/test-utils'\nimport Price from '../src/Price.vue'\ntest('shows', () => { mount(Price, { props: { amount: 1 } }) })\n",
+    ),
+];
+
+#[test]
+fn components_use_what_their_markup_names() {
+    let r = Repo::with(PARTS);
+    let all = project::load(&r.0, None);
+    let uses = |n: &str| answer::uses_of(&all, n, true);
+    let money = uses("money");
+    for at in ["src/Price.vue", "12: ", "src/lib/Row.svelte", "7: ", "src/Page.astro", "6: "] {
+        assert!(money.contains(at), "{at}\n{money}");
+    }
+    assert!(uses("pick").contains("in Price"), "{}", uses("pick"));
+    assert!(uses("clear").contains("14: "), "{}", uses("clear"));
+    assert!(uses("total").contains("16: ") && uses("total").contains("8: "), "{}", uses("total"));
+    assert!(uses("Row").contains("src/List.svelte"), "{}", uses("Row"));
+    let amount = uses("amount");
+    assert!(amount.contains("src/Cart.vue") && amount.contains("src/List.svelte"), "{amount}");
+
+    // Renamed where it is written, and forgotten in the markup.
+    r.write("src/format.ts", "export function cash(n: number, unit: string) {\n  return unit + n\n}\nexport function unused() {}\n");
+    let t = r.check();
+    for at in ["src/Price.vue:2", "src/lib/Row.svelte:2", "src/Page.astro:2", "3 more uses"] {
+        assert!(t.contains(at), "{at}\n{t}");
+    }
+    r.undo();
+
+    // One more thing to pass.
+    r.write(
+        "src/format.ts",
+        "export function money(n: number, unit: string, on: Date) {\n  return unit + n + on\n}\nexport function unused() {}\n",
+    );
+    let t = r.check();
+    assert!(t.contains("src/Price.vue:12") && t.contains("test/price.test.ts"), "{t}");
+    r.undo();
+}
+
+#[test]
+fn a_component_keeps_what_others_pass() {
+    let r = Repo::with(PARTS);
+    let price = PARTS[2].1;
+    r.write("src/Price.vue", &price.replace("amount", "value"));
+    let t = r.check();
+    assert!(t.contains("src/Cart.vue:14"), "{t}");
+    r.undo();
+
+    r.write("src/Price.vue", &price.replace("function pick(", "function choose("));
+    let t = r.check();
+    assert!(t.contains("src/Price.vue:12"), "{t}");
+    r.undo();
+
+    // What only shows: nothing to test, nothing broken.
+    r.write("src/Price.vue", &price.replace("red", "blue").replace("is shown", "is here"));
+    let t = r.check();
+    assert!(!t.contains("BROKEN") && !t.contains("price.test.ts"), "{t}");
+    r.undo();
+
+    // Names a compiler or a build tool puts there are not mistakes.
+    r.write("src/New.vue", "<script setup lang=\"ts\">\nconst open = defineModel<boolean>()\ndefineExpose({ open })\n</script>\n<template><RouterLink :to=\"$route.path\">{{ $t('x') }}</RouterLink></template>\n");
+    r.write(
+        "src/New.svelte",
+        "<script lang=\"ts\">\n  let n = $state(0);\n  $: twice = n * 2;\n  $effect(() => { n });\n</script>\n{twice}{$store}\n",
+    );
+    let t = r.check();
+    assert!(!t.contains("BROKEN") && !t.contains("UNDECLARED") && !t.contains("SYNTAX"), "{t}");
+}
+
+#[test]
+fn what_nuxt_imports_is_used() {
+    let r = Repo::with(&[
+        ("package.json", r#"{ "devDependencies": { "nuxt": "4" } }"#),
+        ("app/composables/user.ts", "export function useUser() {\n  return { name: 'a' }\n}\n"),
+        ("app/components/base/Card.vue", "<template><slot /></template>\n"),
+        (
+            "app/pages/index.vue",
+            "<script setup lang=\"ts\">\nconst { name } = useUser()\nconst x = useFetch('/a')\n</script>\n<template><BaseCard>{{ name }}</BaseCard></template>\n",
+        ),
+        ("server/utils/db.ts", "export const db = () => 1\n"),
+        ("server/api/a.ts", "export default defineEventHandler(() => db())\n"),
+    ]);
+    let all = project::load(&r.0, None);
+    let uses = |n: &str| answer::uses_of(&all, n, true);
+    assert!(uses("useUser").contains("app/pages/index.vue") && uses("db").contains("server/api/a.ts"));
+    assert!(uses("Card").contains("app/pages/index.vue"), "{}", uses("Card"));
+    r.write("app/composables/user.ts", "export function useMe() {\n  return { name: 'a' }\n}\n");
+    r.write("app/pages/two.vue", "<script setup lang=\"ts\">\nconst x = await useAsyncData('/a')\nnavigateTo('/')\n</script>\n");
+    let t = r.check();
+    assert!(t.contains("app/pages/index.vue:2") && !t.contains("UNDECLARED"), "{t}");
 }

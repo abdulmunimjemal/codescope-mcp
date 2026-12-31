@@ -284,6 +284,7 @@ impl Go {
                     jsx: None,
                     lost: vec![],
                     nowhere: vec![],
+                    auto: None,
                 });
                 scopes.push(*scope);
             }
@@ -505,10 +506,10 @@ impl Node {
                 at.insert(p.clone(), Some(files.len() as u32));
                 let path = p.to_string_lossy().into_owned();
                 let inner = facts.modules.iter().map(|(n, m)| (Some(n.clone()), format!("{path}#{n}"), m.clone())).collect::<Vec<_>>();
-                files.push(File { path, facts, dests: FxHashMap::default(), jsx: None, lost: vec![], nowhere: vec![] });
+                files.push(File { path, facts, dests: FxHashMap::default(), jsx: None, lost: vec![], nowhere: vec![], auto: None });
                 for (name, path, facts) in inner {
                     modules.entry(name.unwrap_or_default()).or_insert(files.len() as u32);
-                    files.push(File { path, facts, dests: FxHashMap::default(), jsx: None, lost: vec![], nowhere: vec![] });
+                    files.push(File { path, facts, dests: FxHashMap::default(), jsx: None, lost: vec![], nowhere: vec![], auto: None });
                 }
             }
             for (f, spec, p) in asks {
@@ -662,6 +663,7 @@ impl Python {
                     jsx: None,
                     lost: vec![],
                     nowhere: vec![],
+                    auto: None,
                 });
             }
             for (f, spec, p) in asks {

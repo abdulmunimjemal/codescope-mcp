@@ -39,9 +39,6 @@ fn language(ext: &str) -> Option<&'static str> {
         "dart" => "Dart",
         "lua" => "Lua",
         "zig" => "Zig",
-        "vue" => "Vue",
-        "svelte" => "Svelte",
-        "astro" => "Astro",
         "mdx" => "MDX",
         "ipynb" => "notebook",
         "pyx" | "pxd" => "Cython",
@@ -49,7 +46,7 @@ fn language(ext: &str) -> Option<&'static str> {
     })
 }
 
-pub const EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "py", "go"];
+pub const EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte", "astro", "py", "go"];
 /// Bigger files are bundles or generated data, and are reported as skipped.
 const MAX_BYTES: u64 = 2_000_000;
 
@@ -199,7 +196,8 @@ fn is_output(p: &Path) -> bool {
 
 fn is_typescript(p: &Path) -> bool {
     let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| n.ends_with(e)) && ![".d.ts", ".d.mts", ".d.cts"].iter().any(|e| n.ends_with(e))
+    [".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte", ".astro"].iter().any(|e| n.ends_with(e))
+        && ![".d.ts", ".d.mts", ".d.cts"].iter().any(|e| n.ends_with(e))
 }
 
 fn walk(root: &Path) -> (Vec<PathBuf>, Left) {
@@ -395,7 +393,7 @@ pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, 
     let t = Instant::now();
     let mut files: Vec<File> = files
         .into_iter()
-        .map(|p| File { path: p.path, facts: p.facts, dests: FxHashMap::default(), jsx: None, lost: vec![], nowhere: vec![] })
+        .map(|p| File { path: p.path, facts: p.facts, dests: FxHashMap::default(), jsx: None, lost: vec![], nowhere: vec![], auto: None })
         .collect();
     let index: FxHashMap<PathBuf, u32> = files.iter().enumerate().map(|(i, f)| (root.join(&f.path), i as u32)).collect();
     let packages = Packages::new(root, &files, disk);
@@ -443,6 +441,9 @@ pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, 
     let own = files.len();
     let complete =
         files.iter().any(|f| !f.facts.go && !f.facts.py) && crate::outside::Node::default().add(root, &mut files, &cache.installed);
+    let wanted: Vec<(String, Vec<String>)> =
+        packages.wanted.iter().map(|(d, w)| (rel(root, d), w.iter().map(|(n, _)| n.clone()).collect())).collect();
+    crate::auto::find(&mut files, own, &wanted);
     if let Some(m) = &golang {
         crate::outside::Go::new(root, &m.folders()).add(&mut files, &cache.installed);
     }
@@ -605,7 +606,7 @@ fn probe(base: &Path, index: &FxHashMap<PathBuf, u32>) -> Option<u32> {
         return Some(i);
     }
     let s = base.to_string_lossy();
-    for e in ["ts", "tsx", "d.ts", "mts", "cts", "js", "jsx", "mjs", "cjs"] {
+    for e in ["ts", "tsx", "d.ts", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte"] {
         if let Some(&i) = index.get(Path::new(&format!("{s}.{e}"))) {
             return Some(i);
         }
@@ -691,6 +692,10 @@ fn resolve_one(
     if there.is_some() {
         return Ok(Dest::External);
     }
+    let said = || res.find_tsconfig(from).ok().flatten().is_some_and(|c| c.compiler_options.paths.is_some());
+    if let Some(i) = by_habit(root, from, spec, index).filter(|_| !said()) {
+        return Ok(Dest::File(i));
+    }
     match if spec.starts_with('.') { Some(joined(from, spec)) } else { aliased(res, root, from, spec) } {
         Some(at) => Err(Some(at)),
         None if packages.asked(from, spec) => Ok(Dest::External),
@@ -710,6 +715,24 @@ fn joined(from: &Path, spec: &str) -> PathBuf {
         }
     }
     base
+}
+
+/// `@/store`, where only the settings of a build tool, or a file it makes, say what `@` is.
+fn by_habit(root: &Path, from: &Path, spec: &str, index: &FxHashMap<PathBuf, u32>) -> Option<u32> {
+    let (dirs, rest): (&[&str], &str) = if let Some(r) = spec.strip_prefix("@/").or_else(|| spec.strip_prefix("~/")) {
+        (&["src", "app", ""], r)
+    } else if let Some(r) = spec.strip_prefix("@@/").or_else(|| spec.strip_prefix("~~/")) {
+        (&[""], r)
+    } else if let Some(r) = spec.strip_prefix("#shared/") {
+        (&["shared"], r)
+    } else {
+        (&["src/lib"], spec.strip_prefix("$lib/")?)
+    };
+    let mut up = from.ancestors().skip(1).take_while(|d| d.starts_with(root));
+    up.find_map(|d| {
+        // The file beside, not the output it would have.
+        dirs.iter().find_map(|s| relative(&d.join(s).join("x"), &format!("./{rest}"), index))
+    })
 }
 
 /// What `@/store` stands for, when `paths` of the `tsconfig.json` say it is in this project.

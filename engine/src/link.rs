@@ -40,6 +40,8 @@ pub struct File {
     pub lost: Vec<(Str, std::path::PathBuf)>,
     /// Imports of a package that is not here, not installed and not asked for.
     pub nowhere: Vec<Str>,
+    /// What a build tool imports into it unasked.
+    pub auto: Option<Arc<crate::auto::Auto>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1134,7 +1136,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                     out.possible.push((f, i as u32));
                 }
                 self.opened = false;
-                let absent = !facts.unchecked && !self.limited && !self.tainted && self.is_absent(f, r);
+                let absent = !facts.unchecked && !facts.in_markup(r.pos) && !self.limited && !self.tainted && self.is_absent(f, r);
                 if absent && self.opened {
                     out.doubtful.push((f, i as u32));
                 }
@@ -1306,6 +1308,23 @@ impl<'g, 'a> Eval<'g, 'a> {
         out.lacking.extend(missing.map(|(_, member)| Lack { file, line, member, by, differs: false }));
     }
 
+    /// What this project calls `n` where nothing declares it: a global, or one a tool imports.
+    fn anywhere(&self, f: u32, n: Name) -> Option<Vec<Gid>> {
+        match self.auto(f, n) {
+            Some(Exported::Defs(ds)) => Some(ds),
+            _ => self.amb.globals.get(&n).cloned(),
+        }
+    }
+
+    fn auto(&self, f: u32, n: Name) -> Option<Exported> {
+        let auto = self.files[f as usize].auto.as_ref()?;
+        if let Some((d, export)) = auto.names.get(&n) {
+            return (*d != f || self.facts(f).component.is_some()).then(|| self.export(*d, *export));
+        }
+        let mut found = auto.whole.iter().map(|d| self.export(*d, n));
+        found.find(|e| matches!(e, Exported::Defs(d) if !d.is_empty()))
+    }
+
     fn resolve(&mut self, f: u32, t: Target) -> (Vec<Gid>, bool) {
         let facts = self.facts(f);
         match t {
@@ -1313,6 +1332,14 @@ impl<'g, 'a> Eval<'g, 'a> {
                 Ex::Sym(s) => (self.sym_defs(f, *s), false),
                 Ex::Global(n) if facts.py => (self.export_defs(f, *n), false),
                 Ex::Global(n) if facts.go => (self.go_defs(f, *n), false),
+                Ex::Global(n) => (self.anywhere(f, *n).unwrap_or_default(), false),
+                Ex::InView(v, n) => {
+                    let v = self.ex(f, *v);
+                    match self.member_defs(v, *n) {
+                        (ds, unknown) if ds.is_empty() => (self.anywhere(f, *n).unwrap_or_default(), unknown),
+                        found => found,
+                    }
+                }
                 Ex::Field(on, name) => {
                     let v = self.ex(f, *on);
                     if self.go_has_fields(v) { self.member_defs(v, *name) } else { (vec![], false) }
@@ -1335,7 +1362,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             },
             Target::Ty(t) => match &facts.tys[t as usize] {
                 Ty::Sym(s, _) => (self.sym_defs(f, *s), false),
-                Ty::Global(n, _) => (self.amb.globals.get(n).cloned().unwrap_or_default(), false),
+                Ty::Global(n, _) => (self.anywhere(f, *n).unwrap_or_default(), false),
                 Ty::GoName(n, ..) => (self.go_defs(f, *n), false),
                 Ty::Qual(q, name, _) => (self.qual(f, *q, *name), false),
                 Ty::Index(o, Some(name)) => {
@@ -2128,8 +2155,14 @@ impl<'g, 'a> Eval<'g, 'a> {
                     Some((_, Some(t))) => self.ty(f, *t, env),
                     Some(_) => match func.ctx {
                         Some(c) => {
-                            let v = self.expected(f, c);
-                            self.param_of(v, i as u32)
+                            let wanted = self.expected(f, c);
+                            // A function can end up being what is wanted of itself.
+                            if wanted == v || !self.enter() {
+                                return self.unknown;
+                            }
+                            let p = self.param_of(wanted, i as u32);
+                            self.depth -= 1;
+                            p
                         }
                         None => self.unknown,
                     },
@@ -2333,6 +2366,19 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let ds = self.amb.lib[&I_ARGUMENTS].clone();
                 self.named(&ds, &[])
             }
+            Ex::InView(v, n) => {
+                let v = self.ex(f, *v);
+                if self.lookup(v, *n).hits.is_empty()
+                    && let Some(e) = self.auto(f, *n)
+                {
+                    return self.exported_value(e);
+                }
+                self.member_value(v, *n)
+            }
+            Ex::Global(n) if let Some(e) = self.auto(f, *n) => {
+                let v = self.exported_value(e);
+                if v == self.unknown { self.ext } else { v }
+            }
             Ex::Global(n) => match self.amb.globals.get(n).or_else(|| self.amb.lib.get(n)) {
                 Some(ds) => {
                     let v = self.exported_value(Exported::Defs(ds.clone()));
@@ -2398,6 +2444,10 @@ impl<'g, 'a> Eval<'g, 'a> {
             Ex::Elem(o) => {
                 let v = self.ex(f, *o);
                 self.elem(v)
+            }
+            Ex::Shown(o) => {
+                let v = self.ex(f, *o);
+                self.shown(v)
             }
             Ex::Await(o) => {
                 let v = self.ex(f, *o);
@@ -2659,8 +2709,8 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             Ty::Global(n, args) => {
                 let a = self.tys(f, args, env);
-                match self.amb.globals.get(n) {
-                    Some(ds) => self.named(ds, &a),
+                match self.anywhere(f, *n) {
+                    Some(ds) => self.named(&ds, &a),
                     None => {
                         let v = self.global_ty(*n, &a);
                         match self.amb.lib.get(n) {
@@ -3674,6 +3724,12 @@ impl<'g, 'a> Eval<'g, 'a> {
     fn props(&mut self, f: u32, call: ExId) -> V<'a> {
         let facts = self.facts(f);
         let Ex::Call(c, args, targs) = &facts.exs[call as usize] else { return self.unknown };
+        // A component in a file of its own.
+        if let Some(g) = self.resolve(f, Target::Ex(*c)).0.first().copied()
+            && self.def(g).kind == Kind::Component
+        {
+            return self.facts(g.file).props.map_or(self.ext, |p| self.ex(g.file, p));
+        }
         let v = self.ex(f, *c);
         let props = match *v.0 {
             _ if matches!(facts.exs[*c as usize], Ex::Tag(_)) => v,
@@ -4648,6 +4704,21 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
         }
         false
+    }
+
+    /// Vue: markup reads a `Ref` as what it holds.
+    fn shown(&mut self, v: V<'a>) -> V<'a> {
+        match *v.0 {
+            N::Inst(d, _) if self.facts(d.file).defs[d.def as usize].name.ends_with("Ref") => {
+                if self.lookup(v, name("value")).hits.is_empty() { v } else { self.member_value(v, name("value")) }
+            }
+            N::Inter(vs) => vs.iter().copied().find(|x| self.shown(*x) != *x).map_or(v, |x| self.shown(x)),
+            N::Union(vs) => {
+                let vs = vs.iter().map(|x| self.shown(*x)).collect();
+                self.union(vs)
+            }
+            _ => v,
+        }
     }
 
     fn member_value(&mut self, v: V<'a>, name: Name) -> V<'a> {

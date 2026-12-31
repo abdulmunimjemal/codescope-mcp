@@ -130,15 +130,20 @@ fn read(path: &str, text: &str, inner: bool) -> FileFacts {
 }
 
 fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFacts {
-    let mut st = SourceType::from_path(path).unwrap_or_else(|_| SourceType::tsx());
+    let mut markup = crate::markup::read(path, text);
+    let code = markup.as_mut().map(|m| std::mem::take(&mut m.code));
+    let text = code.as_deref().unwrap_or(text);
+    let mut st = markup.as_ref().map_or_else(|| SourceType::from_path(path).unwrap_or_else(|_| SourceType::tsx()), |m| m.kind);
     if st.is_javascript() {
         st = st.with_jsx(true);
     }
-    let opts = ParseOptions { preserve_parens: false, ..ParseOptions::default() };
+    let opts = ParseOptions { preserve_parens: false, allow_return_outside_function: markup.is_some(), ..ParseOptions::default() };
     let ret = Parser::new(allocator, text, st).with_options(opts).parse();
-    let is_module = ret.module_record.as_ref().is_some_and(|m| m.has_module_syntax);
+    let is_module = markup.is_some() || ret.module_record.as_ref().is_some_and(|m| m.has_module_syntax);
     let program = allocator_ref(allocator, ret.program);
-    let checked = !inner && ret.diagnostics.is_empty() && !path.ends_with(".d.ts");
+    // Two scripts of one component may import the same thing.
+    let one = markup.as_ref().is_none_or(|m| m.scripts.len() < 2);
+    let checked = !inner && one && ret.diagnostics.is_empty() && !path.ends_with(".d.ts");
     let sem = SemanticBuilder::new().with_check_syntax_error(checked).build(program);
     let twice = sem.diagnostics.iter().filter(|d| d.message.contains("already been declared")).map(|d| {
         let at = d.labels.iter().map(|l| l.offset()).max().unwrap_or(0) as u32;
@@ -184,6 +189,9 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
         exported: false,
         depth: 0,
         has_jsx: false,
+        markup: None,
+        view: None,
+        declared: vec![],
     };
     x.f.exs.push(Ex::Unknown);
     x.f.exs.push(Ex::Prim);
@@ -209,7 +217,10 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
         }
     }
     x.f.is_module = is_module;
-    x.visit_program(program);
+    match markup {
+        Some(m) => x.component(path, m, program),
+        None => x.visit_program(program),
+    }
     if inner {
         // Everything in there can be imported, said or not, unless `export = x` says what.
         let whole = nm("module.exports");
@@ -291,6 +302,11 @@ struct X<'s> {
     /// Function/class/block nesting: 0 is module level.
     depth: u32,
     has_jsx: bool,
+    markup: Option<crate::markup::Markup>,
+    /// Vue: where markup finds a name the script does not declare: props, or an object's `methods`.
+    view: Option<ExId>,
+    /// Vue: objects that name props by what they accept: `{ size: Number }`.
+    declared: Vec<ShapeIx>,
 }
 
 impl<'s> X<'s> {
@@ -340,7 +356,237 @@ impl<'s> X<'s> {
         }
     }
 
+    /// A Vue, Svelte or Astro file: a component around everything that runs when one is made.
+    fn component<'a>(&mut self, path: &str, mut m: crate::markup::Markup, program: &Program<'a>) {
+        let stem = path.rsplit('/').next().unwrap_or(path).rsplit_once('.').map_or(path, |s| s.0);
+        let end = self.text.len() as u32;
+        self.exported = true;
+        let d = self.new_def(stem, Kind::Component, 0, Span::new(0, end), None);
+        self.exported = false;
+        self.f.defs[d as usize].body = Some(0);
+        self.f.component = Some(d);
+        self.f.scripts = m.scripts.iter().map(|s| (s.start, s.end)).collect();
+        self.f.quiet.extend(&m.quiet);
+        self.f.unchecked |= !m.typed;
+        let sym = self.f.syms.len() as u32;
+        self.f.syms.push(Sym { name: stem.into(), src: SymSrc::Typed(TY_UNKNOWN), defs: vec![d], narrowed: false });
+        self.f.exports.push((nm("default"), Export::Sym(sym)));
+        self.kind_at.extend(m.tags.iter().map(|t| (*t, RefKind::Jsx)));
+        if m.dialect == crate::markup::Dialect::Vue {
+            self.vue_view(d, program);
+        }
+        for s in &program.body {
+            let at = s.span().start;
+            let export = matches!(s, Statement::ExportDefaultDeclaration(_));
+            let once = !export && (m.script_at(at).is_some_and(|s| s.once) || s.is_module_declaration());
+            self.cur = (!once).then_some(d);
+            self.markup = None;
+            // `export let size` is a prop.
+            if let Statement::ExportDeclaration(e) = s
+                && m.dialect == crate::markup::Dialect::Svelte
+                && !m.script_at(at).is_some_and(|s| s.once)
+            {
+                self.cur = Some(d);
+                self.visit_declaration(&e.declaration);
+                continue;
+            }
+            self.markup = Some(m);
+            self.visit_statement(s);
+            let Some(back) = self.markup.take() else { return };
+            m = back;
+        }
+        self.f.props = self.view.filter(|_| m.dialect == crate::markup::Dialect::Vue);
+        if let Some(Ex::This(ThisCtx::Shape(v))) = self.view.map(|v| self.f.exs[v as usize].clone()) {
+            // The third of what `vue_view` puts there.
+            self.f.props = self.f.shapes[v as usize].spreads.get(2).copied();
+        }
+        if m.dialect != crate::markup::Dialect::Vue {
+            self.f.props = self.typed_props(&m, program);
+        }
+        self.cur = Some(d);
+        self.given_props(&m);
+        // Of the script, unless the code around it has a name of its own like that.
+        for (a, b) in m.short {
+            let n = &self.text[a as usize..b as usize];
+            let mut named = self.sc.symbol_ids().filter(|s| self.sc.symbol_name(*s) == n);
+            if let (Some(s), None) = (named.next(), named.next())
+                && self.sc.get_root_binding(n.into()) == Some(s)
+            {
+                let e = self.ex(Ex::Sym(s.index() as u32));
+                self.push_ref(Target::Ex(e), RefKind::Use, a);
+            }
+        }
+        self.cur = None;
+    }
+
+    /// Svelte: `let { a }: T = $props()`, `export let a`. Astro: the type `Props`.
+    fn typed_props(&mut self, m: &crate::markup::Markup, program: &Program) -> Option<ExId> {
+        if m.dialect == crate::markup::Dialect::Astro {
+            let s = self.sc.get_root_binding("Props".into())?.index() as u32;
+            let t = self.ty(Ty::Sym(s, Box::new([])));
+            return Some(self.ex(Ex::As(t)));
+        }
+        let mut members = vec![];
+        for s in &program.body {
+            match s {
+                Statement::VariableDeclaration(v) => {
+                    for d in &v.declarations {
+                        if let Some(Expression::CallExpression(c)) = &d.init
+                            && c.callee_name() == Some("$props")
+                            && let Some(t) = &d.type_annotation
+                        {
+                            let t = self.lower_ty(&t.type_annotation);
+                            return Some(self.ex(Ex::As(t)));
+                        }
+                    }
+                }
+                Statement::ExportDeclaration(e) if !m.script_at(e.span.start).is_some_and(|s| s.once) => {
+                    let Declaration::VariableDeclaration(v) = &e.declaration else { continue };
+                    for b in v.declarations.iter().filter_map(|d| d.id.get_binding_identifier()) {
+                        let def = Self::sym_ix(b).and_then(|s| self.f.syms[s as usize].defs.first().copied());
+                        members.push(Member {
+                            name: nm(&b.name),
+                            is_static: false,
+                            accessor: false,
+                            optional: true,
+                            def,
+                            ty: None,
+                            ex: None,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if members.is_empty() {
+            return None;
+        }
+        let ix = self.f.shapes.len() as u32;
+        self.f.shapes.push(Shape { members, open: true, line: 1, ..Shape::default() });
+        Some(self.ex(Ex::Obj(ix)))
+    }
+
+    /// `<Button :kind="x">`: read as `Button({ kind })`.
+    fn given_props(&mut self, m: &crate::markup::Markup) {
+        let mut last = None;
+        for a in &m.attrs {
+            let shape = match last {
+                Some((t, s)) if t == a.tag => s,
+                _ => {
+                    let tag = &self.text[a.tag.0 as usize..a.tag.1 as usize];
+                    let mut parts = tag.split('.');
+                    let first = parts.next().unwrap_or("");
+                    if m.is_local(nm(first), a.tag.0) {
+                        continue;
+                    }
+                    let c = match self.sc.get_root_binding(first.into()) {
+                        Some(s) => Ex::Sym(s.index() as u32),
+                        None => Ex::Global(nm(first)),
+                    };
+                    let mut c = self.ex(c);
+                    for p in parts {
+                        c = self.ex(Ex::Member(c, nm(p)));
+                    }
+                    let s = self.shape_at(a.tag.0);
+                    self.f.shapes[s as usize].open = true;
+                    let me = self.ex(Ex::Obj(s));
+                    let call = self.ex(Ex::Call(c, Box::new([me]), Box::new([])));
+                    self.give(me, Ctx::Attrs(call), u32::MAX);
+                    last = Some((a.tag, s));
+                    s
+                }
+            };
+            self.push_ref(Target::Key(shape, nm(&a.name)), RefKind::Key, a.pos);
+        }
+    }
+
+    fn vue_view(&mut self, me: DefIx, program: &Program) {
+        for s in &program.body {
+            let e = match s {
+                Statement::ExportDefaultDeclaration(e) => e.declaration.as_expression(),
+                Statement::ExpressionStatement(e) => Some(&e.expression),
+                Statement::VariableDeclaration(v) => v.declarations.first().and_then(|d| d.init.as_ref()),
+                _ => None,
+            };
+            let Some(e) = e.map(strip) else { continue };
+            if !matches!(s, Statement::ExportDefaultDeclaration(_)) {
+                let macros = |e: &Expression| matches!(e, Expression::CallExpression(c) if c.callee_name().is_some_and(|n| matches!(n, "defineProps" | "withDefaults")));
+                if macros(e) {
+                    self.view = Some(self.lower(e));
+                }
+                continue;
+            }
+            // `export default {..}`, `defineComponent({..})`
+            let o = match e {
+                Expression::ObjectExpression(o) => o,
+                Expression::CallExpression(c) => match c.arguments.last().and_then(|a| a.as_expression()).map(strip) {
+                    Some(Expression::ObjectExpression(o)) => o,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let all = self.shape_at(o.span.start);
+            self.f.shapes[all as usize].owner = Some(me);
+            for p in &o.properties {
+                if let ObjectPropertyKind::ObjectProperty(p) = p
+                    && p.key.static_name().is_some_and(|n| n == "props")
+                    && let Expression::ObjectExpression(o) = strip(&p.value)
+                {
+                    let s = self.shape_at(o.span.start);
+                    self.declared.push(s);
+                }
+            }
+            let all = self.ex(Ex::Obj(all));
+            let mut spreads = vec![];
+            for n in ["methods", "computed", "props"] {
+                spreads.push(self.ex(Ex::Member(all, nm(n))));
+            }
+            for n in ["setup", "data"] {
+                let f = self.ex(Ex::Member(all, nm(n)));
+                spreads.push(self.ex(Ex::Call(f, Box::new([]), Box::new([]))));
+            }
+            let ix = self.f.shapes.len() as u32;
+            self.f.shapes.push(Shape { spreads, open: true, line: 1, ..Shape::default() });
+            self.view = Some(self.ex(Ex::This(ThisCtx::Shape(ix))));
+            // `this` has more on it than is written down.
+            self.f.unchecked = true;
+        }
+    }
+
+    /// `this` in a method of object literal `s`.
+    fn this_in(&self, s: ShapeIx) -> ThisCtx {
+        match self.view.map(|v| &self.f.exs[v as usize]) {
+            Some(Ex::This(view)) => *view,
+            _ => ThisCtx::Shape(s),
+        }
+    }
+
+    /// Vue: what a name in markup is when the script declares none like it.
+    fn in_view(&mut self, i: &IdentifierReference) -> Option<ExId> {
+        let v = self.view.filter(|_| self.in_vue(i.span.start))?;
+        Some(self.ex(Ex::InView(v, nm(&i.name))))
+    }
+
+    /// Is this a name the markup itself declares?
+    fn is_local(&self, i: &IdentifierReference) -> bool {
+        self.markup.as_ref().is_some_and(|m| m.is_local(nm(&i.name), i.span.start))
+    }
+
+    /// `$count` in Svelte: the store `count`.
+    fn store(&self, i: &IdentifierReference) -> Option<SymIx> {
+        self.markup.as_ref().filter(|m| m.dialect == crate::markup::Dialect::Svelte)?;
+        let n = i.name.strip_prefix('$').filter(|n| !n.is_empty())?;
+        self.sc.get_root_binding(n.into()).map(|s| s.index() as u32)
+    }
+
+    fn in_vue(&self, pos: u32) -> bool {
+        self.markup.as_ref().is_some_and(|m| m.dialect == crate::markup::Dialect::Vue && m.script_at(pos).is_none())
+    }
+
     fn sym_of(&self, r: &IdentifierReference) -> Option<SymIx> {
+        if self.is_local(r) {
+            return None;
+        }
         let id = r.reference_id.get()?;
         self.sc.get_reference(id).symbol_id().map(|s| s.index() as u32)
     }
@@ -843,6 +1089,8 @@ impl<'s> X<'s> {
         {
             let s = self.spec(js(&s.value));
             self.ex(Ex::Module(s))
+        } else if let Some(e) = self.vue_macro(c) {
+            e
         } else {
             let callee = self.lower(&c.callee);
             let targs = self.lower_targs(&c.type_arguments);
@@ -853,6 +1101,27 @@ impl<'s> X<'s> {
         };
         self.ex_memo.insert((c.span.start, c.span.end), id);
         id
+    }
+
+    /// `defineProps<T>()` is a `T`, and `withDefaults(p, ..)` what `p` is.
+    fn vue_macro(&mut self, c: &CallExpression) -> Option<ExId> {
+        let me = self.f.component?;
+        let Expression::Identifier(i) = &c.callee else { return None };
+        match i.name.as_str() {
+            "withDefaults" => Some(self.lower(c.arguments.first()?.as_expression()?)),
+            "defineProps" => {
+                if let Some(t) = c.type_arguments.as_ref().and_then(|t| t.params.first()) {
+                    let t = self.lower_ty(t);
+                    return Some(self.ex(Ex::As(t)));
+                }
+                let Expression::ObjectExpression(o) = strip(c.arguments.first()?.as_expression()?) else { return None };
+                let s = self.shape_at(o.span.start);
+                self.f.shapes[s as usize].owner = Some(me);
+                self.declared.push(s);
+                Some(self.ex(Ex::Obj(s)))
+            }
+            _ => None,
+        }
     }
 
     fn lower_construct(&mut self, n: &NewExpression) -> ExId {
@@ -886,9 +1155,16 @@ impl<'s> X<'s> {
             | Expression::JSXElement(_)
             | Expression::JSXFragment(_) => EX_PRIM,
             Expression::Identifier(i) => match self.sym_of(i) {
-                Some(s) => self.ex(Ex::Sym(s)),
+                Some(s) => {
+                    let e = self.ex(Ex::Sym(s));
+                    if self.in_vue(i.span.start) { self.ex(Ex::Shown(e)) } else { e }
+                }
                 None if i.name == "undefined" => EX_NIL,
-                None => self.ex(Ex::Global(nm(&i.name))),
+                None if self.is_local(i) || self.store(i).is_some() => EX_UNKNOWN,
+                None => match self.in_view(i) {
+                    Some(e) => self.ex(Ex::Shown(e)),
+                    None => self.ex(Ex::Global(nm(&i.name))),
+                },
             },
             Expression::ThisExpression(_) => self.ex(Ex::This(self.this)),
             Expression::Super(_) => self.ex(Ex::Super(self.this)),
@@ -1405,6 +1681,10 @@ impl<'s> X<'s> {
     }
 
     fn finish(mut self) -> FileFacts {
+        for s in &self.declared {
+            // `Number` is what `size` accepts, not what it is.
+            self.f.shapes[*s as usize].members.iter_mut().for_each(|m| m.ex = None);
+        }
         // References to plain locals can never point at a definition.
         let syms = &self.f.syms;
         let exs = &self.f.exs;
@@ -1664,7 +1944,8 @@ impl<'a> Visit<'a> for X<'_> {
     fn visit_object_expression(&mut self, o: &ObjectExpression<'a>) {
         let shape = self.shape_at(o.span.start);
         let owner = self.owner_def(shape);
-        let prev = std::mem::replace(&mut self.this, ThisCtx::Shape(shape));
+        let mine = self.this_in(shape);
+        let prev = std::mem::replace(&mut self.this, mine);
         let outer = prev;
         for p in &o.properties {
             match p {
@@ -1675,7 +1956,7 @@ impl<'a> Visit<'a> for X<'_> {
                     self.visit_expression(&s.argument);
                 }
                 ObjectPropertyKind::MethodProperty(m) => {
-                    self.this = ThisCtx::Shape(shape);
+                    self.this = mine;
                     let Some(name) = self.literal_key(shape, &m.key) else {
                         self.visit_function(&m.value, ScopeFlags::Function);
                         continue;
@@ -1739,7 +2020,7 @@ impl<'a> Visit<'a> for X<'_> {
                         self.visit_property_key(&p.key);
                     }
                     if let Expression::FunctionExpression(f) = &p.value {
-                        self.this = ThisCtx::Shape(shape);
+                        self.this = mine;
                         self.kind_at.insert((f.span.start, u32::MAX), RefKind::Use);
                     }
                     if def.is_some_and(|d| self.f.defs[d as usize].kind == Kind::Method) {
@@ -2117,7 +2398,7 @@ impl<'a> Visit<'a> for X<'_> {
                     let mut def = None;
                     if is_fn_like(ex) || matches!(strip(ex), Expression::ObjectExpression(_)) {
                         let kind = if is_fn_like(ex) { Kind::Function } else { Kind::Variable };
-                        let d = self.new_def("default", kind, ex.span().start, e.span, None);
+                        let d = self.f.component.unwrap_or_else(|| self.new_def("default", kind, ex.span().start, e.span, None));
                         self.f.defs[d as usize].exported = true;
                         if let Expression::ObjectExpression(o) = strip(ex) {
                             let s = self.shape_at(o.span.start);
@@ -2324,13 +2605,19 @@ impl<'a> Visit<'a> for X<'_> {
     }
 
     fn visit_identifier_reference(&mut self, i: &IdentifierReference<'a>) {
-        let s = self.sym_of(i);
+        if self.is_local(i) {
+            return;
+        }
+        let s = self.sym_of(i).or_else(|| self.store(i));
         let is_type = i.reference_id.get().is_some_and(|r| {
             let f = self.sc.get_reference(r).flags();
             f.is_type() && !f.is_value()
         });
         let kind = if is_type { RefKind::Type } else { self.role(i.span) };
-        let ex = self.ex(s.map_or(Ex::Global(nm(&i.name)), Ex::Sym));
+        let ex = match self.in_view(i).filter(|_| s.is_none()) {
+            Some(e) => e,
+            None => self.ex(s.map_or(Ex::Global(nm(&i.name)), Ex::Sym)),
+        };
         self.push_ref(Target::Ex(ex), kind, i.span.start);
     }
 

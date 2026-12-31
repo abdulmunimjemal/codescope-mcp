@@ -90,6 +90,10 @@ pub enum Ex {
     Call(ExId, Box<[ExId]>, Box<[TyId]>),
     New(ExId, Box<[ExId]>, Box<[TyId]>),
     Await(ExId),
+    /// Vue: a name in markup no script declares: a member of `.0`, or else a global.
+    InView(ExId, Name),
+    /// Vue: what markup sees of it, which is the `.value` of a `Ref`.
+    Shown(ExId),
     /// One element of an iterable (`for (const x of xs)`).
     Elem(ExId),
     Array(Box<[ExId]>),
@@ -201,6 +205,8 @@ pub enum Kind {
     Function,
     Method,
     Class,
+    /// A whole Vue, Svelte or Astro file: what a tag of its name makes.
+    Component,
     Interface,
     Type,
     Enum,
@@ -217,6 +223,7 @@ impl Kind {
             Kind::Function => "function",
             Kind::Method => "method",
             Kind::Class => "class",
+            Kind::Component => "component",
             Kind::Interface => "interface",
             Kind::Type => "type",
             Kind::Enum => "enum",
@@ -510,6 +517,11 @@ pub struct FileFacts {
     pub specs: Vec<Str>,
     pub py: bool,
     pub go: bool,
+    /// Of a Vue, Svelte or Astro file: the component, and where its scripts are. The rest is markup.
+    pub component: Option<DefIx>,
+    /// What it takes, as a value with a member for each.
+    pub props: Option<ExId>,
+    pub scripts: Vec<(u32, u32)>,
     /// Go: part of a plain build on this machine, and of one with some tags.
     pub built: bool,
     pub may_be_built: bool,
@@ -586,6 +598,10 @@ impl FileFacts {
         self.ctxs.shrink_to_fit();
         self.given.shrink_to_fit();
         self
+    }
+
+    pub fn in_markup(&self, pos: u32) -> bool {
+        self.component.is_some() && !self.scripts.iter().any(|s| s.0 <= pos && pos < s.1)
     }
 
     /// Go: is this only a stand-in for a type another file declares?

@@ -32,7 +32,7 @@ pub fn ref_name(f: &FileFacts, r: &Ref) -> Option<Name> {
     match r.target {
         Target::Ex(e) => match &f.exs[e as usize] {
             Ex::Sym(s) => Some(name(&f.syms[*s as usize].name)),
-            Ex::Member(_, n) | Ex::Global(n) | Ex::IndexBy(_, n) | Ex::Fixture(n) | Ex::Field(_, n) => Some(*n),
+            Ex::Member(_, n) | Ex::InView(_, n) | Ex::Global(n) | Ex::IndexBy(_, n) | Ex::Fixture(n) | Ex::Field(_, n) => Some(*n),
             _ => None,
         },
         Target::Ty(t) => match &f.tys[t as usize] {
