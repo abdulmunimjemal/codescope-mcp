@@ -214,7 +214,7 @@ impl Lang {
 
     /// Can functions be declared elsewhere for a type that is there already, and be
     /// called as if they were its own? The other things only C# has go by this too.
-    fn extends(self) -> bool {
+    pub fn extends(self) -> bool {
         self == Lang::CSharp
     }
 
@@ -575,6 +575,8 @@ pub struct Unit {
     pub sees: Option<Vec<Str>>,
     /// The names of packages it uses.
     pub packages: Vec<Str>,
+    /// It is for the old .NET Framework alone, which has more than .NET has now.
+    pub old: bool,
 }
 
 /// What the readers of all these languages share.

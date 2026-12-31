@@ -822,11 +822,12 @@ fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
         let _ = writeln!(out, "  {n} {how}: {}", some(&of, if all { usize::MAX } else { 3 }));
     }
     if tests.len() <= 12 && !tests.is_empty() {
-        let (go, rest): (Vec<_>, Vec<_>) = tests.iter().partition(|h| g.facts(h.file).go);
+        let (classes, rest): (Vec<_>, Vec<_>) = tests.iter().partition(|h| g.facts(h.file).nom.is_some());
+        let (go, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).go);
         let (py, js): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).py);
         let js: Vec<&str> = js.iter().map(|h| g.path(h.file)).collect();
         let cmds = [command(&g.p.root, &js), (!py.is_empty()).then(|| pytest(g, &py))];
-        cmds.into_iter().flatten().chain(go_test(g, &go)).for_each(|c| {
+        cmds.into_iter().flatten().chain(go_test(g, &go)).chain(dotnet_test(g, &classes)).for_each(|c| {
             let _ = writeln!(out, "  {c}");
         });
     }
@@ -925,6 +926,33 @@ fn go_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
         let _ = write!(cmd, "go test {}", dirs.join(" "));
         if names.len() <= 8 && hs.iter().all(|h| !h.names.is_empty()) {
             let _ = write!(cmd, " -run '^({})$'", names.join("|"));
+        }
+        out.push(cmd);
+    }
+    out
+}
+
+/// One `dotnet test` for each project file, by the classes the tests are in.
+fn dotnet_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
+    let mut by_project: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for h in tests.iter().filter(|h| g.path(h.file).ends_with(".cs")) {
+        let is_project = |d: &Path| {
+            let all = std::fs::read_dir(g.p.root.join(d)).into_iter().flatten().flatten();
+            all.map(|e| e.file_name()).any(|n| n.to_string_lossy().ends_with(".csproj"))
+        };
+        let Some(dir) = Path::new(g.path(h.file)).ancestors().skip(1).find(|d| is_project(d)) else { continue };
+        let dir = dir.to_string_lossy().into_owned();
+        let f = g.facts(h.file);
+        let classes = f.defs.iter().filter(|d| d.kind == Kind::Test).filter_map(|d| f.defs.get(d.owner.or(d.parent)? as usize));
+        by_project.entry(if dir.is_empty() { ".".into() } else { dir }).or_default().extend(classes.map(|c| c.name.to_string()));
+    }
+    let mut out = vec![];
+    for (dir, mut classes) in by_project {
+        classes.sort_unstable();
+        classes.dedup();
+        let mut cmd = format!("dotnet test {dir}");
+        if (1..=8).contains(&classes.len()) {
+            let _ = write!(cmd, " --filter \"{}\"", classes.iter().map(|c| format!("FullyQualifiedName~{c}")).collect::<Vec<_>>().join("|"));
         }
         out.push(cmd);
     }

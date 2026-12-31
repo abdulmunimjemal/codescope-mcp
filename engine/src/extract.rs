@@ -1879,6 +1879,7 @@ pub fn is_test_path(p: &str) -> bool {
         || file.ends_with("_test.py")
         || file == "conftest.py"
         || dirs.split('/').any(|d| matches!(d, "test" | "tests" | "__tests__" | "e2e" | "spec" | "testing"))
+        || file.ends_with(".cs") && (file.ends_with("Tests.cs") || dirs.split('/').any(|d| d.ends_with("Tests") || d.ends_with(".Test")))
 }
 
 /// `it`, `test.only`, `describe.each(...)`: the name everything hangs off.

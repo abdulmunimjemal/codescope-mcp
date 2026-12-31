@@ -21,6 +21,12 @@ static LEADING: std::sync::LazyLock<FxHashSet<u64>> = std::sync::LazyLock::new(|
     include_str!("../std_cs.txt").lines().map(path).flat_map(|p| (1..=p.len()).map(move |k| key(&p[..k]))).collect()
 });
 
+/// The members of the types in `std.cs`, with those they inherit: `space.type`arity|names`.
+static MEMBERS: std::sync::LazyLock<FxHashMap<u64, FxHashSet<Name>>> = std::sync::LazyLock::new(|| {
+    let row = |l: &'static str| l.split_once('|').map(|(t, all)| (key(&parts(t)), all.split(' ').map(name).collect()));
+    include_str!("../std_members.txt").lines().filter_map(row).collect()
+});
+
 const NONE: u32 = u32::MAX;
 
 #[derive(Default)]
@@ -35,6 +41,8 @@ pub struct More {
     units: Vec<At>,
     /// Paths that lead to a space of the project.
     own_ways: FxHashSet<u64>,
+    /// All that library types are known to have.
+    has: FxHashMap<Id, &'static FxHashSet<Name>>,
 }
 
 #[derive(Default)]
@@ -49,6 +57,7 @@ struct At {
     /// The packages it and those it sees use, and the parts of their names.
     said: Vec<Str>,
     packages: Vec<Vec<Name>>,
+    old: bool,
     /// Each word of those, as a space may be called.
     roots: FxHashSet<Name>,
 }
@@ -112,6 +121,7 @@ impl More {
             let to = &mut m.units[at];
             to.common.extend(n.common.iter().map(|c| (i, c.clone())));
             to.said.extend(u.packages.iter().cloned());
+            to.old |= u.old;
         }
         let under = |dir: &str, path: &str| dir.is_empty() || path.strip_prefix(dir).is_some_and(|r| r.starts_with('/') || r.is_empty());
         let unit = |units: &[At], path: &str| {
@@ -181,8 +191,8 @@ impl More {
             for c in n.common.iter().filter(|_| mine && to != NONE) {
                 m.units[to as usize].common.push((i, c.clone()));
             }
-            for (t, ty) in n.types.iter().enumerate().filter(|(_, t)| t.partial) {
-                // Its name with those of all it is in.
+            // The name of a type with those of all it is in.
+            let full = |ty: &Type| {
                 let mut path = vec![ty.name];
                 let mut at = n.scopes[ty.scope as usize];
                 while let Some(o) = at.ty {
@@ -190,9 +200,15 @@ impl More {
                     at = n.scopes[n.types[o as usize].scope as usize];
                 }
                 path.reverse();
-                let mut whole = parts(&n.spaces[at.space as usize].path);
-                whole.extend(path);
-                groups.entry((to, key(&whole))).or_default().push((i, t as Ix));
+                [parts(&n.spaces[at.space as usize].path), path].concat()
+            };
+            for (t, ty) in n.types.iter().enumerate().filter(|(_, t)| mine && t.partial || !mine && t.open) {
+                let id = (i, t as Ix);
+                if mine {
+                    groups.entry((to, key(&full(ty)))).or_default().push(id);
+                } else if let Some(all) = MEMBERS.get(&key(&full(ty))) {
+                    m.has.insert(id, all);
+                }
             }
             for f in &n.added {
                 let space = n.scopes[n.funs[*f as usize].scope as usize].space;
@@ -236,6 +252,53 @@ impl More {
 impl<'w, 'g> Eval<'w, 'g> {
     // ── What is seen from where ───────────────────────────────────────────
 
+    /// Notes what `check` needs to tell what an edit took away, where nothing is sure by itself.
+    pub fn note(&mut self, f: u32, i: u32, what: R, found: &Found, out: &mut Links) {
+        let n = self.w.nom(f);
+        let own = self.w.own as u32;
+        let alone = |t: Ix| match &n.tys[t as usize] {
+            T::Path(p, _, s) if p.len() == 1 => Some((p[0], *s)),
+            _ => None,
+        };
+        let name = match what {
+            R::Ty(t, _) => alone(t),
+            R::New(e) => match &n.exs[e as usize] {
+                E::New(t, _) => match n.tys[*t as usize] {
+                    T::Or(a, _) => alone(a),
+                    _ => alone(*t),
+                },
+                _ => None,
+            },
+            R::Ex(e) => if let E::Name(n, s) = n.exs[e as usize] { Some((n, s)) } else { None },
+            _ => None,
+        };
+        let added = |s: &Self, h: &Hit| matches!(h.what, What::Fun(g) if s.fun((h.file, g)).on.is_some());
+        let given = match name {
+            Some((n, s)) if found.hits.is_empty() => self.is_listed(f, self.w.nom(f).scopes[s as usize].space, n),
+            Some(_) => found.hits.iter().all(|h| h.file >= own),
+            None => !found.hits.is_empty() && found.hits.iter().all(|h| h.file >= own && added(self, h)),
+        };
+        if given {
+            out.given.push((f, i));
+        }
+        if let R::Call(e) = what
+            && found.hits.is_empty()
+            && found.unknown
+        {
+            let hits: Vec<Hit> = self.ways(f, e).0.into_iter().map(|((file, i), env)| Hit { file, what: What::Fun(i), env, private: false }).collect();
+            let mut said = Links::default();
+            self.misfit(f, i, e, &Found { hits, ..Default::default() }, &mut said);
+            out.doubts.extend(said.misfits);
+        }
+    }
+
+    /// May `t` itself have an `n` that is not written down?
+    pub fn may_have(&self, t: Id, n: Name) -> bool {
+        let more = &self.w.more;
+        let old = || more.unit_of.get(self.f as usize).and_then(|u| more.units.get(*u as usize)).is_some_and(|u| u.old);
+        self.typ(t).open && more.has.get(&t).is_none_or(|all| all.contains(&n) || old())
+    }
+
     /// Is all known of what space `at`, going by `path`, holds?
     fn is_known(&self, u: Option<&At>, at: u64, path: &[Name]) -> bool {
         if LISTED.contains_key(&at) {
@@ -274,7 +337,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             let mut first = true;
             loop {
                 let mut l = Level { path: path.clone(), ..Default::default() };
-                l.open = !path.is_empty() && unit.is_some_and(|u| u.packages.iter().any(|p| p.iter().zip(&path).all(|(a, b)| a == b)));
+                l.open = !path.is_empty() && !LISTED.contains_key(&key(&path)) && unit.is_some_and(|u| u.packages.iter().any(|p| p.iter().zip(&path).all(|(a, b)| a == b)));
                 if std::mem::take(&mut first) {
                     let common = unit.into_iter().flat_map(|u| &u.common).filter(|_| path.is_empty()).map(|(_, i)| i);
                     for im in sp.imports.iter().chain(common) {
@@ -325,6 +388,12 @@ impl<'w, 'g> Eval<'w, 'g> {
         let v = self.view(f, space);
         let listed = |k: u64| LISTED.get(&k).is_some_and(|l| l.contains(&n));
         v.levels.iter().any(|l| l.open || listed(key(&l.path)) || l.stars.iter().any(|(k, known)| !known || listed(*k)))
+    }
+
+    /// Is there an `n` in a space of the library seen from there?
+    fn is_listed(&mut self, f: u32, space: Ix, n: Name) -> bool {
+        let listed = |k: u64| LISTED.get(&k).is_some_and(|l| l.contains(&n));
+        self.view(f, space).levels.iter().any(|l| listed(key(&l.path)) || l.stars.iter().any(|s| listed(s.0)))
     }
 
     /// Type `n`, going by the spaces around and what they take in.
@@ -511,7 +580,11 @@ impl<'w, 'g> Eval<'w, 'g> {
                     Own::F(t) => (t.0, self.fun(*t).tparams.get(*i as usize)),
                 };
                 let said = b.and_then(|b| b.1).map(|b| &self.w.nom(f).tys[b as usize]);
-                matches!(said, Some(T::Path(p, ..)) if p.last() == Some(&name("ValueType")))
+                let value = |t: &T| matches!(t, T::Path(p, ..) if p.last() == Some(&name("ValueType")));
+                match said {
+                    Some(T::Both(all)) => all.iter().any(|t| value(&self.w.nom(f).tys[*t as usize])),
+                    t => t.is_some_and(value),
+                }
             }
             _ => false,
         }
@@ -826,6 +899,7 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// `x.foo` that is added to the type of `x`: a value, or a function handed on.
     pub fn added_found(&mut self, f: u32, v: &V, n: Name, found: &mut Found) {
         if !self.w.more.added.contains_key(&n) {
+            found.absent = found.absent && !self.may_add(f, n);
             return;
         }
         let mut all = self.added(f, n, v, false);
@@ -1625,8 +1699,21 @@ impl<'w, 'g> Eval<'w, 'g> {
         if !supers.1 || !matches!(ty.sort, Sort::Class | Sort::Abstract) {
             return;
         }
-        for (up, env) in ups.iter().filter(|u| u.0.0 < own) {
+        // What a class it is based on says it is, that one has to see to.
+        let mut faces: FxHashSet<Id> = FxHashSet::default();
+        for (p, b) in parts.iter().flat_map(|p| w.nom(p.0).types[p.1 as usize].bases.iter().map(|b| (p.0, *b))) {
+            if let V::Inst(b, _) = self.ty(p, b)
+                && self.typ(b).sort == Sort::Interface
+            {
+                faces.extend(self.supers(b).0.iter().map(|s| s.0));
+            }
+        }
+        for (up, env) in ups.iter() {
             let abst = self.typ(*up);
+            let face = abst.sort == Sort::Interface;
+            if face && !faces.contains(up) || up.0 >= own && (!face || abst.open) {
+                continue;
+            }
             if abst.sort == Sort::Class || abst.delegate || abst.sort == Sort::Abstract && ty.sort == Sort::Abstract {
                 continue;
             }
@@ -1654,6 +1741,11 @@ impl<'w, 'g> Eval<'w, 'g> {
                             continue;
                         }
                         named |= parts.contains(s);
+                        // It has to be public, unless it says whose it is.
+                        let hidden = m.private || matches!(m.what, What::Fun(i) if self.fun((s.0, i)).kept);
+                        if face && hidden && m.of.is_none() {
+                            continue;
+                        }
                         let meant = m
                             .of
                             .is_none_or(|o| matches!(self.ty(s.0, o), V::Inst(i, _) if i == *up) || matches!(self.ty(s.0, o), V::Out(_)));

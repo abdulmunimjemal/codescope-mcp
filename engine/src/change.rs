@@ -6,7 +6,7 @@ use crate::disk::Disk;
 use crate::facts::*;
 use crate::git::{self, FileChange, moved};
 use crate::graph::{Graph, Node, ref_name, title};
-use crate::link::{Gid, is_script};
+use crate::link::{Gid, Misfit, is_script};
 use crate::project::{Cache, Parsed, Project, Times, build, parse_text, read, supported};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::Path;
@@ -320,7 +320,10 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
 
     // The project's folder as it was, for what is looked up there and not in the sources.
     let mut was: FxHashMap<std::path::PathBuf, Option<Vec<u8>>> = FxHashMap::default();
-    let says = |p: &str| p.ends_with(".json") || matches!(p.rsplit('/').next(), Some("go.mod" | "go.work"));
+    let says = |p: &str| {
+        [".json", ".csproj", ".props", ".targets"].iter().any(|e| p.ends_with(e))
+            || matches!(p.rsplit('/').next(), Some("go.mod" | "go.work"))
+    };
     let configs: Vec<&str> = changes.iter().filter_map(|c| c.old.as_deref()).filter(|p| says(p)).collect();
     let texts = git::show(&root, &commit, &configs)?;
     for c in &changes {
@@ -759,7 +762,7 @@ fn broken(
             }
             continue;
         }
-        if !seen.insert((nf, nr)) {
+        if !seen.insert((nf, nr)) || bad_calls.iter().any(|b| b.at == (nf, nr)) {
             continue;
         }
         let kept = now.is_some_and(|n| g.def(n).name == og.def(e.to).name);
@@ -985,9 +988,10 @@ fn bad_calls(g: &Graph, og: &Graph, changed: &[Changed], pairs: &[Pair]) -> Vec<
 
 /// Python calls that do not fit now and did before, or are new.
 fn python_calls(g: &Graph, og: &Graph, pairs: &[Pair]) -> Vec<BadCall> {
-    if g.p.links.misfits.is_empty() {
+    if g.p.links.misfits.is_empty() && g.p.links.doubts.is_empty() {
         return vec![];
     }
+    let old_ix: FxHashMap<&str, u32> = og.p.own().iter().enumerate().map(|(i, f)| (f.path.as_str(), i as u32)).collect();
     let by_old: FxHashMap<u32, &Pair> = pairs.iter().filter_map(|p| Some((p.old?.0, p))).collect();
     let now_ix: FxHashMap<&str, u32> = g.p.own().iter().enumerate().map(|(i, f)| (f.path.as_str(), i as u32)).collect();
     let mut before: FxHashSet<(u32, u32, String)> = FxHashSet::default();
@@ -1004,7 +1008,22 @@ fn python_calls(g: &Graph, og: &Graph, pairs: &[Pair]) -> Vec<BadCall> {
         }
         often.entry(t).or_insert_with(|| (0, og.uses(m.to).count())).0 += 1;
     }
-    let ours = g.p.links.misfits.iter().filter(|m| {
+    // C#: something from a package might take it, but until now it was ours that did.
+    let was_ours = |m: &&Misfit| {
+        let line = g.rf(m.at).line;
+        let olds = match pairs.iter().find(|p| p.new.is_some_and(|n| n.0 == m.at.0)) {
+            Some(p) => p.old.map(|o| o.0),
+            None => old_ix.get(g.path(m.at.0)).copied(),
+        };
+        let Some(of) = olds else { return false };
+        let same = |r: &Ref| nom_word(r).is_some() && nom_word(r) == nom_word(g.rf(m.at));
+        let at = pairs.iter().find(|p| p.new.is_some_and(|n| n.0 == m.at.0));
+        og.facts(of).refs.iter().enumerate().any(|(i, r)| {
+            let there = at.map_or(Some(r.line), |p| moved(&p.change.hunks, r.line));
+            same(r) && there == Some(line) && og.targets(of, i as u32).any(|t| og.title(t) == g.title(m.to))
+        })
+    };
+    let ours = g.p.links.misfits.iter().chain(g.p.links.doubts.iter().filter(was_ours)).filter(|m| {
         let (line, t) = (m.line.unwrap_or(g.rf(m.at).line), g.title(m.to));
         // One odd call may be a test of the error; many mean something here is not understood.
         !before.contains(&(m.at.0, line, t.clone()))
@@ -1355,6 +1374,9 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
             }
         }
     }
+    for p in pairs {
+        names.extend(taken_away(g, og, p).into_iter().filter(|u| !told.contains(&u.0)));
+    }
     // Languages of classes: the linker has found them already.
     let usual: FxHashSet<Name> = og.p.links.undeclared.iter().filter_map(|u| nom_word(og.rf(*u))).collect();
     for p in pairs {
@@ -1373,6 +1395,40 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
     names.sort_by_key(|n| (n.0.0, g.rf(n.0).line));
     names.dedup_by(|a, b| (a.0.0, g.rf(a.0).line, &a.1) == (b.0.0, g.rf(b.0).line, &b.1));
     (no_members(g, og, pairs, broken, |l| &l.absent), names)
+}
+
+/// C#: what a dropped `using` gave. Something else that is not known here might give
+/// it as well, but then it had two meanings before.
+fn taken_away(g: &Graph, og: &Graph, p: &Pair) -> Vec<Undeclared> {
+    let (Some((of, _)), Some((nf, text))) = (p.old, p.new) else { return vec![] };
+    let imports = |g: &Graph, f: u32| -> Vec<(String, Option<Name>)> {
+        let all = g.facts(f).nom.iter().filter(|n| n.lang.extends()).flat_map(|n| &n.spaces);
+        all.flat_map(|s| s.imports.iter().map(|i| (i.path.to_string(), i.name))).collect()
+    };
+    let (was, is) = (imports(og, of), imports(g, nf));
+    if is.len() >= was.len() || !is.iter().all(|i| was.contains(i)) {
+        return vec![];
+    }
+    let given = |g: &Graph, f: u32| -> Vec<u32> {
+        let all = &g.p.links.given;
+        all[all.partition_point(|u| u.0 < f)..].iter().take_while(|u| u.0 == f).map(|u| u.1).collect()
+    };
+    let had: FxHashSet<Name> = given(og, of).into_iter().filter_map(|i| nom_word(og.rf((of, i)))).collect();
+    let has: FxHashSet<u32> = given(g, nf).into_iter().collect();
+    // One that had no meaning anybody could tell is not missed.
+    let vague: FxHashSet<Name> = (0..og.facts(of).refs.len() as u32)
+        .filter(|i| og.is_possible(of, *i) && og.p.links.given.binary_search(&(of, *i)).is_err())
+        .filter_map(|i| nom_word(og.rf((of, i))))
+        .collect();
+    let l = &g.p.links;
+    let refs = g.facts(nf).refs.iter().enumerate();
+    let gone = refs.filter(|(i, r)| {
+        let i = *i as u32;
+        nom_word(r).is_some_and(|n| had.contains(&n) && !vague.contains(&n))
+            && !has.contains(&i)
+            && [&l.possible, &l.absent, &l.inherited].iter().any(|all| all.binary_search(&(nf, i)).is_ok())
+    });
+    gone.map(|(i, r)| ((nf, i as u32), word_at(text, r.pos).to_string(), None)).collect()
 }
 
 fn nom_word(r: &Ref) -> Option<Name> {
@@ -1420,7 +1476,12 @@ fn no_members(
         let all = list(&g.p.links);
         for u in all[all.partition_point(|u| u.0 < f)..].iter().take_while(|u| u.0 == f) {
             let line = g.rf(*u).line;
-            if fresh(p.change, line)
+            // C#: what a dropped `using` brought is missed on lines the change did not write.
+            let had = || {
+                let o = p.old.map(|o| og.facts(o.0)).filter(|o| o.nom.as_ref().is_some_and(|n| n.lang.extends()));
+                o.is_some_and(|o| o.refs.iter().any(|r| nom_word(r).is_some() && nom_word(r) == nom_word(g.rf(*u))))
+            };
+            if (fresh(p.change, line) || had())
                 && strict(g, f)
                 && !g.facts(f).excused.contains(&line)
                 && !told.contains(u)

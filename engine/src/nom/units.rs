@@ -8,6 +8,8 @@ use crate::disk::Disk;
 use crate::link::File;
 use std::path::{Path, PathBuf};
 
+const NEWEST: &str = "net10.0";
+
 /// What an SDK imports for every file when `ImplicitUsings` is on.
 const COMMON: &str = "System System.IO System.Linq System.Collections.Generic System.Threading System.Threading.Tasks System.Net.Http";
 const HOST: &str = "Microsoft.Extensions.Configuration Microsoft.Extensions.DependencyInjection Microsoft.Extensions.Hosting \
@@ -50,7 +52,7 @@ pub fn read(root: &Path, files: &[File], disk: &Disk) -> Vec<(String, Arc<FileFa
         for p in projects {
             let mut all = Said { disk, props: FxHashMap::default(), parts: vec![], unsure: false };
             let set = |s: &mut Said, k: &str, v: &str| _ = s.props.insert(k.to_ascii_lowercase(), v.to_owned());
-            set(&mut all, "TargetFramework", "net10.0");
+            set(&mut all, "TargetFramework", NEWEST);
             set(&mut all, "MSBuildProjectName", p.trim_end_matches(".csproj"));
             set(&mut all, "MSBuildProjectDirectory", &at.to_string_lossy());
             let own = at.join(&p);
@@ -321,7 +323,12 @@ impl Said<'_> {
         }
         r.n.common = common;
         let sees = if self.unsure { None } else { Some(sees) };
-        r.n.unit = Some(Unit { dir: dir.into(), name: name_of.into(), sees, packages });
+        let said = |p: &str| self.props.get(p).map_or("", |v| v);
+        let targets = [said("targetframeworks"), said("targetframework")].into_iter().find(|t| !t.is_empty()).unwrap_or("");
+        let is_old = |t: &str| t.trim().strip_prefix("net").is_some_and(|v| v.chars().all(|c| c.is_ascii_digit()));
+        let old = targets.split(';').filter(|t| !t.trim().is_empty()).all(is_old)
+            || targets == NEWEST && said("targetframeworkversion").starts_with('v');
+        r.n.unit = Some(Unit { dir: dir.into(), name: name_of.into(), sees, packages, old });
         r.done()
     }
 }

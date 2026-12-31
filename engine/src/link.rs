@@ -78,6 +78,10 @@ pub struct Links {
     pub strays: Vec<(Gid, u32)>,
     /// Python: calls that do not fit what they call, and why.
     pub misfits: Vec<Misfit>,
+    /// C#: calls that fit nothing of ours by that name, where something unknown may fit.
+    pub doubts: Vec<Misfit>,
+    /// C#: names, and functions added to a type, that the .NET library gives.
+    pub given: Vec<(u32, u32)>,
     /// References to a member that one half of a union does not have.
     pub partial: Vec<(u32, u32)>,
     /// Calls of what may be ours or something from outside.
@@ -544,6 +548,8 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
     out.undeclared.sort_unstable();
     out.doubtful.sort_unstable();
     out.misfits.sort_unstable();
+    out.doubts.sort_unstable();
+    out.given.sort_unstable();
     out.partial.sort_unstable();
     out.mixed.sort_unstable();
     out.inherited.sort_unstable();

@@ -161,6 +161,8 @@ pub fn link(files: &[File], own: usize, out: &mut Links) {
             out.possible.extend(p.possible);
             out.absent.extend(p.absent);
             out.undeclared.extend(p.undeclared);
+            out.doubts.extend(p.doubts);
+            out.given.extend(p.given);
             out.inherited.extend(p.inherited);
             out.misfits.extend(p.misfits);
             out.strays.extend(p.strays);
@@ -310,6 +312,9 @@ impl<'w, 'g> Eval<'w, 'g> {
             for g in found.hits.iter().flat_map(|h| self.defs_of(h)).filter(|g| g.file < own) {
                 out.edges.push(Edge { file: f, rf: i, to: g });
             }
+            if self.w.lang.extends() {
+                self.note(f, i, what, &found, out);
+            }
             if found.hits.is_empty() {
                 let alone = match what {
                     R::Ex(e) => matches!(n.exs[e as usize], E::Name(..)),
@@ -363,6 +368,10 @@ impl<'w, 'g> Eval<'w, 'g> {
             R::Ty(t, upto) => return self.lacks_inner(f, t, upto),
             R::New(e) => match &n.exs[e as usize] {
                 E::New(t, _) => match &n.tys[*t as usize] {
+                    T::Or(a, b) => {
+                        let count = if let T::Path(p, ..) = &n.tys[*a as usize] { p.len() as u32 } else { 1 };
+                        return [*a, *b].iter().all(|t| self.is_undeclared(f, R::Ty(*t, count)));
+                    }
                     T::Path(p, _, s) if p.len() == 1 => (p, *s),
                     T::Path(p, ..) => return self.lacks_inner(f, *t, p.len() as u32),
                     _ => return false,
@@ -381,13 +390,13 @@ impl<'w, 'g> Eval<'w, 'g> {
             return false;
         }
         let around = self.around(f, scope);
-        around.iter().all(|a| !matches!(a, What::Type(t) if !self.closed((f, *t)))) && self.find_type(f, scope, path).is_none()
+        around.iter().all(|a| !matches!(a, What::Type(t) if !self.closed((f, *t), path[0]))) && self.find_type(f, scope, path).is_none()
     }
 
-    /// Is every type inside `t`, or inside what it is based on, known?
-    fn closed(&mut self, t: Id) -> bool {
+    /// Is every type inside `t`, or inside what it is based on, known, if it is called `n`?
+    fn closed(&mut self, t: Id, n: Name) -> bool {
         let up = self.supers(t);
-        up.2 && !up.0.iter().any(|(s, _)| (s.0 as usize) >= self.w.own && self.typ(*s).open)
+        up.2 && !up.0.iter().any(|(s, _)| (s.0 as usize) >= self.w.own && self.may_have(*s, n))
     }
 
     /// `Outer.Inner`: is `Outer` ours, and without an `Inner`?
@@ -395,7 +404,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         let T::Path(path, _, scope) = &self.w.nom(f).tys[t as usize] else { return false };
         let up = &path[..upto as usize - 1];
         let Some(V::Static(o)) = self.find_type(f, *scope, up) else { return false };
-        (o.0 as usize) < self.w.own && !self.typ(o).open && self.closed(o) && self.inner(o, path[upto as usize - 1]).is_none()
+        (o.0 as usize) < self.w.own && !self.typ(o).open && self.closed(o, path[upto as usize - 1]) && self.inner(o, path[upto as usize - 1]).is_none()
     }
 
     /// May this import bring along something called `n` that is not known?
@@ -1128,7 +1137,9 @@ impl<'w, 'g> Eval<'w, 'g> {
         if hits.iter().any(|h| !h.private) {
             hits.retain(|h| !h.private);
         }
-        Found { absent: hits.is_empty() && supers.1 && (t.0 as usize) < self.w.own, hits, unknown: false, open: !supers.1 }
+        let more = self.w.lang.extends();
+        let open = if more { !supers.2 || supers.0.iter().any(|s| self.may_have(s.0, n)) } else { !supers.1 };
+        Found { absent: hits.is_empty() && !open && (more || (t.0 as usize) < self.w.own), hits, unknown: false, open }
     }
 
     fn member(&mut self, v: &V, n: Name) -> Found {
