@@ -2812,7 +2812,11 @@ impl<'w, 'a> Infer<'w, 'a> {
                         self.ex(*o, NEVER);
                     }
                     self.pattern(*pat, t, 0);
-                    out = if got == Some(NEVER) { NEVER } else { UNIT };
+                    out = match out {
+                        _ if got == Some(NEVER) => NEVER,
+                        UNKNOWN => UNKNOWN,
+                        _ => UNIT,
+                    };
                 }
                 Stmt::Ex(e, semi) => {
                     if let E::Soft(_, path, words, _) = &self.w.rs(self.f).exs[*e as usize] {
@@ -2829,6 +2833,9 @@ impl<'w, 'a> Infer<'w, 'a> {
                         t
                     } else if out == NEVER {
                         NEVER
+                    } else if out == UNKNOWN || self.see(t) == UNKNOWN {
+                        // `abort!(..);` may be one that never comes back.
+                        UNKNOWN
                     } else {
                         UNIT
                     };

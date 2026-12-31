@@ -569,7 +569,7 @@ pub struct Traits {
     pub unknown: bool,
 }
 
-const STD_MACROS: [Name; 38] = [
+const STD_MACROS: &[Name] = &[
     name("pin"),
     name("ready"),
     name("join"),
@@ -608,6 +608,38 @@ const STD_MACROS: [Name; 38] = [
     name("is_x86_feature_detected"),
     name("is_aarch64_feature_detected"),
     name("format_args"),
+    name("cfg"),
+    name("cfg_select"),
+    name("column"),
+    name("compile_error"),
+    name("concat_bytes"),
+    name("const_format_args"),
+    name("file"),
+    name("include"),
+    name("include_bytes"),
+    name("line"),
+    name("log_syntax"),
+    name("module_path"),
+    name("option_env"),
+    name("stringify"),
+    name("trace_macros"),
+    name("derive"),
+    name("derive_const"),
+    name("test"),
+    name("bench"),
+    name("test_case"),
+    name("global_allocator"),
+    name("alloc_error_handler"),
+    name("cfg_accessible"),
+    name("cfg_eval"),
+    name("is_arm_feature_detected"),
+    name("is_riscv_feature_detected"),
+    name("is_powerpc_feature_detected"),
+    name("is_powerpc64_feature_detected"),
+    name("is_s390x_feature_detected"),
+    name("is_loongarch_feature_detected"),
+    name("is_mips_feature_detected"),
+    name("is_mips64_feature_detected"),
 ];
 
 /// Lookups for one question before cycles are cut short.
