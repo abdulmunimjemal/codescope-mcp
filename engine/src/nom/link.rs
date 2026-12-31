@@ -445,6 +445,13 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
             return;
         }
+        if self.w.lang.extends()
+            && let E::Call(_, _, given) = &n.exs[e as usize]
+            && !given.is_empty()
+            && !all.clone().any(|h| matches!(h.what, What::Fun(i) if self.fun((h.file, i)).tparams.len() == given.len()))
+        {
+            return;
+        }
         if n.named.contains_key(&e) {
             return self.misnamed(f, r, e, found, out);
         }
@@ -513,7 +520,11 @@ impl<'w, 'g> Eval<'w, 'g> {
         })?;
         let p = self.takes_at(w, i, rest);
         let place = if given.len() > 1 { format!("argument {} is ", i + 1) } else { "passes ".into() };
-        match (self.say(&given[i]), self.say(&p)) {
+        let (mut v, mut to) = (self.say(&given[i]), self.say(&p));
+        if v == to && self.w.lang.extends() {
+            (v, to) = (self.say_all(&given[i]), self.say_all(&p));
+        }
+        match (v, to) {
             (Some(v), Some(p)) if v != p => Some(format!("{place}`{v}`, not `{p}`")),
             _ => None,
         }
@@ -1880,7 +1891,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                     return Some(SAME);
                 }
                 let V::Inst(u, _) = self.bound(v) else { return Some(SAME) };
-                self.loose |= self.supers(u).0.iter().any(|s| s.0.0 >= own && Some(s.0) != root);
+                self.loose |= self.supers(u).0.iter().any(|s| s.0.0 >= own && Some(s.0) != root && self.may_be(s.0, *t));
                 // Of the library, what is written down says what it is.
                 let could = u.0 < own && !self.supers(u).2;
                 self.maybe(could)

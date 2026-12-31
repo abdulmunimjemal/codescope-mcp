@@ -51,7 +51,8 @@ static class Names {
     /// The names of what it has that is not said, or not in all its ways.
     static HashSet<string> Besides(INamedTypeSymbol says, INamedTypeSymbol real) {
         var said = All(says).Select(Shape).ToHashSet();
-        return [.. All(real).Where(m => !said.Contains(Shape(m))).Select(m => m.Name)];
+        var kinds = says.AllInterfaces.Concat(Bases(says)).Select(b => b.MetadataName).ToHashSet();
+        return [.. All(real).Where(m => !said.Contains(Shape(m))).Select(m => m.Name), .. real.AllInterfaces.Concat(Bases(real)).Select(b => b.MetadataName).Where(b => !kinds.Contains(b))];
     }
 
     /// A member by its name and types.

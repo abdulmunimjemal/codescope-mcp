@@ -21,7 +21,7 @@ static LEADING: std::sync::LazyLock<FxHashSet<u64>> = std::sync::LazyLock::new(|
     include_str!("../std_cs.txt").lines().map(path).flat_map(|p| (1..=p.len()).map(move |k| key(&p[..k]))).collect()
 });
 
-/// Of each type in `std.cs`, the members it has besides, or in more ways: `space.type`arity|names`.
+/// Of each type in `std.cs`, the members it has besides, or in more ways, and what else it is: `space.type`arity|names`.
 static MEMBERS: std::sync::LazyLock<FxHashMap<u64, FxHashSet<Name>>> = std::sync::LazyLock::new(|| {
     let row = |l: &'static str| l.split_once('|').map(|(t, all)| (key(&parts(t)), all.split(' ').map(name).collect()));
     include_str!("../std_members.txt").lines().filter_map(row).collect()
@@ -213,7 +213,7 @@ impl More {
                 path.reverse();
                 [parts(&n.spaces[at.space as usize].path), path].concat()
             };
-            for (t, ty) in n.types.iter().enumerate().filter(|(_, t)| mine && t.partial || !mine && t.open) {
+            for (t, ty) in n.types.iter().enumerate().filter(|(_, t)| !mine || t.partial) {
                 let id = (i, t as Ix);
                 if mine {
                     groups.entry((to, key(&full(ty)))).or_default().push(id);
@@ -321,6 +321,18 @@ impl<'w, 'g> Eval<'w, 'g> {
         let more = &self.w.more;
         let old = || more.unit_of.get(self.f as usize).and_then(|u| more.units.get(*u as usize)).is_some_and(|u| u.old);
         self.typ(t).open && more.has.get(&t).is_none_or(|all| all.contains(&n) || old())
+    }
+
+    /// May library type `t` be a `p` in a way that is not written down?
+    pub fn may_be(&self, t: Id, p: Id) -> bool {
+        !self.w.lang.extends() || self.w.more.has.get(&t).is_none_or(|all| all.contains(&self.typ(p).name))
+    }
+
+    /// The type of `v` with its type arguments.
+    pub fn say_all(&self, v: &V) -> Option<String> {
+        let V::Inst(_, a) = v else { return self.say(v) };
+        let of: Option<Vec<String>> = a.iter().map(|v| self.say_all(v)).collect();
+        Some(format!("{}<{}>", self.say(v)?, of?.join(", ")))
     }
 
     /// Is all known of what space `at`, going by `path`, holds?
@@ -1728,12 +1740,15 @@ impl<'w, 'g> Eval<'w, 'g> {
             return;
         }
         // What a class it is based on says it is, that one has to see to.
-        let (mut faces, mut seen): (FxHashSet<Id>, FxHashSet<Id>) = Default::default();
-        for (p, b) in parts.iter().flat_map(|p| w.nom(p.0).types[p.1 as usize].bases.iter().map(|b| (p.0, *b))) {
-            let V::Inst(b, _) = self.ty(p, b) else { continue };
+        let (mut faces, mut seen): (FxHashMap<Id, Id>, FxHashSet<Id>) = Default::default();
+        for (p, b) in parts.iter().flat_map(|p| w.nom(p.0).types[p.1 as usize].bases.iter().map(|b| (*p, *b))) {
+            let V::Inst(b, _) = self.ty(p.0, b) else { continue };
             let all = self.supers(b);
+            for (s, _) in &all.0 {
+                faces.entry(*s).or_insert(p);
+            }
             match self.typ(b).sort {
-                Sort::Interface => faces.extend(all.0.iter().map(|s| s.0)),
+                Sort::Interface => {}
                 // An abstract one may leave its own kind to others, but not an interface.
                 Sort::Abstract => seen.extend(all.0.iter().map(|s| s.0).filter(|s| self.typ(*s).sort == Sort::Interface)),
                 _ => seen.extend(all.0.iter().map(|s| s.0)),
@@ -1742,9 +1757,9 @@ impl<'w, 'g> Eval<'w, 'g> {
         for (up, env) in ups.iter() {
             let abst = self.typ(*up);
             let face = abst.sort == Sort::Interface;
-            if face && !faces.contains(up) || seen.contains(up) {
-                continue;
-            }
+            // Said of the part that says it is one.
+            let Some(t) = faces.get(up).copied().filter(|_| !seen.contains(up)) else { continue };
+            let ty = self.typ(t);
             if abst.sort == Sort::Class || abst.delegate || abst.sort == Sort::Abstract && ty.sort == Sort::Abstract {
                 continue;
             }
