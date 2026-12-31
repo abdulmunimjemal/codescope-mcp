@@ -14,6 +14,8 @@ use std::rc::Rc;
 
 /// Lines per list before the rest is only counted.
 const SHORT: usize = 25;
+/// Test files that are named. They are also what the command runs.
+const FEW: usize = 8;
 
 /// Source text, read when a line has to be shown.
 pub struct Texts<'p> {
@@ -810,16 +812,16 @@ pub fn tests(c: &Check, g: &Graph, all: bool) -> String {
         } else {
             "none reaches this change through calls this tool can follow"
         };
-        return format!("\nTESTS: {why}\n") + &loading(g, &c.loading_tests, all);
+        return format!("\nTESTS: {why}\n") + &loading(g, &c.loading_tests, c.tests.len(), all);
     }
     format!("\nTESTS TO RUN: {}, likeliest first\n", plural(c.tests.len(), "file"))
         + &test_list(g, &c.tests, all)
-        + &loading(g, &c.loading_tests, all)
+        + &loading(g, &c.loading_tests, c.tests.len(), all)
 }
 
 fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
     let mut out = String::new();
-    let limit = if all { usize::MAX } else { SHORT };
+    let limit = if all { usize::MAX } else { FEW };
     let (direct, around): (Vec<_>, Vec<_>) = tests.iter().partition(|h| h.silent.is_none());
     for h in direct.iter().take(limit) {
         let how = match (h.distance, h.via) {
@@ -837,7 +839,7 @@ fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
         out.push('\n');
     }
     if direct.len() > limit {
-        let _ = writeln!(out, "  … {} more", direct.len() - limit);
+        let _ = writeln!(out, "  and {} more, less likely (`all` lists them)", direct.len() - limit);
     }
     let mut ways: Vec<crate::change::Silent> = vec![];
     for w in around.iter().filter_map(|h| h.silent) {
@@ -857,31 +859,45 @@ fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
         };
         let _ = writeln!(out, "  {n} {how}: {}", some(&of, if all { usize::MAX } else { 3 }));
     }
-    if tests.len() <= 12 && !tests.is_empty() {
-        let (classes, rest): (Vec<_>, Vec<_>) = tests.iter().partition(|h| g.facts(h.file).nom.is_some());
+    let first = if direct.is_empty() { &around } else { &direct };
+    let first: Vec<&crate::change::TestHit> = first.iter().copied().take(FEW).collect();
+    if !first.is_empty() {
+        if first.len() < tests.len() {
+            let _ = writeln!(out, "  Run {} first:", if first.len() == 1 { "this" } else { "these" });
+        }
+        let (classes, rest): (Vec<_>, Vec<_>) = first.iter().copied().partition(|h| g.facts(h.file).nom.is_some());
         let (java, dotnet): (Vec<_>, Vec<_>) = classes.into_iter().partition(|h| g.path(h.file).ends_with(".java"));
         let (go, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).go);
         let (py, js): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).py);
-        let js: Vec<&str> = js.iter().map(|h| g.path(h.file)).collect();
-        let cmds = [command(&g.p.root, &js), (!py.is_empty()).then(|| pytest(g, &py))];
+        let cmds = crate::runner::javascript(g, &js).into_iter().chain((!py.is_empty()).then(|| pytest(g, &py)));
         let classes = java_test(g, &java).into_iter().chain(dotnet_test(g, &dotnet));
-        cmds.into_iter().flatten().chain(go_test(g, &go)).chain(classes).for_each(|c| {
+        cmds.chain(go_test(g, &go)).chain(classes).for_each(|c| {
             let _ = writeln!(out, "  {c}");
         });
     }
     out
 }
 
-fn loading(g: &Graph, files: &[u32], all: bool) -> String {
+/// `sure`: how many tests are known to run it. With enough of them the rest is only counted.
+fn loading(g: &Graph, files: &[u32], sure: usize, all: bool) -> String {
     if files.is_empty() {
         return String::new();
+    }
+    if sure > FEW && !all {
+        return format!(
+            "  {} it without a call into it that was found\n",
+            match files.len() {
+                1 => "1 other test file loads".to_string(),
+                n => format!("{n} other test files load"),
+            }
+        );
     }
     let v: Vec<&str> = files.iter().map(|f| g.path(*f)).collect();
     format!(
         "  {} {} this code, but no call into it was found: {}\n",
         plural(v.len(), "other test file"),
         if v.len() == 1 { "loads" } else { "load" },
-        some(&v, if all { usize::MAX } else { 6 })
+        some(&v, if all { usize::MAX } else { 3 })
     )
 }
 
@@ -902,7 +918,7 @@ pub fn tests_of(p: &Project, what: &str, all: bool) -> String {
         };
         let _ = writeln!(out, "{}: {n}", describe(&g, *d));
         out += &test_list(&g, &tests, all);
-        out += &loading(&g, &loaded, all);
+        out += &loading(&g, &loaded, tests.len(), all);
     }
     if found.len() > 5 {
         let _ = writeln!(out, "… {} more definitions match `{what}`: use file:name", found.len() - 5);
@@ -919,10 +935,15 @@ fn pytest(g: &Graph, tests: &[&crate::change::TestHit]) -> String {
         _ if has("pdm.lock") => "pdm run pytest",
         _ => "python -m pytest",
     };
+    if crate::runner::is_unittest(g, tests) {
+        let files: Vec<&str> = tests.iter().map(|h| g.path(h.file)).collect();
+        return format!("python -m unittest {}", files.join(" "));
+    }
     let mut out = run.to_string();
+    let many = tests.iter().map(|h| h.names.len()).sum::<usize>() > 12;
     for h in tests {
         let total = g.facts(h.file).defs.iter().filter(|d| d.kind == Kind::Test).count();
-        if h.names.is_empty() || h.names.len() > 6 || h.names.len() == total {
+        if many || h.names.is_empty() || h.names.len() > 6 || h.names.len() == total {
             let _ = write!(out, " {}", g.path(h.file));
         } else {
             h.names.iter().for_each(|n| {
@@ -1041,51 +1062,17 @@ fn dotnet_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
     for (project, mut names) in by_project {
         names.sort_unstable();
         names.dedup();
+        if names.len() > FEW {
+            names.iter_mut().for_each(|n| *n = n.split('.').next().unwrap_or(n).to_string());
+            names.dedup();
+        }
         let mut cmd = format!("dotnet test {project}");
-        if (1..=8).contains(&names.len()) {
+        if (1..=2 * FEW).contains(&names.len()) {
             let _ = write!(cmd, " --filter \"{}\"", names.iter().map(|c| format!("FullyQualifiedName~{c}")).collect::<Vec<_>>().join("|"));
         }
         out.push(cmd);
     }
     out
-}
-
-/// How this project runs single test files, when package.json makes it plain.
-fn command(root: &Path, files: &[&str]) -> Option<String> {
-    let first = root.join(files.first()?);
-    let mut dir = first.parent()?;
-    loop {
-        if let Ok(b) = std::fs::read(dir.join("package.json"))
-            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b)
-        {
-            let has = |n: &str| ["dependencies", "devDependencies"].iter().any(|k| v[*k].get(n).is_some());
-            let run = if has("vitest") {
-                "npx vitest run"
-            } else if has("jest") {
-                "npx jest"
-            } else if has("mocha") {
-                "npx mocha"
-            } else if has("ava") {
-                "npx ava"
-            } else {
-                ""
-            };
-            if !run.is_empty() {
-                let here = dir.strip_prefix(root).ok()?.to_string_lossy().to_string();
-                let rel: Vec<&str> =
-                    files.iter().filter_map(|f| f.strip_prefix(here.as_str())).map(|f| f.trim_start_matches('/')).collect();
-                if rel.len() != files.len() {
-                    return None;
-                }
-                let cd = if here.is_empty() { String::new() } else { format!("cd {here} && ") };
-                return Some(format!("{cd}{run} {}", rel.join(" ")));
-            }
-        }
-        if dir == root {
-            return None;
-        }
-        dir = dir.parent()?;
-    }
 }
 
 /// Each problem as a line that stays the same while other lines move.
