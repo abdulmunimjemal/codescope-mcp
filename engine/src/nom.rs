@@ -600,8 +600,8 @@ pub struct Nom {
     pub added: Vec<Ix>,
     /// Of a file that stands for a unit of the project, such as a `.csproj`.
     pub unit: Option<Unit>,
-    /// Lines kept only where a symbol is set that not every build has: from, to, and which.
-    pub dim: Vec<(u32, u32, Name)>,
+    /// Lines that hang on a symbol not every build has: from, to, which, and whether it was taken as set.
+    pub dim: Vec<(u32, u32, Name, bool)>,
     /// Some of it was not understood.
     pub broken: bool,
     /// What may be a type written with its space, as in `a.b.C.d()`.

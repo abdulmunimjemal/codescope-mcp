@@ -548,6 +548,15 @@ impl<'w, 'g> Eval<'w, 'g> {
         if n.named.contains_key(&e) {
             return self.misnamed(f, r, e, found, out);
         }
+        // Something of which only the name is known may be added to it, and take this.
+        if let (true, E::Call(c, ..)) = (self.w.lang.extends(), &n.exs[e as usize])
+            && let E::Member(o, name) = n.exs[*c as usize]
+        {
+            let v = self.ex(f, o);
+            if self.may_take(f, name, &v) {
+                return;
+            }
+        }
         let types = if let (true, E::Call(_, _, given)) = (self.w.lang.extends(), &n.exs[e as usize]) { given.len() } else { 0 };
         let mut takes: Vec<(u32, Option<u32>)> = vec![];
         let mut alike: Vec<Way> = vec![];
@@ -558,7 +567,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             if types > 0 && fun.tparams.len() != types {
                 continue;
             }
-            if !self.w.is_full((h.file, 0)) {
+            if !self.w.is_full((h.file, 0)) || self.w.lang.extends() && self.is_one_of_more((h.file, i)) {
                 return;
             }
             if arity(fun, args.len()) {

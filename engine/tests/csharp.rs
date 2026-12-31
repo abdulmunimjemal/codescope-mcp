@@ -329,6 +329,54 @@ fn what_is_not_known_is_not_said() {
 }
 
 #[test]
+fn what_other_overloads_take() {
+    let r = one(
+        "",
+        &[(
+            "A.cs",
+            r#"using System.Numerics;
+using System.Globalization;
+
+namespace A;
+
+public class Wide { public int Width => 1; }
+public class Tall { public int Height => 1; }
+public readonly struct Mark { public static implicit operator Mark(uint n) => new(); public static implicit operator string(Mark m) => ""; }
+
+public static class Use
+{
+    static void On(Action<Tall> f) { }
+    static void On(Action<Wide> f) { }
+    static int Parse(this string s) => 1;
+    static T Num<T>(string s, NumberStyles n, IFormatProvider p) where T : INumberBase<T> => T.Parse(s, n, p);
+    static int Len(string s) => s.Length;
+    static int Row(IQueryable<(int Index, string Item)> q) => 1;
+    static int Sum(ReadOnlySpan<int> s) => 1;
+    static void Put(Mark m) { }
+    static void Made(Func<string, int> f) { }
+    public static void All(string name, int open, IQueryable<string> q, ArraySegment<int> part, Mark? mark)
+    {
+        On(w => Console.WriteLine(w.Width));
+        On(t => Console.WriteLine(t.Height));
+        var head = open < 0 ? name : name[..open];
+        Len(head[(open + 1)..^1]);
+        Row(q.Index());
+        Sum(part);
+        Put(0);
+        if (mark is not null) Len(mark);
+        Made(s => { if (s == "") throw new Exception(); else throw new IOException(); });
+        ThreadPool.UnsafeQueueUserWorkItem(static w => Console.WriteLine(w.Width), new Wide(), preferLocal: false);
+    }
+}
+"#,
+        )],
+    );
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    r.edit("A.cs", "static int Len(string s) => s.Length;", "static int Len(string s, int k) => s.Length;");
+    assert!(section(&r.check(), "CALLS THAT DO NOT FIT").contains("A.cs:26"), "{}", r.check());
+}
+
+#[test]
 fn one_name_in_two_units() {
     let project = |refs: &str| {
         format!(

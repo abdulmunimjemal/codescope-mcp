@@ -130,9 +130,9 @@ fn holds(cond: &str) -> bool {
 }
 
 /// The lines around which an `#if` asks for something only the project can say.
-fn dim(text: &str) -> Vec<(u32, u32, Name)> {
+fn dim(text: &str) -> Vec<(u32, u32, Name, bool)> {
     const PLAIN: [&str; 8] = ["NET", "DEBUG", "TRACE", "RELEASE", "true", "false", "__", "WINDOWS"];
-    let (mut out, mut around): (Vec<(u32, u32, Name)>, Vec<Vec<usize>>) = Default::default();
+    let (mut out, mut around): (Vec<(u32, u32, Name, bool)>, Vec<Vec<usize>>) = Default::default();
     let mut here: Vec<&str> = vec![];
     for (i, l) in text.lines().enumerate().filter(|l| l.1.trim_start().starts_with('#')) {
         let rest = l.trim_start()[1..].trim();
@@ -142,13 +142,13 @@ fn dim(text: &str) -> Vec<(u32, u32, Name)> {
             "if" | "elif" => {
                 let words =
                     cond.split("//").next().unwrap_or("").split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty());
-                let words = words.filter(|w| !here.contains(w) && !PLAIN.iter().any(|p| w.starts_with(p)) && is_set(w));
+                let words = words.filter(|w| !here.contains(w) && !(is_set(w) && PLAIN.iter().any(|p| w.starts_with(p))));
                 if w == "if" {
                     around.push(vec![]);
                 }
                 for w in words {
                     around.last_mut().into_iter().for_each(|a| a.push(out.len()));
-                    out.push((i as u32 + 1, u32::MAX, nm(w)));
+                    out.push((i as u32 + 1, u32::MAX, nm(w), is_set(w)));
                 }
             }
             "endif" => around.pop().into_iter().flatten().for_each(|k| out[k].1 = i as u32 + 1),
@@ -1077,7 +1077,8 @@ impl<'s> CSharp<'s> {
     /// Notes at `at` if the block `b`, which has to give a value, surely can get to its end without one.
     fn ends(&mut self, at: Node, name: String, b: Node) {
         let (from, to) = (b.start_position().row as u32 + 1, b.end_position().row as u32 + 1);
-        let sure = b.kind() == "block" && !self.library && !self.r.n.broken && !self.r.n.dim.iter().any(|d| d.0 <= to && from <= d.1);
+        let sure =
+            b.kind() == "block" && !self.library && !self.r.n.broken && !self.r.n.dim.iter().any(|d| d.3 && d.0 <= to && from <= d.1);
         if sure && self.way(b).ends && !roams(b) {
             let what = format!("`{name}` gives a value, and can get to its end without a return");
             self.r.f.miscounts.push((at.start_position().row as u32 + 1, what));
@@ -2246,6 +2247,9 @@ impl<'s> CSharp<'s> {
                     c.r.n.funs[f as usize].throws =
                         children(b).last().is_some_and(|l| matches!(l.kind(), "throw_statement" | "while_statement" | "for_statement"));
                     c.stmt(b);
+                    let ends = c.way(b).ends;
+                    let fun = &mut c.r.n.funs[f as usize];
+                    fun.throws |= fun.gives.is_empty() && !ends;
                 } else {
                     let e = c.expr(b);
                     let fun = &mut c.r.n.funs[f as usize];
