@@ -370,6 +370,10 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         syntax.push((f.path.clone(), line, what));
         let Some(was) = c.old.as_deref().and_then(|p| Some(parse_text(&f.path, old_texts.get(p)?))) else { return false };
         if was.facts.parse_errors > 0 {
+            // Rust is read by our own parser: what it could not read before may well be fine.
+            if f.facts.rust.is_some() {
+                syntax.pop();
+            }
             return false;
         }
         f.facts = was.facts;
@@ -1124,6 +1128,9 @@ pub fn audit(p: &Project) -> Vec<String> {
     let ok = |f: u32, l: u32| strict(&g, f) && !g.facts(f).excused.contains(&l);
     let all: Vec<FileChange> = p.own().iter().map(|f| FileChange { old: None, new: Some(f.path.clone()), hunks: vec![] }).collect();
     let new: Vec<Pair> = all.iter().enumerate().map(|(i, change)| Pair { old: None, new: Some((i as u32, "")), change }).collect();
+    for f in p.own().iter().filter(|f| f.facts.rust.is_some()) {
+        out.extend(f.facts.first_error.iter().map(|(line, what)| format!("syntax    {}:{line} {what}", f.path)));
+    }
     out.extend(faults(&g, None, &new).iter().map(|f| format!("fault     {}:{} {}", g.path(f.at.0), f.at.1, f.what)));
     for m in &p.links.misfits {
         let r = g.rf(m.at);

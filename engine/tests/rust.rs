@@ -353,3 +353,92 @@ pub fn async_too() -> impl std::future::Future<Output = Option<String>> {
     let t = r.check();
     assert!(section(&t, "CALLS THAT DO NOT FIT").contains("mode"), "{t}");
 }
+
+/// Code that compiles, from projects where something was wrongly objected to.
+#[test]
+fn once_mistaken() {
+    let r = Repo::with(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"watch\"]\nresolver = \"2\"\n"),
+        ("watch/Cargo.toml", "[package]\nname = \"watch\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("watch/src/lib.rs", "pub fn channel(a: u32) -> u32 { a }\n"),
+        (
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nwatch = { path = \"../watch\" }\nnowhere = \"9\"\n",
+        ),
+        (
+            "app/src/lib.rs",
+            r#"mod types;
+pub mod far;
+nowhere::one_of! { extern crate lexer or other_lexer; }
+"#,
+        ),
+        // Nobody can say what `nowhere` has, only that it goes before what is further out.
+        (
+            "app/src/far.rs",
+            r#"use nowhere::watch;
+
+pub fn f() -> u32 { let (a, b) = watch::channel(); lexer::go(a, b) }
+
+pub mod inner {
+    nowhere::bindgen!({ world: "x" });
+    pub fn g() { let _ = watch::Sender::new(); }
+}
+
+#[nowhere::extension(pub trait Longer)]
+impl u32 { fn longer(&self) -> u32 { *self } }
+
+pub mod user { use super::Longer; pub fn h() -> u32 { 1.longer() } }
+"#,
+        ),
+        (
+            "app/src/types.rs",
+            r#"use std::fmt;
+use std::ops::{Range, RangeInclusive};
+use std::sync::Arc;
+
+pub trait Sorted<T> { fn sorted(&self) -> Self; }
+impl<T: Ord + Clone> Sorted<T> for Range<T> {
+    fn sorted(&self) -> Self { self.start.clone().min(self.end.clone())..self.end.clone() }
+}
+
+pub trait Iter2: Iterator {
+    fn sorted(self) -> std::vec::IntoIter<Self::Item> where Self: Sized { self.collect::<Vec<_>>().into_iter() }
+}
+impl<I: Iterator> Iter2 for I {}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Row { pub at: u32 }
+pub fn first(r: Range<Row>) -> u32 { r.sorted().start.at }
+
+pub struct Job { name: String }
+impl Job {
+    pub fn global() -> Arc<Job> { Arc::new(Job { name: String::new() }) }
+    pub fn start(self: &Arc<Self>, by: &str) -> usize { self.name.len() + by.len() }
+}
+pub fn run() -> usize { Job::global().start("a") }
+
+pub fn total<I>(all: I) -> u32 where I: IntoIterator<Item: Into<u32>> {
+    all.into_iter().map(|x| x.into()).sum()
+}
+
+pub trait Wrap { type Out<T>; fn wrap<T>(t: T) -> Self::Out<T>; }
+pub struct Plain;
+impl Wrap for Plain { type Out<T> = T; fn wrap<T>(t: T) -> T { t } }
+pub fn wrapped() -> u32 { let r: <Plain as Wrap>::Out<Row> = Plain::wrap(Row { at: 1 }); r.at }
+
+extern "C" { fn printf(format: *const i8, ...,) -> i32; }
+
+impl fmt::Debug for Job {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let _: RangeInclusive<u32> = 0..=1;
+        f.debug_struct("Job").field("rest", &..).finish()
+    }
+}
+"#,
+        ),
+        // A sample that no crate has.
+        ("app/samples/odd.rs", "fn f() { self::gone(); nothing() }\n"),
+    ]);
+    let p = project::load(&r.0, None);
+    assert_eq!(change::audit(&p), Vec::<String>::new());
+}

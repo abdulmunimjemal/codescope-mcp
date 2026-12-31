@@ -132,6 +132,8 @@ const SELF: Name = name("self");
 #[derive(Default)]
 pub struct Table {
     pub by_trait: FxHashMap<It, Vec<Im>>,
+    /// The same by what they are for: `Clone` alone has thousands.
+    pub by_head: FxHashMap<(It, Head), Vec<Im>>,
     /// What types have by themselves, by name.
     pub own: FxHashMap<Name, Vec<Cand>>,
     /// What traits have, by name: the trait and the item.
@@ -557,7 +559,8 @@ impl<'w, 'a> Infer<'w, 'a> {
                     if let Some(x) = items.iter().find(|x| r.items[**x as usize].name == n)
                         && let What::Alias { ty: Some(t), .. } = r.items[*x as usize].what
                     {
-                        return self.lower(file, t, false);
+                        let t = self.lower(file, t, false);
+                        return self.without(t, file, r.items[*x as usize].gens);
                     }
                     if let Some(p) = r.impls[i as usize].of
                         && let Some(b) = self.bound(file, p, of)
@@ -1151,7 +1154,13 @@ impl<'w, 'a> Infer<'w, 'a> {
             return if self.is_loose(t, of) { Sel::Maybe } else { Sel::No };
         };
         let mut best: Vec<(Im, bool)> = vec![];
-        for im in all {
+        let of_head = |h: Head| self.tab.by_head.get(&(of, h)).map_or(&[][..], |v| v);
+        let (mine, any) = match self.head(t) {
+            Head::Odd => (&all[..], &[][..]),
+            Head::Any => (of_head(Head::Any), &[][..]),
+            h => (of_head(h), of_head(Head::Any)),
+        };
+        for im in mine.iter().chain(any) {
             if self.fuel == 0 {
                 return Sel::Maybe;
             }
@@ -1384,9 +1393,10 @@ impl<'w, 'a> Infer<'w, 'a> {
                 let r = self.w.rs(im.file);
                 let i = &r.impls[im.ix as usize];
                 let x = i.items.iter().map(|x| &r.items[*x as usize]).find(|x| x.name == n);
-                match x.map(|x| &x.what) {
-                    Some(What::Alias { ty: Some(a), .. }) => {
+                match x.map(|x| (&x.what, x.gens)) {
+                    Some((What::Alias { ty: Some(a), .. }, gens)) => {
                         let a = self.lower(im.file, *a, false);
+                        let a = self.without(a, im.file, gens);
                         // What a closure gives may be known only from its bound.
                         for (me, b) in self.bounds_for(im.file, i.gens, &sub) {
                             self.holds(me, &b, 5);
@@ -1398,6 +1408,14 @@ impl<'w, 'a> Infer<'w, 'a> {
             }
             Sel::Maybe if self.pool.has_var(t) || args.iter().any(|a| self.pool.has_var(*a)) => None,
             _ => Some(UNKNOWN),
+        }
+    }
+
+    /// `type Output<T> = Vec<T>`: which `T` was asked for is not kept.
+    fn without(&mut self, t: Ty, file: u32, gens: Ix) -> Ty {
+        match self.w.rs(file).gens[gens as usize].params.len() {
+            0 => t,
+            n => self.pool.subst(t, &Sub(vec![(file, gens, vec![UNKNOWN; n], None)])),
         }
     }
 

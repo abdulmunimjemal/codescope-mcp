@@ -1521,6 +1521,7 @@ impl<'s> P<'s> {
             first = false;
             if self.eat_sign("...") {
                 f.rest = true;
+                self.eat_sign(",");
                 break;
             }
             // `fn f(u8)` in a trait of the 2015 edition.
@@ -1541,6 +1542,7 @@ impl<'s> P<'s> {
             };
             if self.eat_sign("...") {
                 f.rest = true;
+                self.eat_sign(",");
                 break;
             }
             let ty = self.typ()?;
@@ -2186,6 +2188,7 @@ impl<'s> P<'s> {
                 while self.i < end {
                     self.attrs();
                     if self.eat_sign("...") {
+                        self.eat_sign(",");
                         break;
                     }
                     if matches!(self.t().k, K::Word | K::Raw) && self.sign_n(1, ":") && !self.sign_n(1, "::") {
@@ -2194,6 +2197,7 @@ impl<'s> P<'s> {
                         self.i += 3;
                     }
                     if self.eat_sign("...") {
+                        self.eat_sign(",");
                         break;
                     }
                     all.push(self.typ()?);
@@ -2491,14 +2495,7 @@ impl<'s> P<'s> {
     }
 
     fn binary_inner(&mut self, min: u8, bare: bool) -> Ok_<Ix> {
-        let left = if self.sign("..") {
-            self.i += 2;
-            let closed = self.eat_sign("=");
-            let to = if self.value_ahead(bare) { Some(self.binary(3, bare)?) } else { None };
-            self.ex(E::Range(None, to, closed))
-        } else {
-            self.unary(bare)?
-        };
+        let left = self.unary(bare)?;
         self.operators(left, min, bare)
     }
 
@@ -2550,6 +2547,13 @@ impl<'s> P<'s> {
     fn unary(&mut self, bare: bool) -> Ok_<Ix> {
         let t = self.t();
         match t.k {
+            // `..5`, and `&..`
+            K::P(b'.') if self.sign("..") => {
+                self.i += 2;
+                let closed = self.eat_sign("=");
+                let to = if self.value_ahead(bare) { Some(self.binary(3, bare)?) } else { None };
+                Ok(self.ex(E::Range(None, to, closed)))
+            }
             K::P(b'-') => {
                 self.i += 1;
                 let e = self.nested(bare)?;
@@ -2775,7 +2779,7 @@ impl<'s> P<'s> {
                 let p = self.pattern()?;
                 self.want_sign("=")?;
                 // `a && let x = y && z`
-                let e = self.binary(5, true)?;
+                let e = self.binary(5, bare)?;
                 Ok(self.ex(E::Let(p, e)))
             }
             MATCH => {

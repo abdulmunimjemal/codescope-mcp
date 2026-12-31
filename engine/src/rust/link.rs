@@ -101,6 +101,9 @@ fn table(w: &World) -> Table {
         out.strays.extend(p.strays);
     }
     out.by_trait.values_mut().for_each(|v| v.sort_unstable_by_key(|i| (i.file, i.ix)));
+    for (of, all) in &out.by_trait {
+        all.iter().for_each(|i| out.by_head.entry((*of, i.head)).or_default().push(*i));
+    }
     out.own.values_mut().for_each(|v| v.sort_unstable_by_key(|c| c.it));
     out.traits.values_mut().for_each(|v| v.sort_unstable());
     out
