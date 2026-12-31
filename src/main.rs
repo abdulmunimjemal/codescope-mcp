@@ -10,12 +10,28 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const HELP: &str = "\
 codescope: what does a change to this code really affect?
 
+After an edit
   codescope check [--base BRANCH]   what your edits broke, what they affect, which tests to run
-  codescope uses NAME               everything that uses a function, type, field or constant
-  codescope show NAME|FILE ...      source, what it uses, who uses it; or a file's outline
-  codescope find WORDS ...           where something is, when you do not know its name
   codescope tests [NAME]            the tests that reach NAME, or that can notice your edits
 
+Before one
+  codescope uses NAME               everything that uses a function, type, field or constant
+  codescope callers NAME            who calls it, who calls those, and so on
+  codescope calls NAME              what it calls, and what those call
+  codescope family NAME             the types above and below a type, or the same method on them
+  codescope history NAME|FILE       who changed it and why, and which files change along with it
+  codescope rename NAME NEW         a new name everywhere it is meant, proven before `--write` writes it
+
+To find your way
+  codescope map                     languages, folders, where it starts, what most stands on, import cycles
+  codescope find WORDS ...          where something is, when you do not know its name
+  codescope explore WORDS ...       how something works: the likeliest code, and how it hangs together
+  codescope show NAME|FILE ...      source, what it uses, who uses it; or a file's outline
+  codescope path NAME NAME          how the one leads to the other
+  codescope routes [ADDRESS]        web addresses, what answers them and who asks for them
+  codescope unused [FOLDER]         what nothing uses
+
+Agents
   codescope install AGENT           set up claude, codex, cursor or vscode in this project
   codescope uninstall AGENT         take that back
   codescope serve                   MCP server on stdin and stdout (what agents start)
@@ -23,6 +39,7 @@ codescope: what does a change to this code really affect?
 
 NAME can be `name`, `Owner.name`, `file:name` or `file:line`.
   --all        never shorten a list
+  --write      with rename: do it (without: only show it)
   --json       with check: the same answer for programs
   --exit-code  with check: end with 1 if something is broken, for CI
                (uses, show and tests end with 1 if there is nothing of that name)
