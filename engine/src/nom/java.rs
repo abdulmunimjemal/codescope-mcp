@@ -416,6 +416,13 @@ impl<'s> Java<'s> {
         // A native method has its body elsewhere.
         self.r.n.funs[f as usize].instead = if mods.is_static { 0 } else { mods.instead };
         self.r.n.funs[f as usize].has_body = body.is_some() || !in_interface && !mods.is_abstract;
+        if let (Some(b), Some(t)) = (body, n.child_by_field_name("type"))
+            && t.kind() != "void_type"
+            && runs_off(b)
+        {
+            let what = format!("`{}` gives a value, and can get to its end without a return", self.r.say(name));
+            self.r.f.miscounts.push((b.end_position().row as u32 + 1, what));
+        }
         self.with(def, |j| j.function(n, f, body));
     }
 
@@ -1159,7 +1166,6 @@ impl<'s> Java<'s> {
     }
 }
 
-/// `a . b` as `a.b`.
 /// Is there one of these in the statement, whatever functions and classes it holds?
 fn has(n: Node, kind: &str) -> bool {
     n.kind() == kind || !matches!(n.kind(), "lambda_expression" | "class_body") && children(n).into_iter().any(|c| has(c, kind))
@@ -1201,6 +1207,91 @@ fn leaves(n: Node) -> bool {
     }
 }
 
+/// Can what follows this statement surely run, by the rules of Java's specification (14.22)?
+/// Where a constant decides that is not said here, no.
+fn runs_off(n: Node) -> bool {
+    let part = |f: &str| n.child_by_field_name(f);
+    let body = || part("body").is_some_and(runs_off);
+    let here = std::slice::from_ref(&n);
+    match n.kind() {
+        "throw_statement" | "return_statement" | "break_statement" | "continue_statement" | "yield_statement" | "ERROR" => false,
+        "block" | "switch_block_statement_group" => {
+            let last = children(n).into_iter().rfind(|c| !matches!(c.kind(), "line_comment" | "block_comment" | "switch_label"));
+            last.is_none_or(runs_off)
+        }
+        "if_statement" => part("alternative").is_none_or(runs_off) || part("consequence").is_some_and(runs_off),
+        "while_statement" => part("condition").is_some_and(varies) || jumps(here, "break_statement", true),
+        "for_statement" => part("condition").is_some_and(varies) || jumps(here, "break_statement", true),
+        "do_statement" => {
+            jumps(here, "break_statement", true)
+                || part("condition").is_some_and(varies) && (body() || jumps(here, "continue_statement", true))
+        }
+        "synchronized_statement" => body(),
+        "labeled_statement" => children(n).last().is_some_and(|s| runs_off(*s)),
+        "expression_statement" => children(n).first().is_none_or(|e| e.kind() != "switch_expression" || runs_off(*e)),
+        "switch_expression" | "switch_statement" => {
+            let Some(b) = part("body") else { return false };
+            let ways = children(b);
+            let ways: Vec<Node> = ways.into_iter().filter(|c| c.kind().starts_with("switch_")).collect();
+            let labels: Vec<Node> = ways.iter().flat_map(|w| children(*w)).filter(|l| l.kind() == "switch_label").collect();
+            // `case Circle c` has to cover every case there is.
+            if labels.iter().any(|l| children(*l).iter().any(|c| c.kind().contains("pattern") || c.kind() == "null_literal")) {
+                return false;
+            }
+            let rest = labels.iter().any(|l| l.child(0).is_some_and(|w| w.kind() == "default"));
+            let ends = match ways.first().map(|w| w.kind()) {
+                Some("switch_rule") => ways.iter().any(|w| children(*w).last().is_some_and(|l| runs_off(*l))),
+                _ => ways.last().is_none_or(|w| runs_off(*w)),
+            };
+            !rest || ends || jumps(&ways, "break_statement", false)
+        }
+        "try_statement" | "try_with_resources_statement" => {
+            let cs = children(n);
+            let last = cs.iter().find(|c| c.kind() == "finally_clause").and_then(|c| children(*c).last().copied());
+            let caught = cs.iter().filter(|c| c.kind() == "catch_clause").any(|c| c.child_by_field_name("body").is_some_and(runs_off));
+            last.is_none_or(runs_off) && (body() || caught)
+        }
+        _ => true,
+    }
+}
+
+/// Is this condition surely no constant? `true`, `1 < 2` and `DEBUG` may be.
+fn varies(n: Node) -> bool {
+    match n.kind() {
+        "method_invocation" | "null_literal" | "assignment_expression" | "update_expression" | "instanceof_expression" | "array_access" => {
+            true
+        }
+        "identifier" | "field_access" => false,
+        // Nobody goes on for ever by comparing two constants that have names.
+        "binary_expression" if n.child(1).is_some_and(|o| matches!(o.kind(), "<" | ">" | "<=" | ">=" | "==" | "!=")) => {
+            has(n, "identifier")
+        }
+        _ => children(n).into_iter().any(varies),
+    }
+}
+
+/// Does a `break` or `continue` in these end the loop or switch around them? `at_loop`:
+/// they are that loop.
+fn jumps(ns: &[Node], kind: &str, at_loop: bool) -> bool {
+    ns.iter().any(|n| {
+        let k = n.kind();
+        if k == kind {
+            // One that names a label may mean another statement.
+            return children(*n).is_empty();
+        }
+        if matches!(k, "lambda_expression" | "class_body") {
+            return false;
+        }
+        let holds = matches!(k, "while_statement" | "for_statement" | "enhanced_for_statement" | "do_statement")
+            || kind == "break_statement" && matches!(k, "switch_expression" | "switch_statement");
+        if holds && !at_loop {
+            return false;
+        }
+        jumps(&children(*n), kind, false)
+    })
+}
+
+/// `a . b` as `a.b`.
 fn path(s: &str) -> Str {
     s.split_whitespace().collect::<String>().into()
 }

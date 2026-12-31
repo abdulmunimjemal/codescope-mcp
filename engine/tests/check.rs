@@ -1871,3 +1871,20 @@ fn go_values_that_have_to_have_a_method() {
         assert!(s.contains(at), "{at}: {t}");
     }
 }
+
+/// A method that can end without the value it promises: javac refuses it.
+#[test]
+fn java_methods_that_run_off_their_end() {
+    let good = "package p;\n\nenum Kind { ONE, TWO }\n\nabstract class Good {\n    static final boolean ON = true;\n    abstract int none();\n    int a(int n) { while (true) { if (n > 1) return n; n++; } }\n    int b(int n) { while (ON) { n++; } }\n    int c(int n) { for (;;) { switch (n) { case 1: break; default: return 2; } } }\n    int d(Kind k) { return switch (k) { case ONE -> 1; case TWO -> 2; }; }\n    int e(int n) { switch (n) { case 1: return 1; case 2: default: throw new RuntimeException(); } }\n    int f(int n) { try { return n; } catch (RuntimeException e) { throw e; } finally { n++; } }\n    int g(int n) { try { n++; } finally { return n; } }\n    int h(int n) { synchronized (this) { if (n > 1) { return 1; } else return 2; } }\n    int i(int n) { do { if (n > 2) return n; n++; } while (true); }\n    int j(int n) { outer: while (true) { while (n > 1) { n--; break; } return n; } }\n    void k(int n) { n++; }\n    int l(Kind k) { switch (k) { case ONE -> { return 1; } default -> throw new RuntimeException(); } }\n    Runnable m() { return () -> { int x = 1; }; } // the end\n    int o(int n) { throw new RuntimeException(); /* the end */ }\n}\n";
+    let r = Repo::with(&[("src/main/java/p/Good.java", good)]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    r.write(
+        "src/main/java/p/Bad.java",
+        "package p;\n\nclass Bad {\n    int a(int n) { if (n > 1) { return 1; } }\n    int b(int n) { while (n > 1) { return 1; } }\n    int c(int n) { while (true) { if (n > 1) break; } }\n    int d(Kind k) { switch (k) { case ONE -> { return 1; } case TWO -> { return 2; } } }\n    int e(int n) { try { return n; } catch (RuntimeException e) { n++; } }\n    int f(int n) { for (int x : new int[n]) { return x; } }\n    int g() { }\n    int h(int n) { switch (n) { case 1: break; default: return 2; } }\n}\n",
+    );
+    let t = r.check();
+    let s = section(&t, "WRONG NUMBER OF VALUES");
+    for line in 4..=11 {
+        assert!(s.contains(&format!("Bad.java:{line}:")), "{line}: {t}");
+    }
+}
