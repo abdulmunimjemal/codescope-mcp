@@ -429,6 +429,9 @@ fn ambient(files: &[File], own: usize, complete: bool) -> Ambient {
 
 type Names = FxHashMap<Gid, FxHashSet<Name>>;
 
+/// Stands among those names where some of them come from a class nobody has read.
+const ANYTHING: Name = nm("*");
+
 fn kin(files: &[File], own: usize, amb: &Ambient) -> (Names, Names) {
     let arena = Bump::new();
     let mut ev = Eval::new(files, amb, &arena);
@@ -440,13 +443,20 @@ fn kin(files: &[File], own: usize, amb: &Ambient) -> (Names, Names) {
             }
             ev.start();
             let v = ev.inst(Gid { file: i as u32, def: def as u32 }, &[]);
-            let line: Vec<Gid> = ev.order(v, 0).iter().filter_map(|v| if let N::Inst(g, _) = *v.0 { Some(g) } else { None }).collect();
+            let order = ev.order(v, 0);
+            let line: Vec<Gid> = order.iter().filter_map(|v| if let N::Inst(g, _) = *v.0 { Some(g) } else { None }).collect();
+            // Nobody knows all that such a class has.
+            let open = line.len() < order.len() || line.iter().any(|g| ev.is_sketch(*g));
             let shape = |g: &Gid| ev.def(*g).shape.map(|s| &files[g.file as usize].facts.shapes[s as usize]);
             let of = |g: &Gid| shape(g).into_iter().flat_map(|s| s.members.iter().map(|m| m.name)).collect::<Vec<Name>>();
             let names: Vec<Vec<Name>> = line.iter().map(of).collect();
             let mixed = line.iter().any(|g| ev.def(*g).bases.len() > 1);
             for (k, g) in line.iter().enumerate().skip(1) {
-                out.entry(*g).or_default().extend(names.iter().flatten());
+                let to = out.entry(*g).or_default();
+                to.extend(names.iter().flatten());
+                if open {
+                    to.insert(ANYTHING);
+                }
                 if mixed {
                     beside.entry(*g).or_default().extend(names[k + 1..].iter().flatten());
                 }
@@ -4005,6 +4015,8 @@ impl<'g, 'a> Eval<'g, 'a> {
                         if vs.iter().any(has) {
                             return false;
                         }
+                        let any = |v: &V| matches!(*v.0, N::Inst(g, _) | N::Static(g) | N::Super(g) if self.amb.kin.get(&g).is_some_and(|k| k.contains(&ANYTHING)));
+                        self.opened |= vs.iter().any(any);
                         // `p.db.filename`, where a test gave `p` a `db` of its own.
                         let from_outside = |v: &V| matches!(*v.0, N::Inst(g, _) if g.file as usize >= self.amb.own);
                         if in_test && matches!(facts.exs[o as usize], Ex::Member(..)) && vs.iter().any(from_outside) {

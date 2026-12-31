@@ -2146,3 +2146,34 @@ fn django_writes_some_methods_by_itself() {
     let b = section(&a, "BROKEN");
     assert!(b.contains("BROKEN: 1 place") && b.contains("order.total()"), "{a}");
 }
+
+#[test]
+fn python_mixin_beside_a_class_from_outside() {
+    let r = Repo::with(&[("checks.py", "from outside import Case\n\n\nclass Own:\n    pass\n")]);
+    let mixin = "from outside import Case\n\n\nclass Own:\n    pass\n\n\nclass Checks:\n    def look(self):\n        self.same(1, 2)\n\n\nclass Test(Checks, Case):\n    pass\n";
+    r.write("checks.py", mixin);
+    let a = r.check();
+    assert!(!a.contains("NO SUCH MEMBER"), "{a}");
+    // All of these are known.
+    r.write("checks.py", &mixin.replace("(Checks, Case)", "(Checks, Own)"));
+    assert!(section(&r.check(), "NO SUCH MEMBER").contains("checks.py:10"), "{}", r.check());
+}
+
+#[test]
+fn django_that_is_installed() {
+    let r = Repo::with(&[
+        (".gitignore", ".venv\n"),
+        (
+            "a.py",
+            "import django.core\nfrom django.db import models\n\n\nclass Order(models.Model):\n    def total(self): ...\n\n\nOrder.objects.first().total()\n",
+        ),
+    ]);
+    r.write(".venv/pyvenv.cfg", "home = /usr/bin\n");
+    for m in ["__init__", "core/__init__", "db/__init__", "db/models/__init__"] {
+        r.write(&format!(".venv/lib/python3.12/site-packages/django/{m}.py"), "");
+    }
+    r.edit("a.py", "def total", "def sum");
+    r.edit("a.py", "\nOrder.obj", "\nprint(django.db)\nOrder.obj");
+    let a = r.check();
+    assert!(section(&a, "BROKEN").contains("a.py:10") && !a.contains("NO SUCH MEMBER"), "{a}");
+}
