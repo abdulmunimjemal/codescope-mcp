@@ -1467,20 +1467,25 @@ fn taken_away(g: &Graph, og: &Graph, p: &Pair) -> Vec<Undeclared> {
         let all = &g.p.links.given;
         all[all.partition_point(|u| u.0 < f)..].iter().take_while(|u| u.0 == f).map(|u| u.1).collect()
     };
-    let had: FxHashSet<Name> = given(og, of).into_iter().filter_map(|i| nom_word(og.rf((of, i)))).collect();
+    // `x.Foo` is another than `Foo`.
+    let word = |g: &Graph, at: (u32, u32)| {
+        let Target::Nom(r, n) = g.rf(at).target else { return None };
+        Some((n, g.facts(at.0).nom.as_ref()?.is_member(r)))
+    };
+    let had: FxHashSet<(Name, bool)> = given(og, of).into_iter().filter_map(|i| word(og, (of, i))).collect();
     let has: FxHashSet<u32> = given(g, nf).into_iter().collect();
     // One that had no meaning anybody could tell is not missed.
-    let vague: FxHashSet<Name> = (0..og.facts(of).refs.len() as u32)
+    let vague: FxHashSet<(Name, bool)> = (0..og.facts(of).refs.len() as u32)
         .filter(|i| og.is_possible(of, *i) && og.p.links.given.binary_search(&(of, *i)).is_err())
-        .filter_map(|i| nom_word(og.rf((of, i))))
+        .filter_map(|i| word(og, (of, i)))
         .collect();
     let l = &g.p.links;
     let refs = g.facts(nf).refs.iter().enumerate();
-    let gone = refs.filter(|(i, r)| {
+    let gone = refs.filter(|(i, _)| {
         let i = *i as u32;
-        nom_word(r).is_some_and(|n| had.contains(&n) && !vague.contains(&n))
+        word(g, (nf, i)).is_some_and(|n| had.contains(&n) && !vague.contains(&n))
             && !has.contains(&i)
-            && [&l.possible, &l.absent, &l.inherited].iter().any(|all| all.binary_search(&(nf, i)).is_ok())
+            && [&l.possible, &l.inherited].iter().any(|all| all.binary_search(&(nf, i)).is_ok())
     });
     gone.map(|(i, r)| ((nf, i as u32), word_at(text, r.pos).to_string(), None)).collect()
 }

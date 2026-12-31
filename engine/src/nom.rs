@@ -610,6 +610,21 @@ pub struct Nom {
     pub made: Option<class::Made>,
 }
 
+impl Nom {
+    /// Is it asked of something: `x.foo`, and not `foo`?
+    pub fn is_member(&self, r: Ix) -> bool {
+        let e = match self.refs[r as usize] {
+            R::Ex(e) => e,
+            R::Call(e) => match self.exs[e as usize] {
+                E::Call(c, ..) => c,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        matches!(self.exs[e as usize], E::Member(..))
+    }
+}
+
 /// Files that are compiled together.
 #[derive(Debug, Clone, Default)]
 pub struct Unit {
