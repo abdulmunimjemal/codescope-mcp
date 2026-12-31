@@ -174,6 +174,7 @@ pub fn read(path: &str, text: &str, outline: bool) -> FileFacts {
     r.statements(program.statements.iter());
     r.settle();
     // `define($name, ..)` in a function of a library, whose inside was not read.
+    r.n.renames |= text.match_indices("class_alias(").any(|(i, m)| text[i + m.len()..].trim_start().starts_with('$'));
     r.n.open |= outline && text.match_indices("define(").any(|(i, m)| text[i + m.len()..].trim_start().starts_with('$'));
     let n = std::mem::take(&mut r.n);
     r.f.php = Some(Box::new(n));
@@ -192,6 +193,17 @@ impl<'a> Rd<'a> {
         let t = self.text.get(a as usize..b as usize).unwrap_or("");
         if !t.contains("@p") {
             return;
+        }
+        // It may name what it is about, and that may be something this does not look at.
+        let ours = ["otFound", "ndefined", "rgument", "ptional", "rivate", "rotected", "naccessible", "bstract", "nimplemented"];
+        for mark in ["@phpstan-ignore ", "@psalm-suppress "] {
+            if let Some((_, what)) = t.split_once(mark) {
+                let what = what.split_whitespace().next().unwrap_or("");
+                let named = if mark.contains("psalm") { !what.is_empty() } else { what.contains('.') };
+                if named && !ours.iter().any(|o| t.contains(o)) {
+                    return;
+                }
+            }
         }
         if t.contains("@phpstan-ignore-next-line") || t.contains("@psalm-suppress") || t.contains("@phan-suppress-next-line") {
             self.f.excused.push(self.line(b) + 1);
@@ -279,7 +291,8 @@ impl<'a> Rd<'a> {
         owner: Option<DefIx>,
         exported: bool,
     ) -> Option<DefIx> {
-        if self.outline {
+        // Of a library only what can be called wrongly needs to be named.
+        if self.outline && !matches!(kind, Kind::Function | Kind::Method | Kind::Class) {
             return None;
         }
         self.f.defs.push(Def {
@@ -869,6 +882,13 @@ impl<'a> Rd<'a> {
                     }
                     "method_exists" | "property_exists" | "is_callable" | "class_exists" | "defined" | "enum_exists" => {
                         // `if (!method_exists($x, 'y')) return;` leaves it as open.
+                        // `is_callable([$x, 'y'])`
+                        let on = match on {
+                            Expression::Array(a) => a.elements.first(),
+                            Expression::LegacyArray(a) => a.elements.first(),
+                            _ => None,
+                        }
+                        .map_or(on, |e| if let ArrayElement::Value(v) = e { v.value } else { on });
                         let l = self.loosen(on);
                         (l.clone(), l)
                     }
@@ -2922,6 +2942,7 @@ impl<'a> Rd<'a> {
                 });
                 match v {
                     Some(v) => {
+                        let ty = self.ty(T::Said(ty));
                         let prop = Prop { name: name(v), def: None, ty: Some(ty), ex: None, seen: Seen::Public, is_static: false };
                         self.n.classes[c as usize].props.push(prop);
                     }
@@ -2947,7 +2968,10 @@ impl<'a> Rd<'a> {
                 p.skip();
                 let (n, _) = p.word();
                 let (n, ret) = match (n.is_empty(), &d) {
-                    (false, d) => (n, self.said(d)),
+                    (false, d) => {
+                        let t = self.said(d);
+                        (n, if t > 0 { self.ty(T::Said(t)) } else { 0 })
+                    }
                     (true, D::Fn(w, ..) | D::Word(w, _)) => (*w, 0),
                     _ => return,
                 };
@@ -3110,7 +3134,10 @@ impl<'a> Rd<'a> {
             |w: &str| m.attribute_lists.iter().flat_map(|l| l.attributes.iter()).any(|a| s(a.name.last_segment()).eq_ignore_ascii_case(w));
         let seen = seen_by(m.modifiers.iter());
         let is_static = m.modifiers.iter().any(|m| matches!(m, Modifier::Static(_)));
-        let is_abstract = matches!(m.body, MethodBody::Abstract(_));
+        let is_abstract = matches!(m.body, MethodBody::Abstract(_))
+            && (matches!(self.n.classes[c as usize].sort, Sort::Interface)
+                || !self.outline
+                || m.modifiers.iter().any(|x| matches!(x, Modifier::Abstract(_))));
         let is_test = in_test
             && seen == Seen::Public
             && !is_static

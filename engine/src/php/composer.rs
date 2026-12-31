@@ -132,12 +132,22 @@ pub fn add(root: &Path, files: &[File], disk: &Disk, kept: &Kept) -> Vec<(String
     dirs.dedup();
     let (mut ours, mut theirs) = (Autoload::default(), Autoload::default());
     let (mut asked, mut there): (Vec<String>, FxHashSet<String>) = Default::default();
-    let (mut any, mut vendors) = (false, vec![]);
+    let (mut any, mut modern, mut vendors) = (false, false, vec![]);
     for d in &dirs {
         let Some(v) = json(disk, &d.join("composer.json")) else { continue };
         any = true;
         ours.add(d, v.get("autoload"));
         ours.add(d, v.get("autoload-dev"));
+        // `>=8.2`, `^8.3 || ^8.4`, but not `^8.1 || ^8.2`
+        let php = v.get("require").and_then(|r| r.get("php")).and_then(|p| p.as_str()).unwrap_or("");
+        modern |= !php.is_empty()
+            && php.split('|').map(str::trim).filter(|p| !p.is_empty()).all(|p| {
+                let mut n = p
+                    .trim_start_matches(|c: char| !c.is_ascii_digit())
+                    .split(|c: char| !c.is_ascii_digit())
+                    .map(|n| n.parse::<u32>().unwrap_or(0));
+                (n.next(), n.next().unwrap_or(0)) >= (Some(8), 2) && !p.starts_with('<')
+            });
         asked.extend(keys(&v, "require").chain(keys(&v, "require-dev")));
         there.extend(v.get("name").and_then(|n| n.as_str()).map(|n| n.to_ascii_lowercase()));
         there.extend(keys(&v, "replace").chain(keys(&v, "provide")));
@@ -170,8 +180,10 @@ pub fn add(root: &Path, files: &[File], disk: &Disk, kept: &Kept) -> Vec<(String
         }
         let mut next: Vec<PathBuf> = theirs.files.iter().chain(&ours.files).cloned().collect();
         let mut read = 0;
+        let mut gone: Vec<(u64, Str)> = vec![];
         while (!wanted.is_empty() || !next.is_empty()) && read < MOST {
             for (k, n) in wanted.drain() {
+                gone.push((k, n.clone()));
                 if known.insert(k) && !real.contains(&k) {
                     next.extend(theirs.places(&n));
                     // Made by some tool, and not kept by git.
@@ -209,10 +221,13 @@ pub fn add(root: &Path, files: &[File], disk: &Disk, kept: &Kept) -> Vec<(String
                 some.map(|(p, f)| (slashed(p.strip_prefix(root).unwrap_or(p)).into_owned(), f)).collect();
             out.extend(some);
         }
+        let has_folder = |n: &str| theirs.places(n).first().and_then(|p| p.parent()).is_some_and(|d| d.is_dir());
         let unit = Unit {
             ours: ours.psr4.iter().chain(&ours.psr0).map(|p| p.0.clone()).collect(),
             theirs: theirs.psr4.iter().chain(&theirs.psr0).map(|p| p.0.clone()).collect(),
             whole: asked.is_empty() && read < MOST,
+            modern,
+            gone: gone.into_iter().filter(|(k, n)| !real.contains(k) && has_folder(n)).map(|g| g.0).collect(),
         };
         let n = Php { unit: Some(unit), ..Php::default() };
         out.push(("composer.json".into(), Arc::new(FileFacts { php: Some(Box::new(n)), ..FileFacts::default() })));

@@ -80,6 +80,10 @@ struct World<'g> {
     below: FxHashMap<Id, Vec<Id>>,
     /// Constants appear while it runs.
     open: bool,
+    /// Classes get other names while it runs.
+    renames: bool,
+    /// Names of all methods there are.
+    methods: FxHashSet<Name>,
     /// The project lives in something bigger that is not here, such as WordPress: names from
     /// outside of these kinds are often not found.
     strange: [bool; 3],
@@ -117,6 +121,8 @@ impl<'g> World<'g> {
             unit: None,
             below: FxHashMap::default(),
             open: false,
+            renames: false,
+            methods: FxHashSet::default(),
             strange: [false; 3],
         };
         let all = || files.iter().enumerate().filter_map(|(i, f)| Some((i as u32, php(f)?)));
@@ -137,6 +143,8 @@ impl<'g> World<'g> {
                 w.spaces.extend(&n.spaces);
             }
             w.open |= n.open;
+            w.renames |= n.renames;
+            w.methods.extend(n.classes.iter().flat_map(|c| &c.methods).map(|m| m.name));
             w.unit = w.unit.or(n.unit.as_ref());
         }
         for (i, n) in all() {
@@ -209,6 +217,16 @@ impl<'g> World<'g> {
         def.filter(|_| (file as usize) < self.own).map(|def| Gid { file, def })
     }
 
+    /// The same, also of a library.
+    fn any_gid(&self, file: u32, def: Option<DefIx>) -> Option<Gid> {
+        def.map(|def| Gid { file, def })
+    }
+
+    /// PHP's own, which takes no argument too many.
+    fn is_php(&self, file: u32) -> bool {
+        self.files[file as usize].path == "PHP"
+    }
+
     /// Is it certain that no such class is anywhere?
     fn no_class(&self, f: u32, k: u64) -> bool {
         if self.asked.contains(&k) || self.aliases.contains_key(&k) || self.classes.contains_key(&k) {
@@ -218,7 +236,7 @@ impl<'g> World<'g> {
         let low = whole.to_ascii_lowercase();
         let all_here = self.unit.is_none_or(|u| u.whole);
         let Some((space, _)) = low.rsplit_once('\\') else {
-            return all_here && !self.strange[2];
+            return all_here && !self.strange[2] && !self.renames;
         };
         let longest = |of: &[String]| of.iter().filter(|p| low.starts_with(p.as_str())).map(|p| p.len()).max();
         let (ours, theirs) = self.unit.map_or((None, None), |u| (longest(&u.ours), longest(&u.theirs)));
@@ -228,9 +246,10 @@ impl<'g> World<'g> {
             (Some(_), _) if !all_here => here,
             (Some(a), Some(b)) => a >= b,
             (Some(_), None) => true,
-            // Its folder was looked in.
-            (None, Some(_)) => all_here,
-            (None, None) => here && all_here,
+            // A package that is not installed may have a namespace in that of another.
+            (None, Some(_)) => all_here && self.unit.is_some_and(|u| u.gone.contains(&k)),
+            // Something else than Composer finds the classes.
+            (None, None) => here && all_here && self.unit.is_none_or(|u| u.ours.is_empty()),
         }
     }
 
@@ -494,9 +513,8 @@ impl<'w, 'g> Eval<'w, 'g> {
                 edge(out, w.gid(c.0, w.def(c).def));
                 let Some(h) = self.find(c, Want::Method, name("__construct")) else { return };
                 let m = &w.def(h.class).methods[h.at];
-                let to = w.gid(h.class.0, w.fun_at((h.class.0, m.fun)).def);
-                edge(out, to);
-                if let Some(to) = to {
+                edge(out, w.gid(h.class.0, w.fun_at((h.class.0, m.fun)).def));
+                if let Some(to) = w.any_gid(h.class.0, w.fun_at((h.class.0, m.fun)).def) {
                     if let Some(why) = self.shut(&h, Want::Method, within) {
                         out.misfits.push(Misfit { at: u, to, why, line: None });
                     } else if !matches!(w.nom(f).exs[e as usize], E::Own(_, Own::Late)) {
@@ -506,8 +524,8 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
             R::Fun(a, b, call) => match w.fun(f, a, b) {
                 Some(g) => {
-                    let to = w.gid(g.0, w.fun_at(g).def);
-                    edge(out, to);
+                    edge(out, w.gid(g.0, w.fun_at(g).def));
+                    let to = w.any_gid(g.0, w.fun_at(g).def);
                     // One name may be declared in several ways.
                     let all = w.funs.get(&w.fun_at(g).key).map_or(1, |l| l.len());
                     if let (Some(to), 1) = (to, all) {
@@ -548,7 +566,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 self.say(u, &found, Want::Method, within, out);
                 for h in &found.hits {
                     let fun = (h.class.0, w.def(h.class).methods[h.at].fun);
-                    if let (Some(to), 1) = (w.gid(fun.0, w.fun_at(fun).def), found.hits.len()) {
+                    if let (Some(to), 1) = (w.any_gid(fun.0, w.fun_at(fun).def), found.hits.len()) {
                         let mut l = Links::default();
                         self.fits(u, call, fun, to, Some(h), &mut l);
                         out.doubts.extend(l.doubts);
@@ -560,7 +578,11 @@ impl<'w, 'g> Eval<'w, 'g> {
                 let v = self.ex(f, o);
                 let mut found = self.member(&v, Want::Prop, m);
                 // Given a value somewhere without being declared, it is there all the same.
-                if found.absent && (matches!(r, R::Set(..)) || w.stored.contains(&m)) {
+                // Since PHP 8.2 that is not wanted any more.
+                let modern = w.unit.is_some_and(|u| u.modern) && !crate::extract::is_test_path(&w.files[f as usize].path);
+                if found.absent && matches!(r, R::Set(..)) {
+                    found.soft |= !modern;
+                } else if found.absent && w.stored.contains(&m) {
                     found.below = true;
                 }
                 self.say(u, &found, Want::Prop, within, out);
@@ -757,8 +779,10 @@ impl<'w, 'g> Eval<'w, 'g> {
             line = Some(*l);
         } else if a.spread {
         } else if a.count as usize > g.params.len() && !g.takes_any() {
-            // PHP passes over what is too much: told only where it was right before.
-            if !some_below(self, &|g| g.takes_any() || g.params.len() >= a.count as usize) {
+            // Its own functions refuse what is too much. Others pass over it: told only where it was right before.
+            if self.w.is_php(fun.0) {
+                why = Some(format!("{}, passes {passes}", takes(g)));
+            } else if !some_below(self, &|g| g.takes_any() || g.params.len() >= a.count as usize) {
                 out.doubts.push(Misfit { at: u, to, why: format!("{}, passes {passes}", takes(g)), line: None });
             }
         } else {
@@ -805,18 +829,19 @@ impl<'w, 'g> Eval<'w, 'g> {
                 stands = true;
                 let Some(me) = gid(c.0, m.fun) else { continue };
                 match gid(up.0, b.fun) {
-                    Some(to) => {
-                        out.overrides.push((me, to));
-                        let (g, h) = (w.fun_at((c.0, m.fun)), w.fun_at((up.0, b.fun)));
-                        let rest = g.params.last().is_some_and(|p| p.rest);
-                        let less = g.params.len() < h.params.len() && !rest;
-                        let one = w.classes.get(&above.key).is_some_and(|l| l.len() == 1)
-                            && w.classes.get(&class.key).is_some_and(|l| l.len() == 1);
-                        if (less || g.required() > h.required()) && above.sort != Sort::Trait && one {
-                            out.lacking.push(Lack { file: c.0, line: g.line, member: to, by: w.gid(c.0, class.def), differs: true });
-                        }
-                    }
+                    Some(to) => out.overrides.push((me, to)),
                     None => _ = out.outward.insert(me),
+                }
+                let (g, h) = (w.fun_at((c.0, m.fun)), w.fun_at((up.0, b.fun)));
+                let less = g.params.len() < h.params.len() && !g.params.last().is_some_and(|p| p.rest);
+                let one = |k: u64| w.classes.get(&k).is_some_and(|l| l.len() == 1);
+                if let Some(member) = w.any_gid(up.0, h.def)
+                    && (less || g.required() > h.required() || m.seen > b.seen)
+                    && above.sort != Sort::Trait
+                    && one(above.key)
+                    && one(class.key)
+                {
+                    out.lacking.push(Lack { file: c.0, line: g.line, member, by: w.gid(c.0, class.def), differs: true });
                 }
             }
             if !stands
@@ -831,9 +856,18 @@ impl<'w, 'g> Eval<'w, 'g> {
         if !matches!(class.sort, Sort::Class | Sort::Enum) || !kin.1 {
             return;
         }
+        // Of two that are declared one is there only for some version of what is above.
+        if w.classes.get(&class.key).is_none_or(|l| l.len() > 1) {
+            return;
+        }
+        self.contract_of_traits(c, &kin, out);
         for (up, _) in kin.0.iter().skip(1) {
+            // PHP writes these itself.
+            if [name("unitenum"), name("backedenum")].contains(&w.def(*up).key) {
+                continue;
+            }
             for b in w.def(*up).methods.iter().filter(|b| b.is_abstract && !b.said) {
-                let Some(member) = gid(up.0, b.fun) else { continue };
+                let Some(member) = w.any_gid(up.0, w.fun_at((up.0, b.fun)).def) else { continue };
                 let has = self.find(c, Want::Method, b.name).is_some_and(|h| {
                     let m = &w.def(h.class).methods[h.at];
                     !m.is_abstract && !m.said
@@ -843,6 +877,33 @@ impl<'w, 'g> Eval<'w, 'g> {
                 let renamed = || kin.0.iter().any(|(k, _)| w.def(*k).renames.iter().any(|r| r.2 == b.name));
                 if !has && !renamed() {
                     out.lacking.push(Lack { file: c.0, line: class.line, member, by: w.gid(c.0, class.def), differs: false });
+                }
+            }
+        }
+    }
+
+    /// A method that comes from a trait has to fit what the class promises too.
+    fn contract_of_traits(&mut self, c: Id, kin: &Kin, out: &mut Links) {
+        let w = self.w;
+        let class = w.def(c);
+        if class.traits.is_empty() {
+            return;
+        }
+        for (up, _) in kin.0.iter().filter(|k| w.def(k.0).sort == Sort::Interface) {
+            for b in w.def(*up).methods.iter().filter(|b| !b.said) {
+                let Some(h) = self.find(c, Want::Method, b.name).filter(|h| w.def(h.class).sort == Sort::Trait && h.seen.is_none()) else {
+                    continue;
+                };
+                let m = &w.def(h.class).methods[h.at];
+                let (g, over) = (w.fun_at((h.class.0, m.fun)), w.fun_at((up.0, b.fun)));
+                let less = g.params.len() < over.params.len() && !g.params.last().is_some_and(|p| p.rest);
+                if m.is_abstract || m.said || (h.class.0 as usize) >= w.own || !(less || g.required() > over.required()) {
+                    continue;
+                }
+                let Some(member) = w.any_gid(up.0, over.def) else { continue };
+                let by = w.gid(h.class.0, w.def(h.class).def);
+                if !out.lacking.iter().any(|l| l.file == h.class.0 && l.line == g.line && l.member == member) {
+                    out.lacking.push(Lack { file: h.class.0, line: g.line, member, by, differs: true });
                 }
             }
         }
@@ -1107,18 +1168,29 @@ impl<'w, 'g> Eval<'w, 'g> {
         let below = self.descendants(c);
         // `catch (Throwable $e)`: it may be of any class, also of one that is not here.
         let far = (c.0 as usize) >= w.own && class.sort != Sort::Enum && !w.unit.is_some_and(|u| u.whole);
-        let has = far || below.iter().any(|d| self.find(*d, want, n).is_some() || !self.kin(*d).1 && w.def(*d).sort == Sort::Interface);
-        Found { absent: true, below: has, ..Found::default() }
+        let has = far
+            || below.iter().any(|d| {
+                self.find(*d, want, n).is_some()
+                    || answers.iter().any(|a| self.find(*d, Want::Method, *a).is_some())
+                    || !self.kin(*d).1 && w.def(*d).sort == Sort::Interface
+            });
+        // Of a library not every class was read, and some class made from this one may have it.
+        let soft = matches!(class.sort, Sort::Interface | Sort::Abstract)
+            && if want == Want::Method { w.methods.contains(&n) } else { (c.0 as usize) >= w.own };
+        Found { absent: true, below: has, soft, ..Found::default() }
     }
 
     /// In a trait `$this` is of any class that uses it.
     fn of_users(&mut self, t: Id, by_class: bool, want: Want, n: Name) -> Found {
         let users: Vec<Id> = self.descendants(t).into_iter().filter(|c| self.w.def(*c).sort != Sort::Trait).take(60).collect();
         let mut out = Found { absent: !users.is_empty(), unknown: users.is_empty(), ..Found::default() };
+        let tests = users.iter().all(|u| crate::extract::is_test_path(&self.w.files[u.0 as usize].path));
         for u in users {
             let f = self.member_of(u, by_class, want, n);
             out.absent &= f.absent;
             out.unknown |= f.unknown;
+            out.below |= f.below;
+            out.soft |= f.soft;
             for h in f.hits {
                 if !out.hits.iter().any(|o| o.class == h.class && o.at == h.at) {
                     out.hits.push(h);
@@ -1129,7 +1201,8 @@ impl<'w, 'g> Eval<'w, 'g> {
         if out.hits.is_empty() && !out.absent {
             out.unknown = true;
         }
-        out.below = true;
+        // One that only tests use is made for classes that are not here.
+        out.below |= tests;
         out
     }
 

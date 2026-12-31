@@ -1440,8 +1440,21 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
         let all = &g.p.links.undeclared;
         for &at in all[all.partition_point(|u| u.0 < f)..].iter().take_while(|u| u.0 == f) {
             let r = g.rf(at);
-            let Some(n) = nom_word(r).filter(|n| !told.contains(&at) && !usual.contains(n)) else { continue };
+            let is_variable = crate::php::is_variable(g.facts(f), at.1);
+            let Some(n) = nom_word(r).filter(|n| !told.contains(&at) && (is_variable || !usual.contains(n))) else { continue };
             let had = || p.old.is_some_and(|o| og.facts(o.0).refs.iter().any(|r| nom_word(r) == Some(n)));
+            // PHP: a variable that lost what gave it a value, wherever it is used.
+            if is_variable {
+                let old = &og.p.links.undeclared;
+                let before = p.old.is_some_and(|o| {
+                    let mine = old[old.partition_point(|u| u.0 < o.0)..].iter().take_while(|u| u.0 == o.0);
+                    mine.into_iter().any(|u| nom_word(og.rf(*u)) == Some(n))
+                });
+                if !before {
+                    names.push((at, word_at(text, r.pos).to_string(), None));
+                }
+                continue;
+            }
             if fresh(p.change, r.line) || had() {
                 let word = word_at(text, r.pos);
                 names.push((at, word.to_string(), g.find_exported(word)));

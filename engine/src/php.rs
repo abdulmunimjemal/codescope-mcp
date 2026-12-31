@@ -299,6 +299,8 @@ pub struct Php {
     pub spaces: Vec<u64>,
     /// `define($x, ..)`, `eval`: names appear while it runs.
     pub open: bool,
+    /// `class_alias($a, $b)`: classes get other names while it runs, as Laravel's `DB`.
+    pub renames: bool,
     /// Not of a file: what `composer.json` says.
     pub unit: Option<Unit>,
 }
@@ -306,6 +308,11 @@ pub struct Php {
 /// Is reference `r` only a text that may name a function?
 pub fn is_word(f: &FileFacts, r: u32) -> bool {
     matches!((&f.php, f.refs[r as usize].target), (Some(n), Target::Nom(i, _)) if matches!(n.refs[i as usize], R::Word(_)))
+}
+
+/// Is reference `r` a variable that nothing gives a value to?
+pub fn is_variable(f: &FileFacts, r: u32) -> bool {
+    matches!((&f.php, f.refs[r as usize].target), (Some(n), Target::Nom(i, _)) if matches!(n.refs[i as usize], R::Var(..)))
 }
 
 /// How the project finds its classes.
@@ -317,6 +324,10 @@ pub struct Unit {
     pub theirs: Vec<String>,
     /// All it asks for is installed.
     pub whole: bool,
+    /// It asks for PHP 8.2 or later.
+    pub modern: bool,
+    /// Classes that are not in the folder of an installed package where they would be.
+    pub gone: FxHashSet<u64>,
 }
 
 /// PHP's own functions and classes, read once.
@@ -327,7 +338,11 @@ pub fn library() -> &'static [(String, Arc<FileFacts>)] {
         let next = std::sync::atomic::AtomicUsize::new(0);
         let work = || {
             let next = || Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).filter(|i| *i < all.len());
-            let one = |i: usize| (i, format!("library/{i}.php"), Arc::new(read::read("library.php", all[i], true).fit()));
+            let one = |i: usize| {
+                let mut f = read::read("library.php", all[i], true);
+                f.defs.iter_mut().for_each(|d| d.line = 0);
+                (i, "PHP".to_string(), Arc::new(f.fit()))
+            };
             std::iter::from_fn(next).map(one).collect::<Vec<_>>()
         };
         let mut out: Vec<_> = std::thread::scope(|s| {

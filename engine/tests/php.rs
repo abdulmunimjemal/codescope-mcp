@@ -512,3 +512,92 @@ fn who_uses_it() {
         assert!(s.contains(at), "{what}:\n{s}");
     }
 }
+
+#[test]
+fn what_php_itself_expects() {
+    let r = shop();
+    r.edit("src/Cart.php", "return count($this->items);", "return count();");
+    says(&r, "CALLS THAT DO NOT FIT", &["src/Cart.php:", "count"]);
+    r.undo();
+    r.edit("src/Cart.php", "return count($this->items);", "return strlen('a', 'b');");
+    says(&r, "CALLS THAT DO NOT FIT", &["src/Cart.php:", "strlen"]);
+    r.undo();
+    // `Countable` asks for it.
+    r.edit("src/Cart.php", "public function count(): int", "public function size(): int");
+    says(&r, "MISSING A MEMBER", &["src/Cart.php:11", "has none"]);
+}
+
+#[test]
+fn what_an_override_must_keep() {
+    let r = shop();
+    r.edit("src/FileStore.php", "public function write", "protected function write");
+    says(&r, "MISSING A MEMBER", &["src/FileStore.php"]);
+    r.undo();
+    r.edit("src/FileStore.php", "mixed $value): bool", "mixed $value, int $ttl): bool");
+    says(&r, "MISSING A MEMBER", &["src/FileStore.php"]);
+    r.undo();
+    r.edit("src/FileStore.php", "mixed $value): bool", "mixed $value, int $ttl = 0): bool");
+    quiet(&r.check());
+}
+
+#[test]
+fn a_parameter_whose_uses_stay() {
+    let r = shop();
+    r.edit("src/helpers.php", ", int $digits = 2)", ")");
+    let all = r.check();
+    assert!(all.lines().any(|l| l.contains("src/helpers.php") && l.contains("$digits")), "{all}");
+    r.undo();
+    // It may come from anywhere here.
+    r.edit("src/helpers.php", "return number_format", "extract($_GET);\n    echo $other;\n    return number_format");
+    quiet(&r.check());
+}
+
+#[test]
+fn what_only_a_comment_says() {
+    let r = shop();
+    r.edit(
+        "src/helpers.php",
+        "function total_of",
+        "/** @param Model\\Money $m */\nfunction loose($m)\n{\n    return $m->centz;\n}\n\nfunction total_of",
+    );
+    let all = r.check();
+    quiet(&all);
+    assert!(section(&all, "CANNOT TELL").contains("centz"), "{all}");
+}
+
+#[test]
+fn a_trait_and_those_that_use_it() {
+    let r = shop();
+    r.edit("src/Model/Item.php", "$this->changed();", "$this->chnged();");
+    says(&r, "NO SUCH MEMBER", &["chnged"]);
+    r.undo();
+    r.edit("src/Model/Item.php", "protected function changed(): void", "protected function moved(): void");
+    says(&r, "BROKEN", &["src/Model/Item.php:"]);
+}
+
+#[test]
+fn a_remark_that_excuses_a_line() {
+    let r = shop();
+    let at = "$sum = Money::zero();";
+    r.edit("src/Cart.php", at, "$sum = Money::zero();\n        // @phpstan-ignore method.notFound\n        $sum->nope();");
+    quiet(&r.check());
+    r.undo();
+    r.edit("src/Cart.php", at, "$sum = Money::zero();\n        // @phpstan-ignore possiblyImpure.method\n        $sum->nope();");
+    says(&r, "NO SUCH MEMBER", &["nope"]);
+}
+
+#[test]
+fn pest() {
+    let r = Repo::with(&[
+        ("composer.json", r#"{"autoload": {"psr-4": {"Acme\\": "src/"}}, "require-dev": {"pestphp/pest": "^3.0"}}"#),
+        (
+            "src/Sum.php",
+            "<?php\nnamespace Acme;\n\nclass Sum\n{\n    public static function of(int ...$all): int\n    {\n        return array_sum($all);\n    }\n}\n",
+        ),
+        ("tests/SumTest.php", "<?php\nuse Acme\\Sum;\n\nit('adds up', function () {\n    expect(Sum::of(1, 2))->toBe(3);\n});\n"),
+    ]);
+    r.edit("src/Sum.php", "array_sum($all)", "array_sum($all) + 0");
+    let all = r.check();
+    assert!(all.contains("vendor/bin/pest"), "{all}");
+    quiet(&all);
+}
