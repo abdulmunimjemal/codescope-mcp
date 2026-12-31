@@ -145,6 +145,8 @@ pub struct Check {
     pub loading_tests: Vec<u32>,
     /// Untyped references that share a changed member's name.
     pub unsure: Vec<(Gid, Vec<(u32, u32)>)>,
+    /// Lines of templates that say the name of something Python code lost, by its old definition.
+    pub in_templates: Vec<(Gid, Vec<(String, u32)>)>,
     /// Changed files this engine cannot read.
     pub unread: Vec<String>,
     /// Changed files that do not parse: file, line, what is wrong. The project is
@@ -440,6 +442,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
             (!at.is_empty()).then_some((c.def, at))
         })
         .collect();
+    let in_templates = in_templates(&g, &og, &changed);
     let files_changed = changes.len();
     let moved_files = changes.iter().filter_map(|c| Some((c.old.clone()?, c.new.clone()?))).filter(|(a, b)| a != b).collect();
     drop(pairs);
@@ -468,6 +471,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         tests,
         loading_tests,
         unsure,
+        in_templates,
         unread,
         syntax,
         files_changed,
@@ -476,6 +480,91 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         now,
         old,
     })
+}
+
+/// Python: what Django and Jinja templates say of names that are gone. `{{ check.status }}`
+/// does not tell what `check` is, so these are doubts and no facts.
+fn in_templates(g: &Graph, og: &Graph, changed: &[Changed]) -> Vec<(Gid, Vec<(String, u32)>)> {
+    let gone: Vec<(Gid, &str, bool)> = changed
+        .iter()
+        .filter(|c| c.what == What::Removed && og.facts(c.def.file).py && !og.is_test(c.def.file))
+        .filter(|c| c.moved_to.is_none_or(|n| g.def(n).name != og.def(c.def).name))
+        .filter_map(|c| {
+            let d = og.def(c.def);
+            let member = d.owner.is_some() && matches!(d.kind, Kind::Method | Kind::Property);
+            // A tag or a filter for templates.
+            let tag = d.kind == Kind::Function && d.parent.is_none() && og.path(c.def.file).contains("templatetags/");
+            (member || tag).then_some((c.def, &*d.name, member))
+        })
+        // Templates cannot say those.
+        .filter(|(_, n, _)| !n.starts_with('_'))
+        .collect();
+    if gone.is_empty() {
+        return vec![];
+    }
+    let mut out: Vec<(Gid, Vec<(String, u32)>)> = gone.iter().map(|x| (x.0, vec![])).collect();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let walk = ignore::WalkBuilder::new(&g.p.root)
+        .hidden(false)
+        .require_git(false)
+        .filter_entry(|e| !crate::project::is_noise(&e.file_name().to_string_lossy()))
+        .build_parallel();
+    walk.run(|| {
+        let (tx, gone) = (tx.clone(), &gone);
+        Box::new(move |e| {
+            let Ok(e) = e else { return ignore::WalkState::Continue };
+            const KINDS: [&str; 8] = ["html", "htm", "txt", "xml", "jinja", "jinja2", "j2", "djhtml"];
+            if !e.path().extension().and_then(|x| x.to_str()).is_some_and(|x| KINDS.contains(&x))
+                || !e.file_type().is_some_and(|t| t.is_file())
+                || e.metadata().is_ok_and(|m| m.len() > 2_000_000)
+            {
+                return ignore::WalkState::Continue;
+            }
+            let Ok(text) = std::fs::read_to_string(e.path()) else { return ignore::WalkState::Continue };
+            for (i, (_, name, member)) in gone.iter().enumerate() {
+                for line in template_lines(&text, name, *member) {
+                    let path = e.path().strip_prefix(&g.p.root).unwrap_or(e.path()).to_string_lossy().replace('\\', "/");
+                    let _ = tx.send((i, path, line));
+                }
+            }
+            ignore::WalkState::Continue
+        })
+    });
+    drop(tx);
+    for (i, path, line) in rx {
+        out[i].1.push((path, line));
+    }
+    out.iter_mut().for_each(|o| o.1.sort_unstable());
+    out.retain(|o| !o.1.is_empty());
+    out
+}
+
+/// Lines where a template asks something for its member `name`, `{{ x.name }}` or
+/// `{% if x.name %}`; or, if it is no member, uses it as a tag or a filter.
+fn template_lines(text: &str, name: &str, member: bool) -> Vec<u32> {
+    let mut out: Vec<u32> = vec![];
+    for (at, _) in text.match_indices(name) {
+        let (before, after) = (&text[..at], &text[at + name.len()..]);
+        let part = |c: char| c.is_alphanumeric() || c == '_';
+        if before.ends_with(part) || after.starts_with(part) {
+            continue;
+        }
+        // The last mark before it opens an expression.
+        let open = [before.rfind("{{"), before.rfind("{%")].into_iter().flatten().max();
+        let Some(open) = open.filter(|o| !before[*o..].contains("}}") && !before[*o..].contains("%}")) else { continue };
+        let said = &before[open + 2..];
+        let fits = match member {
+            true => said.ends_with('.') && said[..said.len() - 1].ends_with(|c| part(c) || c == ')' || c == ']'),
+            false => said.trim_end().ends_with('|') || before[open..].starts_with("{%") && said.trim_start_matches('-').trim().is_empty(),
+        };
+        // `{% url 'checks.name' %}` is a text.
+        let quoted = ['"', '\''].iter().any(|q| said.matches(*q).count() % 2 == 1);
+        if fits && !quoted {
+            out.push(1 + before.matches('\n').count() as u32);
+        }
+    }
+    out.dedup();
+    out
 }
 
 /// Old definition -> the same definition now.
@@ -526,7 +615,8 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
             let trivial = squash(ot, py) == squash(nt, py);
             pairs = matched(off, nff, &p.change.hunks);
             pairs.retain(|&(od, nd)| {
-                let gone = py && declares(off, od) && !declares(nff, nd) && nff.defs[nd as usize].kind == Kind::Property && !set_at_first(nff, nd);
+                let gone =
+                    py && declares(off, od) && !declares(nff, nd) && nff.defs[nd as usize].kind == Kind::Property && !set_at_first(nff, nd);
                 if gone {
                     dropped.insert(Gid { file: *of, def: od }, Gid { file: *nf, def: nd });
                 }
@@ -794,7 +884,14 @@ fn broken(
                 let sure = g.p.links.asked.binary_search(&(nf, nr)).is_ok();
                 let sets = || line_of(g, nf, r.pos).is_some_and(|rest| rest.starts_with('=') && !rest.starts_with("=="));
                 if g.targets(nf, nr).all(|t| t == *left) && (sure || !sets()) && seen.insert((nf, nr)) {
-                    out.push(Broken { at: (nf, nr), was: e.to, now: None, unsure: !sure, echo: false, note: ONLY_SET });
+                    out.push(Broken {
+                        at: (nf, nr),
+                        was: e.to,
+                        now: moved_to.get(&e.to).copied(),
+                        unsure: !sure,
+                        echo: false,
+                        note: ONLY_SET,
+                    });
                 }
                 continue;
             }

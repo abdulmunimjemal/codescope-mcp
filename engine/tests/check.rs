@@ -1987,3 +1987,90 @@ fn typescript_errors_that_are_expected() {
     let t = r.check();
     assert!(t.contains("use.ts:5:") && !t.contains("use.ts:4:"), "{t}");
 }
+
+const SHOP: &[(&str, &str)] = &[
+    ("manage.py", "import django\n"),
+    ("shop/__init__.py", ""),
+    (
+        "shop/models.py",
+        "from django.db import models\n\nclass Check(models.Model):\n    n_pings = models.IntegerField(default=0)\n    desc = models.TextField()\n\n    def get_status(self):\n        return self.desc\n\n    @property\n    def icon_path(self):\n        return 1\n\n    def ping(self):\n        self.n_pings = 1\n",
+    ),
+    (
+        "shop/views.py",
+        "from django.shortcuts import get_object_or_404\nfrom shop.models import Check\n\ndef a():\n    for c in Check.objects.filter(desc='x'):\n        print(c.get_status())\n\ndef b(code):\n    return get_object_or_404(Check, code=code).get_status()\n\ndef c():\n    return Check.objects.first().n_pings + Check.objects.filter(n_pings__gt=1).count()\n\ndef d(check):\n    check.n_pings = 2\n    return Check(desc='y')\n",
+    ),
+    ("shop/templates/a.html", "<p>icon_path</p>\n{% if ch.icon_path %}\n{{ ch.icon_path|safe }}\n{% endif %}\n{% url 'x.icon_path' %}\n"),
+    (
+        "shop/tests/test_views.py",
+        "from django.test import TestCase\nfrom shop.views import a\n\nclass ViewTest(TestCase):\n    def test_a(self):\n        a()\n    def test_b(self):\n        pass\n",
+    ),
+];
+
+#[test]
+fn django_objects_of_a_query() {
+    let r = Repo::with(SHOP);
+    r.edit("shop/models.py", "def get_status", "def status_now");
+    let t = r.check();
+    let b = section(&t, "BROKEN");
+    assert!(b.contains("BROKEN: 2 places") && b.contains("shop/views.py:6:") && b.contains("shop/views.py:9:"), "{t}");
+    assert!(t.contains("  python manage.py test shop.tests.test_views.ViewTest.test_a\n"), "{t}");
+    r.undo();
+    // Fields a query or the class is asked for by name.
+    r.edit("shop/models.py", "    desc = models", "    text = models");
+    let b = section(&r.check(), "BROKEN");
+    assert!(b.contains("BROKEN: 3 places") && b.contains("views.py:5:") && b.contains("views.py:16:") && b.contains("models.py:8:"), "{b}");
+    r.undo();
+    r.write("requirements-dev.txt", "pytest-django\n");
+    r.commit();
+    r.edit("shop/models.py", "def get_status", "def status_now");
+    assert!(r.check().contains("  python -m pytest shop/tests/test_views.py::ViewTest::test_a\n"), "{}", r.check());
+}
+
+#[test]
+fn django_field_that_a_method_still_sets() {
+    let r = Repo::with(SHOP);
+    r.edit("shop/models.py", "    n_pings = models", "    pings = models");
+    let t = r.check();
+    let b = section(&t, "BROKEN");
+    assert!(b.contains("BROKEN: 1 place") && b.contains("shop/views.py:12:"), "{t}");
+    r.undo();
+    // Set for every object at once: nothing is lost.
+    let r = Repo::with(&[
+        (
+            "a.py",
+            "class A:\n    size = 0\n    big = 0\n    def __init__(self):\n        self.size = 1\n    def grow(self):\n        self.big = 2\n",
+        ),
+        ("b.py", "from a import A\nprint(A().size, A().big)\n"),
+    ]);
+    r.edit("a.py", "    size = 0\n", "");
+    let t = r.check();
+    quiet(&t);
+    assert!(!t.contains("CANNOT TELL"), "{t}");
+    r.undo();
+    r.edit("a.py", "    big = 0\n", "");
+    let t = r.check();
+    quiet(&t);
+    assert!(section(&t, "CANNOT TELL").contains("b.py:2:"), "{t}");
+}
+
+#[test]
+fn templates_that_say_a_lost_name() {
+    let r = Repo::with(SHOP);
+    r.edit("shop/models.py", "def icon_path", "def icon_file");
+    let t = section(&r.check(), "CANNOT TELL");
+    assert!(t.contains("may be Check.icon_path: 2 lines") && t.contains("a.html:2:") && t.contains("a.html:3:"), "{t}");
+}
+
+#[test]
+fn python_calls_through_a_base_that_lost_the_member() {
+    let r = Repo::with(&[(
+        "p.py",
+        "class Fmt:\n    def body(self): return 1\n    def head(self): return self.body()\n\nclass Json(Fmt):\n    def body(self): return 2\n\ndef run(p: Fmt):\n    return p.body()\n\nmade = Fmt()\nmade.body()\n",
+    )]);
+    r.edit("p.py", "class Fmt:\n    def body", "class Fmt:\n    def text");
+    let t = r.check();
+    let b = section(&t, "BROKEN");
+    assert!(b.contains("BROKEN: 1 place") && b.contains("p.py:12:"), "{t}");
+    let c = section(&t, "CANNOT TELL");
+    assert!(c.contains("p.py:3:") && c.contains("p.py:9:") && c.contains("some of those made from it"), "{t}");
+}

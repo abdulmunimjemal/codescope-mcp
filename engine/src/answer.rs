@@ -691,7 +691,7 @@ pub fn check(c: &Check, all: bool) -> String {
 
     out += &tests(c, &g, all);
 
-    if !c.unsure.is_empty() || !c.doubtful.is_empty() || c.broken.iter().any(|b| b.unsure) {
+    if !c.unsure.is_empty() || !c.in_templates.is_empty() || !c.doubtful.is_empty() || c.broken.iter().any(|b| b.unsure) {
         let _ = writeln!(out, "\nCANNOT TELL");
         for (u, n) in c.doubtful.iter().take(8) {
             let line = g.rf(*u).line;
@@ -743,6 +743,21 @@ pub fn check(c: &Check, all: bool) -> String {
         if c.unsure.len() > 8 {
             let _ = writeln!(out, "  … and the same for {} more", plural(c.unsure.len() - 8, "changed member"));
         }
+    }
+    for (d, at) in c.in_templates.iter().take(8) {
+        let (name, whose) = (&og.def(*d).name, og.title(*d));
+        let _ = writeln!(out, "  `{name}` in templates may be {whose}: {}", plural(at.len(), "line"));
+        for (path, line) in at.iter().take(if all { usize::MAX } else { 6 }) {
+            let text = std::fs::read_to_string(c.now.root.join(path)).unwrap_or_default();
+            let said: String = text.lines().nth(*line as usize - 1).unwrap_or("").trim().chars().take(100).collect();
+            let _ = writeln!(out, "    {path}:{line}: {said}");
+        }
+        if at.len() > 6 && !all {
+            let _ = writeln!(out, "    … {} more", at.len() - 6);
+        }
+    }
+    if c.in_templates.len() > 8 {
+        let _ = writeln!(out, "  … and the same for {} more", plural(c.in_templates.len() - 8, "name"));
     }
     if !c.unread.is_empty() {
         let v: Vec<&str> = c.unread.iter().map(|s| s.as_str()).collect();
@@ -831,7 +846,11 @@ fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
         let (go, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).go);
         let (py, js): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).py);
         let js: Vec<&str> = js.iter().map(|h| g.path(h.file)).collect();
+        let (django, py) = if has_pytest(g) { (vec![], py) } else { django_test(g, &py) };
         let cmds = [command(&g.p.root, &js), (!py.is_empty()).then(|| pytest(g, &py))];
+        django.iter().for_each(|c| {
+            let _ = writeln!(out, "  {c}");
+        });
         let classes = java_test(g, &java).into_iter().chain(dotnet_test(g, &dotnet));
         cmds.into_iter().flatten().chain(go_test(g, &go)).chain(classes).for_each(|c| {
             let _ = writeln!(out, "  {c}");
@@ -876,6 +895,58 @@ pub fn tests_of(p: &Project, what: &str, all: bool) -> String {
         let _ = writeln!(out, "… {} more definitions match `{what}`: use file:name", found.len() - 5);
     }
     out + &blind_spots(p)
+}
+
+/// Does anything in this Python project say that it uses pytest?
+fn has_pytest(g: &Graph) -> bool {
+    let py = || g.p.own().iter().filter(|f| f.facts.py);
+    if py().any(|f| f.facts.specs.iter().any(|s| **s == *"pytest") || f.path.rsplit('/').next() == Some("conftest.py")) {
+        return true;
+    }
+    let mut dirs: Vec<std::path::PathBuf> = vec![g.p.root.clone(), g.p.root.join("requirements")];
+    dirs.extend(py().filter(|f| f.path.ends_with("/manage.py")).filter_map(|f| Some(g.p.root.join(&f.path).parent()?.to_path_buf())));
+    dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().any(|e| {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let says =
+            matches!(&*n, "pyproject.toml" | "setup.cfg" | "setup.py" | "tox.ini" | "Pipfile" | "uv.lock" | "poetry.lock" | "pdm.lock")
+                || n.ends_with(".txt") && (n.contains("require") || e.path().parent().is_some_and(|d| d.ends_with("requirements")));
+        if n == "pytest.ini" || n == ".pytest.ini" {
+            return true;
+        }
+        let text = if says { std::fs::read_to_string(e.path()).unwrap_or_default() } else { String::new() };
+        // Not the `.pytest_cache` that a formatter leaves out.
+        text.match_indices("pytest").any(|(at, w)| {
+            let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.');
+            !text[..at].ends_with(part) && !text[at + w.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        })
+    })
+}
+
+/// `python manage.py test shop.tests.test_cart` for each `manage.py` above a test, and the tests below none.
+fn django_test<'a>(g: &Graph, tests: &[&'a crate::change::TestHit]) -> (Vec<String>, Vec<&'a crate::change::TestHit>) {
+    let (mut out, mut rest) = (vec![], vec![]);
+    let run = if g.p.root.join("uv.lock").exists() { "uv run python manage.py test" } else { "python manage.py test" };
+    for (dir, tests) in by_module(g, tests, &["manage.py"]) {
+        if !g.p.root.join(&dir).join("manage.py").exists() {
+            rest.extend(tests);
+            continue;
+        }
+        let mut c = if dir.is_empty() { run.to_string() } else { format!("cd {dir} && {run}") };
+        for h in tests {
+            let path = g.path(h.file).strip_prefix(dir.as_str()).unwrap_or("").trim_start_matches('/');
+            let module = path.trim_end_matches(".py").trim_end_matches("/__init__").replace('/', ".");
+            let total = g.facts(h.file).defs.iter().filter(|d| d.kind == Kind::Test).count();
+            if h.names.is_empty() || h.names.len() > 6 || h.names.len() == total {
+                let _ = write!(c, " {module}");
+            } else {
+                h.names.iter().for_each(|n| {
+                    let _ = write!(c, " {module}.{}", n.replace("::", "."));
+                });
+            }
+        }
+        out.push(c);
+    }
+    (out, rest)
 }
 
 /// The tests by name when they are few, else their files.
@@ -1162,6 +1233,7 @@ pub fn check_json(c: &Check) -> String {
         "loading_tests": c.loading_tests.iter().map(|f| g.path(*f)).collect::<Vec<_>>(),
         "syntax_errors": c.syntax.iter().map(|(f, l, w)| json!({ "file": f, "line": l, "message": **w })).collect::<Vec<_>>(),
         "not_analysed": c.unread,
+        "in_templates": c.in_templates.iter().flat_map(|t| &t.1).map(|(f, l)| json!({ "file": f, "line": l })).collect::<Vec<_>>(),
     })
     .to_string()
         + "\n"
