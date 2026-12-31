@@ -38,6 +38,18 @@ for a in sys.argv[2:]:
                     got.add((v, q))
                     if "written there" not in m[3] or "calls" in m[3]:
                         tied.add((v, q))
+    # A description may leave out what the whole program is mounted under. One such beginning, for
+    # all of the addresses of a project, is allowed.
+    first = lambda s, n: {"/".join(p.split("/")[:n]) for _, p in s}
+    def cut(s, b):
+        return {(v, p[len(b):].strip("/")) for v, p in s if p == b or p.startswith(b + "/")} if b else s
+    if len(want & got) < len(want) / 2:
+        ours = {""} | first(got, 1) | first(got, 2) | first(got, 3)
+        theirs = {""} | {b for n in (1, 2) for b in first(want, n) if len(cut(want, b)) > .8 * len(want)}
+        n, a, b = max((len(cut(want, t) & cut(got, o)), t, o) for o in ours if len(cut(got, o)) > 9 for t in theirs)
+        if n > len(want & got):
+            print(f"{'':12} here {b!r} stands for {a!r}")
+            want, got, tied = cut(want, a), cut(got, b), cut(tied, b)
     hit = want & got
     print(f"{d.rstrip('/').split('/')[-1]:12} {len(hit)}/{len(want)} = {100 * len(hit) / max(1, len(want)):.1f}% found, {len(want & tied)} tied to a function")
     print("   missing:", sorted(want - got)[:9])

@@ -198,7 +198,7 @@ impl Src {
             // Past `<T>`, which only types have.
             let mut o = i + 1;
             if self.is(o, b'<') && matches!(self.l, Lang::Js | Lang::Cs | Lang::Java) {
-                let end = (o..(o + 40).min(t.len())).scan(0, |d, x| {
+                let end = (o..(o + 200).min(t.len())).scan(0, |d, x| {
                     *d += i32::from(self.is(x, b'<')) - i32::from(self.is(x, b'>'));
                     Some((x, *d))
                 });
@@ -316,7 +316,29 @@ impl Src {
         }
     }
 
+    /// `fmt.Sprintf("/{%s}", request.UserID)`
+    fn filled(&self, (a, b): (usize, usize)) -> Option<String> {
+        let c = self.calls.iter().find(|x| x.words[0] == a && x.close + 1 == b && self.last(x) == "Sprintf")?;
+        let said = self.quoted(c.args.first()?.0)?;
+        let mut out = String::new();
+        for (i, part) in said.split('%').enumerate() {
+            if i == 0 {
+                out += part;
+                continue;
+            }
+            let name = c.args.get(i).and_then(|x| self.word(x.1 - 1)).unwrap_or("");
+            out += &if out.ends_with(['{', ':']) { name.to_string() } else { format!("{{{name}}}") };
+            out += part.get(1..).unwrap_or("");
+        }
+        Some(out)
+    }
+
     fn first_or(&self, c: &Call) -> Option<String> {
+        if self.l == Lang::Go
+            && let Some(t) = c.args.first().and_then(|a| self.filled(*a))
+        {
+            return Some(t);
+        }
         self.text_arg(c, 0).map(str::to_string).or_else(|| self.sum(*c.args.first()?))
     }
 
@@ -459,6 +481,10 @@ struct Local {
     method: Option<String>,
     /// Said by a decorator: what stands on the class goes before it.
     marks: bool,
+    /// Where it is put on `recv`, when that is another place.
+    put: Option<u32>,
+    /// Django: it is all of a view set, or one of its things.
+    view: Option<bool>,
 }
 
 /// What puts something before the routes of something else.
@@ -478,6 +504,8 @@ enum Onto {
     Within(u32, u32),
     /// Routes on this name in the same file.
     Var(String),
+    /// Go: routes in `add := func(m *Router) { .. }`, wherever that is called.
+    Closure(u32, u32),
     /// Django: `include("shop.urls")`
     Module(String),
     /// Whatever is called here gets it as this argument.
@@ -492,6 +520,14 @@ struct Said {
     classes: Vec<(u32, String)>,
     /// Nest: `app.setGlobalPrefix("api")`
     all: Option<String>,
+    /// Nest: `app.enableVersioning({ defaultVersion: "1" })`: what stands before a version, and it.
+    versions: Option<(String, Option<String>)>,
+    /// Nest: `NestFactory.create(..)` is here.
+    program: bool,
+    /// Nest: `@Version("2")` and `@Controller({ version: "2" })`: where, and which. None is none.
+    version: Vec<(u32, Option<String>)>,
+    /// Django: `@action(detail=True, methods=["POST"], url_path="x")`: where, how, on one or on all.
+    actions: Vec<(u32, String, bool, Option<String>)>,
     /// C#: attributes this file knows nothing of: where, name, and what they are given.
     own: Vec<(u32, String, Vec<String>)>,
 }
@@ -503,6 +539,9 @@ impl Said {
         v.extend(self.mounts.iter().map(|m| format!("{} {}", m.prefix, m.recv)));
         v.extend(self.classes.iter().map(|c| c.1.clone()));
         v.extend(self.all.clone());
+        v.extend(self.actions.iter().map(|a| format!("{} {} {:?}", a.1, a.2, a.3)));
+        v.extend(self.versions.iter().map(|x| format!("{x:?}")));
+        v.extend(self.version.iter().filter_map(|x| x.1.clone()));
         v.sort_unstable();
         v
     }
@@ -548,12 +587,17 @@ fn read(path: &str, src: &Src) -> Said {
         let first = s.text_arg(c, 0);
         let mut route = |verb: &str, path: &str, recv: &str, by: Option<(u32, u32)>, method: Option<String>| {
             let (verb, path, recv) = (verb.to_string(), path.to_string(), recv.to_string());
-            out.routes.push(Local { verb, path, recv, pos, by, method, marks: c.marks });
+            out.routes.push(Local { verb, path, recv, pos, by, method, marks: c.marks, put: None, view: None });
         };
         let handler = c.args.last().filter(|_| c.args.len() > 1).map(|a| span(*a));
         match s.l {
             Lang::Js => {
                 if c.marks {
+                    if matches!(w, "Controller" | "Version")
+                        && let Some(i) = s.given_at(c, "version").or(c.args.first().map(|a| a.0).filter(|_| w == "Version"))
+                    {
+                        out.version.push((pos, s.quoted(i).map(str::to_string)));
+                    }
                     if w == "Controller" {
                         out.classes
                             .push((pos, s.given_or(c, "path").or(s.first_or(c).filter(|_| !s.is(c.open + 1, b'{'))).unwrap_or_default()));
@@ -588,6 +632,8 @@ fn read(path: &str, src: &Src) -> Said {
                         let inline =
                             head.starts_with("function") || head.starts_with("async") || s.text[h.0 as usize..h.1 as usize].contains("=>");
                         let recv = if recv.is_empty() { c.on.map_or("", |o| root_of(s, o)) } else { recv };
+                        // `const app = new Hono().use(x).get("/", h)`
+                        let recv = if recv.is_empty() { s.assigned(&s.calls, c).unwrap_or("") } else { recv };
                         let named = || {
                             let w = s.word(c.args.last().unwrap().1 - 1).unwrap_or("");
                             c.args.len() > 2
@@ -638,9 +684,24 @@ fn read(path: &str, src: &Src) -> Said {
                     out.mounts.push(Mount { prefix: p.into(), recv: String::new(), pos, target: Onto::Var(v.into()) });
                 } else if w == "setGlobalPrefix" {
                     out.all = first.map(str::to_string);
+                } else if recv == "NestFactory" {
+                    out.program = true;
+                } else if w == "enableVersioning" {
+                    let by_address = s.given_at(c, "type").is_none_or(|i| (i..i + 3).any(|x| s.s(x) == "URI"));
+                    if by_address {
+                        let v = s.given(c, "defaultVersion").map(str::to_string);
+                        out.versions = Some((s.given(c, "prefix").unwrap_or("v").to_string(), v));
+                    }
                 }
             }
             Lang::Py => {
+                if c.marks && matches!(w, "action" | "detail_route" | "list_route") && c.words.len() == 1 {
+                    let v = s.verbs(c, "methods");
+                    let v = if v.is_empty() { "GET".into() } else { v.join("|") };
+                    let one = s.given_at(c, "detail").map_or(w == "detail_route", |i| s.s(i) == "True");
+                    out.actions.push((pos, v, one, s.given(c, "url_path").map(plain)));
+                    continue;
+                }
                 if c.marks && !recv.is_empty() {
                     let sum = || s.first_or(c).filter(|p| first.is_none() && p.contains('\u{1}'));
                     let said = first.filter(|p| is_path(p)).or(s.given(c, "path").or(s.given(c, "rule")));
@@ -654,7 +715,10 @@ fn read(path: &str, src: &Src) -> Said {
                         }
                     }
                 } else if django && matches!(w, "path" | "re_path" | "url") && c.args.len() > 1 {
-                    let Some(p) = first else { continue };
+                    let Some(_) = s.quoted(c.args[0].0).or(first) else { continue };
+                    // Texts that follow each other are one.
+                    let p: String = (c.args[0].0..c.args[0].1).filter_map(|x| s.quoted(x)).collect();
+                    let p = p.as_str();
                     let inner = s.calls.iter().find(|x| x.words[0] >= c.args[1].0 && x.close < c.args[1].1 && s.last(x) == "include");
                     let p = if w == "path" { p.to_string() } else { plain(p) };
                     match inner {
@@ -678,14 +742,27 @@ fn read(path: &str, src: &Src) -> Said {
                 } else if w == "register" && django && c.args.len() > 1 {
                     let Some(p) = first else { continue };
                     let p = format!("/{}/", plain(p).trim_matches('/')).replace("//", "/");
-                    route("ANY", &p, recv, Some(span(c.args[1])), None);
-                    route("ANY", &format!("{p}{{pk}}/"), recv, Some(span(c.args[1])), None);
+                    for (path, one) in [(p.clone(), false), (format!("{p}{{pk}}/"), true)] {
+                        let (recv, by) = (recv.to_string(), Some(span(c.args[1])));
+                        let verb = "ANY".to_string();
+                        out.routes.push(Local { verb, path, recv, pos, by, method: None, marks: false, put: None, view: Some(one) });
+                    }
                 } else if matches!(w, "include_router" | "register_blueprint") && !c.args.is_empty() {
                     let (a, b) = span(c.args[0]);
                     // What Flask is told here stands instead of what the blueprint says.
                     let instead = s.given_or(c, "url_prefix").map(|p| format!("\u{2}{p}"));
                     let p = instead.or(s.given_or(c, "prefix")).unwrap_or_default();
                     out.mounts.push(Mount { prefix: p, recv: recv.into(), pos, target: Onto::Said(a, b) });
+                } else if django
+                    && w.ends_with("Router")
+                    && c.args.len() > 1
+                    && let (Some(p), Some(v)) = (s.text_arg(c, 1), s.assigned(&s.calls, c))
+                {
+                    // `NestedSimpleRouter(router, "users", lookup="user")`
+                    let of = s.given(c, "lookup").unwrap_or("nested");
+                    let p = format!("/{}/{{{of}_pk}}", plain(p).trim_matches('/')).replace("//", "/");
+                    let recv = format!("{}\u{3}", s.word(c.args[0].0).unwrap_or(""));
+                    out.mounts.push(Mount { prefix: p, recv, pos, target: Onto::Var(format!("{v}\u{3}")) });
                 } else if (w.ends_with("Router") || w.ends_with("Blueprint"))
                     && let Some(p) = s.given_or(c, "prefix").or(s.given_or(c, "url_prefix"))
                     && let Some(v) = s.assigned(&s.calls, c)
@@ -769,7 +846,9 @@ fn read(path: &str, src: &Src) -> Said {
             }
             Lang::Cs => {
                 if c.marks {
-                    if w == "Route" || w == "RoutePrefix" {
+                    if matches!(w, "ApiVersion" | "MapToApiVersion") {
+                        out.version.push((pos, first.map(|v| v.trim_end_matches(".0").to_string())));
+                    } else if w == "Route" || w == "RoutePrefix" {
                         out.classes.push((pos, s.first_or(c).unwrap_or_default()));
                     } else if let Some(v) = w.strip_prefix("Http").and_then(verb) {
                         route(v, &s.first_or(c).unwrap_or_default(), "", None, None);
@@ -777,8 +856,17 @@ fn read(path: &str, src: &Src) -> Said {
                         w,
                         "ApiController" | "Authorize" | "Fact" | "Theory" | "InlineData" | "FromBody" | "FromQuery" | "FromRoute"
                     ) {
-                        let given =
-                            c.args.iter().map(|a| s.text[s.t[a.0].s as usize..s.t[a.1 - 1].e as usize].trim_matches('"').to_string());
+                        let given = c.args.iter().map(|a| {
+                            let whole = &s.text[s.t[a.0].s as usize..s.t[a.1 - 1].e as usize];
+                            if a.1 > a.0 + 1 && whole.contains('"') || s.t[a.0].k == Tok::Holes {
+                                // `$"{Constants.Item}/x"`, see [`Attributes::worth`]
+                                let text = s.text.get(s.t[a.0].s as usize - 2..).filter(|t| t.starts_with("$\""));
+                                return text.map_or(whole.to_string(), |t| format!("{}\"", &t[..whole.len() + 2]));
+                            }
+                            let said = whole.trim_matches('"');
+                            let named = said.contains('.') && s.word(a.0).is_some_and(|w| w.starts_with(char::is_uppercase));
+                            s.constant(a.0, a.1).filter(|_| named).unwrap_or(said.to_string())
+                        });
                         out.own.push((pos, w.trim_end_matches("Attribute").to_string(), given.collect()));
                     }
                 } else if let (Some(v), Some(p), Some(h)) = (w.strip_prefix("Map").and_then(verb), first, handler) {
@@ -804,9 +892,62 @@ fn read(path: &str, src: &Src) -> Said {
                     }
                     continue;
                 }
+                // `r.Method("GET", "/x", h)`, `r.Methods("GET, HEAD", "/x", h)`
+                if matches!(w, "Method" | "Methods" | "MethodFunc" | "Handle" | "HandleFunc" | "Add")
+                    && c.args.len() > 2
+                    && let Some(p) = s.text_arg(c, 1).filter(|p| p.starts_with('/')).map(str::to_string).or(s.filled(c.args[1]))
+                {
+                    let said = s.quoted(c.args[0].0).unwrap_or(s.s(c.args[0].1 - 1).trim_start_matches("Method"));
+                    let v: Vec<&str> = said.split([',', ' ']).filter_map(verb).collect();
+                    if !v.is_empty() {
+                        route(&v.join("|"), &join(&s.chained(c), &p), recv, handler, None);
+                        continue;
+                    }
+                }
+                // Beego: `web.Router("/api/login", &controllers.Api{}, "GET,POST:Login")`
+                if w == "Router" && c.args.len() > 1 && first.is_some_and(|p| p.starts_with('/')) {
+                    let (p, by) = (first.unwrap_or(""), Some(span(c.args[1])));
+                    let said: Vec<&str> = s.text_arg(c, 2).map_or(vec![], |t| t.split(';').collect());
+                    for one in &said {
+                        let Some((v, m)) = one.split_once(':') else { continue };
+                        let v: Vec<&str> = v.split(',').filter_map(|v| if v == "*" { Some("ANY") } else { verb(v.trim()) }).collect();
+                        route(&v.join("|"), p, recv, by, Some(m.trim().to_string()));
+                    }
+                    if said.is_empty() {
+                        route("ANY", p, recv, by, None);
+                    }
+                    continue;
+                }
+                // `r.Combo("/x").Get(a).Post(b)`, `r.Methods("GET").Path("/x").Handler(h)`
+                if let Some(on) = c.on.filter(|_| !c.args.is_empty()) {
+                    let mut chain = vec![];
+                    let mut at = Some(on);
+                    while let Some(o) = at {
+                        chain.push(&s.calls[o]);
+                        at = s.calls[o].on;
+                    }
+                    let of = |w: &str| chain.iter().find(|x| s.last(x) == w);
+                    let last = c.args.last().map(|a| span(*a));
+                    let on = chain.last().map_or("", |x| s.recv(x));
+                    if let (Some(v), Some(p)) = (verb(w), of("Combo").and_then(|x| s.first_or(x))) {
+                        route(v, &p, on, last, None);
+                        continue;
+                    }
+                    if matches!(w, "Handler" | "HandlerFunc")
+                        && let Some(p) = of("Path").and_then(|x| s.first_or(x))
+                    {
+                        let v = of("Methods").map_or(vec![], |m| m.args.clone());
+                        let v: Vec<&str> = v.iter().filter_map(|a| verb(s.s(a.1 - 1).trim_start_matches("Method"))).collect();
+                        let v = if v.is_empty() { "ANY".to_string() } else { v.join("|") };
+                        if p.starts_with('/') {
+                            route(&v, &join(&s.chained(c), &p), on, last, None);
+                            continue;
+                        }
+                    }
+                }
                 let Some(p) = s.first_or(c) else { continue };
                 // `cache.Delete(key)` is no address.
-                if first.is_none() && !p.contains('/') && !answers(recv) || recv.is_empty() && c.on.is_none() {
+                if first.is_none() && !p.contains(['/', '{']) && !answers(recv) || recv.is_empty() && c.on.is_none() {
                     continue;
                 }
                 let p = p.as_str();
@@ -836,7 +977,11 @@ fn read(path: &str, src: &Src) -> Said {
                             push(Onto::Var(v.into()));
                         }
                         if let Some((a, b)) = handler {
-                            push(Onto::Within(a, b));
+                            // `m.Group("/x", func() { .. }, middleware)`
+                            push(Onto::Within(span(c.args[1]).0, b));
+                            if let Some(inside) = s.word(c.args[1].0).filter(|w| *w != "func").and_then(|w| closure(s, w)) {
+                                push(inside);
+                            }
                             push(Onto::Said(a, b));
                         }
                         // `users.Register(v1.Group("/users"))`
@@ -982,11 +1127,108 @@ fn read(path: &str, src: &Src) -> Said {
             _ => {}
         }
     }
+    if s.l == Lang::Go {
+        out.routes.extend(tables(s));
+    }
     // Laravel puts `/api` before what is in this file.
     if s.l == Lang::Php && path.ends_with("routes/api.php") {
         out.mounts.push(Mount { prefix: "/api".into(), recv: String::new(), pos: 0, target: Onto::Var("Route".into()) });
     }
     out
+}
+
+/// Go: `for _, r := range routes { api.Handle(r.Path, r.Handler) }`, and what is in `routes`.
+fn tables(s: &Src) -> Vec<Local> {
+    let mut out = vec![];
+    let loops = (3..s.t.len()).filter(|i| s.s(*i) == "range" && s.is(i - 1, b'=') && s.word(i + 1).is_some());
+    for i in loops {
+        let (Some(each), Some(open)) = (s.word(i - 3), (i..(i + 12).min(s.t.len())).find(|x| s.is(*x, b'{'))) else { continue };
+        let list = s.s(open - 1);
+        // It is put on a router: `api.X(each.Path)`
+        let puts = s.calls.iter().find(|c| {
+            c.words[0] > open
+                && c.words[0] < open + 60
+                && c.args.iter().any(|a| s.s(a.0) == each && s.is(a.0 + 1, b'.'))
+                && matches!(s.last(c), "Path" | "Handle" | "HandleFunc" | "Method" | "MethodFunc" | "Add" | "Match")
+        });
+        let Some(c) = puts else { continue };
+        let root = c.on.map_or(s.recv(c), |o| s.recv(&s.calls[first_of(s, o)]));
+        // The last `routes := ..{` before it, else any.
+        let begins = |x: &usize| s.s(*x) == list && (s.is(x + 1, b':') && s.is(x + 2, b'=') || s.is(x + 1, b'='));
+        let Some(from) = (0..i).rev().find(begins).or((i..s.t.len()).find(begins)) else { continue };
+        let Some(from) = (from..s.t.len()).find(|x| s.is(*x, b'{') && !matches!(s.s(x - 1), "struct" | "interface")) else { continue };
+        let (mut deep, mut at, mut one) = (0, from, None);
+        while at < s.t.len() {
+            match s.t[at].k {
+                Tok::Mark(b'{') => {
+                    deep += 1;
+                    if deep == 2 {
+                        one = Some(at);
+                    }
+                }
+                Tok::Mark(b'}') => {
+                    deep -= 1;
+                    if deep == 1
+                        && let Some(o) = one.take()
+                        && let Some(p) = (o..at).filter_map(|x| s.quoted(x)).find(|t| t.starts_with('/'))
+                    {
+                        let v = (o..at).find_map(|x| {
+                            let w = s.quoted(x).or(s.word(x).filter(|w| w.starts_with("Method") && w.len() > 6))?;
+                            verb(w.trim_start_matches("Method"))
+                        });
+                        // The last thing in it, past its name.
+                        let mut d = 0;
+                        let comma = (o + 1..at - 1).rev().find(|x| {
+                            match s.t[*x].k {
+                                Tok::Mark(b')' | b'}' | b']') => d += 1,
+                                Tok::Mark(b'(' | b'{' | b'[') => d -= 1,
+                                Tok::Mark(b',') => return d == 0,
+                                _ => {}
+                            }
+                            false
+                        });
+                        let a = comma.map_or(o + 1, |x| x + 1);
+                        out.push(Local {
+                            verb: v.unwrap_or("ANY").into(),
+                            path: p.into(),
+                            recv: root.into(),
+                            pos: s.t[o].s,
+                            by: Some((s.t[a.min(at - 1)].s, s.t[at - 1].e)),
+                            method: None,
+                            marks: false,
+                            put: Some(s.pos(c)),
+                            view: None,
+                        });
+                    }
+                    if deep == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+    }
+    out
+}
+
+/// Go: from where to where `name := func(..) { .. }` goes.
+fn closure(s: &Src, name: &str) -> Option<Onto> {
+    let i = (3..s.t.len())
+        .find(|i| s.s(*i) == "func" && s.is(i - 1, b'=') && s.s(i - if s.is(i - 2, b':') { 3 } else { 2 }) == name && s.is(i + 1, b'('))?;
+    let mut deep = 0;
+    let end = (i..s.t.len()).find(|x| {
+        match s.t[*x].k {
+            Tok::Mark(b'{') => deep += 1,
+            Tok::Mark(b'}') => {
+                deep -= 1;
+                return deep == 0;
+            }
+            _ => {}
+        }
+        false
+    })?;
+    Some(Onto::Closure(s.t[i].s, s.t[end].e))
 }
 
 /// `v1 := r.Group("/v1")`, and then `users.Register(v1)`
@@ -996,7 +1238,9 @@ fn handed_on(s: &Src, names: &FxHashSet<&str>) -> Vec<Mount> {
         for (i, a) in c.args.iter().enumerate().filter(|(_, a)| a.1 == a.0 + 1) {
             if let Some(v) = s.word(a.0).map(|w| w.trim_start_matches('$')).filter(|w| names.contains(w)) {
                 let l = s.t[*c.words.last().unwrap()];
-                out.push(Mount { prefix: String::new(), recv: v.into(), pos: s.pos(c), target: Onto::Arg(l.s, l.e, i) });
+                let inside = Some(s.last(c)).filter(|_| s.l == Lang::Go && c.words.len() == 1).and_then(|w| closure(s, w));
+                let target = inside.unwrap_or(Onto::Arg(l.s, l.e, i));
+                out.push(Mount { prefix: String::new(), recv: v.into(), pos: s.pos(c), target });
             }
         }
     }
@@ -1176,6 +1420,11 @@ pub fn web(p: &Project, g: &Graph, text: &(dyn Fn(&str) -> Option<String> + Sync
                 "Handle",
                 "setGlobalPrefix",
                 "register",
+                "@action",
+                "enableVersioning",
+                "ApiVersion",
+                "@GET",
+                "@POST",
                 ".use(",
                 ".prefix(",
             ];
@@ -1187,11 +1436,26 @@ pub fn web(p: &Project, g: &Graph, text: &(dyn Fn(&str) -> Option<String> + Sync
         .collect();
     let made = Attributes::of(p, g, &all);
     if !made.0.is_empty() {
-        for (_, said) in all.iter_mut() {
-            for (pos, name, given) in std::mem::take(&mut said.own) {
-                match made.says(&name, &given, 0) {
+        let own: Vec<_> = all.iter_mut().map(|(_, said)| std::mem::take(&mut said.own)).collect();
+        for (f, own) in own.into_iter().enumerate() {
+            for (pos, name, given) in own {
+                let given: Vec<String> =
+                    given.into_iter().map(|t| if t.contains('"') { made.worth(g, &all, &t, &|_| None) } else { t }).collect();
+                let says = made.says(g, &all, &name, &given, 0);
+                let said = &mut all[f].1;
+                match says {
                     Some((Some(verb), path)) => {
-                        said.routes.push(Local { verb, path, recv: String::new(), pos, by: None, method: None, marks: true });
+                        said.routes.push(Local {
+                            verb,
+                            path,
+                            recv: String::new(),
+                            pos,
+                            by: None,
+                            method: None,
+                            marks: true,
+                            put: None,
+                            view: None,
+                        });
                     }
                     Some((None, path)) => said.classes.push((pos, path)),
                     None => {}
@@ -1200,7 +1464,11 @@ pub fn web(p: &Project, g: &Graph, text: &(dyn Fn(&str) -> Option<String> + Sync
         }
     }
     // Names of routers, those of a whole package in Go.
-    let var = |m: &Mount| if let Onto::Var(v) = &m.target { Some(v.clone()) } else { None };
+    let var = |m: &Mount| match &m.target {
+        Onto::Var(v) => Some(v.clone()),
+        Onto::Within(..) if !m.recv.is_empty() => Some(m.recv.clone()),
+        _ => None,
+    };
     let place = |f: usize| -> (&str, usize) {
         let path = p.files[f].path.as_str();
         if path.ends_with(".go") { (path.rsplit_once('/').map_or("", |x| x.0), 0) } else { (path, 1) }
@@ -1237,6 +1505,37 @@ pub fn web(p: &Project, g: &Graph, text: &(dyn Fn(&str) -> Option<String> + Sync
 /// say their `Template` themselves.
 struct Attributes(FxHashMap<String, Attribute>);
 
+/// What is in the brackets this begins with, and what comes after.
+fn bracket(t: &str) -> Option<(&str, &str)> {
+    let mut deep = 0;
+    for (i, c) in t.char_indices() {
+        match c {
+            '(' => deep += 1,
+            ')' => deep -= 1,
+            _ => {}
+        }
+        if deep == 0 {
+            return t.starts_with('(').then(|| (&t[1..i], &t[i + 1..]));
+        }
+    }
+    None
+}
+
+/// `a, f(b, c), "d,e"` in its three parts.
+fn parted(t: &str, by: char) -> Vec<String> {
+    let (mut out, mut deep, mut text) = (vec![String::new()], 0, false);
+    for c in t.chars() {
+        match c {
+            '"' => text = !text,
+            '(' | '[' if !text => deep += 1,
+            ')' | ']' if !text => deep -= 1,
+            _ => {}
+        }
+        if c == by && deep == 0 && !text { out.push(String::new()) } else { out.last_mut().unwrap().push(c) }
+    }
+    out.into_iter().map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
+}
+
 struct Attribute {
     base: String,
     /// Names and defaults of what it takes.
@@ -1266,16 +1565,13 @@ impl Attributes {
                 let (head, body) = text.split_once('{').unwrap_or((text, ""));
                 let Some(base) = head.split_once(':').map(|h| h.1.split([',', '<', '(']).next().unwrap_or("").trim()) else { continue };
                 let quoted = |t: &str| -> Option<String> { t.split('"').nth(1).map(str::to_string) };
-                let list = |t: &str| -> Vec<String> { t.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect() };
                 // `public Name(int a, string b = "x") : base(3, b)`
-                let made = body.find(&format!("{}(", d.name)).map(|n| &body[n + d.name.len() + 1..]);
-                let takes = made.and_then(|m| m.split_once(')')).map_or(vec![], |m| list(m.0));
-                let takes = takes.iter().map(|t| {
+                let made = body.find(&format!("{}(", d.name)).and_then(|n| bracket(&body[n + d.name.len()..]));
+                let takes = made.map_or(vec![], |m| parted(m.0, ',')).into_iter().map(|t| {
                     let (t, or) = t.split_once('=').map_or((t.as_str(), None), |(t, d)| (t.trim(), Some(d.trim().to_string())));
                     (t.rsplit(' ').next().unwrap_or("").to_string(), or)
                 });
-                let hands = made
-                    .and_then(|m| m.split_once(')')?.1.trim_start().strip_prefix(':')?.trim_start().strip_prefix("base(")?.split_once(')'));
+                let hands = made.and_then(|m| bracket(m.1.trim_start().strip_prefix(':')?.trim_start().strip_prefix("base")?));
                 let template = body.match_indices("Template").find_map(|(at, w)| {
                     let rest = body[at + w.len()..].trim_start();
                     let rest = rest.strip_prefix("=>").or_else(|| rest.strip_prefix('='))?;
@@ -1289,7 +1585,7 @@ impl Attributes {
                 let one = Attribute {
                     base: base.trim_end_matches("Attribute").to_string(),
                     takes: takes.collect(),
-                    hands: hands.map_or(vec![], |h| list(h.0)),
+                    hands: hands.map_or(vec![], |h| parted(h.0, ',')),
                     template,
                     verb,
                     constants: constants.collect(),
@@ -1300,8 +1596,54 @@ impl Attributes {
         Attributes(out)
     }
 
+    /// `$"{Constants.Api}v{{version}}/" + template.TrimStart('/')`, with what is known filled in.
+    fn worth(&self, g: &Graph, texts: &[(Src, Said)], said: &str, value: &dyn Fn(&str) -> Option<String>) -> String {
+        let mut out = String::new();
+        for part in parted(said, '+') {
+            if let Some(t) = part.strip_prefix("$\"").and_then(|t| t.strip_suffix('"')) {
+                let mut rest = t;
+                while let Some(c) = rest.chars().next() {
+                    if let Some(r) = rest.strip_prefix("{{") {
+                        out.push('{');
+                        rest = r;
+                    } else if let Some(r) = rest.strip_prefix("}}") {
+                        out.push('}');
+                        rest = r;
+                    } else if let Some((inner, r)) = rest.strip_prefix('{').and_then(|r| r.split_once('}')) {
+                        out += &self.worth(g, texts, inner, value);
+                        rest = r;
+                    } else {
+                        out.push(c);
+                        rest = &rest[c.len_utf8()..];
+                    }
+                }
+            } else if part.starts_with('"') {
+                out += part.trim_matches('"');
+            } else {
+                let word = part.split('(').next().unwrap_or("");
+                let (of, call) = if part.contains('(') { word.rsplit_once('.').unwrap_or((word, "")) } else { (word, "") };
+                let constant = || {
+                    let two = of.rmatch_indices('.').nth(1).map_or(of, |x| &of[x.0 + 1..]);
+                    let d = *g.find(two).iter().find(|d| matches!(g.def(**d).kind, Kind::Variable | Kind::Property))?;
+                    let (def, text) = (g.def(d), &texts[d.file as usize].0.text);
+                    let read;
+                    let text = if text.is_empty() {
+                        read = std::fs::read_to_string(g.p().root.join(g.path(d.file))).unwrap_or_default();
+                        &read
+                    } else {
+                        text
+                    };
+                    text.get(def.name_pos as usize..)?.split(';').next()?.split('"').nth(1).map(str::to_string)
+                };
+                let v = value(of).or_else(constant).unwrap_or_default();
+                out += if call.starts_with("Trim") { v.trim_start_matches('/') } else { &v };
+            }
+        }
+        out
+    }
+
     /// The method, if it says one, and the address.
-    fn says(&self, name: &str, given: &[String], deep: u8) -> Option<(Option<String>, String)> {
+    fn says(&self, g: &Graph, texts: &[(Src, Said)], name: &str, given: &[String], deep: u8) -> Option<(Option<String>, String)> {
         if deep > 5 {
             return None;
         }
@@ -1330,7 +1672,13 @@ impl Attributes {
             }
             return Some((a.verb.clone(), out + rest));
         }
-        self.says(&a.base, &a.hands.iter().map(|h| value(h)).collect::<Vec<_>>(), deep + 1)
+        let known = |w: &str| {
+            let is = a.takes.iter().any(|t| t.0.eq_ignore_ascii_case(w)) || a.constants.iter().any(|c| c.0 == w);
+            is.then(|| value(w))
+        };
+        let hands: Vec<String> =
+            a.hands.iter().map(|h| if h.contains(['"', '.', '+']) { self.worth(g, texts, h, &known) } else { value(h) }).collect();
+        self.says(g, texts, &a.base, &hands, deep + 1)
     }
 }
 
@@ -1343,11 +1691,14 @@ struct Find<'a, 'p> {
     on_file: FxHashMap<u32, Vec<(u32, usize)>>,
     /// Function and number of its parameter.
     on_arg: FxHashMap<u32, Vec<(Gid, (u32, usize), usize)>>,
-    everywhere: Option<String>,
+    /// Nest: files that say what stands before everything, and what.
+    everywhere: Vec<(u32, String)>,
+    versions: Vec<(u32, (String, Option<String>))>,
+    programs: Vec<u32>,
     /// Go: routers that a package keeps, by folder and name.
     kept: FxHashMap<(&'p str, Name), (u32, usize)>,
-    /// What a class is based on.
-    above: FxHashMap<Gid, Gid>,
+    /// What a class is based on, and what is based on it.
+    above: FxHashMap<Gid, Vec<Gid>>,
     below: FxHashMap<Gid, Vec<Gid>>,
     /// What stands before what is on a name, for each place it was asked for.
     known: Mutex<FxHashMap<Asking, Vec<String>>>,
@@ -1358,7 +1709,10 @@ type Asking = (u32, (u32, u32, bool), Name, Option<Gid>);
 
 impl<'a, 'p> Find<'a, 'p> {
     fn new(p: &'p Project, g: &'a Graph<'p>, all: &'a [(Src, Said)]) -> Self {
-        let everywhere = all.iter().find_map(|(_, s)| s.all.clone());
+        let said = |f: &usize| !g.is_test(*f as u32);
+        let everywhere = (0..all.len()).filter(said).filter_map(|f| Some((f as u32, all[f].1.all.clone()?))).collect();
+        let programs = (0..all.len()).filter(said).filter(|f| all[*f].1.program).map(|f| f as u32).collect();
+        let versions = (0..all.len()).filter(said).filter_map(|f| Some((f as u32, all[f].1.versions.clone()?))).collect();
         let mut f = Find {
             p,
             g,
@@ -1367,23 +1721,28 @@ impl<'a, 'p> Find<'a, 'p> {
             on_file: Default::default(),
             on_arg: Default::default(),
             everywhere,
+            versions,
+            programs,
             known: Default::default(),
             kept: Default::default(),
             above: Default::default(),
             below: Default::default(),
         };
-        let marked = |f: &u32| !all[*f as usize].1.classes.is_empty() || all[*f as usize].1.routes.iter().any(|r| r.marks);
-        for file in (0..all.len() as u32).filter(marked) {
+        let told = |s: &Said| !s.classes.is_empty() || !s.actions.is_empty() || s.routes.iter().any(|r| r.marks || r.view.is_some());
+        let kinds: Vec<Lang> = all.iter().filter(|(_, s)| told(s)).map(|(s, _)| s.l).collect();
+        let of_kind = |f: &u32| kinds.contains(&all[*f as usize].0.l);
+        for file in (0..all.len() as u32).filter(|_| !kinds.is_empty()).filter(of_kind) {
             let facts = g.facts(file);
             for (_, r, to) in g.targets_of(file) {
                 let r = &facts.refs[*r as usize];
+                if r.kind != RefKind::Extends || g.def(*to).kind != Kind::Class {
+                    continue;
+                }
                 let on = facts.defs.iter().enumerate().filter(|(_, d)| d.kind == Kind::Class && d.start <= r.pos && r.pos < d.end);
-                if r.kind == RefKind::Extends
-                    && g.def(*to).kind == Kind::Class
-                    && let Some((i, _)) = on.max_by_key(|(_, d)| d.start)
-                {
-                    f.above.insert(Gid { file, def: i as u32 }, *to);
-                    f.below.entry(*to).or_default().push(Gid { file, def: i as u32 });
+                if let Some((i, _)) = on.max_by_key(|(_, d)| d.start) {
+                    let d = Gid { file, def: i as u32 };
+                    f.above.entry(d).or_default().push(*to);
+                    f.below.entry(*to).or_default().push(d);
                 }
             }
         }
@@ -1430,7 +1789,7 @@ impl<'a, 'p> Find<'a, 'p> {
                             f.on_file.entry(x as u32).or_default().push(here);
                         }
                     }
-                    Onto::Within(..) | Onto::Var(_) => {}
+                    Onto::Within(..) | Onto::Var(_) | Onto::Closure(..) => {}
                 }
             }
         }
@@ -1504,13 +1863,27 @@ impl<'a, 'p> Find<'a, 'p> {
                 let (def, s) = (self.g.def(*d), &self.all[d.file as usize].0);
                 let v =
                     matches!(def.kind, Kind::Variable | Kind::Property | Kind::Enum) && !(s.l == Lang::Go && def.kind == Kind::Property);
-                let mut near = s.t.iter().filter(|t| t.s > def.name_pos && t.s < def.end.max(def.name_pos + 1));
-                near.find(|t| matches!(t.k, Tok::Text)).filter(|_| v).map(|t| s.text[t.s as usize..t.e as usize].to_string())
+                if !v {
+                    return None;
+                }
+                // Files with nothing of addresses were not kept.
+                let read = if s.text.is_empty() {
+                    std::fs::read_to_string(self.p.root.join(&self.p.files[d.file as usize].path)).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let text = if s.text.is_empty() { &read } else { &s.text };
+                let text = text.get(def.name_pos as usize..def.end.max(def.name_pos + 1) as usize)?;
+                let near = tokens(text, s.l).into_iter().find(|t| t.s > 0 && t.k == Tok::Text)?;
+                Some(text[near.s as usize..near.e as usize].to_string())
             };
             let named = self.named(f, a, b).iter().rev().find_map(said);
             let by_name = || {
-                let all: Vec<String> = self.g.find(word.rsplit('.').next().unwrap_or(word)).iter().filter_map(said).collect();
-                all.first().filter(|x| all.iter().all(|y| y == *x)).cloned()
+                let two = word.rmatch_indices('.').nth(1).map_or(word, |x| &word[x.0 + 1..]);
+                [two, word.rsplit('.').next().unwrap_or(word)].iter().find_map(|w| {
+                    let all: Vec<String> = self.g.find(w).iter().filter_map(said).collect();
+                    all.first().filter(|x| all.iter().all(|y| y == *x)).cloned()
+                })
             };
             // Before everything else it is mostly how a program is set up.
             let setup = matches!(out.as_str(), "" | "/") && p.rsplit('\u{1}').next().is_some_and(|rest| rest.contains('/'));
@@ -1543,7 +1916,8 @@ impl<'a, 'p> Find<'a, 'p> {
             Onto::Var(v) => m.pos < pos && v == recv,
             _ => false,
         };
-        let since = mounts.iter().filter(holds).map(|m| m.pos + 1).max().unwrap_or(0);
+        let closure = |m: &Mount| if let Onto::Closure(a, b) = m.target { (a..b).contains(&pos).then_some(a + 1) } else { None };
+        let since = mounts.iter().filter(holds).map(|m| m.pos + 1).chain(mounts.iter().filter_map(closure)).max().unwrap_or(0);
         let key = (f, (around, since, mounts.iter().any(|m| m.pos == pos)), name(recv), by);
         if let Some(k) = self.known.lock().unwrap().get(&key) {
             return k.clone();
@@ -1570,7 +1944,9 @@ impl<'a, 'p> Find<'a, 'p> {
         // The nearest thing it is written in.
         let inside = |m: &Mount| matches!(m.target, Onto::Within(a, b) if (a..b).contains(&pos) && m.pos != pos);
         let nearest = said.mounts.iter().enumerate().filter(|(_, m)| inside(m)).max_by_key(|(_, m)| m.pos);
-        if let Some((i, _)) = nearest {
+        let closure = |m: &Mount| if let Onto::Closure(a, b) = m.target { (a..b).contains(&pos).then_some(a) } else { None };
+        let closed = said.mounts.iter().filter_map(closure).max();
+        if let Some((i, _)) = nearest.filter(|(_, m)| closed.is_none_or(|c| m.pos > c)) {
             return up((f, i));
         }
         // What the name was made with. The one before it in the file is meant.
@@ -1584,6 +1960,11 @@ impl<'a, 'p> Find<'a, 'p> {
             }
             own_prefix = self.told(f, &m.prefix);
         }
+        let mut at = format!("{recv}\u{3}");
+        while let Some(m) = said.mounts.iter().find(|m| matches!(&m.target, Onto::Var(v) if *v == at)).filter(|_| own_prefix.len() < 500) {
+            own_prefix = join(&m.prefix, &own_prefix);
+            at = m.recv.clone();
+        }
         let here = |v: &str| said.mounts.iter().any(|m| matches!(&m.target, Onto::Var(x) if x == v));
         let folder = self.p.files[f as usize].path.rsplit_once('/').map_or("", |x| x.0);
         let kept = self.kept.get(&(folder, name(recv))).filter(|_| src.l == Lang::Go && !here(recv));
@@ -1591,6 +1972,7 @@ impl<'a, 'p> Find<'a, 'p> {
             return up(*k);
         }
         let mut mounts: Vec<(u32, usize)> = others.into_iter().map(|(i, _)| (f, i)).collect();
+        mounts.extend(said.mounts.iter().enumerate().filter(|(_, m)| closed.is_some() && closure(m) == closed).map(|(i, _)| (f, i)));
         // What others put before it.
         for (d, m) in self.on_def.get(&f).into_iter().flatten() {
             let def = self.g.def(*d);
@@ -1607,7 +1989,7 @@ impl<'a, 'p> Find<'a, 'p> {
             let def = self.g.def(*d);
             let head = &src.text[def.name_pos as usize..def.body.unwrap_or(def.end) as usize];
             let param = head.split_once('(').and_then(|x| x.1.split(',').nth(*n));
-            if param.is_some_and(|p| p.split_whitespace().next() == Some(recv)) {
+            if param.is_some_and(|p| p.trim_start().split(|c: char| !(c.is_alphanumeric() || c == '_')).next() == Some(recv)) {
                 mounts.push(*m);
             }
         }
@@ -1631,6 +2013,31 @@ impl<'a, 'p> Find<'a, 'p> {
         out.into_iter().map(whole).collect()
     }
 
+    fn above(&self, d: Gid) -> &[Gid] {
+        self.above.get(&d).map_or(&[], |v| v)
+    }
+
+    /// Nest: what the program this file belongs to puts before everything, and the version.
+    fn first(&self, f: u32, class: Option<Gid>, d: Gid) -> String {
+        let near = |x: u32, f: u32| {
+            let (a, b) = (&self.p.files[x as usize].path, &self.p.files[f as usize].path);
+            a.split('/').zip(b.split('/')).take_while(|(a, b)| a == b).count()
+        };
+        // Of several programs, the one this file is nearest to.
+        let program = |f: u32| self.programs.iter().max_by_key(|x| (near(**x, f), std::cmp::Reverse(**x)));
+        let mine = |x: &u32| program(*x) == program(f);
+        let bare = |p: &str| p.split_once("${").and_then(|x| x.1.split_once('}')).map_or(p, |x| x.1).to_string();
+        let mut out = self.everywhere.iter().filter(|x| mine(&x.0)).max_by_key(|x| near(x.0, f)).map_or(String::new(), |x| bare(&x.1));
+        if let Some((_, (before, or))) = self.versions.iter().filter(|x| mine(&x.0)).max_by_key(|x| near(x.0, f)) {
+            let said = |d: Gid| self.all[d.file as usize].1.version.iter().find(|v| self.next(d.file, v.0) == Some(d)).map(|v| v.1.clone());
+            let v = said(d).or_else(|| said(class?)).unwrap_or(or.clone());
+            if let Some(v) = v {
+                out = join(&out, &format!("{}{v}", bare(before)));
+            }
+        }
+        out
+    }
+
     /// The definition that a decorator at `pos` stands on.
     fn next(&self, f: u32, pos: u32) -> Option<Gid> {
         let defs = self.g.facts(f).defs.iter().enumerate();
@@ -1651,7 +2058,7 @@ impl<'a, 'p> Find<'a, 'p> {
                 if let Some(c) = said.classes.iter().find(|c| self.next(at.file, c.0) == Some(at)) {
                     return Some(self.told(at.file, &c.1));
                 }
-                at = *self.above.get(&at)?;
+                at = *self.above(at).first()?;
             }
             None
         };
@@ -1707,6 +2114,12 @@ impl<'a, 'p> Find<'a, 'p> {
                                 });
                             }
                         }
+                        // Beego: a method of a type, wherever the package has it.
+                        if let (Some(c), Some(m), Lang::Go) = (by, &r.method, src.l) {
+                            let all = g.find(&format!("{}.{m}", g.def(c).name));
+                            let folder = |f: u32| self.p.files[f as usize].path.rsplit_once('/').map_or("", |x| x.0);
+                            by = all.iter().find(|d| folder(d.file) == folder(c.file)).or(all.first()).copied().or(by);
+                        }
                         // `[UserController::class, 'show']`
                         if let (Some(c), Some(m)) = (by, &r.method) {
                             let defs = &g.facts(c.file).defs;
@@ -1734,7 +2147,7 @@ impl<'a, 'p> Find<'a, 'p> {
                         let path = join(&class, &path)
                             .replace("[controller]", &name.trim_end_matches("Controller").to_lowercase())
                             .replace("[action]", &g.def(d).name);
-                        let first = if src.l == Lang::Js { self.everywhere.clone().unwrap_or_default() } else { String::new() };
+                        let first = if src.l == Lang::Js { self.first(f, None, d) } else { String::new() };
                         out.push(Route { verb: r.verb.clone(), path: join(&first, &path), file: f, line, by, calls: vec![] });
                     }
                     continue;
@@ -1757,14 +2170,45 @@ impl<'a, 'p> Find<'a, 'p> {
                 } else {
                     path = join(class, &path);
                 }
+                if path.contains(":apiVersion}") {
+                    let mut at = vec![d];
+                    at.extend(g.def(d).owner.map(|def| Gid { file: f, def }));
+                    while let Some(b) = at.last().filter(|_| at.len() < 9).and_then(|c| self.above(*c).first()) {
+                        at.push(*b);
+                    }
+                    let said = |d: &Gid| {
+                        self.all[d.file as usize].1.version.iter().find(|v| self.next(d.file, v.0) == Some(*d)).and_then(|v| v.1.clone())
+                    };
+                    if let (Some(v), Some((a, b))) = (at.iter().find_map(said), path.split_once(":apiVersion}")) {
+                        path = format!("{}{v}{b}", a.rsplit_once('{').map_or(a, |x| x.0));
+                    }
+                }
                 if src.l == Lang::Js {
-                    before = vec![self.everywhere.clone().unwrap_or_default()];
+                    before = vec![self.first(f, g.def(d).owner.map(|def| Gid { file: f, def }), d)];
                 }
                 if src.l == Lang::Rust {
                     before = self.before(f, r.pos, "", by, &mut vec![]);
                 }
             } else {
-                before = self.before(f, r.pos, &r.recv, by, &mut vec![]);
+                before = self.before(f, r.put.unwrap_or(r.pos), &r.recv, by, &mut vec![]);
+            }
+            // What a view set can do besides.
+            if let (Some(one), Some(view)) = (r.view, by) {
+                let (mut kinds, mut i) = (vec![view], 0);
+                while i < kinds.len() && i < 20 {
+                    kinds.extend(self.above(kinds[i]).iter().filter(|b| !kinds.contains(b)).copied().collect::<Vec<_>>());
+                    i += 1;
+                }
+                for k in kinds {
+                    for (pos, verb, _, url) in self.all[k.file as usize].1.actions.iter().filter(|a| a.2 == one) {
+                        let Some(d) = self.next(k.file, *pos).filter(|d| g.def(*d).owner == Some(k.def)) else { continue };
+                        let path = format!("{}/{}/", path.trim_end_matches('/'), url.as_deref().unwrap_or(&g.def(d).name));
+                        let line = self.all[k.file as usize].0.line(*pos);
+                        for b in &before {
+                            out.push(Route { verb: verb.clone(), path: join(b, &path), file: k.file, line, by: Some(d), calls: vec![] });
+                        }
+                    }
+                }
             }
             for b in before {
                 out.push(Route { verb: r.verb.clone(), path: join(&b, &path), file: f, line, by, calls: calls.clone() });
@@ -1776,7 +2220,11 @@ impl<'a, 'p> Find<'a, 'p> {
                 let w = src.last(c);
                 let Some(v) = verb(w).filter(|_| w.len() > 2 && w.chars().all(|c| c.is_ascii_uppercase())) else { continue };
                 let Some(d) = self.next(f, src.pos(c)) else { continue };
-                if let Some(class) = class_path(d).filter(|_| !out.iter().any(|r| r.by == Some(d))) {
+                if out.iter().any(|r| r.by == Some(d)) {
+                    continue;
+                }
+                let on = class_path(d).map_or_else(|| heirs(d).into_iter().map(|h| h.0).collect(), |c| vec![c]);
+                for class in on {
                     out.push(Route {
                         verb: v.into(),
                         path: join(&class, ""),
