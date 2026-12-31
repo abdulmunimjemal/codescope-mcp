@@ -323,6 +323,31 @@ pub struct Func {
     pub ctx: Option<CtxIx>,
 }
 
+/// `isFoo(x)`, `x instanceof Foo`, `"a" in x`
+#[derive(Debug, Clone, Copy)]
+pub struct Check {
+    /// The variable or `this` that it is about,
+    pub on: Checked,
+    /// or only a member of that.
+    pub part: bool,
+    pub by: By,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Checked {
+    Sym(SymIx),
+    This(ThisCtx),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum By {
+    /// The function asked.
+    Call(ExId),
+    Class(ExId),
+    /// It has a member of this name, if that is known.
+    In(Option<Name>),
+}
+
 #[derive(Debug, Clone)]
 pub enum ImportName {
     Named(Name),
@@ -351,8 +376,6 @@ pub struct Sym {
     pub name: Str,
     pub src: SymSrc,
     pub defs: Vec<DefIx>,
-    /// Some check in this file narrows its type.
-    pub narrowed: bool,
     /// Some check compares a member of it: `x.kind === "a"` tells which half of a union it is.
     pub sorted: bool,
 }
@@ -549,8 +572,8 @@ pub struct FileFacts {
     pub aliases: Vec<DefIx>,
     /// Python: where `passed` has what a call gives.
     pub call_at: rustc_hash::FxHashMap<ExId, u32>,
-    /// `this instanceof Foo`: where `this` may be more than its class says.
-    pub narrowed_this: Vec<ThisCtx>,
+    /// Where a value may turn out to be more than its type says.
+    pub checks: Vec<Check>,
     /// Object literals that are one way of several, `a ? b : {..}`, and all of those.
     pub either: rustc_hash::FxHashMap<ShapeIx, ExId>,
     /// `f.on = ..`: names of members given to something later.

@@ -3251,6 +3251,22 @@ impl<'g, 'a> Eval<'g, 'a> {
                 out.push(((f, *s), v));
                 Some(true)
             }
+            // `(infer T) | null`: what is none of the others.
+            Ty::Union(ts) if let Some(at) = ts.iter().position(|t| matches!(facts.tys[*t as usize], Ty::Infer(_))) => {
+                let vs = if let N::Union(vs) = v.0 { vs } else { std::slice::from_ref(self.arena.alloc(v)) };
+                let mut rest = vec![];
+                for v in vs {
+                    let mut other = false;
+                    for (_, t) in ts.iter().enumerate().filter(|(i, _)| *i != at) {
+                        other |= self.matches(*v, f, *t, env, &mut vec![], d + 1) != Some(false);
+                    }
+                    if !other {
+                        rest.push(*v);
+                    }
+                }
+                let rest = if rest.is_empty() { v } else { self.union(rest) };
+                self.matches(rest, f, ts[at], env, out, d + 1)
+            }
             Ty::Unknown => Some(true),
             Ty::Prim => miss,
             Ty::Str => {
@@ -3848,7 +3864,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                         };
                 }
                 // A check may have narrowed it to a type that has this, if any does.
-                if self.is_narrowed(f, o) {
+                if self.checks(f, o, Some(name)) {
                     let v = self.ex(f, o);
                     // Whatever is checked, a string stays one.
                     let text = |v: &V| matches!(v.0, N::Str | N::Lit(_));
@@ -4231,14 +4247,58 @@ impl<'g, 'a> Eval<'g, 'a> {
         })
     }
 
-    fn is_narrowed(&self, f: u32, e: ExId) -> bool {
+    /// May a check have found out more about this than its type says?
+    fn is_narrowed(&mut self, f: u32, e: ExId) -> bool {
+        self.checks(f, e, None)
+    }
+
+    /// Is there a check that may have given `e` more, or more than being without `name`?
+    fn checks(&mut self, f: u32, e: ExId, name: Option<Name>) -> bool {
         let facts = self.facts(f);
-        match &facts.exs[e as usize] {
-            Ex::This(c) => facts.narrowed_this.contains(c),
-            Ex::Sym(s) => facts.syms[*s as usize].narrowed,
-            Ex::Member(o, _) => self.is_narrowed(f, *o),
-            _ => false,
+        if facts.checks.is_empty() {
+            return false;
         }
+        let (mut at, mut deep) = (e, false);
+        let on = loop {
+            match facts.exs[at as usize] {
+                Ex::This(c) => break Checked::This(c),
+                Ex::Sym(s) => break Checked::Sym(s),
+                Ex::Member(o, _) => (at, deep) = (o, true),
+                _ => return false,
+            }
+        };
+        // To check a member of something says nothing about all of it.
+        facts.checks.iter().filter(|c| c.on == on && (deep || !c.part)).any(|c| match c.by {
+            By::In(n) => name.is_none() || deep || n.is_none() || n == name,
+            By::Class(x) => {
+                let v = self.ex(f, x);
+                !matches!((*v.0, name), (N::Static(g), Some(name)) if !deep && {
+                    let v = self.inst(g, &[]);
+                    self.has_not(v, name)
+                })
+            }
+            By::Call(x) => {
+                let v = self.ex(f, x);
+                let (at, fs) = self.signatures(v);
+                let there = self.facts(at);
+                fs.is_empty()
+                    || fs.iter().any(|fx| {
+                        let fun = &there.funcs[*fx as usize];
+                        match fun.ret {
+                            // TypeScript finds out by itself what `x => x !== null` tells.
+                            None => fun.rets.len() == 1,
+                            Some(t) => match there.tys[t as usize] {
+                                Ty::Guard(t) => {
+                                    let v = self.ty(at, t, &[]);
+                                    deep || name.is_none_or(|n| !self.has_not(v, n))
+                                }
+                                Ty::Unknown => true,
+                                _ => false,
+                            },
+                        }
+                    })
+            }
+        })
     }
 
     /// `interface Options {}`, `type Props = {}`
@@ -4501,7 +4561,10 @@ impl<'g, 'a> Eval<'g, 'a> {
             N::Inter(u) => {
                 let mut ks = vec![];
                 for v in u {
-                    ks.extend(self.keys(*v, d + 1)?);
+                    // `A & (B | C)`: whichever it is.
+                    for v in if let N::Union(w) = v.0 { w } else { std::slice::from_ref(v) } {
+                        ks.extend(self.keys(*v, d + 1)?);
+                    }
                 }
                 ks
             }
@@ -5788,6 +5851,8 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
         }
         let ok = match (*a.0, *p.0) {
+            // `atom(1)`, for `atom(read: () => T)` and `atom(value: T)`.
+            (N::Prim, N::Fn(..) | N::Over(..)) if !self.py && !self.go => false,
             (_, N::Unknown) | (N::Unknown | N::Ext | N::Prim, _) => true,
             (_, N::Ext) => return None,
             (N::Lit(a), N::Lit(p)) => a == p,
