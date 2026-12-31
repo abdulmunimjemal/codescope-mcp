@@ -1410,7 +1410,7 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
             let at = (f, i as u32);
             let key = || map_key(facts, r).filter(|_| g.p.links.absent.binary_search(&at).is_ok());
             let Some(n) = global(facts, r).or_else(key) else { continue };
-            if told.contains(&at) || g.targets(f, i as u32).next().is_some() {
+            if told.contains(&at) || g.targets(f, i as u32).next().is_some() || facts.excused.contains(&r.line) {
                 continue;
             }
             let known = ambient
@@ -1431,7 +1431,7 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
             // Exported somewhere here, or declared in this file until now.
             let there = fresh(p.change, r.line).then(|| g.find_exported(word)).flatten();
             // In TypeScript a name nobody declares and nobody used before is a mistake.
-            let new = fresh(p.change, r.line) && strict(g, f) && !facts.excused.contains(&r.line);
+            let new = fresh(p.change, r.line) && strict(g, f);
             if there.is_some() || had.contains(word) || new {
                 names.push((at, word.to_string(), there));
             }

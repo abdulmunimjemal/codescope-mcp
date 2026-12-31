@@ -1971,3 +1971,19 @@ fn typescript_classes_made_without_saying_their_type() {
         assert!(t.contains(&format!("{at}:")), "{at}: {t}");
     }
 }
+
+/// A line whose error is expected stays one, whatever the error is.
+#[test]
+fn typescript_errors_that_are_expected() {
+    let r = Repo::with(&[
+        ("tsconfig.json", "{\"compilerOptions\":{\"strict\":true}}"),
+        ("lib.ts", "export function make(n: number) { return n }\n"),
+        (
+            "use.ts",
+            "import { make } from './lib'\n// @ts-expect-error only numbers\n// prettier-ignore\nexport const a = make('x')\nexport const b = make(1)\n",
+        ),
+    ]);
+    r.edit("use.ts", "import { make } from './lib'\n", "import './lib'\n");
+    let t = r.check();
+    assert!(t.contains("use.ts:5:") && !t.contains("use.ts:4:"), "{t}");
+}
