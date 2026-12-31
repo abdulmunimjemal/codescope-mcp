@@ -679,7 +679,13 @@ pub fn history(p: &Project, what: &str, all: bool) -> String {
         }
     }
     let (with, of) = crate::history::together(&commits, &[&path]);
-    let with: Vec<_> = with.iter().filter(|b| b.times > 1 && p.root.join(&b.path).exists()).take(if all { 60 } else { 10 }).collect();
+    let mut with: Vec<_> = with.iter().filter(|b| p.root.join(&b.path).exists()).collect();
+    // Those that do so half as often as the first are noise more often than not.
+    let least = with.first().map_or(0.0, |b| b.share / 2.0);
+    let more = with.len();
+    with.retain(|b| if all { b.times > 1 } else { b.share >= least });
+    with.truncate(if all { 60 } else { 10 });
+    let more = more - with.len();
     if with.is_empty() {
         out += "  No other file changes with it.\n";
         return out;
@@ -688,9 +694,20 @@ pub fn history(p: &Project, what: &str, all: bool) -> String {
     for b in with {
         // Is it known why, or do only the commits say so?
         let ids = (g.find_files(&path).first().copied(), g.find_files(&b.path).first().copied());
-        let tied = matches!(ids, (Some(a), Some(b)) if loads(p, a, b) || loads(p, b, a));
-        let _ =
-            writeln!(out, "    {} times: {}{}", b.times, b.path, if tied || ids.1.is_none() { "" } else { "   (neither loads the other)" });
+        // Files of one Go package need not load each other.
+        let folder = |f: &str| f.rsplit_once('/').map_or(String::new(), |x| x.0.to_string());
+        let package = path.ends_with(".go") && b.path.ends_with(".go") && folder(&path) == folder(&b.path);
+        let tied = package || matches!(ids, (Some(a), Some(b)) if loads(p, a, b) || loads(p, b, a));
+        let _ = writeln!(
+            out,
+            "    {}: {}{}",
+            plural(b.times, "time"),
+            b.path,
+            if tied || ids.1.is_none() { "" } else { "   (neither loads the other)" }
+        );
+    }
+    if more > 0 && !all {
+        let _ = writeln!(out, "  {} did so less often (--all).", plural(more, "other file"));
     }
     out
 }

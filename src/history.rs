@@ -65,7 +65,8 @@ pub fn together(commits: &[Commit], files: &[&str]) -> (Vec<Beside>, usize) {
     let mut with: FxHashMap<&str, (usize, f32)> = FxHashMap::default();
     let (mut all, mut n) = (0.0, 0);
     for c in commits.iter().filter(|c| c.files.len() <= WIDE && c.files.iter().any(|f| files.contains(&f.as_str()))) {
-        let says = 1.0 / (1.0 + c.files.len() as f32).ln();
+        // What was long ago says less.
+        let says = 0.97f32.powi(n as i32) / (1.0 + c.files.len() as f32).ln();
         all += says;
         n += 1;
         for f in c.files.iter().filter(|f| !files.contains(&f.as_str())) {
