@@ -307,6 +307,12 @@ pub struct Php {
     pub unit: Option<Unit>,
 }
 
+/// Is reference `r` the call of a function that is in no class?
+pub fn is_function(f: &FileFacts, r: u32) -> bool {
+    let Target::Nom(i, _) = f.refs[r as usize].target else { return false };
+    f.php.as_ref().is_some_and(|n| matches!(n.refs[i as usize], R::Fun(..)))
+}
+
 /// Is reference `r` only a text that may name a function?
 pub fn is_word(f: &FileFacts, r: u32) -> bool {
     matches!((&f.php, f.refs[r as usize].target), (Some(n), Target::Nom(i, _)) if matches!(n.refs[i as usize], R::Word(_)))

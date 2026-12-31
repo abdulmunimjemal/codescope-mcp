@@ -653,3 +653,19 @@ fn a_function_named_by_a_text() {
     r.edit("plugin.php", "function start", "function begin");
     says(&r, "CANNOT TELL", &["start", "plugin.php:4"]);
 }
+
+#[test]
+fn a_package_that_is_not_installed() {
+    let r = Repo::with(&[
+        ("composer.json", r#"{"require": {"other/tools": "^1.0"}, "autoload": {"psr-4": {"Acme\\": "src/"}}}"#),
+        ("src/A.php", "<?php\nnamespace Acme;\n\nfunction one() { return 1; }\n"),
+    ]);
+    r.edit("src/A.php", "return 1;", "return strlenn('a') + new \\Other\\Tool();");
+    let all = r.check();
+    quiet(&all);
+    assert!(section(&all, "CANNOT TELL").contains("`strlenn`, but not every package"), "{all}");
+    r.undo();
+    r.edit("src/A.php", "return 1;", "return new \\Acme\\Tol();");
+    let all = r.check();
+    assert!(all.contains("Tol"), "{all}");
+}

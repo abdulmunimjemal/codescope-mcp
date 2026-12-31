@@ -545,7 +545,13 @@ impl<'w, 'g> Eval<'w, 'g> {
                     out.doubts.extend(l.doubts);
                 }
                 None if w.no_fun(a, b, f) => out.undeclared.push(u),
-                None => out.inherited.push(u),
+                None => {
+                    out.inherited.push(u);
+                    // Not all packages are here. On a new line it is worth a word.
+                    if !w.strange[0] && !w.asked.contains(&a) && !w.asked.contains(&b) {
+                        out.doubtful.push(u);
+                    }
+                }
             },
             R::UseFun(k) => match w.fun(f, k, k) {
                 Some(g) => edge(out, w.gid(g.0, w.fun_at(g).def)),

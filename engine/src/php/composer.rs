@@ -310,6 +310,8 @@ fn installed(vendor: &Path, to: &mut Autoload, there: &mut FxHashSet<String>) {
         for v in &all {
             let dir = match (v.get("install-path").and_then(|p| p.as_str()), v.get("name").and_then(|n| n.as_str())) {
                 (Some(p), _) => plain(&vendor.join("composer").join(p)),
+                // Some have no files at all, such as a list of versions to avoid.
+                _ if v.get("install-path").is_some_and(|p| p.is_null()) => vendor.to_path_buf(),
                 (None, Some(n)) => vendor.join(n),
                 _ => continue,
             };

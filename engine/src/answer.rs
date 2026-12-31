@@ -705,6 +705,7 @@ pub fn check(c: &Check, all: bool) -> String {
                 g.path(u.0),
                 t.line(u.0, line, 80),
                 match g.facts(u.0).php.is_some() {
+                    true if crate::php::is_function(g.facts(u.0), u.1) => "not every package it needs is installed",
                     true => "what it is asked of is not certain",
                     false => "the class also sets attributes while it runs",
                 }

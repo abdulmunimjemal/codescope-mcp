@@ -175,7 +175,9 @@ pub fn read(path: &str, text: &str, outline: bool) -> FileFacts {
     r.settle();
     // `define($name, ..)` in a function of a library, whose inside was not read.
     r.n.binds = ["::bind(", "->bindTo(", "->call("].iter().any(|w| text.contains(w));
-    r.n.renames |= text.match_indices("class_alias(").any(|(i, m)| text[i + m.len()..].trim_start().starts_with('$'));
+    // Mockery does it for its stand-ins alone.
+    r.n.renames |= !text.contains("namespace Mockery\\")
+        && text.match_indices("class_alias(").any(|(i, m)| text[i + m.len()..].trim_start().starts_with('$'));
     r.n.open |= outline && text.match_indices("define(").any(|(i, m)| text[i + m.len()..].trim_start().starts_with('$'));
     let n = std::mem::take(&mut r.n);
     r.f.php = Some(Box::new(n));
