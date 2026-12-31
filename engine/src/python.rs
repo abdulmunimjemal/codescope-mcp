@@ -2044,6 +2044,8 @@ impl<'t> P<'t> {
     /// `X = Union[A, B]` names a type.
     fn is_type_expr(&self, e: &Expr) -> bool {
         match e {
+            // `Checks = QuerySet[Check]`
+            Expr::Subscript(s) if self.origin_of(&s.value).is_some_and(|(m, _)| m.starts_with("django.")) => true,
             Expr::Subscript(s) => self.known(&s.value).is_some_and(|n| {
                 matches!(
                     n.as_str(),

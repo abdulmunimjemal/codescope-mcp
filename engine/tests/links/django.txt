@@ -79,3 +79,12 @@ async def late(code):
     (await Check.objects.aget(code=code)).get_status() #> get_status=Check.get_status
     async for c in Check.objects.all():
         c.get_status() #> get_status=Check.get_status
+@@ api/base.py
+from django.db import models
+class Base(models.Model):
+    objects = models.Manager()
+    class Meta:
+        abstract = True
+class Leaf(Base):
+    def turn(self): ...
+Leaf.objects.first().turn() #> objects=Base.objects turn=Leaf.turn

@@ -132,6 +132,11 @@ impl Django {
 }
 
 impl<'g, 'a> Eval<'g, 'a> {
+    /// Is this class only told of in part?
+    pub(super) fn is_sketch(&self, g: Gid) -> bool {
+        g.file as usize >= self.amb.own && crate::outside::is_sketch(&self.files[g.file as usize].path)
+    }
+
     fn comes_from(&mut self, v: V<'a>, any: &[Gid]) -> bool {
         self.order(v, 0).iter().any(|b| matches!(*b.0, N::Inst(b, _) if any.contains(&b)))
     }
@@ -139,6 +144,10 @@ impl<'g, 'a> Eval<'g, 'a> {
     /// The class that `"Check"` or `"api.Check"` means in file `f`.
     pub(super) fn called(&self, f: u32, whole: Name, last: Name) -> Option<Gid> {
         let dj = self.amb.django.as_ref()?;
+        // Migrations speak of the classes there were.
+        if self.files[f as usize].path.contains("/migrations/") {
+            return None;
+        }
         if whole == AUTH_USER_MODEL {
             return dj.user;
         }

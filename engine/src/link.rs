@@ -93,6 +93,10 @@ pub struct Links {
     pub mixed: Vec<(u32, u32)>,
     /// Members of a project class that only its base class from outside could supply.
     pub inherited: Vec<(u32, u32)>,
+    /// Python: of those, the ones that some class made from that class does have.
+    pub varied: Vec<(u32, u32)>,
+    /// Django: names of fields, given to a query or to the class.
+    pub asked: Vec<(u32, u32)>,
     /// Values without a member that is required where they go.
     pub lacking: Vec<Lack>,
     /// member -> the same member on a base class or interface.
@@ -545,6 +549,8 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
         out.alone.extend(p.alone);
         out.mixed.extend(p.mixed);
         out.inherited.extend(p.inherited);
+        out.varied.extend(p.varied);
+        out.asked.extend(p.asked);
         out.lacking.extend(p.lacking);
         out.outward.extend(p.outward);
         for o in p.overrides {
@@ -575,6 +581,8 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
     out.alone.sort_unstable();
     out.mixed.sort_unstable();
     out.inherited.sort_unstable();
+    out.varied.sort_unstable();
+    out.asked.sort_unstable();
     out.lacking.sort_unstable();
     out.overrides.sort_unstable();
     out.overrides.dedup();
@@ -1089,6 +1097,8 @@ struct Eval<'g, 'a> {
     opened: bool,
     /// No other key of the object literal at hand is known to its type.
     lone: bool,
+    /// The reference at hand gives a Django field by name.
+    asks: bool,
     on_py_object: FxHashSet<Name>,
     /// Members of `Object.prototype`.
     on_any_object: FxHashSet<Name>,
@@ -1169,6 +1179,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             any_stored: false,
             opened: false,
             lone: false,
+            asks: false,
             on_py_object: PY_OBJECT.iter().map(|n| nm(n)).collect(),
             text_methods: {
                 let text = "at charAt concat normalize padEnd padStart repeat replace replaceAll slice substr substring toLocaleLowerCase toLocaleUpperCase toLowerCase toString toUpperCase toWellFormed trim trimEnd trimLeft trimRight trimStart valueOf";
@@ -1296,7 +1307,14 @@ impl<'g, 'a> Eval<'g, 'a> {
         };
         for (i, r) in facts.refs.iter().enumerate().take(to).skip(from) {
             self.start();
+            self.asks = false;
             let (defs, unknown) = self.resolve(f, r.target);
+            if self.asks {
+                out.asked.push((f, i as u32));
+                if defs.is_empty() {
+                    out.inherited.push((f, i as u32));
+                }
+            }
             out.limited += self.limited as u32;
             out.edges.extend(defs.iter().map(|&to| Edge { file: f, rf: i as u32, to }));
             let far = |g: &Gid| g.file as usize >= self.amb.own;
@@ -1331,6 +1349,9 @@ impl<'g, 'a> Eval<'g, 'a> {
                     && !self.is_beside(f, r)
                 {
                     out.inherited.push((f, i as u32));
+                    if facts.py && self.is_varied(f, r) {
+                        out.varied.push((f, i as u32));
+                    }
                 }
             } else if self.is_partial(f, r) {
                 out.partial.push((f, i as u32));
@@ -1589,15 +1610,15 @@ impl<'g, 'a> Eval<'g, 'a> {
             Target::Prop(c, name) => {
                 let v = self.ex(f, c);
                 if facts.py {
-                    let far = |x: &Self, g: Gid| g.file as usize >= x.amb.own && crate::outside::is_sketch(&x.files[g.file as usize].path);
                     // `Check.objects.filter(status="up")` asks about the field.
                     if let N::Over(g, _) = *v.0
-                        && far(self, g)
+                        && self.is_sketch(g)
                         && let Ex::Member(o, _) = facts.exs[c as usize]
                     {
                         let on = self.ex(f, o);
                         let Some(model) = self.asked_of(on) else { return (vec![], false) };
                         let ds = self.member_defs(model, name).0;
+                        self.asks = ds.is_empty() || ds.iter().any(|d| (d.file as usize) < self.amb.own);
                         return (ds.into_iter().filter(|d| self.def(*d).kind == Kind::Property).collect(), false);
                     }
                     // `Point(x=1)` sets the field, unless a constructor of its own takes it.
@@ -1605,10 +1626,13 @@ impl<'g, 'a> Eval<'g, 'a> {
                         return (vec![], false);
                     };
                     let me = self.inst(g, &[]);
-                    if self.member_defs(me, INIT).0.iter().any(|g| !far(self, *g)) {
+                    let made = self.member_defs(me, INIT).0;
+                    if made.iter().any(|g| !self.is_sketch(*g)) {
                         return (vec![], false);
                     }
-                    return (self.member_defs(me, name).0, false);
+                    let ds = self.member_defs(me, name).0;
+                    self.asks = !made.is_empty() && (ds.is_empty() || ds.iter().any(|d| (d.file as usize) < self.amb.own));
+                    return (ds, false);
                 }
                 let N::Shape(..) = *v.0 else { return (vec![], false) };
                 let Ex::Obj(s) = facts.exs[c as usize] else { return (vec![], false) };
@@ -4343,6 +4367,26 @@ impl<'g, 'a> Eval<'g, 'a> {
         self.amb.beside.get(&g).is_some_and(|b| b.contains(&name))
     }
 
+    /// Python: `shape.area()`, where `Shape` has none and `Circle` does. Not for one that
+    /// was made right here, which is a `Shape` and nothing more.
+    fn is_varied(&mut self, f: u32, r: &Ref) -> bool {
+        let facts = self.facts(f);
+        let Target::Ex(e) = r.target else { return false };
+        let Ex::Member(mut o, name) = facts.exs[e as usize] else { return false };
+        let (N::Inst(g, _) | N::Static(g)) = *self.ex(f, o).0 else { return false };
+        if !self.amb.kin.get(&g).is_some_and(|k| k.contains(&name)) {
+            return false;
+        }
+        for _ in 0..4 {
+            match facts.exs[o as usize] {
+                Ex::Sym(s) if let SymSrc::Init(e) = facts.syms[s as usize].src => o = e,
+                Ex::Call(c, ..) => return !matches!(self.ex(f, c).0, N::Static(_)),
+                _ => break,
+            }
+        }
+        true
+    }
+
     fn is_inherited(&mut self, f: u32, r: &Ref) -> bool {
         let Target::Ex(e) = r.target else {
             return false;
@@ -5432,6 +5476,9 @@ impl<'g, 'a> Eval<'g, 'a> {
     fn declared_in(&self, order: &[V<'a>], name: Name) -> Option<usize> {
         let declares = |v: &V<'a>| -> Option<bool> {
             let N::Inst(g, _) = *v.0 else { return None };
+            if self.amb.django.is_some() && self.is_sketch(g) {
+                return None;
+            }
             let facts = self.facts(g.file);
             let m = facts.shapes[self.def(g).shape? as usize].members.iter().find(|m| m.name == name)?;
             let def = &facts.defs[m.def? as usize];
@@ -5492,7 +5539,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                     out.values.push(v);
                     return true;
                 }
-                open |= g.file as usize >= self.amb.own && crate::outside::is_sketch(&self.files[g.file as usize].path);
+                open |= self.is_sketch(g);
             }
             open |= self
                 .facts(g.file)

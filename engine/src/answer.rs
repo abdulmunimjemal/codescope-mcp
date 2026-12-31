@@ -714,7 +714,9 @@ pub fn check(c: &Check, all: bool) -> String {
                 g.path(b.at.0),
                 t.line(b.at.0, line, 80),
                 og.title(b.was),
-                if g.rf(b.at).kind == RefKind::Key {
+                if !b.note.is_empty() {
+                    b.note
+                } else if g.rf(b.at).kind == RefKind::Key {
                     "the object no longer matches that type"
                 } else {
                     "its type can no longer be worked out"

@@ -43,7 +43,13 @@ pub struct Broken {
     pub unsure: bool,
     /// The reference that has to be fixed first; this one only follows from it.
     pub echo: bool,
+    /// Why it is not certain, where that is known.
+    pub note: &'static str,
 }
+
+/// `self.size = 1` in a method is all that is left of `size = 0` in the class.
+const ONLY_SET: &str = "the class no longer declares it, only its methods still set it";
+const VARIED: &str = "the class no longer has it, only some of those made from it do";
 
 /// An untouched line that silently means something else now.
 pub struct Retargeted {
@@ -405,10 +411,10 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
 
     let (g, og) = rayon::join(|| Graph::new(&now), || Graph::new(&old));
     crate::project::trace("graphs");
-    let (mut changed, survives, top_level) = compare(&g, &og, &pairs);
+    let (mut changed, survives, top_level, dropped) = compare(&g, &og, &pairs);
     let mut bad_calls = bad_calls(&g, &og, &changed, &pairs);
     let mut lacks = lacks(&g, &og, &pairs, &now_ix);
-    let (mut broken, mut retargeted) = broken(&g, &og, &pairs, &now_ix, &survives, &changed, &bad_calls);
+    let (mut broken, mut retargeted) = broken(&g, &og, &pairs, &now_ix, &survives, &changed, &bad_calls, &dropped);
     let (no_member, undeclared) = invented(&g, &og, &pairs, &broken);
     let doubtful = no_members(&g, &og, &pairs, &broken, |l| &l.doubtful);
     prune(&g, &og, &mut changed);
@@ -429,6 +435,8 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
             } else {
                 g.possible(c.def).to_vec()
             };
+            // Those that are told of already need no second line.
+            let at: Vec<(u32, u32)> = at.into_iter().filter(|u| !broken.iter().any(|b| b.at == *u)).collect();
             (!at.is_empty()).then_some((c.def, at))
         })
         .collect();
@@ -473,7 +481,39 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
 /// Old definition -> the same definition now.
 type Survives = FxHashMap<Gid, Gid>;
 
-fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Vec<u32>) {
+/// Python: does the class itself give this member, and not a method of it?
+fn declares(f: &FileFacts, d: DefIx) -> bool {
+    let me = &f.defs[d as usize];
+    // `x: int` alone gives it no value.
+    me.kind == Kind::Property
+        && me.body.is_some()
+        && me.owner.is_some()
+        && !f.defs.iter().any(|m| m.kind == Kind::Method && m.owner == me.owner && m.start <= me.name_pos && me.name_pos < m.end)
+}
+
+/// Python: does every object have this member from the start?
+fn set_at_first(f: &FileFacts, d: DefIx) -> bool {
+    let me = &f.defs[d as usize];
+    let lines = || std::iter::once(me.line).chain(me.more_lines.iter().copied());
+    f.defs.iter().any(|m| {
+        matches!(&*m.name, "__init__" | "__new__" | "__post_init__" | "setUp" | "setUpClass" | "setup_method" | "asyncSetUp")
+            && m.owner == me.owner
+            && lines().any(|l| m.line <= l && l <= m.end_line)
+    })
+}
+
+/// What stands behind the word at `pos`, up to the end of its line.
+fn line_of(g: &Graph, f: u32, pos: u32) -> Option<String> {
+    let text = std::fs::read_to_string(g.p.root.join(g.path(f))).ok()?;
+    let rest = text.get(pos as usize..)?;
+    Some(rest[word_at(rest, 0).len()..].lines().next()?.trim_start().to_string())
+}
+
+/// Old definition in a class -> what methods still set under that name.
+type Dropped = FxHashMap<Gid, Gid>;
+
+fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Vec<u32>, Dropped) {
+    let mut dropped = Dropped::default();
     let mut out: Vec<Changed> = vec![];
     let mut survives = Survives::default();
     let mut top_level = vec![];
@@ -485,6 +525,13 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
             let py = nff.py;
             let trivial = squash(ot, py) == squash(nt, py);
             pairs = matched(off, nff, &p.change.hunks);
+            pairs.retain(|&(od, nd)| {
+                let gone = py && declares(off, od) && !declares(nff, nd) && nff.defs[nd as usize].kind == Kind::Property && !set_at_first(nff, nd);
+                if gone {
+                    dropped.insert(Gid { file: *of, def: od }, Gid { file: *nf, def: nd });
+                }
+                !gone
+            });
             for &(od, nd) in &pairs {
                 survives.insert(Gid { file: *of, def: od }, Gid { file: *nf, def: nd });
                 if trivial {
@@ -514,7 +561,8 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
         let (was, is): (FxHashSet<DefIx>, FxHashSet<DefIx>) = pairs.iter().copied().unzip();
         for (side, known, what) in [(&old, was, What::Removed), (&new, is, What::Added)] {
             let Some((f, _, facts)) = side else { continue };
-            for def in (0..facts.defs.len() as u32).filter(|d| !known.contains(d) && !facts.is_part(*d)) {
+            let left = |d: u32| what == What::Added && dropped.values().any(|g| *g == Gid { file: *f, def: d });
+            for def in (0..facts.defs.len() as u32).filter(|d| !known.contains(d) && !facts.is_part(*d) && !left(*d)) {
                 out.push(Changed { what, def: Gid { file: *f, def }, moved_to: None, likely: None });
             }
         }
@@ -586,7 +634,7 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
         if c.what == What::Removed { og.at(c.def) } else { g.at(c.def) }
     };
     out.sort_by_cached_key(|c| (c.what, path(c)));
-    (out, survives, top_level)
+    (out, survives, top_level, dropped)
 }
 
 /// Keep the level a person would name: a function, not the helpers inside it; a
@@ -657,6 +705,7 @@ fn broken(
     survives: &Survives,
     changed: &[Changed],
     bad_calls: &[BadCall],
+    dropped: &Dropped,
 ) -> (Vec<Broken>, Vec<Retargeted>) {
     let by_old: FxHashMap<u32, &Pair> = pairs.iter().filter_map(|p| Some((p.old?.0, p))).collect();
     let misfit: FxHashSet<(u32, u32)> = bad_calls.iter().map(|b| b.at).collect();
@@ -740,12 +789,21 @@ fn broken(
             continue;
         }
         if let Some(first) = g.targets(nf, nr).next() {
+            if let Some(left) = dropped.get(&e.to) {
+                // A field that a query or the class itself is asked for has to be declared.
+                let sure = g.p.links.asked.binary_search(&(nf, nr)).is_ok();
+                let sets = || line_of(g, nf, r.pos).is_some_and(|rest| rest.starts_with('=') && !rest.starts_with("=="));
+                if g.targets(nf, nr).all(|t| t == *left) && (sure || !sets()) && seen.insert((nf, nr)) {
+                    out.push(Broken { at: (nf, nr), was: e.to, now: None, unsure: !sure, echo: false, note: ONLY_SET });
+                }
+                continue;
+            }
             // It only means something else if every old meaning is still there and none is meant.
             let member = |d: Gid| g.def(d).owner.is_some();
             // One half of a union lost it.
             if now.is_none_or(|n| g.def(n).name != og.def(e.to).name) && g.is_partial((nf, nr)) && !og.is_partial((of, or)) {
                 if seen.insert((nf, nr)) {
-                    out.push(Broken { at: (nf, nr), was: e.to, now, unsure: false, echo: false });
+                    out.push(Broken { at: (nf, nr), was: e.to, now, unsure: false, echo: false, note: "" });
                 }
                 continue;
             }
@@ -754,7 +812,7 @@ fn broken(
             let built = |g: &Graph, d: Gid| g.facts(d.file).built;
             if g.facts(nf).built && built(og, e.to) && !g.targets(nf, nr).any(|t| built(g, t)) {
                 if seen.insert((nf, nr)) {
-                    out.push(Broken { at: (nf, nr), was: e.to, now, unsure: false, echo: false });
+                    out.push(Broken { at: (nf, nr), was: e.to, now, unsure: false, echo: false, note: "" });
                 }
                 continue;
             }
@@ -777,7 +835,7 @@ fn broken(
         let kept = now.is_some_and(|n| g.def(n).name == og.def(e.to).name);
         let unsure = match lost(g, (nf, nr), &og.def(e.to).name) {
             Lost::No => continue,
-            Lost::Maybe => true,
+            Lost::Maybe | Lost::Varies => true,
             Lost::Yes => false,
         };
         if r.kind == RefKind::Key && kept && unsure
@@ -786,7 +844,8 @@ fn broken(
         {
             continue;
         }
-        out.push(Broken { at: (nf, nr), was: e.to, now, unsure, echo: false });
+        let note = if unsure && g.p.links.varied.binary_search(&(nf, nr)).is_ok() { VARIED } else { "" };
+        out.push(Broken { at: (nf, nr), was: e.to, now, unsure, echo: false, note });
     }
     out.sort_by_key(|b| (b.unsure, b.was, b.at.0, g.rf(b.at).pos));
     out.dedup_by(|a, b| a.at.0 == b.at.0 && g.rf(a.at).line == g.rf(b.at).line && a.was == b.was);
@@ -821,6 +880,8 @@ fn broken(
 enum Lost {
     Yes,
     Maybe,
+    /// The class lacks it, and some of those made from it do not.
+    Varies,
     No,
 }
 
@@ -842,6 +903,8 @@ fn lost(g: &Graph, at: (u32, u32), word: &str) -> Lost {
         } else if g.p.links.undeclared.binary_search(&at).is_ok() || g.p.links.alone.binary_search(&at).is_ok() {
             // An object with nothing else in it was of that type until now.
             Lost::Yes
+        } else if g.p.links.varied.binary_search(&at).is_ok() {
+            Lost::Varies
         } else if g.p.links.inherited.binary_search(&at).is_ok() {
             // The class had it; its base from outside is unlikely to.
             Lost::Yes
