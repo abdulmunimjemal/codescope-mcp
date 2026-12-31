@@ -1522,3 +1522,12 @@ fn python_file_that_loads_modules_is_still_known() {
     let t = r.check();
     assert!(section(&t, "BROKEN").contains("load.py:5") || section(&t, "UNDECLARED NAMES").contains("load.py:5"), "{t}");
 }
+
+/// Types that lead back to themselves must cost an answer, not the program.
+#[test]
+fn types_in_a_circle_are_survived() {
+    let text = "export interface A extends B { (f: (x: number) => void): void }\nexport interface B extends C {}\nexport interface C extends A {}\ndeclare const a: B\na((x) => x.toFixed())\na.nothing\ntype T<X> = X extends string ? T<T<X>> : { a: T<X[]> }\ndeclare const t: T<number>\nt.a.a.a.a\nexport const f = () => g()\nexport const g = () => f()\nf().x((y) => y.z)\n";
+    let r = Repo::with(&[("tsconfig.json", "{}"), ("a.ts", text)]);
+    r.write("a.ts", &format!("{text}export const done = nowhereToBeFound\n"));
+    assert!(section(&r.check(), "UNDECLARED NAMES").contains("nowhereToBeFound"), "{}", r.check());
+}

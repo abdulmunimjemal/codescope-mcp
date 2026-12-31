@@ -450,25 +450,26 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
         let work = || {
             let mut out = Links::default();
             let mut arena = Bump::new();
-            let mut ev = Eval::new(files, amb, &arena);
+            let floor = here().saturating_sub(STACK - (4 << 20));
+            let mut ev = Eval { floor, ..Eval::new(files, amb, &arena) };
             while let Some(&(f, part)) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
                 // What is remembered is for speed only; on a big project it is too much to keep.
                 if arena.allocated_bytes() > KEPT {
                     drop(ev);
                     arena = Bump::new();
-                    ev = Eval::new(files, amb, &arena);
+                    ev = Eval { floor, ..Eval::new(files, amb, &arena) };
                 }
                 // A mistake in here must cost one file, not the answer.
                 let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ev.link_part(f, part, &mut out)));
                 if done.is_err() {
                     out.failed.push(f);
-                    ev = Eval::new(files, amb, &arena);
+                    ev = Eval { floor, ..Eval::new(files, amb, &arena) };
                 }
             }
             out
         };
         let hs: Vec<_> =
-            (0..threads).map(|_| std::thread::Builder::new().stack_size(32 << 20).spawn_scoped(s, work).expect("spawn")).collect();
+            (0..threads).map(|_| std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, work).expect("spawn")).collect();
         hs.into_iter().map(|h| h.join().expect("linker thread")).collect()
     });
     let mut out = Links::default();
@@ -930,6 +931,19 @@ fn same_class(a: V, b: V) -> bool {
 const MAX_DEPTH: u32 = 160;
 /// Work allowed for one reference, and for a file before it gets much less.
 const MAX_STEPS: u32 = 10_000;
+/// Steps for one reference, counting the smallest.
+const MAX_HOPS: u32 = 4_000_000;
+/// Stack an evaluation may use on a thread that is not made for it.
+const SMALL_ROOM: usize = 1 << 20;
+/// The same on a thread that is.
+const STACK: usize = 32 << 20;
+
+/// About where the stack is now.
+#[inline(always)]
+fn here() -> usize {
+    let x = 0u8;
+    std::hint::black_box(&x) as *const u8 as usize
+}
 const MAX_FILE_STEPS: u64 = 400_000;
 const FEW_STEPS: u32 = 2_000;
 /// How often a type alias may be inside itself: types that count do it a lot.
@@ -951,6 +965,10 @@ struct Eval<'g, 'a> {
     depth: u32,
     steps: u32,
     spent: u64,
+    /// The lowest address the stack may reach.
+    floor: usize,
+    /// Steps of any kind for the reference at hand.
+    hops: u32,
     tainted: bool,
     limited: bool,
     unknown: V<'a>,
@@ -1033,6 +1051,8 @@ impl<'g, 'a> Eval<'g, 'a> {
             depth: 0,
             steps: 0,
             spent: 0,
+            floor: here().saturating_sub(SMALL_ROOM),
+            hops: 0,
             tainted: false,
             limited: false,
             nested: vec![],
@@ -1160,6 +1180,7 @@ impl<'g, 'a> Eval<'g, 'a> {
     fn start(&mut self) {
         self.spent += self.steps as u64;
         self.steps = 0;
+        self.hops = 0;
         self.depth = 0;
         self.tainted = false;
         self.limited = false;
@@ -1832,6 +1853,19 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     // ── Remembering ───────────────────────────────────────────────────────
 
+    /// Too deep or too long? Types can go round in circles in more ways than anyone can list,
+    /// so every step that may lead back to itself asks this first.
+    #[inline]
+    fn deep(&mut self) -> bool {
+        self.hops += 1;
+        if here() > self.floor && self.hops < MAX_HOPS {
+            return false;
+        }
+        self.tainted = true;
+        self.limited = true;
+        true
+    }
+
     fn enter(&mut self) -> bool {
         self.steps += 1;
         if self.depth >= MAX_DEPTH || self.steps > (if self.spent > MAX_FILE_STEPS { FEW_STEPS } else { MAX_STEPS }) {
@@ -1882,6 +1916,9 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn def_value(&mut self, g: Gid, env: Env<'a>) -> V<'a> {
+        if self.deep() {
+            return self.unknown;
+        }
         let d = self.def(g);
         match d.kind {
             Kind::Class | Kind::Enum | Kind::Namespace => self.v(N::Static(g)),
@@ -1903,6 +1940,9 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn sym_value(&mut self, f: u32, s: SymIx) -> V<'a> {
+        if self.deep() {
+            return self.unknown;
+        }
         let sym = &self.facts(f).syms[s as usize];
         if !sym.defs.is_empty() || matches!(sym.src, SymSrc::Import(..)) {
             let t = self.sym_target(f, s);
@@ -1933,6 +1973,9 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// The type expected at the place an expression is written.
     fn expected(&mut self, f: u32, c: CtxIx) -> V<'a> {
+        if self.deep() {
+            return self.unknown;
+        }
         self.remember(Key::Ctx(f, c), |x| {
             let outer = std::mem::replace(&mut x.upto, 0);
             let v = x.expected_new(f, c);
@@ -2020,6 +2063,9 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// What a call takes at the place of an argument.
     fn expected_arg(&mut self, f: u32, c: CtxIx) -> V<'a> {
+        if self.deep() {
+            return self.unknown;
+        }
         let facts = self.facts(f);
         let (call, i) = match facts.ctxs[c as usize] {
             Ctx::Arg(call, i) => (call, i),
@@ -2102,6 +2148,9 @@ impl<'g, 'a> Eval<'g, 'a> {
     /// Type of parameter `i` of `callee`, given the call it is made with.
     #[allow(clippy::too_many_arguments)]
     fn arg_type(&mut self, callee: V<'a>, i: u32, f: u32, args: &'g [ExId], targs: &'g [TyId], site: Option<ExId>) -> V<'a> {
+        if self.deep() {
+            return self.unknown;
+        }
         self.told = if matches!(callee.0, N::Over(..) | N::Shape(..)) { targs.len() } else { 0 };
         match *callee.0 {
             N::Over(g, env) => match self.pick(g.file, &self.def(g).funcs, env, f, args, Some(i as usize)) {
@@ -2165,6 +2214,9 @@ impl<'g, 'a> Eval<'g, 'a> {
         targs: &'g [TyId],
         site: Option<ExId>,
     ) -> V<'a> {
+        if self.deep() {
+            return self.unknown;
+        }
         let func = &self.facts(cf).funcs[fx as usize];
         let env = self.infer(cf, func, env, f, args, targs, Some(i as usize), site);
         let v = self.v(N::Fn(cf, fx, env));
@@ -2204,6 +2256,9 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// Type of parameter `i` of a function value.
     fn param_of(&mut self, v: V<'a>, i: u32) -> V<'a> {
+        if self.deep() {
+            return self.unknown;
+        }
         let i = i as usize;
         match *v.0 {
             N::Fn(f, fx, env) => {
@@ -2281,6 +2336,9 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn ex(&mut self, f: u32, e: ExId) -> V<'a> {
+        if self.deep() {
+            return self.unknown;
+        }
         match &self.facts(f).exs[e as usize] {
             Ex::Unknown => self.unknown,
             Ex::Prim | Ex::Num | Ex::Nil | Ex::Sum => self.prim,
@@ -2689,6 +2747,9 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// What `new v()` gives, whatever it is given.
     fn made_by(&mut self, v: V<'a>) -> Option<V<'a>> {
+        if self.deep() {
+            return None;
+        }
         // `{ new (..): A } & { new (..): B }`: a class with mixins gives both.
         if let N::Inter(u) = *v.0
             && !self.py
@@ -2727,6 +2788,9 @@ impl<'g, 'a> Eval<'g, 'a> {
     // ── Types ─────────────────────────────────────────────────────────────
 
     fn ty(&mut self, f: u32, t: TyId, env: Env<'a>) -> V<'a> {
+        if self.deep() {
+            return self.unknown;
+        }
         match &self.facts(f).tys[t as usize] {
             Ty::Unknown => self.unknown,
             Ty::Prim => self.prim,
@@ -3046,6 +3110,9 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// Does `v` match type `t`, and what do its `infer`s stand for?
     fn matches(&mut self, v: V<'a>, f: u32, t: TyId, env: Env<'a>, out: &mut Vec<((u32, SymIx), V<'a>)>, d: u32) -> Option<bool> {
+        if self.deep() {
+            return None;
+        }
         if d > 8 {
             return None;
         }
@@ -3236,6 +3303,9 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// Single signature `v` against function type `fx`.
     fn matches_fn(&mut self, v: V<'a>, f: u32, fx: FnIx, env: Env<'a>, out: &mut Vec<((u32, SymIx), V<'a>)>, d: u32) -> Option<bool> {
+        if self.deep() {
+            return None;
+        }
         let func = &self.facts(f).funcs[fx as usize];
         for (i, (_, t)) in func.params.iter().enumerate() {
             let Some(t) = t else { continue };
@@ -3278,6 +3348,9 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// Every signature of a callable value, each as its own function.
     fn sigs(&mut self, v: V<'a>) -> Vec<V<'a>> {
+        if self.deep() {
+            return vec![];
+        }
         let (f, fs, env) = match *v.0 {
             N::Fn(..) => return vec![v],
             N::Over(g, env) => (g.file, &self.def(g).funcs, env),
@@ -3296,6 +3369,9 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn assignable(&mut self, v: V<'a>, p: V<'a>) -> Option<bool> {
+        if self.deep() {
+            return None;
+        }
         if v == p && !matches!(v.0, N::Prim | N::Ext) {
             return Some(true);
         }
@@ -3889,6 +3965,9 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// Members an object written for `v` cannot leave out.
     fn required(&mut self, v: V<'a>, d: u32) -> Option<Vec<(Name, Gid)>> {
+        if self.deep() {
+            return None;
+        }
         if d > 8 {
             return None;
         }
@@ -4009,6 +4088,9 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn has_not(&mut self, v: V<'a>, name: Name) -> bool {
+        if self.deep() {
+            return false;
+        }
         match *v.0 {
             // A function and the namespace of its name are one thing.
             N::Union(u) if u.iter().any(|v| matches!(*v.0, N::Static(g) if self.def(g).kind == Kind::Namespace)) => {
@@ -4048,6 +4130,9 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn is_function(&mut self, v: V<'a>, d: u32) -> bool {
+        if self.deep() {
+            return false;
+        }
         let called = |s: &Shape| !s.calls.is_empty() || !s.news.is_empty();
         match *v.0 {
             N::Shape(f, s, _) => called(&self.facts(f).shapes[s as usize]),
@@ -4109,6 +4194,9 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// What a class or enum itself has, when all of it is known.
     fn static_keys(&mut self, g: Gid, d: u32) -> Option<Vec<Name>> {
+        if self.deep() {
+            return None;
+        }
         let def = self.def(g);
         if def.kind == Kind::Namespace {
             return self.space_keys(g);
@@ -4170,6 +4258,9 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// Names of the members of `v`, when all of them are known.
     fn keys(&mut self, v: V<'a>, d: u32) -> Option<Vec<Name>> {
+        if self.deep() {
+            return None;
+        }
         if d > 16 {
             return None;
         }
@@ -4385,6 +4476,9 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// Base types of a class or interface instance.
     fn bases(&mut self, g: Gid, env: Env<'a>) -> Vec<V<'a>> {
+        if self.deep() {
+            return vec![];
+        }
         let d = self.def(g);
         let mut out = vec![];
         if let Some(e) = d.extends
@@ -4415,6 +4509,9 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn lookup(&mut self, v: V<'a>, name: Name) -> Look<'a> {
+        if self.deep() {
+            return Look::default();
+        }
         let mut l = Look::default();
         self.look(v, name, &mut l, 0);
         l
@@ -4713,6 +4810,9 @@ impl<'g, 'a> Eval<'g, 'a> {
     /// Python: the classes a lookup on an instance goes through, itself first
     /// (the order Python calls `__mro__`), with what comes from outside.
     fn order(&mut self, v: V<'a>, d: u32) -> &'a [V<'a>] {
+        if self.deep() {
+            return &[];
+        }
         if let Some(o) = self.orders.get(&v) {
             return o;
         }
@@ -4907,6 +5007,9 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn member_value(&mut self, v: V<'a>, name: Name) -> V<'a> {
+        if self.deep() {
+            return self.unknown;
+        }
         self.remember(Key::Member(v, name), |x| x.member_value_new(v, name))
     }
 
@@ -4976,6 +5079,9 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn elem(&mut self, v: V<'a>) -> V<'a> {
+        if self.deep() {
+            return self.unknown;
+        }
         match *v.0 {
             N::Std(Std::Array | Std::Set, a) => a.first().copied().unwrap_or(self.unknown),
             N::Std(Std::Tuple, a) => self.union(a.to_vec()),
@@ -5110,6 +5216,9 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn index(&mut self, v: V<'a>) -> V<'a> {
+        if self.deep() {
+            return self.unknown;
+        }
         match *v.0 {
             N::Std(Std::Map, a) => a.get(1).copied().unwrap_or(self.unknown),
             // `Object.values(Color)`: strings and numbers.
@@ -5145,6 +5254,9 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// What `[key: string]: T` says, in any of the places that declare the interface.
     fn indexed(&mut self, g: Gid, args: &[V<'a>]) -> Option<V<'a>> {
+        if self.deep() {
+            return None;
+        }
         let more = self.amb.adds.get(&g).map_or(&[][..], |a| a);
         let (g, t) = std::iter::once(&g).chain(more).find_map(|g| {
             let s = self.def(*g).shape?;
@@ -5176,6 +5288,9 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn awaited(&mut self, v: V<'a>) -> V<'a> {
+        if self.deep() {
+            return self.unknown;
+        }
         match *v.0 {
             N::Std(Std::Promise, a) => a.first().copied().unwrap_or(self.unknown),
             N::Union(u) => {
@@ -5224,6 +5339,9 @@ impl<'g, 'a> Eval<'g, 'a> {
         typing: Option<usize>,
         split: &mut Vec<FnIx>,
     ) -> Option<FnIx> {
+        if self.deep() {
+            return None;
+        }
         let told = std::mem::take(&mut self.told);
         if fs.len() < 2 {
             return fs.first().copied();
@@ -5432,6 +5550,9 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// `part`: `p` is one part of an intersection, so it need not cover all of `a`.
     fn fits_in(&mut self, a: V<'a>, p: V<'a>, d: u32, part: bool) -> Option<bool> {
+        if self.deep() {
+            return None;
+        }
         if d > 4 {
             return Some(true);
         }
@@ -5619,6 +5740,9 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// Return type, without knowing the arguments.
     fn returns(&mut self, v: V<'a>) -> V<'a> {
+        if self.deep() {
+            return self.unknown;
+        }
         self.call(v, 0, &[], &[])
     }
 
@@ -5628,6 +5752,9 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn call(&mut self, callee: V<'a>, f: u32, args: &'g [ExId], targs: &'g [TyId]) -> V<'a> {
+        if self.deep() {
+            return self.unknown;
+        }
         if !self.enter() {
             return self.unknown;
         }
@@ -5719,6 +5846,9 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// `e` where type parameters are bound: `return x as T`, `return (y: T) => ..`.
     fn ex_with(&mut self, f: u32, e: ExId, env: Env<'a>) -> V<'a> {
+        if self.deep() {
+            return self.unknown;
+        }
         if env.is_empty() || self.py || self.go {
             return self.ex(f, e);
         }
@@ -5789,6 +5919,9 @@ impl<'g, 'a> Eval<'g, 'a> {
         skip: Option<usize>,
         site: Option<ExId>,
     ) -> Env<'a> {
+        if self.deep() {
+            return env;
+        }
         if func.tparams.is_empty() {
             return env;
         }
@@ -6005,6 +6138,9 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// If parameter type `t` mentions type parameter `tp`, read it off `v`.
     fn unify(&mut self, f: u32, t: TyId, tp: SymIx, v: V<'a>, d: u32) -> Option<V<'a>> {
+        if self.deep() {
+            return None;
+        }
         if d > 24 {
             return None;
         }
@@ -6165,6 +6301,9 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn unify_shape(&mut self, f: u32, s: ShapeIx, tp: SymIx, v: V<'a>, depth: u32) -> Option<V<'a>> {
+        if self.deep() {
+            return None;
+        }
         let sh = &self.facts(f).shapes[s as usize];
         // `{ new (def: D): T }`, `{ (x: number): T }`
         for (fx, new) in sh.news.iter().map(|x| (x, true)).chain(sh.calls.iter().map(|x| (x, false))) {
