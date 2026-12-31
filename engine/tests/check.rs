@@ -1987,3 +1987,33 @@ fn typescript_errors_that_are_expected() {
     let t = r.check();
     assert!(t.contains("use.ts:5:") && !t.contains("use.ts:4:"), "{t}");
 }
+
+/// Plain JavaScript: a name or a member counts as missing when nothing in the project makes it.
+#[test]
+fn javascript_names_and_members_nothing_makes() {
+    let r = Repo::with(&[
+        ("package.json", "{}"),
+        (
+            "cart.js",
+            "class Cart {\n  constructor() { this.rows = [] }\n  total() { return this.rows.length }\n}\nfunction sum(a) { return a }\nmodule.exports = { Cart, sum }\n",
+        ),
+        ("late.js", "const { Cart } = require('./cart')\nCart.prototype.late = function () { return 1 }\nglobal.helper = () => 1\n"),
+        (
+            "use.js",
+            "const { Cart, sum } = require('./cart')\nmodule.exports = (x) => {\n  const c = new Cart()\n  x.total()\n  return sum(c.total())\n}\n",
+        ),
+    ]);
+    r.edit(
+        "use.js",
+        "return sum(c.total())",
+        "c.late()\n  helper()\n  if (typeof extra === 'function') extra()\n  c.grandTotal()\n  summ(1)\n  return sum(c.total())",
+    );
+    let t = r.check();
+    assert!(section(&t, "NO SUCH MEMBER").contains("use.js:8:") && section(&t, "UNDECLARED").contains("use.js:9:"), "{t}");
+    assert!(["use.js:5:", "use.js:6:", "use.js:7:"].iter().all(|l| !t.contains(l)), "{t}");
+    r.undo();
+    r.edit("cart.js", "  total()", "  sumUp()");
+    let t = r.check();
+    assert!(section(&t, "NEEDS A LOOK").contains("`.total`, which was Cart.total"), "{t}");
+    assert!(section(&t, "BROKEN").contains("use.js:5:"), "{t}");
+}

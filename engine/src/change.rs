@@ -115,6 +115,14 @@ pub enum FaultKind {
     Unused,
 }
 
+/// Uses that may be of something that changed: what they are used on is not known.
+pub struct Unsure {
+    pub def: Gid,
+    pub at: Vec<(u32, u32)>,
+    /// It went away, and nothing else in the project has that name.
+    pub alone: bool,
+}
+
 pub struct Check {
     /// What the working tree was compared with, in words.
     pub base: String,
@@ -138,7 +146,7 @@ pub struct Check {
     /// Test files that load changed code without a provable call into it.
     pub loading_tests: Vec<u32>,
     /// Untyped references that share a changed member's name.
-    pub unsure: Vec<(Gid, Vec<(u32, u32)>)>,
+    pub unsure: Vec<Unsure>,
     /// Changed files this engine cannot read.
     pub unread: Vec<String>,
     /// Changed files that do not parse: file, line, what is wrong. The project is
@@ -417,7 +425,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     let faults = faults(&g, Some(&og), &pairs);
     let (tests, loading_tests) = tests_to_run(&g, &og, &changed, &broken, &top_level);
     crate::project::trace("tests");
-    let unsure = changed
+    let mut unsure: Vec<Unsure> = changed
         .iter()
         .filter(|c| c.what != What::Added)
         .filter_map(|c| {
@@ -429,9 +437,12 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
             } else {
                 g.possible(c.def).to_vec()
             };
-            (!at.is_empty()).then_some((c.def, at))
+            (!at.is_empty()).then_some(Unsure { def: c.def, at, alone: c.what == What::Removed })
         })
         .collect();
+    let gone = never_made(&g, unsure.iter().filter(|u| u.alone).map(|u| og.def(u.def).name.to_string()).collect(), true);
+    unsure.iter_mut().for_each(|u| u.alone &= gone.contains(&*og.def(u.def).name));
+    unsure.sort_by_key(|u| !u.alone);
     let files_changed = changes.len();
     let moved_files = changes.iter().filter_map(|c| Some((c.old.clone()?, c.new.clone()?))).filter(|(a, b)| a != b).collect();
     drop(pairs);
@@ -1142,7 +1153,7 @@ fn never_made(g: &Graph, mut words: FxHashSet<String>, members: bool) -> FxHashS
                 || line.contains("defineProperty")
         })
     };
-    for file in g.p.own().iter().filter(|f| f.facts.is_script()) {
+    for file in g.p.own().iter().filter(|f| members || f.facts.is_script()) {
         if words.is_empty() {
             break;
         }
@@ -1469,6 +1480,7 @@ pub type Undeclared = ((u32, u32), String, Option<Gid>);
 fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((u32, u32), String)>, Vec<Undeclared>) {
     let told: FxHashSet<(u32, u32)> = broken.iter().map(|b| b.at).collect();
     let mut names: Vec<Undeclared> = vec![];
+    let mut loose: Vec<Undeclared> = vec![];
     let mut ambient: Option<FxHashSet<Name>> = None;
     for p in pairs {
         let Some((f, text)) = p.new else { continue };
@@ -1499,12 +1511,16 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
             // Exported somewhere here, or declared in this file until now.
             let there = fresh(p.change, r.line).then(|| g.find_exported(word)).flatten();
             // In TypeScript a name nobody declares and nobody used before is a mistake.
-            let new = fresh(p.change, r.line) && strict(g, f);
-            if there.is_some() || had.contains(word) || new {
+            let new = fresh(p.change, r.line);
+            if there.is_some() || had.contains(word) || new && strict(g, f) {
                 names.push((at, word.to_string(), there));
+            } else if new && plain(g, f) {
+                loose.push((at, word.to_string(), None));
             }
         }
     }
+    let sure = never_made(g, loose.iter().map(|l| l.1.clone()).collect(), false);
+    names.extend(loose.into_iter().filter(|l| sure.contains(&l.1)));
     for p in pairs {
         names.extend(taken_away(g, og, p).into_iter().filter(|u| !told.contains(&u.0)));
     }
@@ -1621,7 +1637,7 @@ fn no_members(
                 o.is_some_and(|o| o.refs.iter().any(|r| nom_word(r).is_some() && nom_word(r) == nom_word(g.rf(*u))))
             };
             if (fresh(p.change, line) || had())
-                && strict(g, f)
+                && (strict(g, f) || plain(g, f))
                 && !g.facts(f).excused.contains(&line)
                 && !told.contains(u)
                 && map_key(g.facts(f), g.rf(*u)).is_none()
@@ -1632,6 +1648,9 @@ fn no_members(
         }
     }
     out.dedup_by_key(|u| (u.0.0, g.rf(u.0).line));
+    let loose = |u: &((u32, u32), String)| !strict(g, u.0.0);
+    let sure = never_made(g, out.iter().filter(|u| loose(u)).map(|u| u.1.clone()).collect(), true);
+    out.retain(|u| !loose(u) || sure.contains(&u.1));
     out
 }
 

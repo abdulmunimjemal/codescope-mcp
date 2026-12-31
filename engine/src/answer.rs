@@ -592,6 +592,68 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
     ]
 }
 
+/// Uses of a changed name on values nobody can tell the type of. `alone`: of names that nothing here has any more.
+fn untyped(c: &Check, g: &Graph, og: &Graph, alone: bool) -> String {
+    let mut out = String::new();
+    let some: Vec<_> = c.unsure.iter().filter(|u| u.alone == alone).collect();
+    for u in some.iter().take(8) {
+        let gone = c.changed.iter().any(|x| x.what == What::Removed && x.def == u.def);
+        let graph = if gone { og } else { g };
+        let v: Vec<String> = u.at.iter().take(4).map(|u| format!("{}:{}", g.path(u.0), g.rf(*u).line)).collect();
+        let (n, name, title) = (plural(u.at.len(), "use"), &graph.def(u.def).name, graph.title(u.def));
+        let at = format!("{}{}", v.join(", "), if u.at.len() > 4 { ", …" } else { "" });
+        let _ = match alone {
+            true => writeln!(out, "  {n} of `.{name}`, which was {title}, and nothing here has that name now: {at}"),
+            false => writeln!(out, "  {n} of `.{name}` on untyped values may be {title}: {at}"),
+        };
+    }
+    if some.len() > 8 {
+        let _ = writeln!(out, "  … and the same for {} more", plural(some.len() - 8, "changed member"));
+    }
+    out
+}
+
+/// What may be broken, but cannot be told by reading.
+fn doubts(c: &Check, g: &Graph, og: &Graph, t: &Texts) -> String {
+    let mut out = String::new();
+    let v: Vec<_> = c.broken.iter().filter(|b| b.unsure).collect();
+    let n = c.doubtful.len() + v.len() + c.unsure.iter().filter(|u| u.alone).map(|u| u.at.len()).sum::<usize>();
+    if n == 0 {
+        return out;
+    }
+    let _ = writeln!(out, "\nNEEDS A LOOK, may be broken: {}", plural(n, "place"));
+    for (u, n) in c.doubtful.iter().take(8) {
+        let line = g.rf(*u).line;
+        let _ = writeln!(
+            out,
+            "  {}:{line}: {}  nothing here declares `{n}`, but the class also sets attributes while it runs",
+            g.path(u.0),
+            t.line(u.0, line, 80)
+        );
+    }
+    if c.doubtful.len() > 8 {
+        let _ = writeln!(out, "  … {} more like these", c.doubtful.len() - 8);
+    }
+    for b in v.iter().take(8) {
+        let line = g.rf(b.at).line;
+        let _ = writeln!(
+            out,
+            "  {}:{line}: {}  was {}; {}",
+            g.path(b.at.0),
+            t.line(b.at.0, line, 80),
+            og.title(b.was),
+            if g.rf(b.at).kind == RefKind::Key { "the object no longer matches that type" } else { "its type can no longer be worked out" }
+        );
+    }
+    if v.len() > 8 {
+        let _ = writeln!(out, "  … {} more like these", v.len() - 8);
+    }
+    if c.unsure.iter().any(|u| u.alone) {
+        out += &untyped(c, g, og, true);
+    }
+    out
+}
+
 pub fn check(c: &Check, all: bool) -> String {
     let (g, og) = (Graph::new(&c.now), Graph::new(&c.old));
     let (t, limit) = (Texts::new(&c.now), if all { usize::MAX } else { SHORT });
@@ -623,18 +685,25 @@ pub fn check(c: &Check, all: bool) -> String {
         other.add(format!("{}, was {} ({})", describe(&g, r.now), og.title(r.was), og.at(r.was)), r.at, String::new());
     }
     other.write(&mut out, "SAME CODE, NEW MEANING: these lines were not edited but now point at");
+    let doubts = doubts(c, &g, &og, &t);
     let edited = !c.changed.is_empty() || !c.moved_files.is_empty() || !c.top_level.is_empty();
     if count == 0 && c.syntax.is_empty() && c.files_changed > 0 {
         let _ = writeln!(
             out,
             "\n{}",
-            if edited {
+            if !doubts.is_empty() {
+                "Nothing is broken for certain, but these may be. (Types and behaviour: not checked.)"
+            } else if edited && c.unsure.is_empty() {
                 "Nothing broken in names, members, imports or argument counts. (Types and behaviour: not checked.)"
+            } else if edited {
+                "Nothing broken in names, members, imports or argument counts, as far as types are known: see CANNOT TELL. (Types and behaviour: not checked.)"
             } else {
                 "Only comments, formatting or imports changed. Nothing broken, nothing to test."
             }
         );
     }
+
+    out += &doubts;
 
     if !c.changed.is_empty() || !c.moved_files.is_empty() {
         let _ = writeln!(out, "\nCHANGED");
@@ -691,56 +760,8 @@ pub fn check(c: &Check, all: bool) -> String {
 
     out += &tests(c, &g, all);
 
-    if !c.unsure.is_empty() || !c.doubtful.is_empty() || c.broken.iter().any(|b| b.unsure) {
-        let _ = writeln!(out, "\nCANNOT TELL");
-        for (u, n) in c.doubtful.iter().take(8) {
-            let line = g.rf(*u).line;
-            let _ = writeln!(
-                out,
-                "  {}:{line}: {}  nothing here declares `{n}`, but the class also sets attributes while it runs",
-                g.path(u.0),
-                t.line(u.0, line, 80)
-            );
-        }
-        if c.doubtful.len() > 8 {
-            let _ = writeln!(out, "  … {} more like these", c.doubtful.len() - 8);
-        }
-        let v: Vec<_> = c.broken.iter().filter(|b| b.unsure).collect();
-        for b in v.iter().take(8) {
-            let line = g.rf(b.at).line;
-            let _ = writeln!(
-                out,
-                "  {}:{line}: {}  was {}; {}",
-                g.path(b.at.0),
-                t.line(b.at.0, line, 80),
-                og.title(b.was),
-                if g.rf(b.at).kind == RefKind::Key {
-                    "the object no longer matches that type"
-                } else {
-                    "its type can no longer be worked out"
-                }
-            );
-        }
-        if v.len() > 8 {
-            let _ = writeln!(out, "  … {} more like these", v.len() - 8);
-        }
-        for (d, at) in c.unsure.iter().take(8) {
-            let gone = c.changed.iter().any(|x| x.what == What::Removed && x.def == *d);
-            let graph = if gone { &og } else { &g };
-            let v: Vec<String> = at.iter().take(4).map(|u| format!("{}:{}", g.path(u.0), g.rf(*u).line)).collect();
-            let _ = writeln!(
-                out,
-                "  {} of `.{}` on untyped values may be {}: {}{}",
-                plural(at.len(), "use"),
-                graph.def(*d).name,
-                graph.title(*d),
-                v.join(", "),
-                if at.len() > 4 { ", …" } else { "" }
-            );
-        }
-        if c.unsure.len() > 8 {
-            let _ = writeln!(out, "  … and the same for {} more", plural(c.unsure.len() - 8, "changed member"));
-        }
+    if c.unsure.iter().any(|u| !u.alone) {
+        let _ = write!(out, "\nCANNOT TELL\n{}", untyped(c, &g, &og, false));
     }
     if !c.unread.is_empty() {
         let v: Vec<&str> = c.unread.iter().map(|s| s.as_str()).collect();
@@ -1067,10 +1088,24 @@ fn keys_of(s: &Section) -> Vec<String> {
         .collect()
 }
 
+const LOOK: &str = "NEEDS A LOOK, may be broken";
+
+/// Uses of a name that nothing here has any more, on values of unknown type.
+fn to_look_at<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>) -> Section<'a, 'p> {
+    let mut s = Section { g, t, limit: 10, groups: vec![] };
+    for u in c.unsure.iter().filter(|u| u.alone) {
+        u.at.iter().for_each(|at| {
+            s.add(format!("{} ({}) went away, and nothing here has that name now", og.title(u.def), og.at(u.def)), *at, String::new())
+        });
+    }
+    s
+}
+
 pub fn problem_keys(c: &Check) -> std::collections::BTreeSet<String> {
     let (g, og, t) = (Graph::new(&c.now), Graph::new(&c.old), Texts::new(&c.now));
     let syntax = c.syntax.iter().map(syntax_key);
-    problems(c, &g, &og, &t, 10).iter().flat_map(|(_, s)| keys_of(s)).chain(syntax).collect()
+    let look = keys_of(&to_look_at(c, &g, &og, &t));
+    problems(c, &g, &og, &t, 10).iter().flat_map(|(_, s)| keys_of(s)).chain(syntax).chain(look).collect()
 }
 
 fn syntax_key((f, _, what): &(String, u32, crate::facts::Str)) -> String {
@@ -1085,7 +1120,12 @@ pub fn urgent(c: &Check, told: &std::collections::BTreeSet<String>, done: bool) 
     for e in c.syntax.iter().filter(|e| !told.contains(&syntax_key(e))) {
         let _ = writeln!(out, "Syntax error at {}:{}  {}", e.0, e.1, e.2);
     }
-    for (title, mut s) in problems(c, &g, &og, &t, 10) {
+    let mut all = problems(c, &g, &og, &t, 10);
+    // Not certain enough to keep anybody from finishing.
+    if !done {
+        all.push((LOOK, to_look_at(c, &g, &og, &t)));
+    }
+    for (title, mut s) in all {
         // An import often comes one edit before its first use.
         if title == UNUSED && !done {
             continue;
@@ -1155,7 +1195,7 @@ pub fn check_json(c: &Check) -> String {
         "base": c.base,
         "problems": problems,
         "changed": changed,
-        "unsure": c.broken.iter().filter(|b| b.unsure).map(|b| at(b.at)).chain(c.doubtful.iter().map(|d| at(d.0))).collect::<Vec<_>>(),
+        "unsure": c.broken.iter().filter(|b| b.unsure).map(|b| at(b.at)).chain(c.doubtful.iter().map(|d| at(d.0))).chain(c.unsure.iter().filter(|u| u.alone).flat_map(|u| u.at.iter().map(|a| at(*a)))).collect::<Vec<_>>(),
         "tests": tests,
         "loading_tests": c.loading_tests.iter().map(|f| g.path(*f)).collect::<Vec<_>>(),
         "syntax_errors": c.syntax.iter().map(|(f, l, w)| json!({ "file": f, "line": l, "message": **w })).collect::<Vec<_>>(),
