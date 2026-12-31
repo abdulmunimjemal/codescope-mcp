@@ -472,6 +472,26 @@ pub fn from_here(root: &Path, here: &Path, what: &str) -> String {
         .collect()
 }
 
+/// The language of a file, by its ending.
+pub fn spoken(path: &str) -> &'static str {
+    let x = path.rsplit_once('.').map_or("", |p| p.1);
+    match x {
+        "ts" | "tsx" | "mts" | "cts" => "TypeScript",
+        "js" | "jsx" | "mjs" | "cjs" => "JavaScript",
+        "vue" => "Vue",
+        "svelte" => "Svelte",
+        "astro" => "Astro",
+        "py" => "Python",
+        "go" => "Go",
+        "java" => "Java",
+        "cs" => "C#",
+        "php" | "phtml" => "PHP",
+        "rs" => "Rust",
+        "c" | "h" => "C",
+        _ => language(x).unwrap_or("C++"),
+    }
+}
+
 /// Is this a file the engine can read?
 pub fn supported(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(_, e)| EXTS.contains(&e))

@@ -85,3 +85,17 @@ pub fn is_fix(subject: &str) -> bool {
     let words = || s.split(|c: char| !c.is_alphanumeric());
     words().any(|w| matches!(w, "fix" | "fixes" | "fixed" | "bugfix" | "hotfix" | "regression" | "crash" | "revert" | "reverts"))
 }
+
+/// The commits that changed these lines, newest first, as git follows them back.
+pub fn of_lines(root: &Path, path: &str, from: u32, to: u32, most: usize) -> Vec<Commit> {
+    let lines = format!("{from},{to}:{path}");
+    let most = most.to_string();
+    let said = crate::git::said(root, &["log", "--no-merges", "-s", "--format=%h%x02%ct%x02%an%x02%s", "-n", &most, "-L", &lines]);
+    let read = |l: &str| {
+        let mut h = l.splitn(4, '\u{2}').map(str::to_string);
+        let mut next = || h.next().unwrap_or_default();
+        let (id, when, who, subject) = (next(), next(), next(), next());
+        Commit { id, when: when.parse().unwrap_or_default(), who, subject, files: vec![] }
+    };
+    said.unwrap_or_default().lines().filter(|l| l.contains('\u{2}')).map(read).collect()
+}

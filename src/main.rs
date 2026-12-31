@@ -1,7 +1,7 @@
 use codescope::change;
 use codescope::graph::Graph;
 use codescope::project::Project;
-use codescope::{answer, facts, git, hook, install, link, project, serve};
+use codescope::{answer, explore, facts, git, hook, install, link, project, serve, survey};
 use std::path::{Path, PathBuf};
 
 #[global_allocator]
@@ -144,6 +144,14 @@ fn run() -> Result<(String, i32), String> {
         "uses" => need("uses").map(|_| answer::uses_of(&project::load(&root, None), &rest, a.all)),
         "find" => need("find").map(|_| answer::find(&project::load(&root, None), &rest, a.all)),
         "show" => need("show").map(|_| answer::show(&project::load(&root, None), &rest, a.all)),
+        "explore" => need("explore").map(|_| explore::explore(&project::load(&root, None), &rest, a.all)),
+        "path" => need("path").map(|_| explore::path(&project::load(&root, None), &rest)),
+        "callers" => need("callers").map(|_| explore::tree(&project::load(&root, None), &rest, false, a.all)),
+        "calls" => need("calls").map(|_| explore::tree(&project::load(&root, None), &rest, true, a.all)),
+        "family" => need("family").map(|_| explore::family(&project::load(&root, None), &rest, a.all)),
+        "history" => need("history").map(|_| explore::history(&project::load(&root, None), &rest, a.all)),
+        "map" => Ok(survey::map(&project::load(&root, None), a.all)),
+        "unused" => Ok(survey::unused(&project::load(&root, None), &rest, a.all)),
         "version" => Ok(format!("codescope {}\n", env!("CARGO_PKG_VERSION"))),
         "help" => Ok(HELP.into()),
         "debug" => debug(&a.words[1..]),

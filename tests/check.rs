@@ -2731,7 +2731,10 @@ fn what_used_to_change_together_comes_first() {
     ]);
     for n in 2..5 {
         r.write("src/core.ts", &format!("export function core(n: number) {{\n  return n + {n}\n}}\n"));
-        r.write("test/b.test.ts", &format!("import {{ test }} from 'vitest'\nimport {{ core }} from '../src/core'\ntest('b', () => {{ core({n}) }})\n"));
+        r.write(
+            "test/b.test.ts",
+            &format!("import {{ test }} from 'vitest'\nimport {{ core }} from '../src/core'\ntest('b', () => {{ core({n}) }})\n"),
+        );
         r.write("test/far.test.ts", &format!("import {{ test }} from 'vitest'\ntest('far', () => {{ {n} }})\n"));
         r.commit();
     }

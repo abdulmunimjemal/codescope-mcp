@@ -28,7 +28,7 @@ impl<'p> Texts<'p> {
         Texts { p, seen: RefCell::default() }
     }
 
-    fn file(&self, f: u32) -> Rc<Vec<String>> {
+    pub(crate) fn file(&self, f: u32) -> Rc<Vec<String>> {
         self.seen
             .borrow_mut()
             .entry(f)
@@ -40,14 +40,14 @@ impl<'p> Texts<'p> {
     }
 
     /// One line of code, trimmed, at most `n` characters.
-    fn line(&self, f: u32, line: u32, n: usize) -> String {
+    pub(crate) fn line(&self, f: u32, line: u32, n: usize) -> String {
         let t = self.file(f);
         let s = t.get(line as usize - 1).map_or("", |s| s.trim());
         if s.chars().count() <= n { s.to_string() } else { s.chars().take(n - 1).collect::<String>() + "…" }
     }
 }
 
-fn plural(n: usize, one: &str) -> String {
+pub(crate) fn plural(n: usize, one: &str) -> String {
     if n == 1 {
         return format!("1 {one}");
     }
@@ -57,17 +57,17 @@ fn plural(n: usize, one: &str) -> String {
     }
 }
 
-fn describe(g: &Graph, d: Gid) -> String {
+pub(crate) fn describe(g: &Graph, d: Gid) -> String {
     format!("{} {} ({})", g.at(d), g.title(d), g.kind(d))
 }
 
-struct Uses {
-    all: Vec<(u32, u32)>,
-    files: usize,
+pub(crate) struct Uses {
+    pub all: Vec<(u32, u32)>,
+    pub files: usize,
 }
 
 /// Proven uses, without imports and re-exports, one per line of code.
-fn uses(g: &Graph, d: Gid) -> Uses {
+pub(crate) fn uses(g: &Graph, d: Gid) -> Uses {
     // `res.send = function () {}` makes it, and is no use of it.
     let itself = |u: &(u32, u32)| u.0 == d.file && g.rf(*u).pos == g.def(d).name_pos;
     let mut all: Vec<_> =
@@ -117,7 +117,7 @@ fn list(out: &mut String, g: &Graph, t: &Texts, refs: &[(u32, u32)], limit: usiz
 }
 
 /// What could make an answer incomplete, in one line, or nothing.
-fn blind_spots(p: &Project, told: &[(String, &str)]) -> String {
+pub(crate) fn blind_spots(p: &Project, told: &[(String, &str)]) -> String {
     let bad: Vec<&str> = p.own().iter().filter(|f| f.facts.panicked).map(|f| f.path.as_str()).collect();
     let mut s = String::new();
     if !bad.is_empty() {
@@ -179,7 +179,7 @@ fn unseen(p: &Project, names: &[&str], about: &str, limit: usize) -> String {
     s
 }
 
-fn some(v: &[&str], n: usize) -> String {
+pub(crate) fn some(v: &[&str], n: usize) -> String {
     let mut s = v.iter().take(n).copied().collect::<Vec<_>>().join(", ");
     if v.len() > n {
         let _ = write!(s, " and {} more", v.len() - n);
@@ -194,7 +194,7 @@ pub fn is_missing(answer: &str) -> bool {
     answer.lines().any(|l| l.starts_with(NOTHING))
 }
 
-fn not_found(g: &Graph, what: &str) -> String {
+pub(crate) fn not_found(g: &Graph, what: &str) -> String {
     let near = g.similar(what);
     let mut s = format!("{NOTHING}{what}` is defined in the {} read.", plural(g.p.own().len(), "file"));
     if !near.is_empty() {
