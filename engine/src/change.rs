@@ -320,7 +320,10 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
 
     // The project's folder as it was, for what is looked up there and not in the sources.
     let mut was: FxHashMap<std::path::PathBuf, Option<Vec<u8>>> = FxHashMap::default();
-    let says = |p: &str| p.ends_with(".json") || matches!(p.rsplit('/').next(), Some("go.mod" | "go.work"));
+    let says = |p: &str| {
+        let name = p.rsplit('/').next().unwrap_or(p);
+        p.ends_with(".json") || matches!(name, "go.mod" | "go.work") || crate::nom::depends::says(name)
+    };
     let configs: Vec<&str> = changes.iter().filter_map(|c| c.old.as_deref()).filter(|p| says(p)).collect();
     let texts = git::show(&root, &commit, &configs)?;
     for c in &changes {
@@ -373,7 +376,9 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     // The project as it was: every unchanged file is shared with the current one.
     let changed_now: FxHashSet<&str> = changes.iter().filter_map(|c| c.new.as_deref()).collect();
     let mut old_files: Vec<Parsed> = files.iter().filter(|f| !changed_now.contains(f.path.as_str())).cloned().collect();
-    old_files.extend(old_texts.iter().map(|(p, t)| parse_text(p, t)));
+    let before: Vec<Parsed> = old_texts.iter().map(|(p, t)| parse_text(p, t)).collect();
+    cache.prepare(&root, files.iter().chain(&before));
+    old_files.extend(before);
     old_files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     let big = files.len() > 2000;
 

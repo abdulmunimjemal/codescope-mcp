@@ -602,6 +602,9 @@ impl<'s> Java<'s> {
         if names.is_empty() {
             return 0;
         }
+        if at.len() > 1 {
+            self.r.n.full.push(path(self.r.say(n)));
+        }
         let t = self.r.ty(T::Path(names, args.into(), self.r.scope));
         for (i, s) in at.iter().enumerate() {
             let last = i + 1 == at.len();
@@ -827,6 +830,12 @@ impl<'s> Java<'s> {
                     let on = self.r.ex(E::As(t));
                     return self.member(on, f);
                 }
+                // `java.util.List.of()`: only what is in lower case can be a package.
+                let up = self.r.say(o);
+                if self.r.say(f).starts_with(|c: char| c.is_uppercase()) && !up.contains(|c: char| c.is_uppercase() || "()[]\"".contains(c))
+                {
+                    self.r.n.full.push(path(self.r.say(n)));
+                }
                 let on = self.expr(o);
                 self.member(on, f)
             }
@@ -919,6 +928,15 @@ impl<'s> Java<'s> {
                 self.r.ex(E::Array(first))
             }
             "cast_expression" => {
+                // `(LIMIT) + 1` parses as `+1` made a `LIMIT`, but only a primitive takes a sign.
+                if let (Some(l), Some(r)) = (n.child_by_field_name("type"), n.child_by_field_name("value"))
+                    && matches!(l.kind(), "type_identifier" | "scoped_type_identifier")
+                    && r.kind() == "unary_expression"
+                    && self.r.say(r).starts_with(['+', '-'])
+                {
+                    let (l, r) = (self.value(l), self.expr(r));
+                    return self.r.ex(E::Sum(l, r));
+                }
                 let t = n.child_by_field_name("type").map_or(0, |t| self.type_(t));
                 if let Some(v) = n.child_by_field_name("value") {
                     let e = self.expr(v);
@@ -1094,17 +1112,29 @@ impl<'s> Java<'s> {
             return self.type_(n);
         }
         let mut at = vec![];
-        let mut n = n;
+        let (whole, mut n) = (n, n);
         while let (Some(o), Some(f)) = (n.child_by_field_name("object"), n.child_by_field_name("field")) {
             at.push(f);
             n = o;
         }
         at.push(n);
         at.reverse();
+        self.r.n.full.push(path(self.r.say(whole)));
         let names: Box<[Name]> = at.iter().map(|s| nm(self.r.say(*s))).collect();
         let t = self.r.ty(T::Path(names, [].into(), self.r.scope));
         self.r.refer(RefKind::Type, at[at.len() - 1], R::Ty(t, at.len() as u32), None);
         t
+    }
+
+    /// What was taken for a type and is a value.
+    fn value(&mut self, n: Node) -> Ix {
+        match children(n)[..] {
+            [on, name] if n.kind() == "scoped_type_identifier" => {
+                let on = self.value(on);
+                self.member(on, name)
+            }
+            _ => self.word(n, RefKind::Use),
+        }
     }
 
     /// The declared type of what is assigned to, as far as this file says it.

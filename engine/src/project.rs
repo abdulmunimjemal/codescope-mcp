@@ -350,6 +350,17 @@ pub struct Cache {
     installed: crate::outside::Installed,
 }
 
+impl Cache {
+    /// Reads what files of both the project as it is and as it was use of libraries, so
+    /// that building the two does not do it twice.
+    pub fn prepare<'a>(&self, root: &Path, files: impl Iterator<Item = &'a Parsed>) {
+        let all: Vec<_> = files.filter(|f| f.facts.nom.is_some()).map(|f| (&f.path[..], &f.facts)).collect();
+        if !all.is_empty() {
+            crate::nom::outside::java(root, &all, &Disk::default(), &self.installed.java);
+        }
+    }
+}
+
 /// Every source file under `root`, parsed, and the files left out.
 pub fn read(root: &Path, cache: Option<&Cache>, times: &mut Times) -> (Vec<Parsed>, Left) {
     let t = Instant::now();
@@ -467,7 +478,9 @@ pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, 
     let mut langs: Vec<crate::nom::Lang> = files[..own].iter().filter_map(|f| Some(f.facts.nom.as_ref()?.lang)).collect();
     langs.sort_unstable_by_key(|l| *l as u32);
     langs.dedup();
-    for (path, facts) in langs.into_iter().flat_map(crate::nom::library) {
+    let known: Vec<(String, Arc<FileFacts>)> =
+        langs.into_iter().flat_map(|l| l.outside(root, &files[..own], disk, &cache.installed.java)).collect();
+    for (path, facts) in known {
         files.push(File { path, facts, dests: FxHashMap::default(), jsx: None, lost: vec![], nowhere: vec![], auto: None });
     }
     if files.iter().any(|f| f.facts.py) {

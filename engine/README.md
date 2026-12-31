@@ -129,6 +129,23 @@ The harnesses are in [`bench/`](./bench). Each takes any project you have.
 - Go code is read for all build tags and systems, so an answer may point at a file
   your own build leaves out.
 
+## What it knows of Java's library
+
+Class files, not a list somebody wrote: the JDK the project is built with (`JAVA_HOME`,
+`java` on the `PATH`, or the usual places) and the jars that `pom.xml`, the Gradle files
+or `gradle.lockfile` name, as far as Maven or Gradle have downloaded them already. Only
+the classes your code can get to are read. Nothing is run and nothing is fetched.
+
+A type that is not found stays unknown; it is never said not to exist. When the version of
+a jar cannot be told for sure, nothing is said to be missing from it. Gradle files are read
+as text, so a dependency that a script works out is not seen. `gradle.properties` and
+`settings.xml` are not opened, as people keep passwords there.
+
+Two settings go before all that:
+
+- `CODESCOPE_JDK`: the folder of the JDK. Empty: use none, only a short list of common classes.
+- `CODESCOPE_JARS`: folders of jars to use instead of the ones the build files name.
+
 ## Coming from 0.5
 
 This is a new program under the same name. Settings that start `codescope mcp .`
