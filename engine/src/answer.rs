@@ -566,18 +566,20 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
         };
         lacks.add_line(format!("`{}` is required ({})", g.title(l.member), g.at(l.member)), l.at, what);
     }
-    let (mut twice, mut uneven, mut unused) = (section(), section(), section());
+    let (mut twice, mut uneven, mut unused, mut stray) = (section(), section(), section(), section());
     for f in &c.faults {
         let to = match f.kind {
             FaultKind::Twice => &mut twice,
             FaultKind::Uneven => &mut uneven,
             FaultKind::Unused => &mut unused,
+            FaultKind::Stray => &mut stray,
         };
         to.add_line(f.what.clone(), f.at, String::new());
     }
     vec![
         ("DECLARED TWICE", twice),
         ("EXPORTED IN PART", uneven),
+        ("OVERRIDES NOTHING", stray),
         (UNUSED, unused),
         ("BROKEN", gone),
         ("BROKEN IMPORTS", imports),
@@ -1042,6 +1044,7 @@ pub fn check_json(c: &Check) -> String {
             FaultKind::Twice => "twice",
             FaultKind::Uneven => "exported in part",
             FaultKind::Unused => "unused",
+            FaultKind::Stray => "overrides nothing",
         };
         json!({"file": g.path(f.at.0), "line": f.at.1, "problem": problem, "about": f.what})
     }));

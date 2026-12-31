@@ -105,10 +105,35 @@ impl Lang {
         })
     }
 
+    /// Is type `n` there without being imported, or is it of the kind that tools write
+    /// while the project is built?
+    fn supplies(self, n: &str, ours: impl Fn(&str) -> bool) -> bool {
+        match self {
+            Lang::Java => {
+                const MADE: [&str; 9] = ["Impl", "Grpc", "OuterClass", "Proto", "Binding", "Component", "Mapper", "Builder", "Directions"];
+                const ROOTS: [&str; 12] = ["java", "javax", "jakarta", "com", "org", "net", "io", "sun", "jdk", "kotlin", "scala", "dev"];
+                ROOTS.contains(&n)
+                    || JAVA_LANG.split(' ').any(|x| x == n)
+                    || n.contains('_')
+                    || n.starts_with("Dagger")
+                    || matches!(n, "R" | "BR" | "BuildConfig")
+                    || n.strip_prefix('Q').is_some_and(&ours)
+                    || MADE.iter().any(|e| n.strip_suffix(e).is_some_and(&ours))
+            }
+        }
+    }
+
     /// May a field and a method of one class go by the same name?
     fn names_apart(self) -> bool {
         match self {
             Lang::Java => true,
+        }
+    }
+
+    /// Does a class have the functions of its interfaces that need no object?
+    fn passes_on_static(self) -> bool {
+        match self {
+            Lang::Java => false,
         }
     }
 
@@ -119,6 +144,23 @@ impl Lang {
         }
     }
 }
+
+/// What is in `java.lang`.
+const JAVA_LANG: &str = "Appendable AutoCloseable CharSequence Cloneable Comparable Iterable Readable Runnable StringTemplate Boolean \
+Byte Character Class ClassLoader ClassValue Compiler Double Enum Float InheritableThreadLocal Integer Long Math Module ModuleLayer \
+Number Object Package Process ProcessBuilder ProcessHandle Record Runtime RuntimePermission ScopedValue SecurityManager Short \
+StableValue StackTraceElement StackWalker StrictMath String StringBuffer StringBuilder System Thread ThreadGroup ThreadLocal \
+Throwable Void IO ArithmeticException ArrayIndexOutOfBoundsException ArrayStoreException ClassCastException ClassNotFoundException \
+CloneNotSupportedException EnumConstantNotPresentException Exception IllegalAccessException IllegalArgumentException \
+IllegalCallerException IllegalMonitorStateException IllegalStateException IllegalThreadStateException IndexOutOfBoundsException \
+InstantiationException InterruptedException LayerInstantiationException MatchException NegativeArraySizeException \
+NoSuchFieldException NoSuchMethodException NullPointerException NumberFormatException ReflectiveOperationException \
+RuntimeException SecurityException StringIndexOutOfBoundsException TypeNotPresentException UnsupportedOperationException \
+WrongThreadException AbstractMethodError AssertionError BootstrapMethodError ClassCircularityError ClassFormatError Error \
+ExceptionInInitializerError IllegalAccessError IncompatibleClassChangeError InstantiationError InternalError LinkageError \
+NoClassDefFoundError NoSuchFieldError NoSuchMethodError OutOfMemoryError StackOverflowError ThreadDeath UnknownError \
+UnsatisfiedLinkError UnsupportedClassVersionError VerifyError VirtualMachineError Deprecated FunctionalInterface Override \
+SafeVarargs SuppressWarnings";
 
 /// The library files of a language, read once.
 pub fn library(lang: Lang) -> Vec<(String, Arc<FileFacts>)> {
@@ -208,6 +250,8 @@ pub enum T {
     This(Ix),
     /// A type inside that of this value.
     Inside(Ix, Name),
+    /// All of these at once.
+    Both(Box<[Ix]>),
 }
 
 /// Where names are looked up from.
@@ -258,6 +302,7 @@ pub struct Type {
     pub members: Vec<Member>,
     /// Members can appear that are not written here: something generates them.
     pub open: bool,
+    pub line: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -265,6 +310,8 @@ pub struct Member {
     pub name: Name,
     pub what: What,
     pub is_static: bool,
+    /// Only its own file can use it.
+    pub private: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -292,8 +339,8 @@ pub struct Fun {
     /// Of a lambda without a block: it is something done, such as a call, and not only a value.
     pub does: bool,
     pub is_new: bool,
-    /// Only its own file can use it.
-    pub private: bool,
+    /// The line that says it stands for one of a type its own is based on, or 0.
+    pub instead: u32,
     /// Types declared inside it.
     pub types: Vec<Ix>,
     /// Of a lambda: the call it is given to and its place there, or the type wanted.
@@ -353,6 +400,8 @@ pub struct Nom {
     pub refs: Vec<R>,
     /// Where functions passed on by name (`Foo::bar`) go, in order of the expression.
     pub aims: Vec<(Ix, Wanted)>,
+    /// The types and other names on their own in it, in full.
+    pub words: FxHashMap<Name, Str>,
 }
 
 /// What the readers of all these languages share.
@@ -446,7 +495,7 @@ impl<'s> Reader<'s> {
             throws: false,
             does: false,
             is_new: false,
-            private: false,
+            instead: 0,
             types: vec![],
             wanted: None,
         });
@@ -455,12 +504,29 @@ impl<'s> Reader<'s> {
 
     /// Room for a type that is filled in later.
     pub fn type_(&mut self, n: Name, def: Option<DefIx>, sort: Sort) -> Ix {
-        self.n.types.push(Type { name: n, def, sort, scope: self.scope, tparams: vec![], bases: vec![], members: vec![], open: false });
+        self.n.types.push(Type {
+            name: n,
+            def,
+            sort,
+            scope: self.scope,
+            tparams: vec![],
+            bases: vec![],
+            members: vec![],
+            open: false,
+            line: 0,
+        });
         self.n.types.len() as u32 - 1
     }
 
     pub fn member(&mut self, t: Ix, name: Name, what: What, is_static: bool) {
-        self.n.types[t as usize].members.push(Member { name, what, is_static });
+        self.n.types[t as usize].members.push(Member { name, what, is_static, private: false });
+    }
+
+    /// The member added last is only for its own file.
+    pub fn keep(&mut self, t: Ix) {
+        if let Some(m) = self.n.types[t as usize].members.last_mut() {
+            m.private = true;
+        }
     }
 
     /// A definition: its name, all of it, and where its body starts.
@@ -494,7 +560,17 @@ impl<'s> Reader<'s> {
     /// A reference written at `at`.
     pub fn refer(&mut self, kind: RefKind, at: Node, r: R, argc: Option<usize>) {
         self.n.refs.push(r);
-        let word = name(self.say(at));
+        let text = self.say(at);
+        let word = name(text);
+        let alone = |e: Ix| matches!(self.n.exs[e as usize], E::Name(..));
+        let lone = match r {
+            R::Ex(e) => alone(e),
+            R::Call(e) => matches!(&self.n.exs[e as usize], E::Call(c, ..) if alone(*c)),
+            _ => true,
+        };
+        if lone {
+            self.n.words.entry(word).or_insert_with(|| text.into());
+        }
         self.f.refs.push(Ref {
             target: Target::Nom(self.n.refs.len() as u32 - 1, word),
             kind,

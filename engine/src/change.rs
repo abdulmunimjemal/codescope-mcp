@@ -107,6 +107,8 @@ pub enum FaultKind {
     Twice,
     /// Overloads of which only some are exported.
     Uneven,
+    /// Said to replace something that is not there.
+    Stray,
     /// Declared or imported and not used. While work goes on this is no mistake.
     Unused,
 }
@@ -825,6 +827,8 @@ fn lost(g: &Graph, at: (u32, u32), word: &str) -> Lost {
     let member = || {
         if g.p.links.absent.binary_search(&at).is_ok() {
             Lost::Yes
+        } else if g.p.links.undeclared.binary_search(&at).is_ok() {
+            Lost::Yes
         } else if g.p.links.inherited.binary_search(&at).is_ok() {
             // The class had it; its base from outside is unlikely to.
             Lost::Yes
@@ -1133,6 +1137,10 @@ pub fn audit(p: &Project) -> Vec<String> {
             }
         }
     }
+    for &u in &p.links.undeclared {
+        let text = std::fs::read_to_string(p.root.join(g.path(u.0))).unwrap_or_default();
+        out.push(format!("name      {}:{} {}", g.path(u.0), g.rf(u).line, word_at(&text, g.rf(u).pos)));
+    }
     for &u in &p.links.absent {
         let r = g.rf(u);
         if ok(u.0, r.line) {
@@ -1264,6 +1272,12 @@ fn faults(g: &Graph, og: Option<&Graph>, pairs: &[Pair]) -> Vec<Fault> {
             out.push(Fault { at: (at[new].file, g.def(at[new]).line), what, kind: FaultKind::Twice });
         }
     }
+    let called = |g: &Graph, d: &Gid| (g.path(d.file).to_string(), g.title(*d));
+    let before: FxHashSet<(String, String)> = og.map(|g| g.p.links.strays.iter().map(|(d, _)| called(g, d)).collect()).unwrap_or_default();
+    for (d, line) in g.p.links.strays.iter().filter(|(d, _)| !before.contains(&called(g, d))) {
+        let what = format!("`{}` is said to override something, but nothing it is based on has it with these parameters", g.title(*d));
+        out.push(Fault { at: (d.file, *line), what, kind: FaultKind::Stray });
+    }
     for p in pairs {
         let Some((f, _)) = p.new else { continue };
         let (facts, was) = (g.facts(f), p.old.and_then(|o| Some(og?.facts(o.0))));
@@ -1341,9 +1355,28 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
             }
         }
     }
+    // Languages of classes: the linker has found them already.
+    let usual: FxHashSet<Name> = og.p.links.undeclared.iter().filter_map(|u| nom_word(og.rf(*u))).collect();
+    for p in pairs {
+        let Some((f, text)) = p.new else { continue };
+        let all = &g.p.links.undeclared;
+        for &at in all[all.partition_point(|u| u.0 < f)..].iter().take_while(|u| u.0 == f) {
+            let r = g.rf(at);
+            let Some(n) = nom_word(r).filter(|n| !told.contains(&at) && !usual.contains(n)) else { continue };
+            let had = || p.old.is_some_and(|o| og.facts(o.0).refs.iter().any(|r| nom_word(r) == Some(n)));
+            if fresh(p.change, r.line) || had() {
+                let word = word_at(text, r.pos);
+                names.push((at, word.to_string(), g.find_exported(word)));
+            }
+        }
+    }
     names.sort_by_key(|n| (n.0.0, g.rf(n.0).line));
     names.dedup_by(|a, b| (a.0.0, g.rf(a.0).line, &a.1) == (b.0.0, g.rf(b.0).line, &b.1));
     (no_members(g, og, pairs, broken, |l| &l.absent), names)
+}
+
+fn nom_word(r: &Ref) -> Option<Name> {
+    if let Target::Nom(_, n) = r.target { Some(n) } else { None }
 }
 
 /// May a compiler or a build tool put this name there?

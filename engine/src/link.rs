@@ -70,8 +70,12 @@ pub struct Links {
     pub possible: Vec<(u32, u32)>,
     /// References to a member that their fully known type does not have.
     pub absent: Vec<(u32, u32)>,
+    /// Names on their own that nothing declares or imports, in languages of [`crate::nom`].
+    pub undeclared: Vec<(u32, u32)>,
     /// The same for a type that also gets attributes while it runs.
     pub doubtful: Vec<(u32, u32)>,
+    /// Definitions said (on this line) to replace one of a base type, where none has it.
+    pub strays: Vec<(Gid, u32)>,
     /// Python: calls that do not fit what they call, and why.
     pub misfits: Vec<Misfit>,
     /// References to a member that one half of a union does not have.
@@ -537,6 +541,7 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
     out.edges.dedup_by_key(|e| (e.to, e.file, e.rf));
     out.possible.sort_unstable();
     out.absent.sort_unstable();
+    out.undeclared.sort_unstable();
     out.doubtful.sort_unstable();
     out.misfits.sort_unstable();
     out.partial.sort_unstable();

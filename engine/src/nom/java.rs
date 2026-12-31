@@ -63,6 +63,8 @@ struct Mods {
     is_test: bool,
     written: bool,
     whole: bool,
+    /// The line of `@Override`, or 0.
+    instead: u32,
     /// The project's, unless `private`.
     seen: bool,
 }
@@ -101,8 +103,16 @@ impl<'s> Java<'s> {
     }
 
     fn mods(&mut self, n: Node) -> Mods {
-        let mut m =
-            Mods { is_static: false, is_abstract: false, is_default: false, is_test: false, written: false, whole: false, seen: true };
+        let mut m = Mods {
+            is_static: false,
+            is_abstract: false,
+            is_default: false,
+            is_test: false,
+            written: false,
+            whole: false,
+            instead: 0,
+            seen: true,
+        };
         let Some(all) = child(n, "modifiers") else { return m };
         for i in 0..all.child_count() {
             let Some(c) = all.child(i as u32) else { continue };
@@ -115,6 +125,9 @@ impl<'s> Java<'s> {
                     let name = c.child_by_field_name("name").map_or("", |n| self.r.say(n));
                     let name = name.rsplit('.').next().unwrap_or(name);
                     m.whole |= name == "Whole";
+                    if name == "Override" {
+                        m.instead = c.start_position().row as u32 + 1;
+                    }
                     m.written |= WRITERS.contains(&name);
                     m.is_test |=
                         matches!(name, "Test" | "ParameterizedTest" | "RepeatedTest" | "TestFactory" | "TestTemplate" | "Property");
@@ -334,6 +347,9 @@ impl<'s> Java<'s> {
             let word = nm(self.r.say(name));
             let i = self.r.var(Var { name: word, def: Some(def), ty: Some(ty), init: None, how: How::Plain });
             self.r.member(t, word, What::Var(i), mods.is_static || in_interface);
+            if !mods.seen {
+                self.r.keep(t);
+            }
             if let Some(x) = value {
                 self.with(def, |j| {
                     let e = j.expr(x);
@@ -378,6 +394,7 @@ impl<'s> Java<'s> {
     fn anonymous(&mut self, body: Node, base: Ix) -> Ix {
         let t = self.r.type_(nm("(anonymous)"), None, Sort::Class);
         self.r.n.types[t as usize].bases.push(base);
+        self.r.n.types[t as usize].line = body.start_position().row as u32 + 1;
         let scope = Scope { ty: Some(t), fun: None, head: false, ..self.r.at() };
         self.inside(scope, |j| j.members(body, t, None));
         t
@@ -393,8 +410,11 @@ impl<'s> Java<'s> {
         self.r.f.defs[def as usize].exported = mods.seen;
         let f = self.r.fun(nm(self.r.say(name)), Some(def));
         self.r.member(t, nm(self.r.say(name)), What::Fun(f), mods.is_static);
+        if !mods.seen {
+            self.r.keep(t);
+        }
         // A native method has its body elsewhere.
-        self.r.n.funs[f as usize].private = !mods.seen;
+        self.r.n.funs[f as usize].instead = if mods.is_static { 0 } else { mods.instead };
         self.r.n.funs[f as usize].has_body = body.is_some() || !in_interface && !mods.is_abstract;
         self.with(def, |j| j.function(n, f, body));
     }
@@ -454,8 +474,10 @@ impl<'s> Java<'s> {
         }
         let f = self.r.fun(word, Some(def));
         (self.r.n.funs[f as usize].is_new, self.r.n.funs[f as usize].has_body) = (true, true);
-        self.r.n.funs[f as usize].private = !mods.seen;
         self.r.member(t, word, What::Fun(f), false);
+        if !mods.seen {
+            self.r.keep(t);
+        }
         self.with(def, |j| j.function(n, f, body));
     }
 
@@ -502,7 +524,7 @@ impl<'s> Java<'s> {
         for (p, slot) in all.iter().zip(names.iter_mut()) {
             if let Some(b) = child(*p, "type_bound") {
                 let ts: Vec<Ix> = children(b).into_iter().map(|t| self.type_(t)).collect();
-                slot.1 = ts.first().copied();
+                slot.1 = if ts.len() > 1 { Some(self.r.ty(T::Both(ts.into()))) } else { ts.first().copied() };
             }
         }
         set(self, names);
@@ -545,10 +567,6 @@ impl<'s> Java<'s> {
             }
             "boolean_type" => self.r.ty(T::Prim(P::Bool)),
             "void_type" => self.r.ty(T::Prim(P::Void)),
-            "catch_type" => {
-                let ts: Vec<Ix> = children(n).into_iter().map(|t| self.type_(t)).collect();
-                if ts.len() == 1 { ts[0] } else { self.r.ty(T::Path([nm("java"), nm("lang"), nm("Throwable")].into(), [].into(), 0)) }
-            }
             _ => 0,
         }
     }
@@ -648,10 +666,13 @@ impl<'s> Java<'s> {
             "catch_clause" => self.r_block(|j| {
                 for c in children(n) {
                     if c.kind() == "catch_formal_parameter" {
-                        let ty = child(c, "catch_type").map(|t| j.type_(t));
+                        let ts: Vec<Ix> = child(c, "catch_type").map(children).into_iter().flatten().map(|t| j.type_(t)).collect();
+                        let each: Vec<Ix> = ts.iter().map(|t| j.r.ex(E::As(*t))).collect();
+                        let init = j.r.ex(E::Any(each.into()));
                         if let Some(name) = c.child_by_field_name("name") {
                             let word = nm(j.r.say(name));
-                            j.r.declare(Var { name: word, def: None, ty, init: None, how: How::Plain });
+                            let ty = if ts.len() == 1 { Some(ts[0]) } else { None };
+                            j.r.declare(Var { name: word, def: None, ty, init: Some(init), how: How::Plain });
                         }
                     } else {
                         j.stmt(c);
