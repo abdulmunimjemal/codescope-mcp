@@ -1188,15 +1188,18 @@ fn bad_imports(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> Vec<
             let Some(o) = old_ix.get(file.path.as_str()) else { continue };
             // `from .compat import quote`, where `compat` passed on something from outside.
             let gone = || {
+                // A module that was as absent before: `is_missing` would start git to say so twice.
+                let absent = |file: &crate::link::File| matches!(file.dests.get(&what.0), Some(crate::link::Dest::Missing));
                 what.1 != WHOLE
+                    && !(absent(file) && absent(&og.p.files[*o as usize]))
                     && g.targets(f as u32, i as u32).next().is_none()
                     && !g.facts(f as u32).excused.contains(&r.line)
                     && g.p.is_missing(f as u32, what)
                     && !og.p.is_missing(*o, what)
             };
             if what.1 == WHOLE
-                && (matches!(file.dests.get(&what.0), Some(crate::link::Dest::Missing)) || g.p.is_nowhere(f as u32, &what.0))
                 && matches!(og.p.files[*o as usize].dests.get(&what.0), Some(crate::link::Dest::File(d)) if (*d as usize) < og.p.own)
+                && (matches!(file.dests.get(&what.0), Some(crate::link::Dest::Missing)) || g.p.is_nowhere(f as u32, &what.0))
                 || gone()
             {
                 out.push((f as u32, i as u32));
