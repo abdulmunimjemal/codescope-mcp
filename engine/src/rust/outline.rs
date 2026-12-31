@@ -17,7 +17,7 @@ enum In {
 }
 
 /// Traits that say nothing a caller could see.
-const QUIET: &[&str] = &[
+pub(super) const QUIET: &[&str] = &[
     "Send", "Sync", "Unpin", "UnwindSafe", "RefUnwindSafe", "StructuralPartialEq", "TrivialClone", "UseCloned", "Freeze", "CoerceUnsized",
     "DispatchFromDyn", "PinCoerceUnsized", "TrustedLen", "TrustedStep", "SourceIter", "InPlaceIterable", "TrustedRandomAccess",
     "TrustedRandomAccessNoCoerce", "ConstParamTy_", "UnsizedConstParamTy", "DerefPure", "LegacyReceiver", "TrustedFused", "BytewiseEq",

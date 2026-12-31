@@ -325,7 +325,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     let says = |p: &str| {
         let name = p.rsplit('/').next().unwrap_or(p);
         [".json", ".csproj", ".props", ".targets"].iter().any(|e| p.ends_with(e))
-            || matches!(name, "go.mod" | "go.work")
+            || matches!(name, "go.mod" | "go.work" | "Cargo.toml" | "Cargo.lock")
             || crate::nom::depends::says(name)
     };
     let configs: Vec<&str> = changes.iter().filter_map(|c| c.old.as_deref()).filter(|p| says(p)).collect();

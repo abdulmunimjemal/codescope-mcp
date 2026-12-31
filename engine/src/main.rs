@@ -155,6 +155,12 @@ fn debug(a: &[String]) -> Result<String, String> {
         (Some("--audit"), _) => {
             return Ok(change::audit(&p).iter().map(|l| format!("{l}\n")).collect());
         }
+        (Some("--known"), _) => {
+            let all = codescope::rust::link::known(&p.files, p.own);
+            let sum = all.iter().fold((0, 0), |s, f| (s.0 + f.1, s.1 + f.2));
+            let each: String = all.iter().filter(|f| f.1 < f.2).map(|f| format!("{}/{} {}\n", f.1, f.2, f.0)).collect();
+            return Ok(format!("{each}{}/{} of the owners of members are known\n", sum.0, sum.1));
+        }
         (Some("--reach"), _) => return Ok(reach(&p)),
         (Some("--dump"), Some(file)) => std::fs::write(file, dump(&p)).map_err(|e| e.to_string())?,
         _ => {}

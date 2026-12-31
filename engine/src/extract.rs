@@ -121,6 +121,9 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
     if path.ends_with(".go") {
         return crate::golang::extract(path, text);
     }
+    if path.ends_with(".rs") {
+        return crate::rust::extract(path, text);
+    }
     if let Some(lang) = crate::nom::Lang::of(path) {
         return lang.read(path, text);
     }

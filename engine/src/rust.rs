@@ -8,9 +8,14 @@
 
 use crate::facts::*;
 
+pub mod cargo;
+pub mod infer;
 pub mod lex;
+pub mod link;
+pub mod names;
 pub mod outline;
 pub mod parse;
+pub mod ty;
 
 pub type Ix = u32;
 /// No reference, no type.
@@ -99,6 +104,8 @@ pub struct Item {
     pub dim: bool,
     /// A derive or an attribute nobody here knows may add to it or change it.
     pub open: bool,
+    /// A derive nobody here knows: it may add methods, and items beside it.
+    pub grown: bool,
     pub derives: Vec<Name>,
     pub what: What,
 }
@@ -362,7 +369,8 @@ pub enum E {
     /// A macro of the standard library that gives something known.
     Mac(Mac, Box<[Ix]>, Ix),
     /// Arguments of a macro nobody here knows, which happen to read as expressions.
-    Soft(Box<[Ix]>, Ix),
+    /// All words in it come last.
+    Soft(Box<[Ix]>, Ix, Box<[Name]>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -426,7 +434,7 @@ pub struct Rs {
     /// `#![no_std]`, `#![no_implicit_prelude]`
     pub bare: bool,
     /// Of the file that stands for the crates of the project.
-    pub crates: Option<u32>,
+    pub crates: Option<std::sync::Arc<cargo::Crates>>,
 }
 
 pub fn extract(_path: &str, text: &str) -> FileFacts {

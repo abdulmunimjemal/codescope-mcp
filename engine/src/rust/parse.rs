@@ -37,6 +37,7 @@ struct Attrs {
     dim: bool,
     test: bool,
     open: bool,
+    grown: bool,
     derives: Vec<Name>,
     path: Option<Str>,
     exported: bool,
@@ -420,6 +421,7 @@ impl<'s> P<'s> {
                         self.attr(&mut b, stop);
                     }
                     a.open |= b.open;
+                    a.grown |= b.grown;
                     a.test |= b.test;
                     a.derives.extend(b.derives);
                     a.exported |= b.exported;
@@ -432,7 +434,7 @@ impl<'s> P<'s> {
                     let t = self.toks[j];
                     if t.k == K::Word && !matches!(self.toks[j + 1].k, K::P(b':')) {
                         a.derives.push(t.name);
-                        a.open |= !is_plain_derive(self.say(t));
+                        a.grown |= !is_plain_derive(self.say(t));
                     }
                     j += 1;
                 }
@@ -446,7 +448,7 @@ impl<'s> P<'s> {
                 a.test = true;
                 a.open |= !matches!(whole, "test" | "bench" | "tokio::test" | "async_std::test" | "actix_rt::test" | "actix_web::test");
             }
-            _ if is_plain_attr(first, whole) => {}
+            _ if is_plain_attr(first, whole) || word == "async_trait" => {}
             _ => a.open = true,
         }
     }
@@ -591,6 +593,7 @@ impl<'s> P<'s> {
             owner: own,
             dim: a.dim,
             open: a.open,
+            grown: a.grown,
             derives: a.derives.clone(),
             what,
         });
@@ -1394,6 +1397,7 @@ impl<'s> P<'s> {
         }
         let g = self.params()?;
         let was = self.enter(g, Me::None, own != Owner::None);
+        self.r.items[i as usize].around = self.around;
         let r = self.function_rest(g, d, &mut f);
         (self.around, self.from) = (was, from);
         self.ends(d);
@@ -1534,6 +1538,10 @@ impl<'s> P<'s> {
             self.eat_sign(";");
         }
         Ok(())
+    }
+
+    fn words(&self, from: usize, end: usize) -> Box<[Name]> {
+        self.toks[from..end.min(self.toks.len())].iter().filter(|t| t.k == K::Word && !is_keyword(t.name)).map(|t| t.name).collect()
     }
 
     /// Notes the words between two tokens as possible uses.
@@ -2787,19 +2795,23 @@ impl<'s> P<'s> {
             Ok(p.ex(e))
         };
         if std {
-            let text = |k: Mac| Some((k, true));
+            // How many arguments come before the text.
+            let text = |k: Mac| Some((k, Some(0)));
+            let after = |k: Mac, n: usize| Some((k, Some(n)));
             let how = match last {
-                "println" | "print" | "eprintln" | "eprint" | "assert" | "debug_assert" | "assert_eq" | "assert_ne" | "debug_assert_eq"
-                | "debug_assert_ne" => text(Mac::Unit),
+                "println" | "print" | "eprintln" | "eprint" => text(Mac::Unit),
+                "assert" | "debug_assert" => after(Mac::Unit, 1),
+                "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne" => after(Mac::Unit, 2),
                 "info" | "warn" | "error" | "debug" | "trace" => text(Mac::Unit),
                 "panic" | "todo" | "unimplemented" | "unreachable" => text(Mac::Never),
                 "format" => text(Mac::String),
-                "write" | "writeln" => text(Mac::Write),
-                "format_args" | "anyhow" | "bail" | "ensure" | "eyre" => text(Mac::Odd),
-                "dbg" => Some((Mac::Same, false)),
-                "concat" | "stringify" | "env" | "file" | "module_path" | "include_str" => Some((Mac::Str, false)),
-                "line" | "column" => Some((Mac::Num, false)),
-                "cfg" => Some((Mac::Bool, false)),
+                "write" | "writeln" => after(Mac::Write, 1),
+                "format_args" | "anyhow" | "bail" | "eyre" => text(Mac::Odd),
+                "ensure" => after(Mac::Odd, 1),
+                "dbg" => Some((Mac::Same, None)),
+                "concat" | "stringify" | "env" | "file" | "module_path" | "include_str" => Some((Mac::Str, None)),
+                "line" | "column" => Some((Mac::Num, None)),
+                "cfg" => Some((Mac::Bool, None)),
                 _ => None,
             };
             if matches!(last, "stringify" | "cfg" | "concat" | "env" | "include_str") {
@@ -2836,43 +2848,56 @@ impl<'s> P<'s> {
                 return go_on(self, E::Match(e, [Arm { pat, guard, body: yes }].into(), 0));
             }
         }
+        // Nothing is wrong in here as far as anybody can tell.
+        self.r.dim.push((self.toks[start].line, self.toks[end.min(self.toks.len() - 1)].line));
         // It may read as expressions, and then most likely they are.
-        if let Some(all) = self.attempt(|p| p.macro_args(end, false)) {
+        if let Some(all) = self.attempt(|p| p.macro_args(end, None)) {
             self.i = (end + 1).min(self.toks.len() - 1);
-            return Ok(self.ex(E::Soft(all.into(), path)));
+            let words = self.words(from, end);
+            return Ok(self.ex(E::Soft(all.into(), path, words)));
         }
         self.words_in(from, end);
-        go_on(self, E::Soft([].into(), path))
+        let words = self.words(from, end);
+        go_on(self, E::Soft([].into(), path, words))
     }
 
     /// `"{} {x}", a, b = c`: the values, and those named inside the text.
-    fn macro_args(&mut self, end: usize, texts: bool) -> Ok_<Vec<Ix>> {
-        let mut all = vec![];
-        let mut said = !texts;
+    fn macro_args(&mut self, end: usize, text: Option<usize>) -> Ok_<Vec<Ix>> {
+        let (mut all, mut named, mut said) = (vec![], vec![], None);
+        let mut n = 0;
         while self.i < end {
             // `target: "x"`, `?err`, `%err`, `x = y`, `a.b = c`
-            if self.is_word(0) && (self.sign_n(1, "=") && !self.sign_n(1, "==") || texts && self.sign_n(1, ":") && !self.sign_n(1, "::")) {
+            let called = self.is_word(0)
+                && (self.sign_n(1, "=") && !self.sign_n(1, "==") || text.is_some() && self.sign_n(1, ":") && !self.sign_n(1, "::"));
+            if called {
+                named.push(self.t().name);
                 self.i += 2;
             }
-            if texts && (self.sign("?") || self.sign("%")) {
+            if text.is_some() && (self.sign("?") || self.sign("%")) {
                 self.i += 1;
             }
             let t = self.t();
             let e = self.expr()?;
-            if !said && t.k == K::Str && matches!(self.r.exs[e as usize], E::Lit(Lit::Str)) {
-                said = true;
-                self.names_in(t, &mut all);
+            if said.is_none() && !called && t.k == K::Str && text.is_some_and(|x| n >= x) && matches!(self.r.exs[e as usize], E::Lit(Lit::Str)) {
+                said = Some(t);
             }
+            n += 1;
             all.push(e);
             if !self.eat_sign(",") && !self.eat_sign(";") {
                 break;
             }
         }
-        if self.i == end { Ok(all) } else { Err(()) }
+        if self.i != end {
+            return Err(());
+        }
+        if let Some(t) = said {
+            self.names_in(t, &named, &mut all);
+        }
+        Ok(all)
     }
 
     /// `{x}`, `{x:?}`, `{:w$}` inside a text.
-    fn names_in(&mut self, t: Tok, all: &mut Vec<Ix>) {
+    fn names_in(&mut self, t: Tok, named: &[Name], all: &mut Vec<Ix>) {
         let s = self.say(t);
         let b = s.as_bytes();
         let mut i = 0;
@@ -2907,7 +2932,7 @@ impl<'s> P<'s> {
                 }
                 at += part.len();
             }
-            for (at, w) in found {
+            for (at, w) in found.into_iter().filter(|f| !named.contains(&name(f.1))) {
                 let tok = Tok { k: K::Word, at: t.at + at as u32, end: t.at + (at + w.len()) as u32, line, pair: 0, name: name(w) };
                 let seg = Seg { name: tok.name, rf: self.refer(tok, RefKind::Use), args: NO };
                 let p = self.path_of(Start::Plain, &[seg]);
