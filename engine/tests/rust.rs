@@ -387,6 +387,16 @@ pub mod inner {
 #[nowhere::extension(pub trait Longer)]
 impl u32 { fn longer(&self) -> u32 { *self } }
 
+pub fn named(a: Option<u32>) -> usize {
+    let mut n = match a {
+        Some(a) => nowhere::Name::new(a),
+        None => {
+            nowhere::abort!("none");
+        }
+    };
+    n.value().len()
+}
+
 pub struct Held(u32);
 impl nowhere::Save for Held { fn save(&self) { self.0.save() } }
 
@@ -395,7 +405,8 @@ pub mod user { use super::Longer; pub fn h() -> u32 { 1.longer() } }
         ),
         (
             "app/src/types.rs",
-            r#"use std::fmt;
+            r#"use std::cfg;
+use std::fmt;
 use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
@@ -418,6 +429,7 @@ impl Job {
     pub fn global() -> Arc<Job> { Arc::new(Job { name: String::new() }) }
     pub fn start(self: &Arc<Self>, by: &str) -> usize { self.name.len() + by.len() }
 }
+pub fn odd() -> bool { cfg!(windows) }
 pub fn run() -> usize { Job::global().start("a") }
 
 pub fn total<I>(all: I) -> u32 where I: IntoIterator<Item: Into<u32>> {
