@@ -98,7 +98,22 @@ fn is_cpp(path: &str, text: &str) -> bool {
             // `#ifdef __cplusplus namespace foo { #endif` around what is C for the rest.
             let apart = (name("defined __cplusplus"), true);
             let only = |i: usize| l.holds[l.toks[i].cond as usize].contains(&apart);
-            let more = (0..l.toks.len()).any(|i| only(i) && matches!(kind(i), k::CLASS | k::STRUCT | k::TEMPLATE | k::OPERATOR | OPEN));
+            // In a function of C it only says what C++ does otherwise there.
+            let (mut deep, mut body) = (0u32, 0);
+            let more = (0..l.toks.len()).any(|i| match (only(i), kind(i)) {
+                (false, CURL) => {
+                    body = if body == 0 && i > 0 && kind(i - 1) == CLOSE { deep + 1 } else { body };
+                    deep += 1;
+                    false
+                }
+                (false, UNCURL) => {
+                    body = if body == deep { 0 } else { body };
+                    deep = deep.saturating_sub(1);
+                    false
+                }
+                (true, x) => body == 0 && matches!(x, k::CLASS | k::STRUCT | k::TEMPLATE | k::OPERATOR | OPEN),
+                _ => false,
+            });
             (0..l.toks.len()).any(|i| {
                 (more || !only(i))
                     && match kind(i) {
@@ -617,6 +632,13 @@ impl<'s> Px<'s> {
                 self.namespace();
             }
             k::USING => self.using(at),
+            // `TEST_LIST = { {"one", test_one}, .. };`: the macro says what it is.
+            k::ID if self.k(1) == IS && self.k(2) == CURL && self.loud(self.i) => {
+                self.word_ref();
+                self.i += 1;
+                self.init_list(0);
+                self.to_semi(at);
+            }
             k::TEMPLATE => self.template(at),
             k::CONCEPT | k::REQUIRES => self.to_semi(at),
             k::EXTERN if self.k(1) == k::TEMPLATE => {
@@ -919,6 +941,28 @@ impl<'s> Px<'s> {
                 // Those of the refs just made ask for a space.
                 let scope = self.scope;
                 self.c.scopes[scope as usize].usings.push(ty);
+            }
+            return self.to_semi(at);
+        }
+        if self.eat(k::ENUM) {
+            // `using enum Color;`: its names as if they were declared here.
+            let i = self.i;
+            let ty = self.type_path(false);
+            let n = if self.i > i { name(self.say(self.i - 1)) } else { 0 };
+            match self.c.recs.iter().rposition(|r| r.scoped && r.name == n) {
+                Some(r) => {
+                    for f in self.c.recs[r].fields.clone() {
+                        match at {
+                            At::Rec(r) => self.c.recs[r as usize].fields.push(f),
+                            At::File => self.c.top.push(f),
+                            _ => {
+                                let n = self.c.decls[f as usize].name;
+                                self.blocks.last_mut().into_iter().for_each(|b| b.push((n, f)));
+                            }
+                        }
+                    }
+                }
+                None => self.c.scopes[self.scope as usize].usings.push(ty),
             }
             return self.to_semi(at);
         }
@@ -1874,6 +1918,10 @@ impl<'s> Px<'s> {
         self.i = open + 1;
         let (owner, from) = (self.owner, self.from);
         self.from = def.or(from);
+        if scoped {
+            // `all = one | two`: its own names are known in it, and only there.
+            self.blocks.push(vec![]);
+        }
         while self.i < close {
             if self.k(0) != k::ID {
                 self.i += 1;
@@ -1904,8 +1952,9 @@ impl<'s> Px<'s> {
             let cn = d.name;
             self.c.decls.push(d);
             self.c.recs[rec as usize].fields.push(c);
-            if !scoped {
-                place(self, cn, c);
+            match scoped {
+                true => self.blocks.last_mut().expect("its own").push((cn, c)),
+                false => place(self, cn, c),
             }
             self.i += 1;
             while matches!(self.k(0), k::ATTR) || self.k(0) == SQUARE {
@@ -1920,6 +1969,9 @@ impl<'s> Px<'s> {
                 self.skip(next);
             }
             self.i = self.i.max(next + 1);
+        }
+        if scoped {
+            self.blocks.pop();
         }
         (self.owner, self.from) = (owner, from);
         self.i = close + 1;
@@ -2043,6 +2095,13 @@ impl<'s> Px<'s> {
             // `int foo(a, b) int a; char *b; {`
             let shut = self.i.wrapping_sub(1);
             let old = sort == Sort::Fun && !self.cpp && !matches!(self.k(0), SEMI | COMMA | CURL | IS | k::EOF) && self.old_style();
+            // `CASE(foo) {`, where a macro makes the function.
+            let made = sort == Sort::Fun && !self.cpp && s.ty == 0 && self.k(0) == CURL;
+            if made && self.at(shut) == CLOSE {
+                let words = (self.mate[shut] as usize + 1..shut).filter(|i| self.t[*i].k == k::ID).map(|i| self.say(i).into()).collect();
+                self.c.makers.push((id, words));
+            }
+            let old = old || made;
             if let (true, Some(f)) = (old, d.fun) {
                 self.c.funs[f as usize].vague = true;
                 // The names between the parentheses are of no types.
@@ -2375,6 +2434,20 @@ impl<'s> Px<'s> {
                     && self.k(0) == k::ID
                     && !matches!(self.k(1), COMMA | CLOSE | SQUARE | OPEN | IS | k::EOF | COLON | GT | CURL | k::ID | k::ATTR | SEMI)
                 {
+                    return d;
+                }
+                if bare
+                    && self.k(0) == k::ID
+                    && self.loud(self.i)
+                    && self.k(1) == OPEN
+                    && self.k(2) == k::ID
+                    && self.k(3) == CLOSE
+                    && matches!(self.k(4), COMMA | CLOSE | k::EOF)
+                {
+                    // `void foo(int UNUSED(x))`
+                    self.word_ref();
+                    (d.ty, d.name) = (base, Some(self.i + 1));
+                    self.i += 3;
                     return d;
                 }
                 self.names(&mut d);
@@ -3389,6 +3462,13 @@ impl<'s> Px<'s> {
             }
             let value = match self.k(0) {
                 COMMA => 0,
+                // `REPEAT({ int x = 1; foo(x); })`: only a macro takes that.
+                CURL if (from..self.end_of(from)).any(|i| self.at(i) == SEMI) => {
+                    let soft = std::mem::replace(&mut self.soft, true);
+                    self.block();
+                    self.soft = soft;
+                    0
+                }
                 CURL => self.init_list(0),
                 k::STRUCT | k::UNION | k::ENUM | k::TYPEOF | k::QUAL | k::TYPENAME => self.type_arg(next),
                 k::TYPE if !self.cpp || !matches!(self.k(1), OPEN | CURL) => self.type_arg(next),

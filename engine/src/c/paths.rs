@@ -219,6 +219,10 @@ impl Includes<'_> {
         if libc::is_known(path) {
             return Err(None);
         }
+        if let Some(i) = mine.filter(|_| quoted && plain(&dir.join(path)) == me) {
+            // It does include itself, once for each kind of letter.
+            return Ok((i, false));
+        }
         // What the build makes it from, if that is all there is to it.
         places.push(self.root.join("cmake").join(file));
         let from = |end: &str| places.iter().map(|p| PathBuf::from(format!("{}{end}", p.display()))).collect::<Vec<_>>();

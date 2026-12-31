@@ -25,7 +25,7 @@ ROOT, TOOL, DUMP = os.path.realpath(args[0]), args[1], args[2]
 JOBS = 3
 SRC = (".cc", ".cpp", ".cxx", ".c++") if CPP else (".c",)
 HDR = (".h", ".hh", ".hpp", ".hxx", ".ipp", ".inl")
-AWAY = re.compile(r"(^|/)(vendor|vendored|third_party|third-party|thirdparty|3rdparty|external|extern|deps|subprojects|contrib|examples?|fuzz\w*|bench\w*)/")
+AWAY = re.compile(r"(^|/)catch\.hpp$|(^|/)(extlibs|vendor|vendored|third_party|third-party|thirdparty|3rdparty|external|extern|deps|subprojects|contrib|examples?|fuzz\w*|bench\w*)/")
 
 def run(cmd, **k):
     return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=ROOT, **k)

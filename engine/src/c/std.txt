@@ -37,7 +37,7 @@ destroy destroy_at destroy_deallocate destroy_n destroying_delete destroying_del
 discard_block_engine discrete_distribution disjunction disjunction_v distance div div_sat div_t divides do_close do_compare do_date_order do_get do_get_date
 do_get_monthname do_get_time do_get_weekday do_get_year do_hash do_open do_put domain_error double_t dynamic_extent dynamic_pointer_cast ECMAScript egrep
 emplace emplace_after emplace_back emplace_front empty enable_borrowed_range enable_if enable_if_t enable_nonlocking_formatter_optimization
-enable_shared_from_this enable_view end endian endl ends eof equal equal_range equal_to equality_comparable equality_comparable_with equivalence_relation
+enable_shared_from_this shared_from_this weak_from_this enable_view end endian endl ends eof equal equal_range equal_to equality_comparable equality_comparable_with equivalence_relation
 equivalent erase erase_after erase_if erf erfc erfcf erfcl erff erfl errc error_category error_code error_condition exa exception exception_ptr exceptions
 exchange exclusive_scan execution exit exp exp2 exp2f exp2l expected expf expl expm1 expm1f expm1l exponential_distribution extended extent extent_v extents
 extreme_value_distribution fabs fabsf fabsl facet fail failure false_type fclose fdim fdimf fdiml femto feof ferror fflush fgetc fgetpos fgets fgetwc fgetws
