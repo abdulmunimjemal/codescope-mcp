@@ -608,7 +608,7 @@ fn read(path: &str, src: &Src) -> Said {
                             .push((pos, s.given_or(c, "path").or(s.first_or(c).filter(|_| !s.is(c.open + 1, b'{'))).unwrap_or_default()));
                     } else if let Some(v) = verb(w).filter(|_| w.starts_with(|c: char| c.is_ascii_uppercase()) && c.words.len() == 1) {
                         let many = s.listed(c, &["path"]);
-                        if many.len() < 2 {
+                        if many.is_empty() {
                             route(v, &s.first_or(c).unwrap_or_default(), "", None, None);
                         } else {
                             many.iter().for_each(|p| route(v, p, "", None, None));

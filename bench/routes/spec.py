@@ -4,7 +4,7 @@
     spec.py CODESCOPE DIR=SPEC.json ...
 
 The descriptions are made by the projects from their running code or annotations, not by us."""
-import json, re, sqlite3, subprocess, sys
+import json, os, re, sqlite3, subprocess, sys
 
 VERBS = ("get", "post", "put", "patch", "delete", "head", "options")
 
@@ -51,17 +51,18 @@ for a in sys.argv[2:]:
     first = lambda s, n: {"/".join(p.split("/")[:n]) for _, p in s}
     def cut(s, b):
         return {(v, p[len(b):].strip("/")) for v, p in s if p == b or p.startswith(b + "/")} if b else s
+    total = len(want)
     if len(want & got) < len(want) / 2:
         ours = {""} | first(got, 1) | first(got, 2) | first(got, 3)
         theirs = {""} | {b for n in (1, 2) for b in first(want, n) if len(cut(want, b)) > .8 * len(want)}
-        n, a, b = max((len(cut(want, t) & cut(got, o)), t, o) for o in ours if len(cut(got, o)) > 9 for t in theirs)
+        n, a, b = max(((len(cut(want, t) & cut(got, o)), t, o) for o in ours if len(cut(got, o)) > 9 for t in theirs), default=(0, "", ""))
         if n > len(want & got):
             print(f"{'':12} here {b!r} stands for {a!r}")
             want, got, tied = cut(want, a), cut(got, b), cut(tied, b)
     hit = want & got
-    print(f"{d.rstrip('/').split('/')[-1]:12} {len(hit)}/{len(want)} = {100 * len(hit) / max(1, len(want)):.1f}% found, {len(want & tied)} tied to a function")
+    print(f"{d.rstrip('/').split('/')[-1]:12} {len(hit)}/{total} = {100 * len(hit) / max(1, total):.1f}% found, {len(want & tied)} tied to a function")
     if other:
         # In its favour: only the end of the address, which is what stands in the source.
         part = {(v, p) for v, p in want if any((v, "/".join(p.split("/")[i:])) in got for i in range(p.count("/") + 1))}
-        print(f"{'':12} {len(part)}/{len(want)} with only the end of the address")
-    print("   missing:", sorted(want - got)[:9])
+        print(f"{'':12} {len(part)}/{total} with only the end of the address")
+    print("   missing:", sorted(want - got)[:int(os.environ.get('SHOW', 9))])

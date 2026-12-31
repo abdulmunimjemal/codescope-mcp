@@ -339,7 +339,7 @@ fn addresses_are_followed_through_what_projects_make_of_a_framework() {
                 ("apps/jobs/src/main.ts", "const app = await NestFactory.create(AppModule)\napp.setGlobalPrefix('jobs')\n"),
                 (
                     "apps/api/src/users.ts",
-                    "@Controller('users')\nexport class Users {\n  @Get()\n  list() {}\n  @Version('2')\n  @Get('all')\n  all() {}\n}\n@Controller({ path: 'health', version: VERSION_NEUTRAL })\nexport class Health {\n  @Get()\n  up() {}\n}\n",
+                    "@Controller('users')\nexport class Users {\n  @Get()\n  list() {}\n  @Version('2')\n  @Get(['all'])\n  all() {}\n}\n@Controller({ path: 'health', version: VERSION_NEUTRAL })\nexport class Health {\n  @Get()\n  up() {}\n}\n",
                 ),
                 ("apps/jobs/src/run.ts", "@Controller('run')\nexport class Run {\n  @Post()\n  go() {}\n}\n"),
             ],
