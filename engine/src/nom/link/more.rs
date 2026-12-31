@@ -3,6 +3,7 @@
 //! values that are taken apart, waited for, or may be missing.
 
 use super::*;
+use crate::nom::csharp::{LIST, ROOT};
 
 /// The types and added functions of the .NET libraries by space: `space|types|functions`.
 /// Written by `bench/csharp`.
@@ -42,6 +43,8 @@ struct At {
     name: Str,
     /// The units it sees; `None`: any.
     sees: Option<FxHashSet<u32>>,
+    /// Folders of no unit whose files it takes in.
+    guests: Vec<Str>,
     common: Vec<(u32, Import)>,
     /// The packages it and those it sees use, and the parts of their names.
     said: Vec<Str>,
@@ -60,6 +63,8 @@ struct Can {
     /// The type of the place of each argument, with that of the object last.
     takes: Vec<V>,
     unsure: bool,
+    /// It takes something of which only the name is known, as it takes anything there.
+    trivial: bool,
     /// Between two that take the same: is it for any type, does it take any number, is
     /// something left out, how much of it goes by a type parameter?
     last: (bool, bool, usize, bool, usize),
@@ -117,6 +122,8 @@ impl More {
             match &u.sees {
                 None => m.units[me].sees = None,
                 Some(all) => {
+                    let guests: Vec<Str> = all.iter().filter(|d| unit(&m.units, d) == NONE).cloned().collect();
+                    m.units[me].guests.extend(guests);
                     let all: Vec<u32> = all.iter().map(|d| unit(&m.units, d)).filter(|u| *u != NONE).collect();
                     if let Some(s) = &mut m.units[me].sees {
                         s.extend(all);
@@ -245,6 +252,9 @@ impl<'w, 'g> Eval<'w, 'g> {
         let n = self.w.nom(f);
         let more = &self.w.more;
         let unit = more.unit_of.get(f as usize).and_then(|u| more.units.get(*u as usize));
+        // A file that units take in from a folder of none.
+        let guest = || more.units.iter().find(|u| u.guests.iter().any(|d| self.w.files[f as usize].path.rsplit_once('/').is_some_and(|p| p.0 == &**d)));
+        let unit = if (f as usize) < self.w.own { unit.or_else(guest) } else { None };
         let mut levels = vec![];
         let mut at = Some(space);
         while let Some(s) = at {
@@ -275,7 +285,7 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     /// Notes what `im`, written in the space `inside`, brings.
     fn bring(&mut self, f: u32, unit: Option<&At>, inside: &[Name], im: &Import, l: &mut Level) {
-        let said = parts(&im.path);
+        let (said, inside) = im.path.strip_prefix(ROOT).map_or((parts(&im.path), inside), |p| (parts(p), &[]));
         // It may be said from where it stands: `using Inner;` in `namespace Outer`.
         let ways: Vec<Vec<Name>> = (0..=inside.len()).rev().map(|k| [&inside[..k], &said[..]].concat()).collect();
         let ty = |s: &mut Self| ways.iter().find_map(|p| s.at_path(f, p));
@@ -350,8 +360,9 @@ impl<'w, 'g> Eval<'w, 'g> {
     pub fn leads_nowhere(&mut self, f: u32, s: Ix, i: u32) -> bool {
         let n = self.w.nom(f);
         let im = &n.spaces[s as usize].imports[i as usize];
-        let path = parts(&im.path);
-        if im.name.is_some() || im.members || path.is_empty() {
+        let path = parts(im.path.strip_prefix(ROOT).unwrap_or(&im.path));
+        // The .NET libraries have more than is written down here.
+        if im.name.is_some() || im.members || path.is_empty() || LEADING.contains(&key(&path[..1])) {
             return false;
         }
         let v = self.view(f, s);
@@ -386,6 +397,13 @@ impl<'w, 'g> Eval<'w, 'g> {
                 break;
             }
         }
+        let n_space = || self.w.nom(f).scopes.iter().position(|s| s.space == space).map(|s| s as Ix);
+        open |= hits.is_empty() && !open && {
+            let packages = |u: &At| u.packages.iter().any(|p| p[0] == n);
+            let unit = self.w.more.unit_of.get(f as usize).and_then(|u| self.w.more.units.get(*u as usize));
+            unit.is_some_and(packages)
+                || n_space().is_some_and(|s| self.space_named(f, s, n).is_some() || self.alias(f, s, n).is_some())
+        };
         Found { absent: hits.is_empty() && !open, hits, unknown: false, open }
     }
 
@@ -571,6 +589,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                     (v, _) => self.sure(v),
                 }
             }
+            E::Of(n, _) if *n == name(LIST) => V::Out(*n),
             E::Of(n, args) => {
                 let args = args.iter().map(|a| self.ex(f, *a)).collect();
                 self.w.lang.homes().iter().find_map(|p| self.library_type(p, *n)).map_or(V::Unknown, |t| V::Inst(t, args))
@@ -589,6 +608,32 @@ impl<'w, 'g> Eval<'w, 'g> {
     }
 
     /// Does it have no type parameter of a function in it that nothing was found for?
+    /// A value worked out in file `f`: a type parameter of something elsewhere is left where a type
+    /// inside a generic one was named, and says nothing.
+    pub fn from_here(&self, f: u32, v: V) -> V {
+        fn any(s: &Eval, f: u32, v: &V) -> bool {
+            match v {
+                V::Param(Own::F(g), _) => g.0 != f,
+                V::Param(Own::T(t) | Own::W(t), _) => t.0 != f && !s.w.more.parts(*t).is_some_and(|p| p.iter().any(|p| p.0 == f)),
+                V::Inst(_, a) | V::Any(a) | V::All(a) | V::Tuple(a, _) => a.iter().any(|v| any(s, f, v)),
+                V::Array(e) => any(s, f, e),
+                _ => false,
+            }
+        }
+        if !any(self, f, &v) {
+            return v;
+        }
+        let all = |a: &Rc<[V]>| -> Rc<[V]> { a.iter().map(|v| self.from_here(f, v.clone())).collect() };
+        match &v {
+            V::Inst(t, a) => V::Inst(*t, all(a)),
+            V::Any(a) => V::Any(all(a)),
+            V::All(a) => V::All(all(a)),
+            V::Tuple(a, n) => V::Tuple(all(a), n.clone()),
+            V::Array(e) => V::Array(Rc::new(self.from_here(f, (**e).clone()))),
+            _ => V::Unknown,
+        }
+    }
+
     fn is_settled(&self, v: &V) -> bool {
         match v {
             V::Param(Own::F(_), _) => false,
@@ -604,6 +649,9 @@ impl<'w, 'g> Eval<'w, 'g> {
             return vs.get(i).cloned().unwrap_or(V::Unknown);
         }
         let V::Inst(t, args) = v else { return V::Unknown };
+        if self.name_is(*t, &["Tuple", "KeyValuePair"]) && t.0 as usize >= self.w.own {
+            return args.get(i).cloned().unwrap_or(V::Unknown);
+        }
         let found = self.in_type(*t, args, name("Deconstruct"));
         let by = found.hits.iter().find_map(|h| match h.what {
             What::Fun(g) if self.fun((h.file, g)).params.len() > i => Some(((h.file, g), h.env.clone())),
@@ -711,6 +759,15 @@ impl<'w, 'g> Eval<'w, 'g> {
                 out.push((sure, on, (*id, self.none.clone())));
             }
         }
+        // The same may be written once for each unit.
+        let ids: Vec<Id> = out.iter().map(|o: &(bool, V, Way)| o.2.0).collect();
+        if ids.len() > 1
+            && let Some(near) = w.more.nearest(f, &ids)
+        {
+            let kind = |id: Id| (w.nom(id.0).scopes[self.fun(id).scope as usize].ty.map(|t| self.typ((id.0, t)).name), w.more.unit_of.get(id.0 as usize));
+            let near = kind(near);
+            out.retain(|o| kind(o.2.0).0 != near.0 || kind(o.2.0).1 == near.1);
+        }
         // Something of which little is known may be any of these.
         if out.iter().any(|o| o.0) {
             out.retain(|o| o.0);
@@ -739,14 +796,16 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
         let v = self.receiver(f, e).unwrap_or(V::Unknown);
         let mut more = self.added(f, name, &v, true);
+        // Another may be added by something of which only the name is known.
+        let open = matches!(v, V::Out(_)) || self.may_add(f, name);
         if more.iter().any(|w| arity(self.fun(w.0), args.len())) {
             more.retain(|w| arity(self.fun(w.0), args.len()));
         }
         if more.is_empty() || !ways.is_empty() && !more.iter().any(|w| arity(self.fun(w.0), args.len())) {
-            let absent = found.absent && !self.may_add(f, name);
+            let absent = found.absent && !open;
             return (ways, Found { absent, open: true, ..bare(found) });
         }
-        (more, Found { absent: false, ..bare(found) })
+        (more, Found { absent: false, open, ..bare(found) })
     }
 
     /// `x.foo` that is added to the type of `x`: a value, or a function handed on.
@@ -877,14 +936,14 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     /// Those meant by what the call passes, going by the rules of the language: of all that
     /// take it, the one that is better for some argument and worse for none.
-    pub fn pick_more(&mut self, f: u32, e: Ix, mut ways: Vec<Way>) -> Vec<Way> {
+    pub fn pick_more(&mut self, f: u32, e: Ix, mut ways: Vec<Way>, open: bool) -> Vec<Way> {
         let n = self.w.nom(f);
         let (args, targs): (&[Ix], &[Ix]) = match &n.exs[e as usize] {
             E::Call(_, a, t) => (a, t),
             E::New(_, a) => (a, &[]),
             _ => return ways,
         };
-        if ways.len() < 2 {
+        if ways.len() < 2 && !open {
             return ways;
         }
         if !targs.is_empty() && ways.iter().any(|w| self.fun(w.0).tparams.len() == targs.len()) {
@@ -893,15 +952,19 @@ impl<'w, 'g> Eval<'w, 'g> {
         let named = n.named.contains_key(&e);
         let count = args.len();
         let fits = |s: &Self, w: &Way| if named { s.names_fit(f, e, count, w.0) } else { arity(s.fun(w.0), count) };
-        let all: Vec<Way> = ways.iter().filter(|w| fits(self, w)).cloned().collect();
-        if all.len() < 2 {
+        let outs = n.outs.get(&e).copied().unwrap_or(0);
+        let mut all: Vec<Way> = ways.iter().filter(|w| fits(self, w)).cloned().collect();
+        if !named && all.iter().any(|w| self.fun(w.0).outs == outs) {
+            all.retain(|w| self.fun(w.0).outs == outs);
+        }
+        if all.len() < 2 && !open {
             return if all.is_empty() { ways } else { all };
         }
         let mut given: Vec<V> = args.iter().map(|a| self.ex(f, *a)).collect();
         let on = if all.iter().any(|w| self.fun(w.0).on.is_some()) { self.receiver(f, e) } else { None };
         let mut can: Vec<Can> = all.iter().filter_map(|w| self.can(f, e, w, &given, !targs.is_empty(), on.as_ref())).collect();
         if can.is_empty() {
-            return all;
+            return if open { vec![] } else { all };
         }
         given.extend(on);
         // What a type has itself comes before what it is based on.
@@ -910,8 +973,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         // One that surely takes them, and says more than that anything will do.
         if can.iter().any(|c| c.unsure) {
             let says = |c: &Can| {
-                !c.unsure
-                    && c.takes
+                !c.unsure && !c.trivial && c.takes
                         .iter()
                         .all(|t| !matches!(t, V::Unknown | V::Param(..)) && !matches!(t, V::Inst(t, _) if Some(*t) == self.w.root))
             };
@@ -941,6 +1003,8 @@ impl<'w, 'g> Eval<'w, 'g> {
     fn can(&mut self, f: u32, e: Ix, w: &Way, given: &[V], told: bool, on: Option<&V>) -> Option<Can> {
         let fun = self.fun(w.0);
         let own = Own::F((w.0.0, fun.same.unwrap_or(w.0.1)));
+        // `out var x` takes its type from there.
+        let outs = self.w.nom(f).outs.get(&e).copied().unwrap_or(0);
         let env = self.told(f, e, w, self.shy.unwrap_or(usize::MAX));
         if !fun.tparams.is_empty() {
             // What a type parameter is has to come from something it takes.
@@ -948,6 +1012,26 @@ impl<'w, 'g> Eval<'w, 'g> {
             from.extend(fun.on.map(|t| self.ty(w.0.0, t)));
             if !told && (0..fun.tparams.len() as u32).any(|i| !from.iter().any(|v| self.has_param(v, own, i))) {
                 return None;
+            }
+            // What throws, or is `default`, says nothing.
+            let says = |s: &mut Self, v: &V| match v {
+                V::Lambda(f, l) => {
+                    let l = s.fun((*f, *l));
+                    !l.throws && !matches!(l.gives[..], [e] if matches!(s.w.nom(*f).exs[e as usize], E::As(0)))
+                }
+                v => *v != V::Prim(P::Nil),
+            };
+            for i in 0..if told { 0 } else { fun.tparams.len() as u32 } {
+                if !matches!(self.fill(&V::Param(own, i), &env), V::Unknown | V::Param(..)) || on.is_some() && self.has_param(from.last()?, own, i) {
+                    continue;
+                }
+                let any = (0..given.len()).any(|a| {
+                    let at = self.place(f, e, w.0, a).min(fun.params.len().saturating_sub(1));
+                    from.get(at).is_some_and(|p| self.has_param(&p.clone(), own, i)) && says(self, &given[a]) && !(outs >> a.min(63) & 1 == 1 && given[a] == V::Unknown)
+                });
+                if !any {
+                    return None;
+                }
             }
             // And be what is asked of it.
             for (i, t) in fun.tparams.iter().enumerate() {
@@ -957,7 +1041,11 @@ impl<'w, 'g> Eval<'w, 'g> {
                 {
                     let b = self.ty(w.0.0, b);
                     let b = self.fill(&b, &env);
-                    if self.fit(&b, &is).is_none() || matches!(&is, V::Prim(P::Str)) && self.is_values(&b) {
+                    let face = |s: &Self, b: &V| matches!(b, V::Inst(t, _) if s.typ(*t).sort == Sort::Interface);
+                    let said: &[V] = if let V::All(vs) = &b { vs } else { std::slice::from_ref(&b) };
+                    let empty = self.is_soft(&is) && said.iter().any(|b| face(self, b));
+                    let fits = said.iter().all(|b| self.is_values(b) || self.fit(b, &is).is_some());
+                    if empty || !fits || self.is_values(&b) && matches!(&is, V::Inst(t, _) if !self.typ(*t).value || self.is_soft(&is)) || matches!(&is, V::Prim(P::Str)) && self.is_values(&b) {
                         return None;
                     }
                 }
@@ -971,11 +1059,12 @@ impl<'w, 'g> Eval<'w, 'g> {
         };
         for each in forms {
             let was = std::mem::take(&mut self.unsure);
-            let mut takes = vec![];
+            let (mut takes, mut trivial) = (vec![], false);
             for (i, v) in given.iter().enumerate() {
                 let at = self.place(f, e, w.0, i);
                 let p = self.param(w.0, at);
                 let p = if *each && at >= last { self.one_of(p) } else { p };
+                trivial |= matches!(v, V::Out(_)) && holes(&p) > 0;
                 let p = self.fill(&p, &env);
                 if self.fit(&p, v).is_none() {
                     break;
@@ -993,7 +1082,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             let left = fun.params.len().saturating_sub(given.len() + fun.rest as usize);
             let loose = (0..fun.params.len()).map(|i| self.param(w.0, i)).map(|p| holes(&p)).sum();
             let last = (!fun.tparams.is_empty(), *each, if *each { usize::MAX - fun.params.len() } else { 0 }, left > 0, loose);
-            return Some(Can { way: w.clone(), takes, unsure, last, level: self.level(w.0) });
+            return Some(Can { way: w.clone(), takes, unsure, trivial, last, level: self.level(w.0) });
         }
         None
     }
@@ -1040,6 +1129,9 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     /// `where T : struct`
     fn is_values(&self, v: &V) -> bool {
+        if let V::All(vs) = v {
+            return vs.iter().any(|v| self.is_values(v));
+        }
         matches!(v, V::Inst(t, _) if Some(*t) == self.known("ValueType"))
     }
 
@@ -1091,7 +1183,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         let was = self.shy.replace(i as usize);
         let (ways, _) = self.ways(f, e);
         let mut out: Option<(Vec<V>, V)> = None;
-        for w in self.pick_more(f, e, ways) {
+        for w in self.pick_more(f, e, ways, false) {
             let env = self.told(f, e, &w, i as usize);
             let at = self.place(f, e, w.0, i as usize);
             let fun = self.fun(w.0);
@@ -1140,6 +1232,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         let own = self.w.own as u32;
         let r = match (p, v) {
             (V::Unknown, _) | (_, V::Unknown) => return self.maybe(true),
+            (_, V::Out(l)) if *l == name(LIST) => return self.fit_list(p),
             (V::Inst(_, a), _) if self.is_soft(p) => {
                 return match v {
                     V::Prim(P::Nil) => Some(SAME),
@@ -1157,6 +1250,14 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
             (V::Inst(t, _), V::Tuple(..)) => (Some(*t) == self.w.root || t.0 >= own).then_some(SAME),
             (V::Tuple(..), V::Inst(..) | V::Prim(_) | V::Array(_)) => None,
+            // What a type may be is not known where it is any: only itself goes there.
+            (V::Param(..), V::Param(..)) if p == v => return Some(SAME),
+            (V::Param(Own::T(_), _), V::Param(..)) => {
+                let b = self.bound(v);
+                return self.fit_more(p, &b);
+            }
+            (V::Param(Own::T(_), _), V::Prim(P::Nil)) => return self.maybe(true),
+            (V::Param(Own::T(_), _), V::Prim(_) | V::Inst(..) | V::Array(_) | V::Tuple(..) | V::Lambda(..) | V::Funs(_)) => None,
             (V::Param(..), V::Prim(x)) if *x != P::Nil => match self.bound(p) {
                 V::Param(..) | V::Unknown => Some(SAME),
                 V::Inst(t, _) if Some(t) == self.w.root => Some(SAME),
@@ -1165,6 +1266,12 @@ impl<'w, 'g> Eval<'w, 'g> {
             // `Foo(byte b)` takes a `1`.
             (V::Prim(P::Num(a)), V::Prim(P::Num(b))) if *a < 10 && *b < 10 => return self.fit_as(p, v).or_else(|| self.maybe(true)),
             (V::Inst(t, _), V::Prim(P::Num(_))) if self.typ(*t).sort == Sort::Enum => return self.maybe(true),
+            (V::Inst(a, x), V::Inst(..) | V::Array(_) | V::Prim(P::Str))
+                if !x.is_empty()
+                    && self.as_kind(v, *a).is_some_and(|y| x.iter().zip(y.iter()).any(|(x, y)| self.is_apart(x, y))) =>
+            {
+                None
+            }
             (V::Inst(t, _), V::Array(_)) => (Some(*t) == self.w.root || self.as_kind(v, *t).is_some()).then_some(SAME),
             (V::Inst(..) | V::Array(_) | V::Prim(_) | V::Tuple(..), V::Lambda(g, l)) => {
                 if self.fit_lambda(p, (*g, *l)) {
@@ -1173,7 +1280,16 @@ impl<'w, 'g> Eval<'w, 'g> {
                     None
                 }
             }
-            (V::Inst(a, x), V::Inst(b, y)) if a == b && !x.is_empty() && x.iter().zip(y.iter()).any(|(x, y)| self.is_apart(x, y)) => None,
+            (V::Inst(..), V::Funs(hs)) if self.taken(p).is_some() => {
+                let (params, ret) = self.taken(p)?;
+                let fits = hs.is_empty() || hs.iter().any(|h| self.handed_on(h, &params, &ret));
+                fits.then_some(SAME)
+            }
+            // What is ours is known: what it is based on elsewhere is no kind of ours.
+            (V::Inst(a, _), V::Inst(b, _)) if a.0 < own && b.0 < own && self.as_kind(v, *a).is_none() => None,
+            
+            // `var f = Foo; Bar(f)`
+            (V::Inst(t, _), V::Funs(hs)) if hs.len() == 1 && (Some(*t) == self.w.root || self.name_is(*t, &["Delegate"])) => Some(SAME),
             _ => self.fit_as(p, v),
         };
         match r {
@@ -1182,6 +1298,88 @@ impl<'w, 'g> Eval<'w, 'g> {
             None if self.converts(p, v) => Some(SAME),
             r => r,
         }
+    }
+
+    /// Can a `p` be made of `[a, b]`?
+    fn fit_list(&mut self, p: &V) -> Option<u8> {
+        let V::Inst(t, _) = p else {
+            return match p {
+                V::Prim(_) | V::Tuple(..) => None,
+                V::Array(_) => Some(SAME),
+                _ => self.maybe(true),
+            };
+        };
+        if self.is_soft(p) {
+            return self.maybe(true);
+        }
+        let up = self.supers(*t);
+        let listed = up.0.iter().any(|(s, _)| self.name_is(*s, &["IEnumerable"]));
+        match self.typ(*t).sort {
+            _ if self.typ(*t).delegate || Some(*t) == self.w.root => None,
+            Sort::Interface => self.name_is(*t, &["IEnumerable", "IReadOnlyCollection", "IReadOnlyList", "ICollection", "IList"]).then_some(SAME),
+            _ if listed || self.name_is(*t, &["Span", "ReadOnlySpan"]) => Some(SAME),
+            _ => self.maybe(!up.2),
+        }
+    }
+
+    /// Of several functions handed on, those that suit what is to be taken and given.
+    pub fn suited(&mut self, hits: Vec<Hit>, params: &[V], ret: &V) -> Vec<Hit> {
+        let mut out = vec![];
+        for h in &hits {
+            let What::Fun(i) = h.what else { return hits };
+            let id = (h.file, i);
+            let fun = self.fun(id);
+            let own = Own::F((h.file, fun.same.unwrap_or(i)));
+            let all: Vec<V> = (0..fun.params.len()).map(|p| self.param(id, p)).collect();
+            // What a type parameter is has to come from what it is given.
+            let told = (0..fun.tparams.len() as u32).all(|p| all.iter().any(|v| self.has_param(v, own, p)));
+            if told && self.handed_on(h, params, ret) {
+                out.push(h.clone());
+            }
+        }
+        if out.is_empty() { hits } else { out }
+    }
+
+    /// What argument `i` is to be where a delegate is called, or made.
+    pub fn goal_held(&mut self, f: u32, e: Ix, i: u32) -> V {
+        match &self.w.nom(f).exs[e as usize] {
+            E::New(t, _) => match self.ty(f, *t) {
+                V::Inst(t, a) if self.typ(t).delegate => V::Inst(t, a),
+                _ => V::Unknown,
+            },
+            E::Call(c, ..) => {
+                let v = self.ex(f, *c);
+                self.taken(&v).and_then(|t| t.0.get(i as usize).cloned()).unwrap_or(V::Unknown)
+            }
+            _ => V::Unknown,
+        }
+    }
+
+    /// Can function `h` stand for one that takes and gives these?
+    fn handed_on(&mut self, h: &Hit, params: &[V], ret: &V) -> bool {
+        let What::Fun(i) = h.what else { return true };
+        let id = (h.file, i);
+        let fun = self.fun(id);
+        // One that is added to a type may be written with its object before it.
+        if fun.on.is_some() {
+            return fun.params.len() == params.len() || fun.params.len() + 1 == params.len();
+        }
+        if fun.params.len() != params.len() {
+            return false;
+        }
+        let void = |v: &V| *v == V::Prim(P::Void);
+        let gives = fun.ret.map_or(V::Unknown, |r| self.ty(id.0, r));
+        if gives != V::Unknown && *ret != V::Unknown && void(&gives) != void(ret) {
+            return false;
+        }
+        let was = std::mem::take(&mut self.unsure);
+        let fits = params.iter().enumerate().all(|(i, given)| {
+            let p = self.param(id, i);
+            let p = self.fill(&p, &h.env);
+            holes(&p) > 0 || matches!(given, V::Param(..)) || self.fit(&p, given).is_some()
+        });
+        self.unsure = was;
+        fits
     }
 
     /// Are these surely not the same, nor one a kind of the other?
@@ -1200,9 +1398,10 @@ impl<'w, 'g> Eval<'w, 'g> {
     fn converts(&mut self, p: &V, v: &V) -> bool {
         let word = name("op_Implicit");
         for of in [p, v] {
-            let V::Inst(t, a) = of else { continue };
-            let env = self.env_of(*t, a);
-            for (s, a) in self.supers(*t).0.iter() {
+            let whole = if let V::Prim(P::Str) = of { self.text().map(|t| V::Inst(t, Rc::from([]))) } else { self.object(of) };
+            let V::Inst(t, a) = whole.unwrap_or(of.clone()) else { continue };
+            let env = self.env_of(t, &a);
+            for (s, a) in self.supers(t).0.iter() {
                 let a: Rc<[V]> = a.iter().map(|x| self.fill(x, &env)).collect();
                 let env = self.env_of(*s, &a);
                 for m in self.typ(*s).members.iter().filter(|m| m.name == word) {
@@ -1224,12 +1423,18 @@ impl<'w, 'g> Eval<'w, 'g> {
             let V::Inst(_, a) = p else { return false };
             return self.fit_plain(&a[0].clone(), v);
         }
-        p == v || self.fit_as(p, v).is_some()
+        let was = std::mem::take(&mut self.unsure);
+        let fits = p == v || self.fit_as(p, v).is_some() && !self.unsure;
+        self.unsure = was;
+        fits
     }
 
     fn fit_lambda(&mut self, p: &V, l: Id) -> bool {
         let Some((params, ret)) = self.taken(p) else {
-            return matches!(p, V::Inst(t, _) if Some(*t) == self.w.root || self.name_is(*t, &["Delegate", "LambdaExpression", "MulticastDelegate"]));
+            // Only one that says what it takes is something by itself.
+            let whole = self.fun(l).params.iter().all(|v| self.w.nom(l.0).vars[*v as usize].ty.is_some());
+            let any = |t: &Id| Some(*t) == self.w.root || self.name_is(*t, &["Delegate", "LambdaExpression", "MulticastDelegate", "Expression"]);
+            return whole && matches!(p, V::Inst(t, _) if any(t));
         };
         let lam = self.fun(l);
         if params.len() != lam.params.len() {
@@ -1247,7 +1452,17 @@ impl<'w, 'g> Eval<'w, 'g> {
         // Waited for, `Task` is nothing and `Task<T>` a `T`.
         let bare = matches!(&ret, V::Inst(t, a) if a.is_empty() && self.name_is(*t, &["Task", "ValueTask"]));
         if lam.has_body {
-            return lam.throws || lam.gives.is_empty() == (void || lam.is_async && bare);
+            if lam.gives.is_empty() || void || self.shy.is_some() {
+                return lam.throws || lam.gives.is_empty() == (void || lam.is_async && bare);
+            }
+            let want = if lam.is_async { self.awaited(&ret) } else { ret };
+            let was = std::mem::take(&mut self.unsure);
+            let fits = lam.gives.iter().all(|e| {
+                let v = self.ex(l.0, *e);
+                self.fit(&want, &v).is_some()
+            });
+            self.unsure = was;
+            return fits;
         }
         if void {
             return lam.does || lam.throws;
@@ -1321,7 +1536,11 @@ impl<'w, 'g> Eval<'w, 'g> {
                         out.overrides.extend(to.map(|to| (def, Gid { file: up.0, def: to })));
                     }
                 }
-                if stray {
+                // One interface may be there twice, each time of something else.
+                let twice = parts.iter().flat_map(|p| self.typ(*p).bases.iter().map(|b| (p.0, *b))).collect::<Vec<_>>();
+                let same = |s: &mut Self, f: u32, b: Ix| matches!((s.ty(f, b), &only), (V::Inst(a, _), Some(V::Inst(b, _))) if a == *b);
+                let twice = stray && twice.into_iter().filter(|(f, b)| same(self, *f, *b)).count() > 1;
+                if stray && !twice {
                     let line = self.w.files[p.0 as usize].facts.defs[def.def as usize].line;
                     out.strays.push((def, if instead > 0 { instead } else { line }));
                 }

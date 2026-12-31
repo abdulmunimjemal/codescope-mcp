@@ -16,10 +16,16 @@ pub fn read(path: &str, text: &str) -> FileFacts {
     };
     c.has_field = [" field;", " field =", " field,"].iter().any(|w| shown.contains(w));
     c.r.survey(tree.root_node(), |k| matches!(k, "comment" | "documentation_comment"));
-    c.file(tree.root_node());
+    c.file(tree.root_node(), text.lines().any(|l| l.starts_with("#:")));
     c.r.n.aims.sort_unstable_by_key(|a| a.0);
     c.r.done()
 }
+
+/// Before a path that is said from the root, whatever is around.
+pub const ROOT: &str = "global::";
+
+/// `[a, b]`: what it is made into depends on where it goes.
+pub const LIST: &str = "[]";
 
 const INT: u8 = 4;
 const DOUBLE: u8 = 11;
@@ -31,7 +37,7 @@ pub fn supplies(n: &str) -> bool {
 
 /// Is a symbol of `#if` set in the build that counts: the newest .NET, for any system?
 fn is_set(s: &str) -> bool {
-    const OTHERS: [&str; 24] = [
+    const OTHERS: [&str; 25] = [
         "NETFRAMEWORK",
         "NETSTANDARD",
         "NETFX",
@@ -55,6 +61,8 @@ fn is_set(s: &str) -> bool {
         "WP",
         "PocketPC",
         "NETCF",
+        // What is left out only where something is missing.
+        "NO_",
         "false",
     ];
     !OTHERS.iter().any(|o| s.starts_with(o)) || s.starts_with("NET10")
@@ -121,6 +129,14 @@ fn holds(cond: &str) -> bool {
 
 /// The text with only one branch of each `#if`, everything where it was.
 fn shown(text: &str) -> Cow<'_, str> {
+    // The grammar takes no `_` there. What it is called does not matter.
+    if text.contains("from _ in ") {
+        return Cow::Owned(branches(&text.replace("from _ in ", "from Z in ")).into_owned());
+    }
+    branches(text)
+}
+
+fn branches(text: &str) -> Cow<'_, str> {
     if !text.lines().any(|l| l.trim_start().starts_with('#')) {
         return Cow::Borrowed(text);
     }
@@ -131,6 +147,8 @@ fn shown(text: &str) -> Cow<'_, str> {
         let mut hide = !around.iter().all(|a| a.0);
         if let Some(rest) = l.trim_start().strip_prefix('#') {
             let rest = rest.trim();
+            // `#:package Foo`, `#!/usr/bin/env dotnet`: a program of one file.
+            hide |= rest.starts_with([':', '!']);
             let (w, cond) = rest.split_at(rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len()));
             match w {
                 "if" => {
@@ -298,13 +316,22 @@ fn is_type(k: &str) -> bool {
     )
 }
 
+/// `a` of `a::B`, unless it is `global`.
+fn alias<'t>(c: &CSharp, n: Node<'t>) -> Option<Node<'t>> {
+    field(n, "alias").filter(|a| c.r.say(*a) != "global")
+}
+
 impl<'s> CSharp<'s> {
     fn word_of(&self, n: Node) -> Name {
         nm(self.r.say(n).trim_start_matches('@'))
     }
 
-    fn file(&mut self, root: Node) {
+    fn file(&mut self, root: Node, alone: bool) {
         self.usings(root, 0);
+        if alone {
+            // What its packages bring is not known.
+            self.r.n.spaces[0].imports.push(Import { path: "?".into(), name: None, members: true });
+        }
         let globals: Vec<Node> = children(root).into_iter().filter(|c| c.kind() == "global_statement").collect();
         self.space(root, 0);
         if globals.is_empty() {
@@ -333,7 +360,11 @@ impl<'s> CSharp<'s> {
                     if members {
                         self.type_(what);
                     }
-                    Import { path: self.path(what), name: None, members }
+                    let mut path = self.path(what);
+                    if self.r.say(what).starts_with("global::") {
+                        path = format!("{ROOT}{path}").into();
+                    }
+                    Import { path, name: None, members }
                 }
             };
             if common {
@@ -356,7 +387,10 @@ impl<'s> CSharp<'s> {
                     field(n, "qualifier").into_iter().for_each(|q| go(c, q, out));
                     field(n, "name").into_iter().for_each(|q| go(c, q, out));
                 }
-                "alias_qualified_name" => field(n, "name").into_iter().for_each(|q| go(c, q, out)),
+                "alias_qualified_name" => {
+                    alias(c, n).into_iter().for_each(|q| go(c, q, out));
+                    field(n, "name").into_iter().for_each(|q| go(c, q, out));
+                }
                 "identifier" | "generic_name" => {
                     if !out.is_empty() {
                         out.push('.');
@@ -568,7 +602,8 @@ impl<'s> CSharp<'s> {
         ty.value = matches!(n.kind(), "struct_declaration" | "enum_declaration" | "union_declaration") || is_record && has(n, "struct");
         let scope = Scope { ty: Some(t), fun: None, head: false, ..self.r.at() };
         self.with(d, |c| {
-            c.attributes(n);
+            // What is in it may be named there.
+            c.inside(scope, |c| c.attributes(n));
             let params = child(n, "parameter_list");
             c.inside(Scope { head: true, ..scope }, |c| {
                 c.tparams(n, |c, p| c.r.n.types[t as usize].tparams = p);
@@ -598,8 +633,12 @@ impl<'s> CSharp<'s> {
                 }
             });
             c.inside(scope, |c| {
+                // In a record they are properties to all but its base.
+                if let Some(ps) = params.filter(|_| is_record) {
+                    c.block(|c| c.primary(n, ps, t, d, is_record, mods.is_partial));
+                }
                 c.block(|c| {
-                    if let Some(ps) = params {
+                    if let Some(ps) = params.filter(|_| !is_record) {
                         c.primary(n, ps, t, d, is_record, mods.is_partial);
                     }
                     if let Some(b) = body {
@@ -654,7 +693,15 @@ impl<'s> CSharp<'s> {
         let args = child(l, "argument_list").or_else(|| child(child(l, "primary_constructor_base_type")?, "argument_list"));
         if let Some(a) = args {
             let on = self.r.ex(E::Super(self.r.scope));
-            self.call(on, a, vec![]);
+            let e = self.call(on, a, vec![]).0;
+            let base = child(l, "primary_constructor_base_type").and_then(|b| field(b, "type")).or_else(|| kids(l).into_iter().next());
+            if let Some(mut at) = base {
+                while let Some(x) = field(at, "name").or_else(|| child(at, "identifier")) {
+                    at = x;
+                }
+                let count = if let E::Call(_, xs, _) = &self.r.n.exs[e as usize] { xs.len() } else { 0 };
+                self.r.refer(RefKind::New, at, R::New(e), Some(count));
+            }
         }
     }
 
@@ -1013,8 +1060,10 @@ impl<'s> CSharp<'s> {
             out.push(if word == nm("_") { c.r.var(v) } else { c.r.declare(v) });
             optional |= rest || default;
             required += !optional as u32;
-            c.r.n.funs[f as usize].rest |= rest;
-            let _ = p;
+            let out = has(p, "out") || children(p).iter().any(|m| c.r.say(*m) == "out");
+            let fun = &mut c.r.n.funs[f as usize];
+            fun.rest |= rest;
+            fun.outs |= (out as u64) << i.min(63);
         };
         let mut c = ps.walk();
         let all: Vec<Node> = ps.children(&mut c).collect();
@@ -1058,7 +1107,10 @@ impl<'s> CSharp<'s> {
             let who = self.word_of(id);
             let ts: Vec<Node> =
                 children(w).into_iter().filter(|c| c.kind() == "type_parameter_constraint").filter_map(|c| field(c, "type")).collect();
-            let ts: Vec<Ix> = ts.into_iter().map(|t| self.type_(t)).collect();
+            let mut ts: Vec<Ix> = ts.into_iter().map(|t| self.type_(t)).collect();
+            if children(w).iter().any(|c| c.kind() == "type_parameter_constraint" && matches!(self.r.say(*c), "struct" | "unmanaged")) {
+                ts.insert(0, self.r.ty(T::Path([nm("System"), nm("ValueType")].into(), [].into(), 0)));
+            }
             if let Some(slot) = names.iter_mut().find(|n| n.0 == who) {
                 slot.1 = if ts.len() > 1 { Some(self.r.ty(T::Both(ts.into()))) } else { ts.first().copied() };
             }
@@ -1120,16 +1172,18 @@ impl<'s> CSharp<'s> {
 
     /// `a.b.C<D>`: a reference for each part that may be a type.
     fn path_as(&mut self, n: Node, kind: RefKind) -> Ix {
-        fn segments<'t>(n: Node<'t>, out: &mut Vec<Node<'t>>) -> bool {
+        fn segments<'t>(c: &CSharp, n: Node<'t>, out: &mut Vec<Node<'t>>) -> bool {
             match n.kind() {
                 "qualified_name" => {
-                    let whole = field(n, "qualifier").is_some_and(|q| segments(q, out));
-                    field(n, "name").into_iter().for_each(|q| _ = segments(q, out));
+                    let whole = field(n, "qualifier").is_some_and(|q| segments(c, q, out));
+                    field(n, "name").into_iter().for_each(|q| _ = segments(c, q, out));
                     whole
                 }
                 "alias_qualified_name" => {
-                    field(n, "name").into_iter().for_each(|q| _ = segments(q, out));
-                    true
+                    let by = alias(c, n);
+                    out.extend(by);
+                    field(n, "name").into_iter().for_each(|q| _ = segments(c, q, out));
+                    by.is_none()
                 }
                 "identifier" | "generic_name" => {
                     out.push(n);
@@ -1139,7 +1193,7 @@ impl<'s> CSharp<'s> {
             }
         }
         let mut at = vec![];
-        let whole = segments(n, &mut at);
+        let whole = segments(self, n, &mut at);
         if at.is_empty() {
             return 0;
         }
@@ -1151,6 +1205,9 @@ impl<'s> CSharp<'s> {
         let names: Box<[Name]> = full.iter().map(|s| nm(s)).collect();
         let t = self.r.ty(T::Path(names.clone(), args.into(), if whole { 0 } else { self.r.scope }));
         for (i, s) in at.iter().enumerate() {
+            if s.parent().is_some_and(|p| field(p, "alias") == Some(*s)) {
+                continue;
+            }
             let last = i + 1 == at.len();
             let id = child(*s, "identifier").unwrap_or(*s);
             self.r.refer(if last { kind } else { RefKind::Type }, id, R::Ty(t, i as u32 + 1), None);
@@ -1429,6 +1486,10 @@ impl<'s> CSharp<'s> {
             self.wants(*x, Wanted::Arg(e, i as u32));
         }
         for (v, i) in outs {
+            if v == u32::MAX {
+                *self.r.n.outs.entry(e).or_default() |= 1 << i.min(63);
+                continue;
+            }
             let init = self.r.ex(E::Out(e, i));
             self.r.n.vars[v as usize].init = Some(init);
         }
@@ -1440,6 +1501,9 @@ impl<'s> CSharp<'s> {
     fn args(&mut self, n: Node) -> (Vec<Ix>, Vec<Name>, Vec<(Ix, u32)>) {
         let (mut xs, mut names, mut outs) = (vec![], vec![], vec![]);
         for a in children(n).into_iter().filter(|c| c.kind() == "argument") {
+            if has(a, "out") {
+                outs.push((u32::MAX, xs.len() as u32));
+            }
             let key = field(a, "name");
             names.push(key.map_or(0, |k| self.word_of(k)));
             let Some(x) = kids(a).into_iter().rfind(|c| Some(c.id()) != key.map(|k| k.id())) else { continue };
@@ -1519,7 +1583,8 @@ impl<'s> CSharp<'s> {
                     return self.r.ex(E::Type(t));
                 }
                 let word = self.word_of(name);
-                let e = self.r.ex(E::Name(word, 0));
+                let on = alias(self, n).map(|a| self.r.ex(E::Name(self.word_of(a), self.r.scope)));
+                let e = self.r.ex(on.map_or(E::Name(word, 0), |on| E::Member(on, word)));
                 self.r.refer(RefKind::Use, name, R::Ex(e), None);
                 e
             }
@@ -1548,7 +1613,11 @@ impl<'s> CSharp<'s> {
                 return self.call(on, list, vec![]).0;
             }
             if self.r.say(f) == "nameof" {
-                self.args(list);
+                if let Some(g) = child(list, "argument").and_then(|a| child(a, "generic_name")) {
+                    _ = self.type_(g);
+                } else {
+                    self.args(list);
+                }
                 return self.r.ex(E::Prim(P::Str));
             }
         }
@@ -1790,7 +1859,7 @@ impl<'s> CSharp<'s> {
                 let mut all = vec![];
                 elements(n, &mut all);
                 all.into_iter().for_each(|c| _ = self.expr(c));
-                0
+                self.r.ex(E::Of(nm(LIST), [].into()))
             }
             "argument_list" => {
                 self.args(n);
@@ -1855,7 +1924,8 @@ impl<'s> CSharp<'s> {
                     let t = self.type_(t);
                     self.r.ex(E::As(t))
                 }
-                None => 0,
+                // Something, of a type that only the place it goes to says.
+                None => self.r.ex(E::As(0)),
             },
             "typeof_expression" | "sizeof_expression" => {
                 field(n, "type").into_iter().for_each(|t| _ = self.type_(t));

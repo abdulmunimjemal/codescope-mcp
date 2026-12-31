@@ -487,6 +487,8 @@ pub struct Fun {
     pub same: Option<Ix>,
     /// What it returns is waited for.
     pub is_async: bool,
+    /// Which parameters it gives something back through, by bit.
+    pub outs: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -552,6 +554,8 @@ pub struct Nom {
     pub aliases: Vec<(Ix, Name, Ix)>,
     /// Calls with arguments that say which parameter they are for (0: the next).
     pub named: FxHashMap<Ix, Box<[Name]>>,
+    /// Calls that take something back through an argument: which, by bit.
+    pub outs: FxHashMap<Ix, u64>,
     /// Functions called as if members of a type that is there already, and other such members.
     pub added: Vec<Ix>,
     /// Of a file that stands for a unit of the project, such as a `.csproj`.
@@ -668,6 +672,7 @@ impl<'s> Reader<'s> {
             on: None,
             same: None,
             is_async: false,
+            outs: 0,
         });
         self.n.funs.len() as u32 - 1
     }

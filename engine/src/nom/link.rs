@@ -616,7 +616,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             (V::Array(a), V::Array(b)) => self.alike(a, b),
             (V::Fn(..), V::Fn(..)) => true,
             (V::Prim(a), V::Prim(b)) => a == b,
-            (V::Prim(P::Str), V::Inst(..)) | (V::Inst(..), V::Prim(P::Str)) => true,
+            (V::Prim(P::Str), V::Inst(..)) | (V::Inst(..), V::Prim(P::Str)) => !self.w.lang.extends(),
             _ => false,
         }
     }
@@ -892,6 +892,12 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
         }
         if self.w.lang.extends() {
+            // `nameof(T)`
+            open |= self.around(f, scope).iter().any(|a| match a {
+                What::Type(t) => self.typ((f, *t)).tparams.iter().any(|p| p.0 == n),
+                What::Fun(g) => self.fun((f, *g)).tparams.iter().any(|p| p.0 == n),
+                What::Var(_) => false,
+            });
             return self.named_around(f, nom.scopes[scope as usize].space, n, called, open);
         }
         let space = &nom.spaces[nom.scopes[scope as usize].space as usize];
@@ -971,6 +977,12 @@ impl<'w, 'g> Eval<'w, 'g> {
                 }
                 _ => (known, kin) = (false, false),
             }
+        }
+        if w.lang.extends()
+            && self.typ(t).sort == Sort::Enum
+            && let Some(e) = self.known("Enum")
+        {
+            all.extend(self.supers(e).0.iter().cloned());
         }
         if let Some(r) = self.w.root
             && !all.iter().any(|x| x.0 == r)
@@ -1236,6 +1248,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         self.depth += 1;
         let shy = self.shy.take();
         let v = self.work_out(f, e);
+        let v = if self.w.lang.extends() { self.from_here(f, v) } else { v };
         self.shy = shy;
         self.depth -= 1;
         self.memo.insert((f, e), v.clone());
@@ -1504,7 +1517,7 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// If there may be more to choose from (`open`), only one that does take it.
     fn pick(&mut self, f: u32, e: Ix, ways: Vec<Way>, open: bool) -> Vec<Way> {
         if self.w.lang.extends() {
-            return self.pick_more(f, e, ways);
+            return self.pick_more(f, e, ways, open);
         }
         if ways.len() < 2 && !open {
             return ways;
@@ -1567,7 +1580,10 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
         let aims = &self.w.nom(f).aims;
         let Ok(at) = aims.binary_search_by_key(&e, |a| a.0) else { return hits };
-        let Some((params, _)) = self.aim(f, aims[at].1) else { return hits };
+        let Some((params, ret)) = self.aim(f, aims[at].1) else { return hits };
+        if self.w.lang.extends() {
+            return self.suited(hits, &params, &ret);
+        }
         let ways: Vec<Way> =
             hits.iter().filter_map(|h| if let What::Fun(i) = h.what { Some(((h.file, i), h.env.clone())) } else { None }).collect();
         let mut out = self.closest(&ways, &params);
@@ -1992,6 +2008,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                         let p = if fun.rest && i + 1 >= fun.params.len() { self.one_of(p) } else { p };
                         self.fill(&p, &env)
                     }
+                    None if self.w.lang.extends() => self.goal_held(f, e, i),
                     None => V::Unknown,
                 }
             }

@@ -179,6 +179,10 @@ impl Said<'_> {
         let c = self.fill(c);
         let one = |c: &str| {
             let c = c.trim();
+            let (no, there) = c.strip_prefix('!').map_or((false, c), |r| (true, r.trim()));
+            if let Some(p) = there.strip_prefix("Exists(").map(|p| p.trim_end_matches(')').trim_matches('\'')) {
+                return p.contains("$(") || self.disk.text(Path::new(&p.replace('\\', "/"))).is_ok() != no;
+            }
             for (op, same) in [("==", true), ("!=", false)] {
                 if let Some((a, b)) = c.split_once(op) {
                     let word = |s: &str| s.trim().trim_matches(['\'', '(', ')', ' ']).to_ascii_lowercase();

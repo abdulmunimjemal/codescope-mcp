@@ -145,7 +145,7 @@ class Solution {
         Directory.EnumerateFiles(Directory.EnumerateDirectories(Directory.EnumerateDirectories($"{Packs}/{pack}").Order().Last() + "/ref").First(), "*.dll");
 
     static readonly string[] Others = ["NETFRAMEWORK", "NETSTANDARD", "NETFX", "NET1", "NET2", "NET3", "NET4", "UNITY", "MONO", "SILVERLIGHT", "WINDOWS_PHONE", "PORTABLE",
-        "XAMARIN", "__", "UAP", "WINDOWS_UWP", "DNXCORE", "ASPNET50", "DNX", "WINDOWS_APP", "WP", "PocketPC", "NETCF", "false", "true"];
+        "XAMARIN", "__", "UAP", "WINDOWS_UWP", "DNXCORE", "ASPNET50", "DNX", "WINDOWS_APP", "WP", "PocketPC", "NETCF", "NO_", "false", "true"];
     /// The same choice as in `csharp.rs`: the newest .NET, with everything a project may turn on.
     static bool IsSet(string s) => !Others.Any(s.StartsWith) || s.StartsWith("NET10");
 
