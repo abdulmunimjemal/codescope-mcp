@@ -179,6 +179,8 @@ pub struct Check {
     pub unsure: Vec<Unsure>,
     /// Lines of templates that say the name of something Python code lost, by its old definition.
     pub in_templates: Vec<(Gid, Vec<(String, u32)>)>,
+    /// Web addresses asked for that nothing answers any more, or never did.
+    pub astray: Vec<crate::routes::Astray>,
     /// Changed files this engine cannot read.
     pub unread: Vec<String>,
     /// Changed files it could read and did not, and why.
@@ -541,6 +543,13 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     unsure.iter_mut().for_each(|u| u.alone &= gone.contains(&u.name));
     unsure.sort_by_key(|u| !u.alone);
     let in_templates = in_templates(&g, &og, &changed);
+    let text = |t: Option<&(u32, &str)>| t.map_or("", |t| t.1).to_string();
+    let web = pairs.iter().any(|p| {
+        let path = p.change.new.as_deref().or(p.change.old.as_deref()).unwrap_or("");
+        let moved = p.change.old != p.change.new && p.change.old.is_some();
+        crate::routes::differs(path, &text(p.old.as_ref()), &text(p.new.as_ref())) || moved && crate::routes::by_its_place(path)
+    });
+    let astray = if web { crate::routes::astray((&old, &og), (&now, &g), &old_texts) } else { vec![] };
     let files_changed = changes.len();
     let moved_files = changes.iter().filter_map(|c| Some((c.old.clone()?, c.new.clone()?))).filter(|(a, b)| a != b).collect();
     drop(pairs);
@@ -570,6 +579,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         loading_tests,
         unsure,
         in_templates,
+        astray,
         unread,
         skipped,
         staged: staged.into_iter().filter(|p| supported(p)).collect(),

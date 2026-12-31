@@ -720,11 +720,18 @@ fn doubts(c: &Check, g: &Graph, og: &Graph, t: &Texts, told: &Lines) -> String {
     let v: Vec<_> = c.broken.iter().filter(|b| b.unsure && open(g, told, b.at)).collect();
     let doubtful: Vec<_> = c.doubtful.iter().filter(|d| open(g, told, d.0)).collect();
     let alone = c.unsure.iter().filter(|u| u.alone).flat_map(|u| &u.at).filter(|a| open(g, told, **a)).count();
-    let n = doubtful.len() + v.len() + alone;
+    let astray: Vec<_> = c.astray.iter().filter(|a| !told.contains(&(a.file, a.line))).collect();
+    let n = doubtful.len() + v.len() + alone + astray.len();
     if n == 0 {
         return out;
     }
     let _ = writeln!(out, "\nNEEDS A LOOK, may be broken: {}", plural(n, "place"));
+    for a in astray.iter().take(12) {
+        let _ = writeln!(out, "  {}:{}: {}  {}", g.path(a.file), a.line, t.line(a.file, a.line, 80), a.what);
+    }
+    if astray.len() > 12 {
+        let _ = writeln!(out, "  … {} more like these", astray.len() - 12);
+    }
     for (u, n) in doubtful.iter().take(8) {
         let line = g.rf(*u).line;
         let _ = writeln!(
@@ -1406,6 +1413,7 @@ fn to_look_at<'a, 'p>(c: &Check, g: &'a Graph<'p>, t: &'a Texts<'p>) -> Section<
         u.at.iter()
             .for_each(|at| s.add(format!("{} ({}) went away, and nothing here has that name now", u.title, u.place), *at, String::new()));
     }
+    c.astray.iter().for_each(|a| s.add_line(a.what.clone(), (a.file, a.line), String::new()));
     s
 }
 
@@ -1515,6 +1523,7 @@ pub fn check_json(c: &Check) -> String {
         "not_analysed": c.unread,
         "not_read": c.skipped.iter().map(|(p, why)| json!({ "file": p, "why": why })).collect::<Vec<_>>(),
         "staged_differs": c.staged,
+        "addresses": c.astray.iter().map(|a| json!({ "file": g.path(a.file), "line": a.line, "problem": a.what })).collect::<Vec<_>>(),
         "in_templates": c.in_templates.iter().flat_map(|t| &t.1).map(|(f, l)| json!({ "file": f, "line": l })).collect::<Vec<_>>(),
     })
     .to_string()

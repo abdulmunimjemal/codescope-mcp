@@ -1,7 +1,7 @@
 use codescope::change;
 use codescope::graph::Graph;
 use codescope::project::Project;
-use codescope::{answer, explore, facts, git, hook, install, link, project, serve, survey};
+use codescope::{answer, explore, facts, git, hook, install, link, project, routes, serve, survey};
 use std::path::{Path, PathBuf};
 
 #[global_allocator]
@@ -150,6 +150,7 @@ fn run() -> Result<(String, i32), String> {
         "calls" => need("calls").map(|_| explore::tree(&project::load(&root, None), &rest, true, a.all)),
         "family" => need("family").map(|_| explore::family(&project::load(&root, None), &rest, a.all)),
         "history" => need("history").map(|_| explore::history(&project::load(&root, None), &rest, a.all)),
+        "routes" => Ok(routes::routes(&project::load(&root, None), &rest, a.all)),
         "map" => Ok(survey::map(&project::load(&root, None), a.all)),
         "unused" => Ok(survey::unused(&project::load(&root, None), &rest, a.all)),
         "version" => Ok(format!("codescope {}\n", env!("CARGO_PKG_VERSION"))),
