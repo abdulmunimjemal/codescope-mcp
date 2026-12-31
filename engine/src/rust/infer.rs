@@ -2144,7 +2144,11 @@ impl<'w, 'a> Infer<'w, 'a> {
                 if let End::Found(all) = &w.end
                     && let [(Res::Item(i, _), _)] = all[..]
                 {
-                    self.arity(&segs[segs.len() - 1], i);
+                    let last = &segs[segs.len() - 1];
+                    self.arity(last, i);
+                    if let (What::Trait { .. }, Some(a)) = (&self.w.item(i).what, r.args.get(last.args as usize)) {
+                        a.refs.iter().for_each(|&(name, rf)| self.link_inner(i, &Seg { name, rf, args: NO }));
+                    }
                 }
                 return;
             }
@@ -2232,7 +2236,7 @@ impl<'w, 'a> Infer<'w, 'a> {
             return all.clone();
         }
         let r = self.w.rs(self.f);
-        let mut all = FxHashSet::default();
+        let (mut all, mut had) = (FxHashSet::default(), FxHashSet::default());
         for e in &r.exs {
             let E::Block(stmts, ..) = e else { continue };
             for s in stmts.iter() {
@@ -2241,9 +2245,17 @@ impl<'w, 'a> Infer<'w, 'a> {
                 {
                     all.extend(words.iter().copied());
                     let last = r.paths[*p as usize].segs.last().map_or(0, |s| s.name);
-                    for m in self.n.macro_named(self.m, last) {
-                        if let What::Macro { words, .. } = &self.w.item(m).what {
-                            all.extend(words);
+                    // And in those it calls.
+                    let mut todo = vec![last];
+                    while let Some(m) = todo.pop() {
+                        if !had.insert(m) {
+                            continue;
+                        }
+                        for m in self.n.macro_named(self.m, m) {
+                            if let What::Macro { words, calls, .. } = &self.w.item(m).what {
+                                all.extend(words);
+                                todo.extend(calls);
+                            }
                         }
                     }
                 }
@@ -2561,7 +2573,14 @@ impl<'w, 'a> Infer<'w, 'a> {
                     };
                     let n = self.locals.len();
                     self.locals.extend(all.iter().filter_map(bare).filter(|n| *n != 0).map(|n| (n, UNKNOWN)));
-                    self.every(all);
+                    // `check!(std::path::Path)` takes a type, and no such value is missing.
+                    let (paths, others): (Vec<Ix>, Vec<Ix>) = all.iter().partition(|e| idents && matches!(r.exs[**e as usize], E::Path(_)));
+                    self.every(&others);
+                    let was = std::mem::take(&mut self.out);
+                    self.every(&paths);
+                    let got = std::mem::replace(&mut self.out, was);
+                    self.out.edges.extend(got.edges);
+                    self.out.possible.extend(got.possible.into_iter().chain(got.undeclared).chain(got.absent).chain(got.inherited));
                     self.locals.truncate(n);
                     self.link_macro(*path);
                     return UNKNOWN;
@@ -2588,11 +2607,18 @@ impl<'w, 'a> Infer<'w, 'a> {
         let r = self.w.rs(self.f);
         let segs = &r.paths[path as usize].segs;
         let Some(last) = segs.last() else { return };
-        for m in self.n.macro_named(self.m, last.name) {
+        let w = self.n.walk(self.m, &r.paths[path as usize], Ns::Macro, false);
+        // Those of this crate go by where they stand; others by what is imported, if that can be told.
+        let mut all = self.n.macro_named(self.m, last.name);
+        if let End::Found(f) = &w.end
+            && !all.iter().any(|m| self.w.krate_of(m.file) == self.w.krate_of(self.f))
+        {
+            all = f.iter().filter_map(|(r, _)| if let Res::Item(i, _) = r { Some(*i) } else { None }).collect();
+        }
+        for m in all {
             self.edge(last.rf, gid(self.w, m));
         }
         if segs.len() > 1 {
-            let w = self.n.walk(self.m, &r.paths[path as usize], Ns::Macro, false);
             for (i, res) in &w.steps {
                 if *i + 1 < segs.len() {
                     let g = self.res_gid(*res);

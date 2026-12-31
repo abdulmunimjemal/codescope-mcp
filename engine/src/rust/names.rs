@@ -390,12 +390,15 @@ impl<'a> World<'a> {
             if !had.insert(m) {
                 continue;
             }
-            for i in self.macros.get(&(c, m)).into_iter().flatten() {
-                let What::Macro { words, .. } = &self.item(*i).what else { return true };
-                if words.iter().any(|w| *w == n || far(*w)) {
+            // Files may each have one of this name.
+            let all = self.macros.get(&(c, m)).map_or(&[][..], |a| a);
+            let here = all.iter().any(|i| i.file == f);
+            for i in all.iter().filter(|i| !here || i.file == f) {
+                let What::Macro { words, calls, .. } = &self.item(*i).what else { return true };
+                if words.contains(&n) || calls.iter().any(|w| far(*w)) {
                     return true;
                 }
-                todo.extend(words.iter().filter(|w| self.macros.contains_key(&(c, **w))));
+                todo.extend(calls.iter().filter(|w| self.macros.contains_key(&(c, **w))));
             }
         }
         self.pasted(c) && !makers.is_empty()

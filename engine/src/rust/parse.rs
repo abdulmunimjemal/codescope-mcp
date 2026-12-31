@@ -1434,11 +1434,13 @@ impl<'s> P<'s> {
             && words.iter().any(|w| matches!(*w, n if n == name("paste") || n == name("paste_item")));
         words.sort_unstable();
         words.dedup();
+        let calls = self.toks[self.i..end.min(self.toks.len())].windows(3);
+        let calls = calls.filter(|w| w[0].name != 0 && w[1].k == K::P(b'!') && matches!(w[2].k, K::Open(_))).map(|w| w[0].name).collect();
         let (plain, idents) = self.is_plain_macro(self.i + 1, end);
         let all = &self.toks[self.i..end.min(self.toks.len())];
         let globs =
             words.contains(&name("use")) && all.windows(3).any(|w| (w[0].k, w[1].k, w[2].k) == (K::P(b':'), K::P(b'*'), K::P(b';')));
-        let i = self.add(t, Kind::Function, a, vis, What::Macro { words, exported: a.exported, plain, idents, globs }, Owner::None);
+        let i = self.add(t, Kind::Function, a, vis, What::Macro { words, calls, exported: a.exported, plain, idents, globs }, Owner::None);
         let d = self.r.items[i as usize].def.expect("just added");
         self.body_at(d);
         // Its words are used, though what for depends on who calls it.
@@ -2005,6 +2007,8 @@ impl<'s> P<'s> {
                     a.tys.push(0);
                 }
                 K::Word | K::Raw if self.sign_n(1, "=") || self.sign_n(1, ":") && !self.sign_n(1, "::") => {
+                    let rf = self.refer(t, RefKind::Type);
+                    a.refs.push((t.name, rf));
                     self.i += 1;
                     if self.eat_sign("=") {
                         let ty = if matches!(self.t().k, K::Int | K::Open(b'{')) {
@@ -2929,7 +2933,6 @@ impl<'s> P<'s> {
             let (mut base, mut loose) = (None, false);
             while self.i < end {
                 let a = self.attrs();
-                loose |= a.dim;
                 if self.eat_sign("..") {
                     if self.i < end {
                         base = Some(self.expr()?);

@@ -200,6 +200,8 @@ pub enum What {
     /// `macro_rules!`, and the words in it.
     Macro {
         words: Vec<Name>,
+        /// Macros called in it.
+        calls: Vec<Name>,
         exported: bool,
         /// It takes values and names, and nothing between them but commas: `($a:expr, $b:expr)`.
         plain: bool,
@@ -335,6 +337,8 @@ pub struct Args {
     pub tys: Vec<Ix>,
     /// `Item = T`
     pub named: Vec<(Name, Ix)>,
+    /// Where those names stand.
+    pub refs: Vec<(Name, Ix)>,
     /// `Fn(A) -> B`
     pub call: Option<(Box<[Ix]>, Option<Ix>)>,
 }
