@@ -659,6 +659,7 @@ fn broken(
     bad_calls: &[BadCall],
 ) -> (Vec<Broken>, Vec<Retargeted>) {
     let by_old: FxHashMap<u32, &Pair> = pairs.iter().filter_map(|p| Some((p.old?.0, p))).collect();
+    let misfit: FxHashSet<(u32, u32)> = bad_calls.iter().map(|b| b.at).collect();
     let moved_to: FxHashMap<Gid, Gid> = changed.iter().filter_map(|c| Some((c.def, c.moved_to?))).collect();
     // Files that did not change, by their number before: their number now.
     let kept: Vec<Option<u32>> =
@@ -763,14 +764,14 @@ fn broken(
                 && !g.targets(nf, nr).any(|t| was.contains(&t) || was.iter().any(|w| g.def(*w).name != g.def(t).name))
                 && (!member(first) || g.def(first).kind == Kind::Method)
                 // One that does not fit means nothing.
-                && !(g.path(nf).ends_with(".cs") && bad_calls.iter().any(|b| b.at == (nf, nr)))
+                && !(misfit.contains(&(nf, nr)) && g.path(nf).ends_with(".cs"))
                 && seen.insert((nf, nr))
             {
                 other.push(Retargeted { at: (nf, nr), was: e.to, now: first });
             }
             continue;
         }
-        if !seen.insert((nf, nr)) || bad_calls.iter().any(|b| b.at == (nf, nr)) {
+        if !seen.insert((nf, nr)) || misfit.contains(&(nf, nr)) {
             continue;
         }
         let kept = now.is_some_and(|n| g.def(n).name == og.def(e.to).name);
