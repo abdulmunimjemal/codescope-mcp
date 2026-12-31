@@ -1,120 +1,89 @@
 #!/usr/bin/env node
-// Head-to-head: codescope vs codegraph (@colbymchenry/codegraph) on the same repo.
+// This engine and codegraph against the same referee (the TypeScript compiler, or
+// pyright), by the same rules, leaning towards codegraph where the formats differ:
+// a claim is (file, line, what it points at), any kind of edge counts, and it is
+// right when the target has the right name and its body covers the right line.
+// Both were run on the same files, and every call each tool claims is checked.
 //
-// Measures the axes that don't need an LLM and are startup-independent where it
-// matters: full-index wall time, on-disk index size, and — the core value
-// metric — tokens returned per equivalent answer (definition lookup + callers).
-// Both tools are invoked through their CLIs for a fair comparison.
-//
-// Usage: node bench/vs-codegraph.mjs <repo-path>
-// Requires network on first run (npx fetches codegraph; cached afterwards).
+// Usage: node vs-codegraph.mjs <oracle.json> <engine-dump.json> <codegraph.db> <project root>
+import { DatabaseSync } from "node:sqlite";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+const [oracle, dump, db, root] = process.argv.slice(2);
+const o = JSON.parse(readFileSync(oracle, "utf8")), e = JSON.parse(readFileSync(dump, "utf8"));
+const d = new DatabaseSync(db, { readOnly: true });
+const indexed = new Set(d.prepare("select distinct file_path p from nodes").all().map((r) => r.p));
 
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-import { encode } from "gpt-tokenizer";
-import { GraphStore } from "../dist/index.js";
-
-const HERE = fileURLToPath(new URL(".", import.meta.url));
-const CLI = join(HERE, "..", "dist", "cli.js");
-const CG = ["-y", "@colbymchenry/codegraph@latest"];
-const TOK = (s) => (s ? encode(s).length : 0);
-const stripAnsi = (s) => s.replace(/\x1b\[[0-9;]*m/g, "");
-
-function timed(fn) {
-  const t = Number(process.hrtime.bigint() / 1000n) / 1000;
-  fn();
-  return Number(process.hrtime.bigint() / 1000n) / 1000 - t;
-}
-
-function run(cmd, args, cwd) {
-  try {
-    return execFileSync(cmd, args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
-  } catch (e) {
-    return e.stdout ?? "";
+// Position -> line, for the engine's dump.
+const starts = new Map();
+const lineOf = (f, pos) => {
+  let s = starts.get(f);
+  if (!s) {
+    const p = join(root, f), b = existsSync(p) ? readFileSync(p) : Buffer.alloc(0);
+    s = [0];
+    for (let i = b.indexOf(10); i >= 0; i = b.indexOf(10, i + 1)) s.push(i + 1);
+    starts.set(f, s);
   }
+  let a = 0, z = s.length;
+  while (a < z) { const m = (a + z) >> 1; s[m] <= pos ? (a = m + 1) : (z = m); }
+  return a;
+};
+
+const add = (m, k, v) => (m.get(k) ?? m.set(k, []).get(k)).push(v);
+// Both tools as: "file:line" -> [{covers(decl)}]
+const them = new Map(), us = new Map();
+const claims = { them: [], us: [] };
+for (const r of d.prepare(`select s.file_path f, e.line l, e.kind k, e.provenance g, t.name n, t.kind tk, t.file_path tf, t.start_line a, t.end_line z
+  from edges e join nodes s on s.id = e.source join nodes t on t.id = e.target where e.line is not null and e.kind not in ('contains')`).all()) {
+  const c = { f: r.f, l: r.l, k: r.k, n: r.n, whole: r.tk === "file", covers: (to) => { const i = to.lastIndexOf(":"); const l = +to.slice(i + 1); return to.slice(0, i) === r.tf && l >= r.a && l <= r.z; }, at: `${r.tf}:${r.a}` };
+  add(them, `${r.f}:${r.l}`, c);
+  // What it marks as a guess can help it find things, but is not held against it.
+  if ((r.k === "calls" || r.k === "instantiates") && r.g !== "heuristic") claims.them.push(c);
+}
+for (const [f, p, to, call] of e.proven) {
+  const l = lineOf(f, p), have = new Set(to);
+  const c = { f, l, covers: (t) => have.has(t), at: to[0], p };
+  add(us, `${f}:${l}`, c);
+  if (call) claims.us.push(c);
 }
 
-function dirSize(path) {
-  try {
-    return statSync(path).size;
-  } catch {
-    return 0;
+const files = new Set(o.sites.map((s) => s.file).filter((f) => indexed.has(f)));
+const calls = o.sites.filter((s) => files.has(s.file) && ["call", "new", "jsx"].includes(s.kind));
+const uses = o.sites.filter((s) => files.has(s.file) && ["use", "type"].includes(s.kind));
+const named = (c, s) => c.n === undefined || c.n === s.name || s.name === "default";
+const found = (m, s) => (m.get(`${s.file}:${s.line}`) ?? []).some((c) => !c.whole && s.to.some((t) => c.covers(t)) && named(c, s));
+const pc = (a, b) => (b ? (100 * a) / b : 0);
+const out = { files: files.size, calls: calls.length, uses: uses.length };
+for (const [w, m] of [["them", them], ["us", us]]) {
+  out[w] = { calls: calls.filter((s) => found(m, s)).length, uses: uses.filter((s) => found(m, s)).length };
+}
+// Of the calls each tool claims, how many does the referee confirm? Lines where the
+// referee has no type for something are left out.
+const byLine = new Map(), vague = new Set([...o.untyped, ...(o.local ?? [])].map((s) => `${s.file}:${s.line}`));
+for (const s of o.sites) add(byLine, `${s.file}:${s.line}`, s);
+for (const w of ["them", "us"]) {
+  let n = 0, ok = 0; const bad = [];
+  for (const c of claims[w]) {
+    if (!files.has(c.f)) continue;
+    const py = c.f.endsWith(".py");
+    const sites = (byLine.get(`${c.f}:${c.l}`) ?? []).filter((s) => !py || (c.n ? c.n === s.name : c.p === s.pos));
+    const good = sites.some((s) => s.to.some((t) => c.covers(t)));
+    // Python's referee answers for a sample of places: only those count.
+    if (!good && (vague.has(`${c.f}:${c.l}`) || (py && !sites.length))) continue;
+    n++;
+    good ? ok++ : bad.push(c);
   }
+  Object.assign(out[w], { claimed: n, confirmed: ok });
+  if (process.env.SHOW) for (const c of bad.slice(0, +process.env.SHOW)) console.error(`${w} WRONG ${c.f}:${c.l} -> ${c.at} ${c.n ?? ""}`);
 }
-
-function fmtBytes(b) {
-  return b > 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${(b / 1e3).toFixed(0)} KB`;
+// "What calls X?" for everything that is called: is the answer complete and free of others?
+const want = new Map();
+for (const s of calls) for (const t of s.to.slice(0, 1)) add(want, t, s);
+for (const [w, m] of [["them", them], ["us", us]]) {
+  const back = new Map();
+  for (const [, cs] of m) for (const c of cs) if (files.has(c.f)) add(back, w === "us" ? "" : c.at.split(":").slice(0, -1).join(":"), c);
+  out[w].complete = [...want].filter(([t, ss]) => ss.every((s) => found(m, s))).length;
 }
-
-function pickTerms(dbPath, n) {
-  const store = new GraphStore(dbPath);
-  const rows = store.db
-    .prepare(
-      `SELECT s.name, COUNT(r.id) AS callers
-       FROM symbols s LEFT JOIN refs r ON r.name = s.name AND r.kind IN ('call','method')
-       WHERE s.kind IN ('function','method','class') AND length(s.name) >= 4
-       GROUP BY s.name ORDER BY callers DESC LIMIT ?`,
-    )
-    .all(n * 3);
-  store.close();
-  // spread across the popularity range
-  const step = Math.max(1, Math.floor(rows.length / n));
-  const out = [];
-  for (let i = 0; i < rows.length && out.length < n; i += step) out.push(rows[i].name);
-  return out;
-}
-
-async function main() {
-  const repo = resolve(process.argv[2] ?? ".");
-  const name = basename(repo);
-  console.log(`\n=== codescope vs codegraph — ${name} ===`);
-
-  // Warm the npx cache so codegraph timings aren't dominated by a one-time fetch.
-  run("npx", [...CG, "--version"], repo);
-
-  // ---- full index ----
-  const csDb = join(mkdtempSync(join(tmpdir(), "cs-vs-")), "graph.db");
-  const csIndexMs = timed(() => run("node", [CLI, "index", repo, "--db", csDb], repo));
-  const csSize = dirSize(csDb);
-
-  run("npx", [...CG, "uninit", repo], repo); // clean any prior state
-  const cgIndexMs = timed(() => run("npx", [...CG, "init", "-i", repo], repo));
-  const cgSize = dirSize(join(repo, ".codegraph", "codegraph.db"));
-
-  // ---- tokens per answer (identical queries) ----
-  const terms = pickTerms(csDb, 15);
-  let csDefTok = 0, cgDefTok = 0, csCallTok = 0, cgCallTok = 0, pairs = 0;
-  for (const t of terms) {
-    const csDef = run("node", [CLI, "search", t, "--db", csDb, "--limit", "5"], repo);
-    const cgDef = stripAnsi(run("npx", [...CG, "query", t, "-p", repo, "-l", "5"], repo));
-    const csCall = run("node", [CLI, "callers", t, "--db", csDb, "--limit", "10"], repo);
-    const cgCall = stripAnsi(run("npx", [...CG, "callers", t, "-p", repo, "-l", "10"], repo));
-    if (!cgDef.trim()) continue;
-    pairs++;
-    csDefTok += TOK(csDef);
-    cgDefTok += TOK(cgDef);
-    csCallTok += TOK(csCall);
-    cgCallTok += TOK(cgCall);
-  }
-
-  // ---- cleanup ----
-  rmSync(join(csDb, ".."), { recursive: true, force: true });
-  run("npx", [...CG, "uninit", repo], repo);
-  rmSync(join(repo, ".codegraph"), { recursive: true, force: true });
-
-  const winner = (cs, cg, lowerIsBetter = true) => {
-    const better = lowerIsBetter ? cs < cg : cs > cg;
-    return better ? "codescope ✓" : "codegraph ✓";
-  };
-
-  console.log(`\n  full index (CLI wall):  codescope ${csIndexMs.toFixed(0)}ms  vs  codegraph ${cgIndexMs.toFixed(0)}ms   → ${winner(csIndexMs, cgIndexMs)}`);
-  console.log(`  index size on disk:     codescope ${fmtBytes(csSize)}  vs  codegraph ${fmtBytes(cgSize)}   → ${winner(csSize, cgSize)}`);
-  console.log(`  tokens/definition ans:  codescope ${(csDefTok / pairs).toFixed(0)}  vs  codegraph ${(cgDefTok / pairs).toFixed(0)}  (avg over ${pairs}) → ${winner(csDefTok, cgDefTok)}`);
-  console.log(`  tokens/callers ans:     codescope ${(csCallTok / pairs).toFixed(0)}  vs  codegraph ${(cgCallTok / pairs).toFixed(0)}  (avg over ${pairs}) → ${winner(csCallTok, cgCallTok)}`);
-  console.log(`\n  (index wall includes node/npx startup for both; tokens are startup-independent and are the core value metric.)`);
-}
-
-main();
+out.asked = want.size;
+if (process.env.SHOW) for (const [w, m] of [["them", them], ["us", us]]) for (const s of calls.filter((s) => !found(m, s)).filter((_, i, a) => i % Math.max(1, Math.floor(a.length / +process.env.SHOW)) === 0).slice(0, +process.env.SHOW)) console.error(`${w} MISSED ${s.file}:${s.line} ${s.name} -> ${s.to}`);
+console.log(JSON.stringify(out));

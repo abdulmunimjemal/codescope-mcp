@@ -1,0 +1,98 @@
+@@ app/ctx.py
+from contextlib import contextmanager
+from typing import Generic, TypeVar, Iterator, Callable, Type
+from enum import Enum
+import functools
+
+class Conn:
+    def run(self): pass
+    def __enter__(self): return self
+    def __exit__(self, *a): pass
+
+class Color(Enum):
+    RED = 1
+    def pretty(self): return self.name
+
+T = TypeVar("T")
+class Box(Generic[T]):
+    def __init__(self, v: T): self.v = v
+    def get(self) -> T: return self.v
+
+@contextmanager
+def session() -> Iterator[Conn]:
+    yield Conn()
+
+@contextmanager
+def other():
+    yield Conn()
+
+def build(kind: Type[T]) -> T:
+    return kind()
+
+def wrap(fn):
+    @functools.wraps(fn)
+    def inner(*a, **k): return fn(*a, **k)
+    return inner
+
+@wrap #> wrap=wrap
+def deco(): return Conn()
+
+async def fetch() -> Conn: ...
+async def go():
+    c = await fetch() #> fetch=fetch
+    c.run() #> run=Conn.run
+
+def main(cb: Callable[[Conn], Conn]):
+    with Conn() as c, session() as s, other() as o:
+        c.run() #> run=Conn.run
+        s.run() #> run=Conn.run
+        o.run() #> run=Conn.run
+    Color.RED.pretty() #> RED=Color.RED pretty=Color.pretty
+    Box(Conn()).get().run() #> get=Box.get run=Conn.run
+    build(Conn).run() #> run=Conn.run
+    cb(Conn()).run() #> run=Conn.run
+    pairs = [(1, Conn())]
+    pairs[0][1].run() #> run=Conn.run
+    x = None
+    if x is None:
+        x = Conn()
+    x.run() #> run=Conn.run
+    try:
+        y = Conn()
+    except ValueError as e:
+        y = None
+    y.run() #> run=Conn.run
+    match y:
+        case Conn() as z:
+            z.run() #> run=Conn.run
+@@ tests/conftest.py
+import pytest
+from app.ctx import Conn
+@pytest.fixture
+def conn():
+    yield Conn()
+@@ tests/test_ctx.py
+import pytest
+from app.ctx import Color
+def test_run(conn): #> conn=conn
+    conn.run() #> run=Conn.run
+class TestMore:
+    def test_two(self, conn): #> conn=conn
+        assert Color.RED.pretty() #> pretty=Color.pretty
+@@ scripts/types.py
+def local(): pass
+@@ scripts/tool.py
+import types
+import logging
+from missing_lib import thing
+types.local() #> local=local
+logging.info("x") #> info=-
+thing() #> thing=-
+@@ app/uses.py
+from .ctx import *
+session() #> session=session
+def g():
+    global counter
+    counter = Conn() #> Conn=Conn
+counter = None
+counter.run() #> run=Conn.run

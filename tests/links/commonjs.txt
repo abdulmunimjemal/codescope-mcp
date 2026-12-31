@@ -1,0 +1,50 @@
+@@ view.js
+module.exports = View
+function View(name) { this.name = name }
+View.prototype.lookup = function () { return this.name } //> name=View.name
+@@ helpers.js
+const { helper: inner } = require('./inner')
+function build() {}
+module.exports = { build, make: build, inner, run() {} }
+@@ inner.js
+exports.helper = () => {}
+@@ index.js
+module.exports = require('./lib')
+@@ lib.js
+exports = module.exports = create
+function create() { return app }
+const app = {}
+app.listen = function () {}
+exports.View = require('./view')
+@@ use.js
+const View = require('./view')
+const h = require('./helpers')
+const { build, make, inner } = require('./helpers') //> build=helpers.js:build make=helpers.js:build
+const express = require('.')
+const Lib = require('./lib').View //> View=View
+new View('a').lookup() //> View=view.js:View lookup=View.lookup
+h.build() //> build=helpers.js:build
+h.run() //> run=run
+make() //> make=helpers.js:build
+inner() //> inner=inner.js:helper
+express().listen() //> express=lib.js:create listen=app.listen
+new Lib().lookup() //> Lib=view.js:View lookup=View.lookup
+let later = require('./view')
+later = null
+@@ all.js
+module.exports = { ...require('./helpers'), extra() {} }
+@@ use2.js
+const all = require('./all')
+all.make() //> make=helpers.js:build
+all.extra() //> extra=extra
+@@ own.js
+exports.parse = function () { return exports.limit } //> limit=limit
+exports.limit = 5
+exports.parse() //> parse=parse
+module.exports.parse() //> parse=parse
+@@ anon.js
+module.exports = function (x) { return x }
+@@ use3.js
+const { limit } = require('./own') //> limit=limit
+const anon = require('./anon')
+anon(limit) //> anon=module.exports limit=limit

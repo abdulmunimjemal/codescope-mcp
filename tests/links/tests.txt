@@ -1,0 +1,14 @@
+@@ api.ts
+export function describe() {}
+export function take() {}
+export function fetchUser() { return 1 }
+export function run() { return fetchUser() } //> fetchUser=api.ts:fetchUser
+@@ api.test.ts
+import { run, fetchUser } from './api'
+jest.mock('./api', () => ({ fetchUser: () => 2 }))
+describe('x', () => { //> describe=-
+  it('runs', () => {
+    run() //> run=run
+    fetchUser() //> fetchUser=api.ts:fetchUser
+  })
+})

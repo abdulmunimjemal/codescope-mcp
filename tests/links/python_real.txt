@@ -1,0 +1,178 @@
+@@ app/__init__.py
+@@ app/mro.py
+class Base:
+    def run(self): ...
+    def stop(self): ...
+class Left(Base):
+    def stop(self): ...
+class Right(Base):
+    def run(self): ...
+class Both(Left, Right):
+    def go(self):
+        super().run() #> run=Right.run
+        self.stop() #> stop=Left.stop
+Both().run() #> run=Right.run
+@@ app/desc.py
+from typing import Any, Final, Generic, TypeVar, overload
+T = TypeVar("T")
+class Late(Generic[T]):
+    @overload
+    def __get__(self, instance: None, owner: type) -> "Late[T]": ...
+    @overload
+    def __get__(self, instance: object, owner: type) -> T: ...
+    def __get__(self, instance: Any, owner: type) -> Any: ...
+    def reset(self): ...
+class Engine:
+    slot: int = 0
+    def open(self): ...
+class Crawler:
+    engine: Late[Engine] = Late()
+    def go(self):
+        self.engine.open() #> engine=Crawler.engine open=Engine.open
+Crawler().engine.slot #> slot=Engine.slot
+Crawler.engine.reset() #> reset=Late.reset
+box: Final = Engine()
+box.open() #> open=Engine.open
+@@ app/scope.py
+class Conn:
+    def ping(self): ...
+def helper(): ...
+class Fake:
+    Conn = Conn #> Conn=Conn
+    helper = staticmethod(helper) #> helper=helper
+    def go(self):
+        self.Conn().ping() #> Conn=Fake.Conn ping=Conn.ping
+        self.helper() #> helper=Fake.helper
+@@ app/paths.py
+from app.scope import Conn
+class Field:
+    only = None
+class Nested(Field):
+    deep = None
+    def dig(self): ...
+def pick(): return unknown_thing()
+class List:
+    def __init__(self, inner: Field, other: Field):
+        self.inner = inner
+        self.other = other
+        if isinstance(self.inner, Nested):
+            self.inner.dig() #> inner=List.inner dig=Nested.dig
+            for i in range(3):
+                self.inner.dig() #> dig=Nested.dig
+        assert isinstance(self.other, Nested) and self.other.deep #> deep=Nested.deep
+        self.other.dig() #> other=List.other dig=Nested.dig
+        self.conn = None
+    def later(self, x):
+        self.conn = Conn()
+        self.conn.ping() #> conn=List.conn ping=Conn.ping
+        self.other = pick()
+        self.other.only #> only=Field.only
+def early(x: List):
+    if not isinstance(x.inner, Nested):
+        return
+    x.inner.dig() #> dig=Nested.dig
+def late(x: List, y: List):
+    assert isinstance(x.inner, Nested)
+    x = y
+    x.inner.only #> only=Field.only
+@@ app/fast.py
+def speed(): ...
+@@ app/fallback.py
+try:
+    import yaml
+except ImportError:
+    yaml = None
+try:
+    from lib_not_here import Lazy
+except ImportError:
+    class Lazy:
+        def wake(self): ...
+try:
+    from .fast import speed
+except ImportError:
+    def speed(): ...
+def f():
+    assert yaml is not None #> yaml=yaml
+    Lazy().wake() #> Lazy=Lazy wake=Lazy.wake
+    speed() #> speed=app/fast.py:speed,app/fallback.py:speed
+@@ app/walk.py
+from collections import deque
+from functools import reduce
+class Token:
+    line = 1
+class StreamIter:
+    def __init__(self, s): ...
+    def __iter__(self): return self
+    def __next__(self) -> Token: ...
+class Stream:
+    def __iter__(self) -> StreamIter:
+        return StreamIter(self)
+    def __next__(self) -> Token: ...
+    def copy(self):
+        new = object.__new__(self.__class__)
+        new.copy() #> copy=Stream.copy
+s = Stream()
+next(s).line #> line=Token.line
+for t in s:
+    t.line #> line=Token.line
+q = deque([Token()])
+while q:
+    q.popleft().line #> line=Token.line
+@@ app/build.py
+from typing import Any, Callable, ParamSpec, Protocol, TypeVar, overload
+from typing_extensions import Self
+T = TypeVar("T")
+T_co = TypeVar("T_co", covariant=True)
+P = ParamSpec("P")
+class Supports(Protocol[T_co, P]):
+    @classmethod
+    def from_crawler(cls, crawler: int, *args: P.args, **kwargs: P.kwargs) -> T_co: ...
+@overload
+def build(cls: Supports[T_co, P], crawler: int, *args: P.args, **kwargs: P.kwargs) -> T_co: ...
+@overload
+def build(cls: Callable[P, T_co], crawler: int, *args: P.args, **kwargs: P.kwargs) -> T_co: ...
+def build(cls: Any, crawler: int, *args: Any, **kwargs: Any) -> Any: ...
+class Plain:
+    def hi(self): ...
+class Made:
+    @classmethod
+    def from_crawler(cls, crawler) -> Self:
+        o = cls()
+        return o
+    def yo(self): ...
+build(Plain, 1).hi() #> hi=Plain.hi
+build(Made, 1).yo() #> yo=Made.yo
+class TestIt:
+    def setup_method(self):
+        self.mw = Made.from_crawler(3)
+    def test_a(self):
+        self.mw.yo() #> yo=Made.yo
+@@ app/keyed.py
+from functools import partial
+from app.scope import Conn
+def dig(xs, conn):
+    assert isinstance(xs["a"], Conn)
+    xs["a"].ping() #> ping=Conn.ping
+    xs["a"] = conn
+    xs["a"].ping() #> ping=?
+def make(a, b) -> Conn: ...
+half = partial(make, 1)
+half(2).ping() #> half=half ping=Conn.ping
+@@ app/not_a.py
+import re
+from app.scope import Conn
+class Other:
+    def wave(self): ...
+def one(x: Conn | Other | str):
+    if isinstance(x, str):
+        return
+    if isinstance(x, Conn):
+        x.ping() #> ping=Conn.ping
+    else:
+        x.wave() #> wave=Other.wave
+class Suite:
+    kind: type[Conn] = Conn
+class More(Suite):
+    kind = Other
+    def go(self):
+        self.kind().wave() #> kind=Suite.kind wave=Other.wave

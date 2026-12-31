@@ -1,0 +1,39 @@
+@@ go.mod
+module example.com/app
+
+go 1.22
+
+require example.com/lib v1.0.0
+@@ vendor/modules.txt
+# example.com/lib v1.0.0
+@@ vendor/example.com/lib/lib.go
+package lib
+
+import "example.com/lib/inner"
+
+type Box[T any] struct{ Value T }
+
+func Wrap[T any](v T) Box[T] { return Box[T]{v} }
+
+func Each[T any](xs []T, f func(T)) { helper() }
+
+func Deep() inner.Deep { return inner.Deep{} }
+
+func helper() {}
+@@ vendor/example.com/lib/inner/inner.go
+package inner
+
+type Deep struct{ Unwrap func() string }
+@@ main.go
+package main
+
+import "example.com/lib"
+
+type User struct{ Name string }
+
+func main() {
+	b := lib.Wrap(User{"a"}) //> Wrap=-
+	_ = b.Value.Name //> Value=- Name=User.Name
+	lib.Each([]User{}, func(u User) { _ = u.Name }) //> Name=User.Name
+	_ = lib.Deep().Unwrap() //> Unwrap=-
+}

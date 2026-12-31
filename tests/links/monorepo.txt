@@ -1,0 +1,17 @@
+@@ package.json
+{ "workspaces": ["packages/*"] }
+@@ packages/core/package.json
+{ "name": "@x/core", "main": "dist/index.js", "exports": { ".": "./dist/index.js", "./sub": "./dist/sub.js" } }
+@@ packages/core/src/index.ts
+export function make() {}
+@@ packages/core/src/sub.ts
+export function deep() {}
+@@ packages/app/package.json
+{ "name": "@x/app", "dependencies": { "@x/core": "*" } }
+@@ packages/app/src/main.ts
+import { make } from '@x/core'
+import { deep } from '@x/core/sub'
+make() //> make=packages/core/src/index.ts:make
+deep() //> deep=packages/core/src/sub.ts:deep
+@@ packages/app/src/make.ts
+export function make() {}

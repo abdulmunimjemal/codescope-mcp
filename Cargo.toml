@@ -1,0 +1,52 @@
+[package]
+name = "codescope"
+version = "1.0.0"
+edition = "2024"
+description = "Tells coding agents what an edit really broke, what it affects and which tests to run"
+license = "MIT"
+repository = "https://github.com/abdulmunimjemal/codescope-mcp"
+homepage = "https://oss.munim.io/codescope/"
+publish = false
+
+[dependencies]
+bumpalo = "3.20.4"
+ignore = "0.4.35"
+mago-allocator = "1"
+mago-database = "1"
+mago-span = "1"
+mago-syntax = "1.74.1"
+memmap2 = "0.9.12"
+mimalloc = "3.7.3"
+miniz_oxide = "0.9.1"
+oxc_allocator = "0.165.1"
+oxc_ast = "0.165.1"
+oxc_ast_visit = "0.165.1"
+oxc_parser = "0.165.1"
+oxc_resolver = "11.25.1"
+oxc_semantic = "0.165.1"
+oxc_span = "0.165.1"
+oxc_str = "0.165.1"
+oxc_syntax = "0.165.1"
+rayon = "1.12.0"
+ruff_python_ast = "0.0.25"
+ruff_python_parser = "0.0.25"
+ruff_text_size = "0.0.25"
+rustc-hash = "2.1.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.158", features = ["preserve_order"] }
+tree-sitter = "0.27"
+tree-sitter-c-sharp = "0.25"
+tree-sitter-java = "0.23"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = true
+
+[profile.fast]
+inherits = "release"
+lto = false
+codegen-units = 256
+incremental = true
+strip = false

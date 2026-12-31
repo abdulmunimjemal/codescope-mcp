@@ -1,0 +1,8 @@
+@@ reg.ts
+const handlers: Array<() => void> = []
+export function on(h: () => void) { handlers.push(h) }
+export function target() {}
+export function start() { on(() => target()) } //> on=on target=target
+export const table = { save: target, stop() {} } //> target=target
+table.save() //> save=table.save
+table.stop() //> stop=table.stop

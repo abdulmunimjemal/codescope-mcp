@@ -1,36 +1,28 @@
-name: Bug report
-description: Something codescope did wrong — a crash, a wrong result, a missing symbol.
+name: It got something wrong
+description: It called something broken that is not, missed something that is, or crashed.
 labels: ["bug"]
 body:
   - type: textarea
     id: what
     attributes:
-      label: What happened
-      description: What did you expect, and what did you get instead?
+      label: What it said, and what is true
+      placeholder: |
+        codescope check says:
+          src/a.ts:4  passes 2, takes 3
+        But the third one has a default value.
     validations:
       required: true
   - type: textarea
-    id: repro
+    id: code
     attributes:
-      label: Steps to reproduce
-      description: A minimal repo, file, or command sequence. The smaller the better.
-      placeholder: |
-        1. `codescope index .`
-        2. `codescope callers foo`
-        3. expected X, got Y
+      label: Code that shows it
+      description: A few lines are enough. A link to a public project and commit is just as good.
     validations:
       required: true
   - type: input
     id: version
     attributes:
-      label: codescope version
-      description: Output of `codescope --version`
-    validations:
-      required: true
-  - type: input
-    id: env
-    attributes:
-      label: OS & Node version
-      placeholder: macOS 14 · Node 20
+      label: Version and system
+      description: The output of `codescope --version`, and macOS, Linux or Windows
     validations:
       required: true

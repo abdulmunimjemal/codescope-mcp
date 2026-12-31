@@ -1,0 +1,83 @@
+@@ shop/__init__.py
+from .store import Store
+from . import tax
+@@ shop/store.py
+from __future__ import annotations
+from typing import Optional, TYPE_CHECKING
+import shop.tax
+from .tax import rate as vat
+if TYPE_CHECKING:
+    from .models import Item
+
+class Base:
+    def open(self): return self
+    def size(self): return 1
+
+class Store(Base):
+    limit = 5
+    def __init__(self, item: Item, other: "Optional[Item]" = None):
+        self.item = item #> item=-
+        self.other = other
+        self.cache = {}
+
+    def save(self, item):
+        self.item.save() #> save=Item.save item=Store.item
+        super().open() #> open=Base.open
+        self.other.save() #> save=Item.save
+        item.save() #> save=?
+        return self.limit #> limit=Store.limit
+
+    @property
+    def first(self) -> Item: ... #> Item=Item
+
+    @classmethod
+    def make(cls):
+        return cls(None)
+
+    @staticmethod
+    def price(n): return vat(n) + shop.tax.rate(n) #> vat=rate rate=rate
+
+def load():
+    def save(): return 1
+    save() #> save=load.save
+    return Store.make().open().size() #> make=Store.make open=Base.open size=Base.size
+@@ shop/tax.py
+def rate(n): return n
+@@ shop/models.py
+from dataclasses import dataclass
+@dataclass
+class Item:
+    name: str
+    tags: list[Tag]
+    def save(self): return self.tags[0].label #> tags=Item.tags label=Tag.label
+class Tag:
+    label = "x"
+@@ main.py
+import shop
+from shop import Store, tax
+from shop.models import Item, Tag
+import json
+import shop.models as m
+s = Store(Item(name="a", tags=[]))  #> Store=Store Item=Item name=Item.name tags=Item.tags
+s.first.save() #> first=Store.first save=Item.save
+shop.tax.rate(1) #> rate=rate
+tax.rate(2) #> rate=rate
+m.Item("b", []).save() #> Item=Item save=Item.save
+json.loads("{}").save() #> loads=-
+def f(x, y):
+    x = Item("a", [])
+    x.save() #> save=Item.save
+    x = Tag()
+    x.label #> label=Tag.label
+    if isinstance(y, Item):
+        y.save() #> save=Item.save
+    elif not isinstance(y, Tag):
+        return
+    else:
+        y.label #> label=Tag.label
+    for i, t in enumerate([Item("a", [])]):
+        t.save() #> save=Item.save
+    for k, v in {"a": Item("a", [])}.items():
+        v.save() #> save=Item.save
+    names = [t.label for t in x.tags]
+    return [q.save() for q in [Item("a", [])] if q.name] #> save=Item.save name=Item.name

@@ -1,175 +1,196 @@
 # Benchmarks
 
-Every number here is reproducible from this repo, measured **without an LLM or
-network** on an Apple Silicon laptop (Node 25). Absolute numbers vary with
-hardware — the **ratios** are the point.
+How codescope is measured, what came out, and how to repeat it. The numbers are for version 1.0.0.
+
+The rules:
+
+- **The judge is never codescope.** It is the TypeScript compiler, pyright, Go's type checker, `javac`,
+  Roslyn, clang, `cargo check` or PHPStan. For the agents' patches it is the test results that others published.
+- **Projects are chosen first and seen once.** The tables marked *unseen* are the first run of a build that was
+  frozen before it met those projects. Mistakes found there were not fixed and counted again.
+- **What went wrong is in here too.**
+
+## 1. Patches that coding agents wrote
+
+Teams that build coding agents publish the patches they produced for
+[SWE-bench Verified](https://github.com/swe-bench/experiments) (Python) and
+[Multi-SWE-bench](https://github.com/multi-swe-bench/experiments) (Go, Java, TypeScript), with the list of those that
+passed the hidden tests. Each patch was applied to the project as it was, and `codescope check` was asked what it broke.
+Nothing was run or installed, so codescope did not see the projects' dependencies either.
+
+| Language | Patches | Issues | Agents | All that failed | Objects, and it failed | Objects to scratch or test files only, and it failed | Says nothing, and it failed |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| Python | 13,472 | 500 | 33 | 22.2% | 66 of 83 (79.5%) | 23 of 151 | 2,902 of 13,238 (21.9%) |
+| Go | 3,000 | 428 | 9 | 92.2% | 901 of 901 (100.0%) | 187 of 203 | 1,677 of 1,896 (88.4%) |
+| Java | 1,114 | 127 | 12 | 70.8% | 141 of 141 (100.0%) | 30 of 31 | 618 of 942 (65.6%) |
+| TypeScript | 291 | 50 | 8 | 90.7% | 41 of 41 (100.0%) | 14 of 14 | 209 of 236 (88.6%) |
+| All | 17,877 | 1,105 | 62 | 38.1% | 1,149 of 1,166 (98.5%) | 254 of 399 | 5,406 of 16,312 (33.1%) |
+
+"Objects" means a problem in the project's own code. Many agents also leave scratch files behind (`reproduce_issue.py`,
+a second `main` in Go). A patch where codescope found fault only with those, or only with test files, has its own
+column. These say little about the fix itself.
+
+What to know about this table:
+
+- **These patches are not unseen.** They were used to find mistakes in codescope, and the mistakes were fixed. The first run over the
+  Go, Java and TypeScript patches is worth more as evidence: it objected to 1,060, and all 1,060 had failed.
+- The three languages of Multi-SWE-bench are hard ones: 92% of the Go patches fail anyway. So "all of those failed" says less there
+  than it does for Python, where most patches pass.
+- The Python patches were run with an earlier build of the same day, before the last work on C and C++. They were not run again.
+- codescope objected to 17 Python patches that had passed. All 17 were read by hand. Sixteen hold something real: a method removed that is still
+  called, a name that is never imported, the same method pasted into a file many times. One is codescope's mistake, in a matplotlib class that is
+  only ever mixed into others.
+- The maintainers' own fixes for the same issues are the control: codescope objected to 1 of 1,106.
 
 ```bash
-pnpm build
-node bench/run.mjs <repo> [<repo> ...]          # codescope's own performance
-node bench/vs-codegraph.mjs <repo>              # head-to-head vs codegraph
-node bench/accuracy.mjs <ts-package-dir>        # accuracy vs the TypeScript compiler
+node bench/agents.mjs run target/release/codescope DIR OUT     # the head of the file says what DIR holds
+node bench/agents.mjs sum OUT.*
 ```
 
-## Performance
+## 2. Edits that break something (unseen)
 
-| repo | files | symbols | full index | throughput | incremental p50 | nav token reduction |
-|------|------:|--------:|-----------:|-----------:|----------------:|--------------------:|
-| codescope | 33 | 202 | 121 ms | 273 files/s | 2.0 ms | 64% |
-| mcp-ts-sdk | 264 | 1,958 | 572 ms | 462 files/s | 0.54 ms | 74% |
-| phoenix | 3,511 | 20,143 | 2.1 s | 1,677 files/s | 0.82 ms | 80% |
-| trigger.dev | 2,490 | 33,786 | 1.8 s | 1,383 files/s | 0.74 ms | 99% |
+Random edits to real projects: something is renamed where it is defined and nowhere else, an import is dropped, a member
+deleted, a parameter added, a name made up. The judge says which lines have an error now that had none before. An
+edit counts as noticed when codescope names at least one of those lines.
 
-- **Incremental is the watch-first payoff.** Re-indexing one changed file costs
-  ~0.5–0.8 ms — **280–1,200× cheaper than a full re-index** — so the graph stays
-  current on every save.
-- **Queries are sub-millisecond** (symbol search ~0.05 ms, call neighbourhood
-  ~1 ms) — they're never the bottleneck.
-- **Token reduction** (vs an agent reading the whole file to answer "where is X
-  and what calls it"): **64–99% fewer tokens**, median 2.6–7.3× smaller per
-  answer; bigger files ⇒ bigger savings.
+| Language | Judge | Projects | Noticed, of the edits that broke something | Right, of the lines reported | Found, of the lines the judge names | Harmless edits it objected to |
+|---|---|--:|--:|--:|--:|--:|
+| TypeScript | TypeScript | 8 | 87.4% of 374 | 99.3% of 1,396 | 66.1% of 2,060 | 0 of 67 |
+| JavaScript | TypeScript, reading JavaScript | 4 | 87.2% of 133 | 91.3% of 550 | 85.0% of 585 | 12 of 91 |
+| Python | pyright | 4 | 91.6% of 167 | 89.2% of 1,043 | 96.4% of 965 | 1 of 73 |
+| Go | go/types | 4 | 98.6% of 219 | 99.7% of 2,150 | 99.7% of 2,077 | 0 of 20 |
+| Java | javac | 4 | 94.9% of 197 | 99.5% of 1,754 | 95.6% of 1,624 | 0 of 25 |
+| C# | Roslyn | 3 | 95.0% of 100 | 99.6% of 253 | 97.3% of 259 | 0 of 79 |
+| Rust | `cargo check` | 2 | 90.3% of 72 | 100.0% of 221 | 74.9% of 295 | 0 of 5 |
+| C | clang | 5 | 86.9% of 137 | 99.9% of 896 | 76.1% of 1,120 | 0 of 63 |
+| C++ | clang | 5 | 78.0% of 127 | 100.0% of 378 | 25.6% of 1,379 | 0 of 73 |
+| PHP | PHPStan | 4 | 94.0% of 167 | 93.9% of 820 | 83.0% of 926 | 0 of 72 |
 
-Indexing fans parsing across a worker-thread pool on large repos (>750 files;
-parsing is ~85% of index time) and runs single-threaded on smaller repos, where
-that's faster — with a single-threaded fallback everywhere if workers are
-unavailable.
+What to know about this table:
 
-## Accuracy — "did it return the right answer?"
-
-The axis that matters most for an agent. Ground truth comes from **each
-language's own native analysis engine** — the TypeScript compiler, Jedi for
-Python, `go/types` for Go — *not* from codescope. For each definition we compute
-the true set of files containing a call to it, then score each tool's `callers`
-answer (precision / recall / **F1**).
-
-| language | oracle | repo | codescope | codegraph | code-graph-mcp |
-|----------|--------|------|:---------:|:---------:|:--------------:|
-| TypeScript | `tsc` | MCP SDK core (88) | **0.952** | 0.664 | — |
-| TypeScript | `tsc` | MCP SDK client (39) | **0.916** | 0.701 | — |
-| TypeScript | `tsc` | MCP SDK server (36) | **0.956** | 0.906 | — |
-| TypeScript | `tsc` | got (101) | **0.970** | 0.749 | — |
-| TypeScript | `tsc` | zustand (30) | **0.989** | 0.867 | — |
-| Python | Jedi | requests (55) | **0.788** | 0.454 | 0.217 |
-| Go | `go/types` | gin (209) | **0.720** | 0.646 | 0.651 |
-
-**codescope wins caller-F1 on every language and repo tested.** It has
-near-perfect recall (name-based, so it rarely misses a true caller) where the
-others miss 13–48%; its precision matches or beats them.
-
-- **Go is the hardest case** — gin reuses method names across types (`Use`,
-  `Next`, `Handle`), so *every* tool sits around 0.6 precision (no receiver-type
-  resolution). codescope still wins net.
-- **The precision ceiling** (same-named symbol collisions) is the one place
-  true type-aware / LSP-grade resolution would help. That's the roadmap item.
-- code-graph-mcp was run only on Python + Go (its TS path wasn't measured); its
-  low Python score reflects that precise call graphs aren't its focus.
+- **"Right" counts what the judge agrees with, and codescope is sometimes ahead of it.** In JavaScript the compiler confirms 502 of 550 lines. The other 48 were
+  read by hand and are all real: it does not check what a plain JavaScript value has. The same goes for the 12 "harmless" edits it objected to there. In Python
+  the 113 lines pyright does not confirm all name the thing that was removed, through a test fixture or a re-export whose type it does not know. A script checked that and
+  a sample was read by hand. One of the 73 Python edits meant to be harmless did break something. In PHP, the 50 lines PHPStan does not confirm are of the same kinds as the ones it does.
+- **"Found" is low for TypeScript, C and C++** because one edit can cause hundreds of errors in a chain: deleting `then` from one type, or changing one header.
+  codescope names the first place that is wrong and not what follows from it.
+- **C and C++ were weak at first.** The first projects they met came out at 36 to 100% noticed (libuv 21 of 36, CLI11 22 of 41, fmt 31 of 42, jansson 40 of 42,
+  cJSON 42 of 42). Those five were then used to improve the engine and are not in the table. The table is the first look at ten others: jq, mpc, utf8proc,
+  nanopb and mimalloc for C, and tinyxml2, googletest, cpp-httplib, json and Catch2 for C++.
+- jq is one of those ten and was run twice with the same build and the same edits. Its `parser.c` is generated and carries marks that make clang report errors in
+  another file. The marks were blanked for the second run, which is the one counted. The first gave 25 of 27.
+- clang can only judge the sources it compiles without an error to begin with, and nothing was built or configured for it. That was 3 of 201
+  sources in Catch2 (one of them is the whole library in one file), 10 of 151 in nanopb and 43 of 186 in json. In the others it was most of them.
+- After the C and C++ run one false objection was fixed, found in the history of RocksDB. Many of the edits it missed were new names that a header
+  missing from the machine might have declared. It now lists those under "needs a look". In a repeat of the same edits with the released build, 18 of the 47 it missed got a line there, and there was still no false objection. After the PHP run two causes of missed edits were fixed. The table still shows the first look.
+- Rust: 2 projects and 72 edits is a small sample. `cargo check` runs build scripts, so only projects that could be shut in were used.
+- C#: the weakest project was Humanizer with 76%. What source generators write is not there to read.
 
 ```bash
-node bench/accuracy.mjs <ts-package-dir>                                  # TS (tsc)
-python3 bench/oracle-python.py <pkg> > o.json && node bench/accuracy-generic.mjs <pkg> o.json   # Python (Jedi)
-go run bench/oracle-go.go <repo> > o.json && node bench/accuracy-generic.mjs <repo> o.json      # Go (go/types)
+node bench/mutate.mjs PROJECT target/release/codescope 40 1                 # TypeScript: project, binary, edits, seed
+python3 -I bench/mutate.py PROJECT target/release/codescope PYRIGHT 40 1
+go run ./mutate PROJECT ../../target/release/codescope 40 1                 # in bench/go
 ```
 
-## Head-to-head vs codegraph
+For the others, the head of the file says how: `bench/java/Mutate.java`, `bench/csharp/Mutate.cs`, `bench/c/mutate.py` (C and C++),
+`bench/rust/src/main.rs` and `bench/php/mutate.php`.
 
-[codegraph](https://github.com/colbymchenry/codegraph) (~35k★) is the leading
-local codebase-graph MCP and shares codescope's architecture (tree-sitter →
-SQLite + FTS5 → MCP, incremental sync, file watcher). Both run through their CLIs
-on the same repos by `bench/vs-codegraph.mjs`:
+## 3. Who calls what (unseen)
 
-| axis | repo | codegraph | codescope | winner |
-|------|------|----------:|----------:|:------:|
-| full index (CLI wall) | mcp-ts-sdk (264 f) | 2,335 ms | **670 ms** | codescope 3.5× |
-| | phoenix (3,500 f) | 20,010 ms | **2,639 ms** | codescope 7.6× |
-| index size on disk | mcp-ts-sdk | 8.2 MB | **2.5 MB** | codescope 3.3× |
-| | phoenix | 112.8 MB | **22.8 MB** | codescope 5.0× |
-| tokens / definition answer | mcp-ts-sdk | 187 | **145** | codescope |
-| | phoenix | 215 | **183** | codescope |
-| tokens / callers answer | mcp-ts-sdk | 122 | **98** | codescope |
-| | phoenix | 177 | **145** | codescope |
+Every call in the project, compared one by one with where the judge says it goes.
 
-(Index wall includes Node/npx startup for both; tokens are startup-independent.
-15 shared query terms per repo.)
+|  |  | codegraph | codescope |
+|---|---|--:|--:|
+| **TypeScript and JavaScript** | calls found, of 126,705 | 77.8% | 98.6% |
+|  | calls it names with certainty that are right | 88.3% | 98.7% |
+|  | functions whose every caller is found, of 18,632 | 80.7% | 99.4% |
+|  | other uses found, of 115,643 | 21.4% | 97.4% |
+| **Python** | calls found, of 4,138 | 85.4% | 99.3% |
+|  | calls it names with certainty that are right | 97.9% | 99.5% |
+|  | functions whose every caller is found, of 1,670 | 86.2% | 98.8% |
+|  | other uses found, of 5,099 | 11.6% | 98.4% |
+| **Go** | calls found, of 74,727 | 93.8% | 100.0% |
+|  | calls it names with certainty that are right | 99.6% | 93.5% |
+|  | functions whose every caller is found, of 8,841 | 86.0% | 99.9% |
+|  | other uses found, of 156,708 | 22.2% | 100.0% |
 
-**On every axis this harness measures — index speed, footprint, tokens, and
-caller accuracy — codescope wins**, with feature parity on the core graph tools
-(`callers`, `callees`, `impact`, `context`, `affected`, `install`) across 21
-languages.
+A call is found when the right function is among the answers, for both tools. codegraph is
+[colbymchenry/codegraph](https://github.com/colbymchenry/codegraph) 1.6.7, which works by name and reads many more languages. Where
+the formats differ, the comparison leans its way: any kind of edge counts, and a target is right if its body covers the right line.
 
-What **codegraph still leads on** (stated plainly):
+One of these projects, msw, crashed the frozen build. The figures use a build with that crash fixed.
 
-- **Richer nodes** — it also indexes constants, properties, and routes (part of
-  why its index is larger; codescope indexes functions/methods/classes/
-  interfaces/types/enums).
-- **True cross-file resolution** — codescope resolves by name + call shape
-  (kind-aware), not by following imports to a specific definition. Roadmap.
-- **More auto-install agents** — Codex/opencode/Hermes; codescope wires Claude
-  Code + Cursor and prints config for the rest.
-- **Maturity & adoption** — 35k★ and a real user base. *Earned, not claimed.*
+One figure needs explaining: in Go, codegraph is ahead on "names with certainty". Nearly all of the difference is one package.
+Prometheus has `labels` three times, for three build tags. codescope names all three, and the judge builds only one: 7,250 of the 7,256 answers
+it does not confirm are the other two.
 
-## Versus the broader OSS field
+These figures are from a build of 31 December 2026, half a day before the release, and codegraph was not run again after that. C, C++, C#, Java, Rust
+and PHP were not compared in this way.
 
-codegraph isn't the only peer. codescope was also benchmarked against other
-runnable open-source tools (each authorized and run locally, same harness).
+## 4. Finding a place from a question
 
-**code-graph-mcp** (`@sdsrs/code-graph` v0.32.3) — Rust, 16 languages, *plus*
-semantic/vector search and HTTP-route tracing:
+`codescope find` answers "where is that?" in words. For a test that nobody could tune to, all docstrings were taken out
+of eight Python projects (aiohttp, anyio, attrs, networkx, poetry, pytest, textual, tornado). The first sentence of each
+docstring became a question, and the function it stood in the only right answer. 1,824 questions, the same for each tool:
 
-| axis | codescope | code-graph-mcp |
-|------|----------:|---------------:|
-| index size (gin/requests/zustand/got/ripgrep) | 1.6 / 0.7 / 0.5 / 1.0 / 2.0 MB | 4.0 / 2.3 / 1.0 / 2.2 / 8.8 MB |
-| index time (same five) | 0.2–0.6 s | 0.9–1.8 s |
-| accuracy F1 — Python (requests) | **0.788** | 0.217 |
-| accuracy F1 — Go (gin) | **0.720** | 0.651 |
+| | Right one first | In the first ten | Needs |
+|---|--:|--:|---|
+| codescope | **34.6%** | 65.0% | nothing |
+| code-review-graph 2.4.0.1 with its language model | 29.9% | **70.8%** | an index and about 1 GB of packages |
+| code-review-graph without it | 20.7% | 61.2% | an index |
+| codegraph 1.6.7 | 20.3% | 45.3% | an index |
 
-**code-review-graph** (v2.3.5) — Python, *plus* community detection and wiki
-generation: building `requests` took **5.98 s / 6.1 MB** vs codescope's ~0.3 s /
-~0.7 MB (≈20× faster, ≈9× smaller). Its query interface is MCP-only (no `callers`
-CLI), so caller accuracy wasn't measured.
+codescope's weights were set on 2,049 questions made in the same way from six other projects.
 
-**CodeGraphContext** — stores its graph in **Neo4j**; needs a running server,
-unavailable here, so not measured.
+## 5. The competitors' own tests
 
-**Honest verdict on the field:** against every competitor benchmarked, codescope
-is the **leanest, fastest, and most call-graph-accurate** — but not the most
-*featureful*. code-graph-mcp adds semantic/vector search and route tracing;
-code-review-graph adds community detection and wikis; CodeGraphContext offers
-Cypher over Neo4j. codescope's bet is "small, fast, accurate call graph."
+These are the tests that codegraph and code-review-graph ship, with their questions and their rules for what counts.
+Only tests that need no paid model could be repeated.
 
-## Does it generalize? (anti-benchmark-maxing)
+| Their test | Theirs | codescope |
+|---|---|---|
+| codegraph: 12 questions about Elasticsearch, half of the expected names must be there | 9 of 12, recall 0.76 (up to 80 names) | 12 of 12, recall 0.91 (`--all`, up to 40 names). 10 of 12, recall 0.78 with the usual 12 names |
+| code-review-graph: search, 18 queries, mean reciprocal rank | 0.907 | **0.928** |
+| code-review-graph: from a question to a place to its neighbours, 11 tasks | 0.909 | 0.909 |
+| code-review-graph: files changed together, guessed from one of them, F1 | **0.159** | 0.074 |
+| code-review-graph: tokens for a commit, 13 commits | 3,439 to 30,780 | **30 to 1,406** |
 
-To check nothing is tuned to one repo, the head-to-head ran on **five fresh,
-unrelated codebases** across languages — including **Gin, one of codegraph's own
-published benchmark repos**:
+What to know about these:
 
-| repo | lang | index size | tokens/def | tokens/callers |
-|------|------|:----------:|:----------:|:--------------:|
-| gin | Go | **cs** 1.6 vs 5.6 MB | cg 109 vs 97 | **cs** 76 vs 103 |
-| requests | Python | **cs** 0.7 vs 2.4 MB | **cs** 126 vs 172 | **cs** 59 vs 74 |
-| zustand | TS | **cs** 0.5 vs 1.0 MB | tie 81 vs 80 | cg 29 vs 20 |
-| got | TS | **cs** 1.0 vs 3.2 MB | **cs** 90 vs 96 | tie 53 vs 52 |
-| ripgrep | Rust | **cs** 2.0 vs 9.1 MB | **cs** 150 vs 167 | **cs** 81 vs 154 |
+- An independent review ran them first, before `find` existed. codescope then got 4 of 12, 0.676, 0 and 0.074. `find` was
+  written because of that. On its first run it got 9 of 12 and recall 0.76, the same as codegraph.
+- Elasticsearch was its `server/src/main` folder, 5,234 files. codegraph took 35 s and 568 MB of disk to prepare it.
+- The tokens are not quite like for like. code-review-graph's answer contains source code, codescope's is a verdict.
+- codescope has no command for "which files change together". Its answers were joined from `uses`.
 
-Index size: codescope wins **5/5** (3–4× smaller). Tokens: wins most, ties/loses
-a few — competitive, not universally ahead. The variance is the point: nothing is
-hand-tuned to one codebase. (Accuracy generalization is the multi-language table
-above — fresh repos got/zustand and the Python/Go oracles.)
+```bash
+python3 -I bench/search/questions.py PROJECT OUT          # OUT and OUT.json
+codescope debug OUT --find OUT.json
+```
 
-This exercise also **caught and fixed a real regression**: the worker pool
-engaged at >24 files, but its startup cost only pays off on large monorepos, so
-small/medium repos were *slower* with it on. The threshold was raised to >750.
+## 6. Staying quiet
 
-## Caveats (read these)
+2,227 commits that had been merged into 20 projects were each checked against the commit before. codescope spoke up on 14. Read by
+hand, 11 of those had a real problem at that commit and 3 were codescope's mistake.
 
-- **Single machine, single run.** codegraph and codescope count graph nodes
-  differently, so index time/size are informative, not a pure apples-to-apples
-  ratio.
-- **codegraph's published claims** ("57% fewer tokens / 62% fewer tool calls")
-  come from a full LLM agent loop on a different repo set — a different quantity
-  than these deterministic measurements. Don't equate them.
-- **The token baseline is a model** (agent reads the whole containing file), not
-  a captured agent trace.
-- **References resolve by name + call shape**, not full type analysis — a fast
-  heuristic, not a compiler. Cross-file import resolution isn't modelled yet.
-- **Rust `impl` methods** are labelled `function` (impl blocks aren't tracked as
-  containers) — a known limitation.
+These were TypeScript, JavaScript, Python and Go projects, and this is not a first look: the first complete round spoke up on 20, and the mistakes among
+those were fixed before this one. For C and C++, 660 commits of 11 projects (curl, redis, libuv, jemalloc, systemd, RocksDB, abseil, fmt,
+spdlog, SFML, CLI11) were replayed in the same way. The last round had one objection. It was wrong, in RocksDB, and is fixed too.
+
+## 7. Speed and memory
+
+|  | Files | `check` after an edit | Memory | `uses`, from nothing | Memory | codegraph, first index |
+|---|--:|--:|--:|--:|--:|--:|
+| Django | 2,988 | 0.46 s | 0.4 GB | 0.19 s | 0.3 GB | 11 s |
+| Kubernetes | 13,995 | 1.93 s | 2.3 GB | 0.95 s | 2.0 GB | 58 s |
+| VS Code | 16,474 | 3.91 s | 2.8 GB | 1.82 s | 2.6 GB | 179 s |
+
+Median of five runs on an Apple M4 Pro with 14 cores, with the files in the system's cache. `check` reads the project twice, as it was and as it is.
+The hook takes as long as `check`. codegraph then keeps its index up to date and answers from it in well under a second, so for many questions in a
+row on a very large project an index is faster. The index takes 183 MB for Django, 1.2 GB for Kubernetes and 2.6 GB for VS Code. codescope keeps none.
+
+## What this does not show
+
+- Random edits are not the edits agents make, and benchmark patches are not your project. That is why both are here.
+- "Lines right" counts what the judge agrees with. Some of the rest are real mistakes that pyright does not report.
+- An edit that no tool can see by reading, such as a changed default value, is not part of any of these.

@@ -1,18 +1,18 @@
-name: Feature request
-description: Suggest a tool, query, or capability for codescope.
+name: Idea
+description: Something codescope could answer or a language it could read.
 labels: ["enhancement"]
 body:
   - type: textarea
     id: problem
     attributes:
-      label: The problem
-      description: What can't you do today? What does your agent struggle with?
+      label: What can you not do today?
+      description: What does your agent keep getting wrong?
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed solution
-      description: What should codescope do? A new MCP tool, CLI command, query, etc.
+      label: What should codescope do?
+      description: For a language, name the compiler or type checker that can judge the answers.
     validations:
-      required: true
+      required: false

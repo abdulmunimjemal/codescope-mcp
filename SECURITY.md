@@ -1,26 +1,22 @@
-# Security Policy
+# Security
 
-## Scope
+codescope reads source code and prints text. It makes no network calls, needs no credentials and
+collects nothing. It never runs the code it reads, nor any build script.
 
-codescope is **local-first**: it parses your code into a local SQLite database
-and serves it over a stdio MCP connection. It makes no network calls, requires no
-credentials, and sends no telemetry. The main security surface is therefore:
+What it does to your machine:
 
-- Parsing untrusted source files (handled by sandboxed tree-sitter WASM grammars).
-- The `install` command, which writes MCP server entries into agent config files.
+- `install` and `uninstall` change the settings files of the agent you name, in the current project.
+- The hook keeps a small file for each session in the system's temporary folder: the problems it has
+  already mentioned, so that it does not repeat them.
+- It runs `git` to find out what changed.
+- For Java it reads class files from the JDK and from the jars your build has already downloaded. It does
+  not open `gradle.properties` or `settings.xml`.
 
-## Reporting a vulnerability
+A crafted source file that makes it crash, hang or use memory without limit is a bug we want to hear about.
 
-Please **do not open a public issue** for security reports. Email
-**abdulmunimjemal@gmail.com** with:
+## Reporting
 
-- a description of the issue and its impact,
-- steps to reproduce (a minimal repo or file is ideal),
-- the codescope version (`codescope --version`) and your OS/Node version.
+Please do not open a public issue. Write to **abdulmunimjemal@gmail.com** with the steps to
+reproduce it and the output of `codescope --version`. You will get an answer within a few days.
 
-You'll get an acknowledgement within a few days. Once a fix is available, a
-patched release will be published to npm and the advisory disclosed.
-
-## Supported versions
-
-The latest published `0.x` release receives security fixes.
+The latest release gets fixes.

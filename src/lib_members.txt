@@ -1,0 +1,28 @@
+i_Array length toString toLocaleString pop push concat join reverse shift slice sort splice unshift indexOf lastIndexOf every some forEach map filter reduce reduceRight find findIndex fill copyWithin entries keys values includes flatMap flat at findLast findLastIndex toReversed toSorted toSpliced with
+i_Tuple length toString toLocaleString pop push concat join reverse shift slice sort splice unshift indexOf lastIndexOf every some forEach map filter reduce reduceRight find findIndex fill copyWithin entries keys values includes flatMap flat at findLast findLastIndex toReversed toSorted toSpliced with
+i_Str toString charAt charCodeAt concat indexOf lastIndexOf localeCompare match replace search slice split substring toLowerCase toLocaleLowerCase toUpperCase toLocaleUpperCase trim length substr valueOf codePointAt includes endsWith normalize repeat startsWith anchor big blink bold fixed fontcolor fontsize italics link small strike sub sup padStart padEnd trimEnd trimStart trimLeft trimRight matchAll replaceAll at isWellFormed toWellFormed
+i_Map clear delete forEach get has set size entries keys values getOrInsert getOrInsertComputed
+i_Set add clear delete forEach has size entries keys values union intersection difference symmetricDifference isSubsetOf isSupersetOf isDisjointFrom
+i_Promise then catch finally
+s_Object prototype getPrototypeOf getOwnPropertyDescriptor getOwnPropertyNames create defineProperty defineProperties seal freeze preventExtensions isSealed isFrozen isExtensible keys assign getOwnPropertySymbols is setPrototypeOf values entries getOwnPropertyDescriptors fromEntries hasOwn groupBy
+s_Math E LN10 LN2 LOG2E LOG10E PI SQRT1_2 SQRT2 abs acos asin atan atan2 ceil cos exp floor log max min pow random round sin sqrt tan clz32 imul sign log10 log2 log1p expm1 cosh sinh tanh acosh asinh atanh hypot trunc fround cbrt f16round
+s_JSON parse stringify
+s_Array isArray prototype from of fromAsync
+s_Promise all race prototype reject resolve allSettled any withResolvers try
+s_Number prototype MAX_VALUE MIN_VALUE NaN NEGATIVE_INFINITY POSITIVE_INFINITY EPSILON isFinite isInteger isNaN isSafeInteger MAX_SAFE_INTEGER MIN_SAFE_INTEGER parseFloat parseInt
+s_String prototype fromCharCode fromCodePoint raw
+s_Reflect apply construct defineProperty deleteProperty get getOwnPropertyDescriptor getPrototypeOf has isExtensible ownKeys preventExtensions set setPrototypeOf
+s_Symbol iterator prototype for keyFor hasInstance isConcatSpreadable match replace search species split toPrimitive toStringTag unscopables asyncIterator matchAll metadata dispose asyncDispose
+s_Date prototype parse UTC now
+s_Boolean prototype
+s_RegExp prototype $1 $2 $3 $4 $5 $6 $7 $8 $9 input $_ lastMatch lastParen leftContext rightContext escape
+s_Map prototype groupBy
+s_Set prototype
+s_Error prototype isError
+s_BigInt prototype asIntN asUintN
+s_Atomics add and compareExchange exchange isLockFree load or store sub wait notify xor waitAsync pause
+s_Intl Collator NumberFormat DateTimeFormat getCanonicalLocales PluralRules RelativeTimeFormat Locale DisplayNames ListFormat supportedValuesOf Segmenter DurationFormat
+s_ArrayBuffer prototype isView
+s_Uint8Array prototype BYTES_PER_ELEMENT of from fromBase64 fromHex
+s_URL prototype canParse createObjectURL parse revokeObjectURL
+s_Proxy revocable
