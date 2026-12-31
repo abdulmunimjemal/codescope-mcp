@@ -669,3 +669,15 @@ fn a_package_that_is_not_installed() {
     let all = r.check();
     assert!(all.contains("Tol"), "{all}");
 }
+
+#[test]
+fn a_variable_before_it_is_given() {
+    let r = Repo::with(&[(
+        "a.php",
+        "<?php\nfunction f(array $all) {\n    if ($all) {\n        echo 1;\n    }\n    foreach ([1, 2] as $i) {\n        echo $i > 1 ? $last : 0;\n        $last = fn () => $i > 1 ? $last : 0;\n    }\n    preg_match('/a/', 'a', $m);\n    echo $m[0];\n    $m = 1;\n    $all['x'] = 1;\n    return $all;\n}\n",
+    )]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    r.edit("a.php", "function f(array $all)", "function f()");
+    let all = r.check();
+    assert!(all.contains("a.php:3") && !all.contains("a.php:13"), "{all}");
+}

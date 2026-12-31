@@ -55,6 +55,8 @@ struct Read {
     end: u32,
     args: Option<(Ix, u32)>,
     from: Option<DefIx>,
+    /// Nothing before it, and no round of a loop, gave it a value.
+    early: bool,
 }
 
 #[derive(Default)]
@@ -1849,7 +1851,8 @@ impl<'a> Rd<'a> {
                 let k = name(n);
                 if self.quiet_vars == 0 {
                     let (pos, end) = (d.span.start.offset, d.span.end.offset);
-                    self.body.reads.push(Read { name: k, pos, end, args: None, from: self.from });
+                    let early = self.body.loops.is_empty() && !self.body.given.contains(&k);
+                    self.body.reads.push(Read { name: k, pos, end, args: None, from: self.from, early });
                 }
                 self.get(k).unwrap_or(0)
             }
@@ -2667,7 +2670,9 @@ impl<'a> Rd<'a> {
         ];
         let given = std::mem::take(&mut b.given);
         let mut missing: FxHashMap<Name, Vec<Read>> = FxHashMap::default();
-        for r in reads.into_iter().filter(|r| !given.contains(&r.name) && !ALWAYS.contains(&r.name)) {
+        let jumps = self.text.contains("goto ");
+        let lost = |r: &Read| !given.contains(&r.name) || r.early && !jumps;
+        for r in reads.into_iter().filter(|r| lost(r) && !ALWAYS.contains(&r.name)) {
             missing.entry(r.name).or_default().push(r);
         }
         self.body.given = given;
@@ -2802,7 +2807,8 @@ impl<'a> Rd<'a> {
         });
         // What it does not have itself is asked of the function around.
         if self.quiet_vars == 0 {
-            self.body.reads.extend(reads);
+            let once = self.body.loops.is_empty();
+            self.body.reads.extend(reads.into_iter().map(|r| Read { early: r.early && once, ..r }));
         }
         self.bound = bound;
         self.ex(E::Closure(i))
