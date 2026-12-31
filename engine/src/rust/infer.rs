@@ -1069,6 +1069,19 @@ impl<'w, 'a> Infer<'w, 'a> {
         match self.k(t).clone() {
             K::Unknown | K::Never => return Sel::Maybe,
             K::Var(v) if self.vars[v as usize].1 == Sort::Any => return Sel::Maybe,
+            // `1` whose size is still open: what every number can do.
+            K::Var(v) if args.is_empty() => {
+                let some = if self.vars[v as usize].1 == Sort::Int { [0, 11] } else { [12, 13] };
+                let can = some.map(|n| {
+                    let t = self.mk(K::Prim(Prim::Num(n)));
+                    self.select(t, of, &[], deep + 1)
+                });
+                return match can {
+                    [Sel::Yes(_), Sel::Yes(_)] => Sel::Yes(None),
+                    [Sel::No, Sel::No] => Sel::No,
+                    _ => Sel::Maybe,
+                };
+            }
             K::Closure(_) | K::Fn(..) if callable => {
                 if let Some(a) = args.first() {
                     let ps = match self.k(t).clone() {
@@ -2224,7 +2237,7 @@ impl<'w, 'a> Infer<'w, 'a> {
             let E::Block(stmts, ..) = e else { continue };
             for s in stmts.iter() {
                 if let Stmt::Ex(e, _) = s
-                    && let E::Soft(_, p, words) = &r.exs[*e as usize]
+                    && let E::Soft(_, p, words, _) = &r.exs[*e as usize]
                 {
                     all.extend(words.iter().copied());
                     let last = r.paths[*p as usize].segs.last().map_or(0, |s| s.name);
@@ -2537,10 +2550,19 @@ impl<'w, 'a> Infer<'w, 'a> {
                     Mac::Odd => UNKNOWN,
                 }
             }
-            E::Soft(all, path, _) => {
+            E::Soft(all, path, _, values) => {
                 let last = self.w.rs(self.f).paths[*path as usize].segs.last().map_or(0, |s| s.name);
-                if self.w.is_plain_macro(self.f, last) {
+                if let Some(idents) = self.w.is_plain_macro(self.f, last) {
+                    let r = self.w.rs(self.f);
+                    // A name on its own may be anything, and the rest may use it.
+                    let bare = |e: &Ix| match &r.exs[*e as usize] {
+                        E::Path(p) if idents => Some(&r.paths[*p as usize]).filter(|p| p.segs.len() == 1).map(|p| p.segs[0].name),
+                        _ => None,
+                    };
+                    let n = self.locals.len();
+                    self.locals.extend(all.iter().filter_map(bare).filter(|n| *n != 0).map(|n| (n, UNKNOWN)));
                     self.every(all);
+                    self.locals.truncate(n);
                     self.link_macro(*path);
                     return UNKNOWN;
                 }
@@ -2548,7 +2570,14 @@ impl<'w, 'a> Infer<'w, 'a> {
                 let was = std::mem::take(&mut self.out);
                 self.every(all);
                 let got = std::mem::replace(&mut self.out, was);
-                self.out.possible.extend(got.edges.iter().map(|e| e.0).chain(got.possible));
+                if *values {
+                    self.out.edges.extend(got.edges);
+                    self.out.possible.extend(got.possible);
+                    // Missed if it was there before, but no more than that.
+                    self.out.inherited.extend(got.undeclared.into_iter().chain(got.absent).chain(got.inherited));
+                } else {
+                    self.out.possible.extend(got.edges.iter().map(|e| e.0).chain(got.possible));
+                }
                 self.link_macro(*path);
                 UNKNOWN
             }
@@ -2679,7 +2708,7 @@ impl<'w, 'a> Infer<'w, 'a> {
                     out = if got == Some(NEVER) { NEVER } else { UNIT };
                 }
                 Stmt::Ex(e, semi) => {
-                    if let E::Soft(_, path, words) = &self.w.rs(self.f).exs[*e as usize] {
+                    if let E::Soft(_, path, words, _) = &self.w.rs(self.f).exs[*e as usize] {
                         self.softs.push(*path);
                         for w in words.iter().filter(|w| self.local(**w).is_none()).copied().collect::<Vec<_>>() {
                             if self.n.lexical(self.m, w, Ns::Value).all.is_empty() {

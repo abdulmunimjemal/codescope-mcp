@@ -201,8 +201,10 @@ pub enum What {
     Macro {
         words: Vec<Name>,
         exported: bool,
-        /// It takes values and nothing else: `($a:expr, $b:expr)`.
+        /// It takes values and names, and nothing between them but commas: `($a:expr, $b:expr)`.
         plain: bool,
+        /// Some of what it takes is a name or a type and no value.
+        idents: bool,
         /// `use a::*;` is in it.
         globs: bool,
     },
@@ -459,7 +461,8 @@ pub enum E {
     Mac(Mac, Box<[Ix]>, Ix),
     /// Arguments of a macro nobody here knows, which happen to read as expressions.
     /// All words in it come last.
-    Soft(Box<[Ix]>, Ix, Box<[Name]>),
+    /// `true`: by its name it takes values, as `assert_snapshot!(a, b)` does.
+    Soft(Box<[Ix]>, Ix, Box<[Name]>, bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

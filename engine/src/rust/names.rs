@@ -470,7 +470,7 @@ impl<'a> World<'a> {
             .and_then(|c| c.features.as_ref());
         for d in self.rs(f).dim.iter().filter(|d| (d.0..=d.1).contains(&line)) {
             let holds = match d.2 {
-                Cond::Macro(n) => self.is_plain_macro(f, n).then_some(true),
+                Cond::Macro(n) => self.is_plain_macro(f, n).map(|_| true),
                 _ => d.2.holds(&|n| on.map(|on| on.contains(&n))),
             };
             match (holds, out) {
@@ -483,11 +483,14 @@ impl<'a> World<'a> {
     }
 
     /// Does what is called so in file `f` take values and nothing else?
-    pub fn is_plain_macro(&self, f: u32, n: Name) -> bool {
-        let Some(c) = self.of_file[f as usize].first().map(|i| self.insts[*i as usize].krate) else { return false };
+    /// `Some`: yes, and whether it takes names as well as values.
+    pub fn is_plain_macro(&self, f: u32, n: Name) -> Option<bool> {
+        let c = self.of_file[f as usize].first().map(|i| self.insts[*i as usize].krate)?;
         let deps = self.crates.get(c as usize).into_iter().flat_map(|c| &c.deps).filter_map(|d| d.1);
-        let Some(all) = [c].into_iter().chain(deps).find_map(|c| self.macros.get(&(c, n))) else { return false };
-        all.iter().all(|m| matches!(self.item(*m).what, What::Macro { plain: true, .. }))
+        let all = [c].into_iter().chain(deps).find_map(|c| self.macros.get(&(c, n)))?;
+        let plain =
+            |m: &It| if let What::Macro { plain: true, idents, globs: false, .. } = self.item(*m).what { Some(idents) } else { None };
+        all.iter().map(plain).try_fold(false, |any, x| Some(any | x?))
     }
 
     pub fn is_own(&self, f: u32) -> bool {
@@ -781,10 +784,13 @@ impl<'w, 'a> Names<'w, 'a> {
         let mut out = Got::default();
         // Of `#[cfg(unix)] fn a` and `#[cfg(windows)] fn a`, the one for this machine.
         let mut off: Vec<Ix> = vec![];
-        if let Some(all) = x.items.get(&(s, n)).filter(|a| a.len() > 1 && a.iter().any(|i| r.items[*i as usize].dim)) {
+        let uses = x.uses.get(&(s, n)).map_or(&[][..], |u| u);
+        if let Some(all) = x.items.get(&(s, n)).filter(|a| a.len() + uses.len() > 1 && a.iter().any(|i| r.items[*i as usize].dim)) {
             let there: Vec<Option<bool>> = all.iter().map(|i| w.there(f, r.items[*i as usize].line)).collect();
             if there.contains(&Some(true)) {
                 off.extend(all.iter().zip(&there).filter(|(_, t)| **t != Some(true)).map(|x| *x.0));
+            } else if !uses.is_empty() {
+                off.extend(all.iter().zip(&there).filter(|(_, t)| **t == Some(false)).map(|x| *x.0));
             }
         }
         for i in x.items.get(&(s, n)).into_iter().flatten() {
@@ -812,8 +818,7 @@ impl<'w, 'a> Names<'w, 'a> {
             // The outline of the library has no macros.
             out.unknown |= w.is_std(f) && STD_MACROS.contains(&n);
         }
-        let uses = x.uses.get(&(s, n)).map_or(&[][..], |u| u);
-        let many = uses.len() + out.all.len() > 1;
+        let many = uses.len() + out.all.len() + off.len() > 1;
         for u in uses {
             let us = &r.uses[*u as usize];
             if many && us.dim && self.line_of(f, us).is_some_and(|l| w.there(f, l) == Some(false)) {

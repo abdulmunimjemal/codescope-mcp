@@ -1389,36 +1389,40 @@ impl<'s> P<'s> {
     }
 
     /// Do all forms of a macro, from here to `end`, take values only?
-    fn is_plain_macro(&self, mut i: usize, end: usize) -> bool {
-        let mut forms = 0;
+    /// Whether it is, and whether it takes names too.
+    fn is_plain_macro(&self, mut i: usize, end: usize) -> (bool, bool) {
+        let (mut forms, mut idents) = (0, false);
         while i < end {
-            let K::Open(_) = self.toks[i].k else { return false };
+            let K::Open(_) = self.toks[i].k else { return (false, false) };
             let close = self.toks[i].pair as usize;
             let mut j = i + 1;
             while j < close {
                 match self.toks[j].k {
                     // `$x:expr`, `$(`
                     K::P(b'$') if matches!(self.toks[j + 1].k, K::Open(_)) => j += 2,
-                    K::P(b'$')
-                        if j + 3 < close + 1 && self.toks[j + 2].k == K::P(b':') && self.say(self.toks[j + 3]).starts_with("expr") =>
-                    {
+                    K::P(b'$') if j + 3 < close + 1 && self.toks[j + 2].k == K::P(b':') => {
+                        match self.say(self.toks[j + 3]) {
+                            "expr" | "expr_2021" | "literal" | "block" => {}
+                            "ident" | "ty" | "path" => idents = true,
+                            _ => return (false, false),
+                        }
                         j += 4
                     }
                     K::P(b',' | b';' | b'?' | b'*' | b'+') | K::Close(_) => j += 1,
-                    _ => return false,
+                    _ => return (false, false),
                 }
             }
             forms += 1;
             i = close + 3;
             if i >= end || !matches!(self.toks[i].k, K::Open(_)) {
-                return false;
+                return (false, false);
             }
             i = self.toks[i].pair as usize + 1;
             if i < end && self.toks[i].k == K::P(b';') {
                 i += 1;
             }
         }
-        forms > 0
+        (forms > 0, idents)
     }
 
     fn macro_def(&mut self, a: &Attrs, t: Tok, vis: Vis) -> Ok_<()> {
@@ -1430,11 +1434,11 @@ impl<'s> P<'s> {
             && words.iter().any(|w| matches!(*w, n if n == name("paste") || n == name("paste_item")));
         words.sort_unstable();
         words.dedup();
-        let plain = self.is_plain_macro(self.i + 1, end);
+        let (plain, idents) = self.is_plain_macro(self.i + 1, end);
         let all = &self.toks[self.i..end.min(self.toks.len())];
         let globs =
             words.contains(&name("use")) && all.windows(3).any(|w| (w[0].k, w[1].k, w[2].k) == (K::P(b':'), K::P(b'*'), K::P(b';')));
-        let i = self.add(t, Kind::Function, a, vis, What::Macro { words, exported: a.exported, plain, globs }, Owner::None);
+        let i = self.add(t, Kind::Function, a, vis, What::Macro { words, exported: a.exported, plain, idents, globs }, Owner::None);
         let d = self.r.items[i as usize].def.expect("just added");
         self.body_at(d);
         // Its words are used, though what for depends on who calls it.
@@ -1614,10 +1618,38 @@ impl<'s> P<'s> {
         };
         if !known {
             self.i = start;
-            let words: Vec<Name> = match listed {
-                true => self.loud(start, end),
-                false => self.toks[start..end.min(self.toks.len())].iter().filter(|t| t.name != 0).map(|t| t.name).collect(),
+            let all = |p: &Self, from: usize, to: usize| -> Vec<Name> {
+                p.toks[from..to.min(p.toks.len())].iter().filter(|t| t.name != 0).map(|t| t.name).collect()
             };
+            // `check!(name, |a: A| { .. });`: what is done in there declares nothing out here.
+            let block =
+                (start..end.min(self.toks.len())).find(|i| self.toks[*i].k == K::P(b'|') || self.toks[*i].k == K::Open(b'{') && *i > start);
+            let calls = if listed {
+                None
+            } else {
+                block.and_then(|b| {
+                    Some((
+                        b,
+                        self.attempt(|p| {
+                            p.i = start + 1;
+                            let all = p.macro_args(end, None)?;
+                            all.iter().any(|e| matches!(p.r.exs[*e as usize], E::Closure(..) | E::Block(..))).then_some(all).ok_or(())
+                        })?,
+                    ))
+                })
+            };
+            self.i = start;
+            let words: Vec<Name> = match &calls {
+                Some((b, _)) => all(self, start, *b),
+                None if listed => self.loud(start, end),
+                None => all(self, start, end),
+            };
+            if let Some((_, all)) = calls {
+                listed = true;
+                self.r.dim.push((self.toks[start].line, self.toks[end.min(self.toks.len() - 1)].line, Cond::Macro(last)));
+                let e = self.ex(E::Soft(all.into(), path, [].into(), false));
+                self.r.extra.push((e, self.scope, self.around));
+            }
             self.r.makers.push(Maker { path, words });
             let m = self.r.makers.len() as Ix - 1;
             match own {
@@ -3030,11 +3062,15 @@ impl<'s> P<'s> {
         if let Some(all) = self.attempt(|p| p.macro_args(end, None)) {
             self.i = (end + 1).min(self.toks.len() - 1);
             let words = self.words(from, end);
-            return Ok(self.ex(E::Soft(all.into(), path, words)));
+            let values = last.starts_with("assert_")
+                || last.starts_with("debug_assert_")
+                || last.starts_with("prop_assert")
+                || matches!(last, "join" | "try_join" | "ready" | "pin" | "check" | "require");
+            return Ok(self.ex(E::Soft(all.into(), path, words, values)));
         }
         self.words_in(from, end);
         let words = self.words(from, end);
-        go_on(self, E::Soft([].into(), path, words))
+        go_on(self, E::Soft([].into(), path, words, false))
     }
 
     /// `"{} {x}", a, b = c`: the values, and those named inside the text.
@@ -3050,6 +3086,10 @@ impl<'s> P<'s> {
                 self.i += 2;
             }
             if text.is_some() && (self.sign("?") || self.sign("%")) {
+                self.i += 1;
+            }
+            // `assert_snapshot!(x, @"..")`
+            if self.sign("@") && self.ahead(1).k == K::Str {
                 self.i += 1;
             }
             let t = self.t();
