@@ -68,6 +68,10 @@ struct Body {
     /// `$x` -> the longer paths something is known of.
     below: FxHashMap<Name, Vec<Name>>,
     given: FxHashSet<Name>,
+    /// Changed from elsewhere, too: `global $x`, `$y = &$x`.
+    shared: FxHashSet<Name>,
+    /// `self::$x`, `Foo::$x`
+    statics: FxHashSet<Name>,
     reads: Vec<Read>,
     /// Variables may appear without being written out: `extract`, `include`, `$$x`.
     open: bool,
@@ -620,7 +624,24 @@ impl<'a> Rd<'a> {
 
     fn assign(&mut self, path: Name, ex: Ix) {
         self.forget_below(path);
-        self.put(path, ex);
+        if !self.body.shared.contains(&path) {
+            self.put(path, ex);
+        }
+    }
+
+    /// From here on others may put something in there, unseen.
+    fn share(&mut self, e: &Expression) {
+        if let Some((_, p)) = self.path(e) {
+            self.assign(p, 0);
+            self.body.shared.insert(p);
+        }
+    }
+
+    /// Anything may be in any variable now.
+    fn forget_all(&mut self) {
+        let this = name("$this");
+        let all: Vec<Name> = self.body.held.keys().copied().filter(|p| *p != this).collect();
+        all.into_iter().for_each(|p| self.put(p, 0));
     }
 
     fn get(&mut self, path: Name) -> Option<Ix> {
@@ -768,7 +789,9 @@ impl<'a> Rd<'a> {
                     Expression::Identifier(i) => s(i.value()),
                     _ => return None,
                 };
-                (format!("{c}::{}", s(v.name)), None)
+                let t = format!("{c}::{}", s(v.name));
+                self.body.statics.insert(name(&t));
+                (t, None)
             }
             Expression::ArrayAccess(a) => {
                 let k = match a.index {
@@ -862,10 +885,14 @@ impl<'a> Rd<'a> {
                             return (self.is_a(on, t).0, vec![]);
                         }
                     }
+                    self.handed(b.lhs, l);
+                    self.handed(b.rhs, r);
                     (vec![], vec![])
                 }
                 BinaryOperator::NotIdentical(_) | BinaryOperator::NotEqual(_) => {
-                    let _ = (self.expr(b.lhs), self.expr(b.rhs));
+                    let (l, r) = (self.expr(b.lhs), self.expr(b.rhs));
+                    self.handed(b.lhs, l);
+                    self.handed(b.rhs, r);
                     (vec![], vec![])
                 }
                 _ => {
@@ -874,7 +901,8 @@ impl<'a> Rd<'a> {
                 }
             },
             Expression::Call(Call::Function(f)) => {
-                self.expr(e);
+                let v = self.expr(e);
+                self.handed(e, v);
                 let args = &f.argument_list.arguments;
                 let Some(n) = called(f) else { return (self.soften(args.iter()), vec![]) };
                 let Some(on) = args.first().map(|a| a.value()) else { return (vec![], vec![]) };
@@ -916,7 +944,8 @@ impl<'a> Rd<'a> {
                 }
             }
             Expression::Call(c) => {
-                self.expr(e);
+                let v = self.expr(e);
+                self.handed(e, v);
                 let args = match c {
                     Call::Method(m) => &m.argument_list,
                     Call::NullSafeMethod(m) => &m.argument_list,
@@ -937,7 +966,8 @@ impl<'a> Rd<'a> {
                 (out.clone(), out)
             }
             Expression::Assignment(a) if a.operator.is_assign() => {
-                self.expr(e);
+                let v = self.expr(e);
+                self.handed(e, v);
                 (vec![], vec![])
             }
             _ => {
@@ -1411,6 +1441,7 @@ impl<'a> Rd<'a> {
                             }
                         }
                         self.assign(name(n), e);
+                        self.body.shared.insert(name(n));
                     }
                 }
                 self.said_vars(st.span().start.offset, None);
@@ -1443,8 +1474,7 @@ impl<'a> Rd<'a> {
             }
             Statement::Goto(_) | Statement::Label(_) => {
                 // Any way may lead here.
-                let all: Vec<Name> = self.body.held.keys().copied().collect();
-                all.into_iter().for_each(|p| self.put(p, 0));
+                self.forget_all();
                 End::On
             }
             Statement::Inline(_)
@@ -1623,7 +1653,10 @@ impl<'a> Rd<'a> {
         match e {
             Expression::Assignment(a) if a.operator.is_assign() => {
                 let said = if self.doc_before(pos).is_some() { self.said_vars(pos, None) } else { None };
-                self.assigned(a, said.filter(|t| *t > 0));
+                let v = self.assigned(a, said.filter(|t| *t > 0));
+                self.handed(e, v);
+                let to = self.path(a.lhs).map(|p| p.1);
+                self.anything_ran(a.rhs, to);
                 if said.is_none() && self.doc_before(pos).is_some() {
                     // `/** @var Foo $x */ $x = ..`: the comment knows better.
                     let refs = self.f.refs.len();
@@ -1658,6 +1691,8 @@ impl<'a> Rd<'a> {
         }
         self.said_vars(pos, None);
         let v = self.expr(e);
+        self.handed(e, v);
+        self.anything_ran(e, None);
         // What a call leaves of what was known: `$this->load()` may put something else in `$this->x`.
         if let Expression::Call(c) = e {
             let on = match c {
@@ -1671,6 +1706,38 @@ impl<'a> Rd<'a> {
             return End::Maybe(v);
         }
         End::On
+    }
+
+    /// What a class holds may be another after any call.
+    fn anything_ran(&mut self, e: &Expression<'a>, but: Option<Name>) {
+        if let Expression::Call(_) = e {
+            let all: Vec<Name> = self.body.held.keys().copied().filter(|p| self.body.statics.contains(p) && Some(*p) != but).collect();
+            all.into_iter().for_each(|p| self.drop_path(p));
+        }
+    }
+
+    /// `load($x);`, `$ok = load($x);`: it may take `$x` by reference and put something else there.
+    fn handed(&mut self, e: &Expression<'a>, v: Ix) {
+        let (c, v) = match e {
+            Expression::Call(c) => (c, v),
+            Expression::Assignment(a) => match a.rhs {
+                Expression::Call(c) => (c, v),
+                _ => return,
+            },
+            _ => return,
+        };
+        if !matches!(self.n.exs[v as usize], E::Call(..) | E::Method(..) | E::SMethod(..)) {
+            return;
+        }
+        for (i, x) in c.get_argument_list().arguments.iter().enumerate() {
+            let Argument::Positional(p) = x else { break };
+            let Expression::Variable(Variable::Direct(d)) = p.value else { continue };
+            let n = name(s(d.name));
+            if let Some(was) = self.get(n).filter(|e| *e > 1 && s(d.name) != "$this") {
+                let e = self.ex(E::Handed(was, v, i as Ix));
+                self.put(n, e);
+            }
+        }
     }
 
     /// `assert($x instanceof Foo)`, `$this->assertInstanceOf(Foo::class, $x)`.
@@ -1720,6 +1787,7 @@ impl<'a> Rd<'a> {
             Expression::Variable(x) => {
                 self.body.open = true;
                 self.variable(x);
+                self.forget_all();
             }
             Expression::Array(a) => self.take_apart(&a.elements, v),
             Expression::LegacyArray(a) => self.take_apart(&a.elements, v),
@@ -1826,6 +1894,10 @@ impl<'a> Rd<'a> {
                 None => v,
             };
             self.give(a.lhs, v);
+            if let (true, Expression::UnaryPrefix(u)) = (by_ref, a.rhs) {
+                self.share(a.lhs);
+                self.share(u.operand);
+            }
             return v;
         }
         if let AssignmentOperator::Coalesce(_) = a.operator {
@@ -2554,7 +2626,10 @@ impl<'a> Rd<'a> {
                     }
                 }
             }
-            "extract" | "parse_str" | "get_defined_vars" => self.body.open = true,
+            "extract" | "parse_str" | "get_defined_vars" => {
+                self.body.open = true;
+                self.forget_all();
+            }
             "eval" => self.n.open = true,
             "func_get_args" | "func_num_args" | "func_get_arg" => self.body.any_args = true,
             "compact" => {

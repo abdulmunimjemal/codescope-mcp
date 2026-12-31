@@ -783,3 +783,97 @@ fn a_package_in_more_than_one_version() {
     r.edit("src/A.php", "\\Amp\\Futur", "\\Amp\\Futre");
     says(&r, "UNDECLARED", &["Futre"]);
 }
+
+#[test]
+fn a_list_that_is_filled_later() {
+    let r = Repo::with(&[(
+        "a.php",
+        r#"<?php
+class B { function b() {} }
+class C { function c() {} }
+function fill(array &$r) { $r[] = new C(); }
+function f(array $in) {
+    $items = [];
+    foreach ($in as $x) { $items[] = $x; }
+    $last = new B();
+    foreach ($items as $i) { $last = $i; }
+    $last->c();
+    $more = [];
+    fill($more);
+    $last = new B();
+    foreach ($more as $i) { $last = $i; }
+    $last->c();
+    $own = [];
+    array_push($own, new C());
+    $last = new B();
+    foreach ($own as $i) { $last = $i; }
+    $last->c();
+}
+"#,
+    )]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+}
+
+#[test]
+fn a_variable_that_others_change_too() {
+    let r = Repo::with(&[(
+        "a.php",
+        r#"<?php
+class B { function b() {} }
+class C { function c() {} }
+class H {
+    static $s;
+    private $v;
+    function go() { self::$s = new B(); $this->other(); self::$s->c(); }
+    function own() { $this->v = new B(); $this->other(); $this->v->c(); }
+    function other() { self::$s = new C(); $this->v = new C(); }
+    static function fill(&$x) { $x = new C(); }
+}
+function change(&$x) { $x = new C(); }
+function keep($x) {}
+function by_call() { $x = new B(); change($x); $x->c(); }
+function by_method() { $x = new B(); $ok = H::fill($x); $x->c(); }
+function by_check() { $x = new B(); if (!H::fill($x)) return; $x->c(); }
+function by_other_name() { $x = new B(); $y = &$x; $y = new C(); $x->c(); }
+function by_global() { global $x; $x = new B(); set(); $x->c(); }
+function set() { global $x; $x = new C(); }
+function by_text($k) { $x = new B(); $$k = new C(); $x->c(); }
+function by_extract() { $x = new B(); extract(['x' => new C()]); $x->c(); }
+function not_changed() { $x = new B(); keep($x); $x->c(); }
+"#,
+    )]);
+    let told = change::audit(&project::load(&r.0, None));
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("a.php:22"), "{told:?}");
+}
+
+#[test]
+fn several_classes_in_a_file_of_a_class_map() {
+    let r = Repo::with(&[
+        ("composer.json", r#"{"name":"a/b","require":{"c/d":"*"},"autoload":{"psr-4":{"Acme\\":"src/"}}}"#),
+        ("vendor/c/d/composer.json", r#"{"name":"c/d","autoload":{"classmap":["src/"],"psr-4":{"Acme\\":"src/"}}}"#),
+        ("vendor/c/d/src/exceptions.php", "<?php\nnamespace Acme;\nclass Wrong extends \\Exception {}\nenum Site { case A; }\n"),
+        (
+            "src/A.php",
+            "<?php\nnamespace Acme;\nclass A {\n    private Site $s = Site::A;\n    function a() { throw new Wrong('x'); }\n    function b() { throw new Wrogn('x'); }\n}\n",
+        ),
+    ]);
+    let told = change::audit(&project::load(&r.0, None));
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("src/A.php:6"), "{told:?}");
+}
+
+#[test]
+fn parts_of_a_project_in_packages_of_their_own() {
+    let r = Repo::with(&[
+        ("composer.json", r#"{"name":"a/b","autoload":{"psr-4":{"Acme\\":"src/"}}}"#),
+        (
+            "src/All.php",
+            "<?php\nnamespace Acme;\nclass All {\n    const L = [Bridge\\A\\F::class, Bridge\\B\\F::class, Bridge\\C\\F::class, Bridge\\D\\F::class];\n    function a() { return new Nothing(); }\n}\n",
+        ),
+        ("tests/Fixtures/view.html.php", "<?php echo new Message('x'); ?>\n"),
+    ]);
+    let told = change::audit(&project::load(&r.0, None));
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("src/All.php:5"), "{told:?}");
+}

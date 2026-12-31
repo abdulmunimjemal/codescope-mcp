@@ -91,6 +91,8 @@ struct World<'g> {
     /// The project lives in something bigger that is not here, such as WordPress: names from
     /// outside of these kinds are often not found.
     strange: [bool; 3],
+    /// Parts of the project's namespace are in packages of their own.
+    split: bool,
 }
 
 fn php(f: &File) -> Option<&Php> {
@@ -144,6 +146,7 @@ impl<'g> World<'g> {
                 .map(|n| name(n))
                 .collect(),
             strange: [false; 3],
+            split: false,
         };
         let all = || files.iter().enumerate().filter_map(|(i, f)| Some((i as u32, php(f)?)));
         for (i, n) in all() {
@@ -179,9 +182,14 @@ impl<'g> World<'g> {
             }
         }
         let mut lost: [FxHashMap<u64, FxHashSet<u32>>; 3] = Default::default();
+        let mut apart: FxHashSet<u64> = FxHashSet::default();
         for (i, n) in all().take_while(|f| (f.0 as usize) < own) {
             let mut gone: Vec<u64> = vec![];
             let mut missed = |k: u64| {
+                let space = n.names.get(&k).and_then(|n| n.rsplit_once('\\')).map(|s| name(&s.0.to_ascii_lowercase()));
+                if space.is_some_and(|s| !w.spaces.contains(&s)) && w.class(i, k).is_none() && !w.asked.contains(&k) && w.of_ours(n, k) {
+                    apart.insert(k);
+                }
                 if w.class(i, k).is_none() && !w.asked.contains(&k) && !n.names.get(&k).is_some_and(|n| n.contains('\\')) {
                     gone.push(k);
                 }
@@ -205,7 +213,14 @@ impl<'g> World<'g> {
         }
         // Many of them, or the same in many files.
         w.strange = lost.map(|l| l.len() > 5 || l.values().any(|files| files.len() > 2));
+        w.split = apart.len() > 3;
         w
+    }
+
+    /// Is the name below one that `composer.json` says is of this project?
+    fn of_ours(&self, n: &Php, k: u64) -> bool {
+        let low = n.names.get(&k).map(|n| n.to_ascii_lowercase()).unwrap_or_default();
+        self.unit.is_some_and(|u| u.ours.iter().any(|p| !p.is_empty() && low.starts_with(p.as_str())))
     }
 
     fn nom(&self, f: u32) -> &'g Php {
@@ -296,6 +311,7 @@ impl<'g> World<'g> {
         let (ours, theirs) = self.unit.map_or((None, None), |u| (longest(&u.ours), longest(&u.theirs)));
         let here = self.spaces.contains(&name(space));
         match (ours.filter(|n| *n > 0), theirs) {
+            (Some(_), _) if self.split && !here => false,
             // `App\Foo` may be of a package that is not installed, unless some of `App` is ours.
             (Some(_), _) if !all_here => here,
             (Some(a), Some(b)) => a >= b,
@@ -344,6 +360,12 @@ pub fn link(files: &[File], own: usize, out: &mut Links) {
             let work = || Eval::new(&w).file(*f, &mut l);
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).is_err() {
                 l.failed.push(*f);
+            }
+            // What tests read as a sample may name what is nowhere.
+            let path = &files[*f as usize].path;
+            let sample = |d: &str| matches!(d.to_ascii_lowercase().as_str(), "fixtures" | "_fixtures" | "fixture" | "_files" | "stubs");
+            if crate::extract::is_test_path(path) && path.split('/').any(sample) {
+                l.inherited.append(&mut l.undeclared);
             }
             l
         })
@@ -1539,6 +1561,23 @@ impl<'w, 'g> Eval<'w, 'g> {
                 V::Never => V::Never,
                 _ => self.ex(f, *o),
             },
+            E::Handed(o, call, i) => {
+                let r = match n.exs[*call as usize] {
+                    E::Call(a, b, c) => Some(R::Fun(a, b, c)),
+                    E::Method(o, m, c) if w.givers.contains(&m) => Some(R::Method(o, m, c)),
+                    E::SMethod(o, m, c) if w.givers.contains(&m) => Some(R::SMethod(o, m, c)),
+                    _ => None,
+                };
+                let taken = r.is_some_and(|r| match self.callee(f, r) {
+                    Some(g) => {
+                        let ps = &w.fun_at(g).params;
+                        ps.get(*i as usize).or(ps.last().filter(|p| p.rest)).is_some_and(|p| p.by_ref)
+                    }
+                    // Of a method with such a name, not of a function nobody knows.
+                    None => !matches!(r, R::Fun(..)),
+                });
+                if taken { V::Unknown } else { self.ex(f, *o) }
+            }
             E::Known(a, b) => match self.ex(f, *a) {
                 V::Unknown | V::Plain => self.ex(f, *b),
                 v => v,
@@ -1832,6 +1871,8 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     fn each(&mut self, v: &V) -> V {
         match v {
+            // Nothing was in it, and something may have been put there.
+            V::Array(v) if **v == V::Never => V::Unknown,
             V::Array(v) => (**v).clone(),
             V::Any(vs) => {
                 let all = vs.iter().filter(|v| **v != V::Plain).map(|v| self.each(v)).collect();

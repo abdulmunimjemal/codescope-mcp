@@ -159,7 +159,9 @@ a list made of the stubs in php-src.
 - `__call`, `__get`, `$object->$name`, facades and containers hide what is meant. It is silent there,
   and lists texts such as `[$this, 'save']` as possible uses.
 - An argument too many is told where the call was right before: PHP itself passes over it.
-- When packages are not installed, a class that may be theirs is not said to be missing.
+- When packages are not installed, or more than one version of one will do (`^2 || ^3`), a class
+  that may be theirs is not said to be missing.
+- A class whose file or namespace no longer fits what Composer looks for is told.
 - A function whose name stands in a text, such as a WordPress hook, is listed as a possible use.
   Services, routes and events that a framework finds by other names are not followed.
 

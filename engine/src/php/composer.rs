@@ -17,6 +17,8 @@ pub struct Kept {
     stems: Mutex<FxHashMap<PathBuf, Arc<Stems>>>,
     /// Name of a function -> the files in a `vendor` folder that declare one.
     makers: Mutex<FxHashMap<PathBuf, Arc<Stems>>>,
+    /// Name of a class -> the files in a folder that have one.
+    holders: Mutex<FxHashMap<PathBuf, Arc<Stems>>>,
 }
 
 /// Name of a file without its end -> the files.
@@ -195,6 +197,7 @@ pub fn add(root: &Path, files: &[File], disk: &Disk, kept: &Kept) -> Vec<(String
         let mut next: Vec<PathBuf> = theirs.files.iter().chain(&ours.files).cloned().collect();
         let mut read = 0;
         let mut gone: Vec<(u64, Str)> = vec![];
+        let mut searched = theirs.classmap.is_empty();
         while (!wanted.is_empty() || !next.is_empty()) && read < MOST {
             for (k, n) in wanted.drain() {
                 gone.push((k, n.clone()));
@@ -216,6 +219,30 @@ pub fn add(root: &Path, files: &[File], disk: &Disk, kept: &Kept) -> Vec<(String
                     wanted.extend(n.names.iter().filter(|(k, _)| !known.contains(k)).map(|(k, n)| (*k, n.clone())));
                 }
                 out.push((slashed(p.strip_prefix(root).unwrap_or(&p)).into_owned(), facts));
+            }
+            // Composer reads the files of a class map, and one may have many: `exceptions.php`.
+            if !searched && next.is_empty() && wanted.is_empty() {
+                searched = true;
+                let mut lost: FxHashSet<String> = FxHashSet::default();
+                for n in files.iter().filter_map(|f| f.facts.php.as_deref()) {
+                    let keys = n.refs.iter().filter_map(|r| match r {
+                        R::Class(k, _) => Some(k),
+                        R::New(e, _) => {
+                            if let E::Class(k) = &n.exs[*e as usize] {
+                                Some(k)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    });
+                    let names = keys.filter(|k| !real.contains(k)).filter_map(|k| n.names.get(k));
+                    lost.extend(names.map(|n| n.rsplit('\\').next().unwrap_or(n).to_ascii_lowercase()));
+                }
+                if !lost.is_empty() {
+                    let all: Vec<Arc<Stems>> = theirs.classmap.iter().map(|d| holders(d, kept)).collect();
+                    next.extend(lost.iter().flat_map(|n| all.iter().filter_map(move |m| m.get(n))).flatten().cloned());
+                }
             }
         }
         // `require` in a library brings functions that nothing says are there.
@@ -258,6 +285,44 @@ pub fn add(root: &Path, files: &[File], disk: &Disk, kept: &Kept) -> Vec<(String
         let n = Php { unit: Some(unit), ..Php::default() };
         out.push(("composer.json".into(), Arc::new(FileFacts { php: Some(Box::new(n)), ..FileFacts::default() })));
     }
+    out
+}
+
+/// The classes in the files of `dir` that have another name than their file, by their text.
+fn holders(dir: &Path, kept: &Kept) -> Arc<Stems> {
+    if let Some(s) = kept.holders.lock().expect("holders").get(dir) {
+        return s.clone();
+    }
+    let all = stems(dir, kept);
+    let all: Vec<(&String, &PathBuf)> = all.iter().flat_map(|(n, l)| l.iter().map(move |p| (n, p))).collect();
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let found = all.into_par_iter().map(|(stem, p)| {
+        let t = std::fs::read(p).unwrap_or_default();
+        let t = String::from_utf8_lossy(&t);
+        let mut names = vec![];
+        for w in ["class ", "interface ", "trait ", "enum "] {
+            for (i, m) in t.match_indices(w).filter(|(i, _)| !t[..*i].ends_with(word)) {
+                let rest = t[i + m.len()..].trim_start();
+                let n = rest[..rest.find(|c| !word(c)).unwrap_or(rest.len())].to_ascii_lowercase();
+                if !n.is_empty() && n != *stem {
+                    names.push(n);
+                }
+            }
+        }
+        (p, names)
+    });
+    let mut out = Stems::default();
+    for (p, names) in found.collect::<Vec<_>>() {
+        for n in names {
+            let l = out.entry(n).or_default();
+            // A word such as "is" follows "class" in many comments.
+            if l.len() < 20 && l.last() != Some(p) {
+                l.push(p.clone());
+            }
+        }
+    }
+    let out = Arc::new(out);
+    kept.holders.lock().expect("holders").insert(dir.to_path_buf(), out.clone());
     out
 }
 
