@@ -159,7 +159,9 @@ impl Walk<'_> {
             || self.toks[i].k == K::Str
         {
             // `const X: T`, `extern crate`, `extern {`
-            if self.say(i) == "const" && self.say(i + 1) != "impl" && (matches!(self.toks[i + 1].k, K::Raw) || matches!(self.say(i + 2), ":"))
+            if self.say(i) == "const"
+                && self.say(i + 1) != "impl"
+                && (matches!(self.toks[i + 1].k, K::Raw) || matches!(self.say(i + 2), ":"))
                 || self.say(i + 1) == "crate"
             {
                 break;

@@ -278,7 +278,7 @@ fn implements(inf: &mut Infer, found: &mut Found, f: u32, base: ModId, i: Ix, im
     let What::Trait { items, .. } = &to.what else { return };
     let there = w.rs(of.file);
     let gid = |x: It| w.item(x).def.map(|def| Gid { file: x.file, def });
-    let firm = !im.open && im.makers.is_empty() && !to.open;
+    let firm = !im.open && !to.open;
     let kind = |x: &Item| match x.what {
         What::Fn(_) => 0,
         What::Alias { .. } => 1,
@@ -338,9 +338,10 @@ fn implements(inf: &mut Infer, found: &mut Found, f: u32, base: ModId, i: Ix, im
             What::Const { ex, .. } => ex.is_none() && w.is_own(of.file),
             _ => false,
         };
-        let has = im.items.iter().any(|i| r.items[*i as usize].name == x.name);
+        let has = im.items.iter().map(|i| &r.items[*i as usize]).any(|i| i.name == x.name && w.there(f, i.line) != Some(false));
         if needed
             && !has
+            && !w.may_give(f, &im.makers, x.name)
             && w.there(of.file, x.line) == Some(true)
             && let Some(member) = gid(It { file: of.file, ix: *t })
         {

@@ -53,6 +53,8 @@ pub enum Cond {
     #[default]
     Unknown,
     /// `feature = "x"`, by the name of the feature.
+    /// Inside a call of this macro, which takes values if it is a plain one.
+    Macro(Name),
     Feature(Name),
     Not(Box<Cond>),
     Any(Vec<Cond>),
@@ -65,16 +67,28 @@ impl Cond {
         match self {
             Cond::Yes => Some(true),
             Cond::No => Some(false),
-            Cond::Unknown => None,
+            Cond::Unknown | Cond::Macro(_) => None,
             Cond::Feature(n) => has(*n),
             Cond::Not(c) => c.holds(has).map(|x| !x),
             Cond::Any(all) => {
                 let all: Vec<_> = all.iter().map(|c| c.holds(has)).collect();
-                if all.contains(&Some(true)) { Some(true) } else if all.contains(&None) { None } else { Some(false) }
+                if all.contains(&Some(true)) {
+                    Some(true)
+                } else if all.contains(&None) {
+                    None
+                } else {
+                    Some(false)
+                }
             }
             Cond::All(all) => {
                 let all: Vec<_> = all.iter().map(|c| c.holds(has)).collect();
-                if all.contains(&Some(false)) { Some(false) } else if all.contains(&None) { None } else { Some(true) }
+                if all.contains(&Some(false)) {
+                    Some(false)
+                } else if all.contains(&None) {
+                    None
+                } else {
+                    Some(true)
+                }
             }
         }
     }
@@ -187,6 +201,10 @@ pub enum What {
     Macro {
         words: Vec<Name>,
         exported: bool,
+        /// It takes values and nothing else: `($a:expr, $b:expr)`.
+        plain: bool,
+        /// `use a::*;` is in it.
+        globs: bool,
     },
     Crate {
         name: Name,

@@ -4,7 +4,7 @@
 //! Every answer has three ends: found, certainly not there, or unknown. A name is unknown
 //! where a crate has no source here, or a macro may have declared it.
 
-use super::cargo::{Crate, Crates, Sort, below};
+use super::cargo::{Crate, Crates, MAKES, Sort, below};
 use super::*;
 use crate::link::File;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -105,7 +105,11 @@ pub struct World<'a> {
     macros: FxHashMap<(u32, Name), Vec<It>>,
     /// Words that macros of a crate, or what is given to them, may turn into names.
     pub made: FxHashSet<Name>,
-    pub pastes: bool,
+    /// Crates with macros that put names together: `[<get_ $x>]`.
+    pastes: Vec<bool>,
+    pasting: bool,
+    /// Macros that lead to `use a::*;`.
+    globbed: FxHashSet<(u32, Name)>,
     /// Crates with a `mod` whose file is not there.
     pub holes: Vec<bool>,
     /// The same words for each crate.
@@ -151,7 +155,9 @@ impl<'a> World<'a> {
             index: (0..files.len()).map(|_| OnceLock::new()).collect(),
             macros: FxHashMap::default(),
             made: FxHashSet::default(),
-            pastes: false,
+            pastes: vec![false; crates.list.len()],
+            pasting: false,
+            globbed: FxHashSet::default(),
             holes: vec![false; crates.list.len()],
             mades: (0..crates.list.len()).map(|_| OnceLock::new()).collect(),
             feeds: (0..crates.list.len()).map(|_| OnceLock::new()).collect(),
@@ -217,9 +223,31 @@ impl<'a> World<'a> {
             }
             if (i.file as usize) < own {
                 w.made.extend(r.makers.iter().flat_map(|m| &m.words));
-                w.pastes |= r.pastes;
+            }
+            if let Some(p) = w.pastes.get_mut(i.krate as usize) {
+                *p |= r.pastes;
             }
         }
+        w.pasting = w.insts.iter().any(|i| (i.file as usize) < own && w.pasted(i.krate) && w.crates[i.krate as usize].sort == Sort::Lib);
+        // Those that have it, and those that call them.
+        let of = |i: &It| {
+            if let What::Macro { words, globs, .. } = &rs(files, i.file).items[i.ix as usize].what {
+                (&words[..], *globs)
+            } else {
+                (&[][..], false)
+            }
+        };
+        let own_ones: Vec<_> = w.macros.iter().filter(|(_, v)| v.iter().any(|i| (i.file as usize) < own)).collect();
+        let mut on: FxHashSet<(u32, Name)> = own_ones.iter().filter(|(_, v)| v.iter().any(|i| of(i).1)).map(|x| *x.0).collect();
+        let mut had = 0;
+        while on.len() > had {
+            had = on.len();
+            let more =
+                own_ones.iter().filter(|(k, v)| !on.contains(k) && v.iter().any(|i| of(i).0.iter().any(|n| on.contains(&(k.0, *n)))));
+            let more: Vec<_> = more.map(|x| *x.0).collect();
+            on.extend(more);
+        }
+        w.globbed = on;
         w.lost.sort_unstable();
         w.lost.dedup();
         w
@@ -342,10 +370,40 @@ impl<'a> World<'a> {
             .is_some_and(|c| c.sort == Sort::Std)
     }
 
-    /// May a macro in the crate of file `f` have declared `n`?
+    /// May one of these macro calls declare `n`? Only macros of the same crate can be looked into.
+    pub fn may_give(&self, f: u32, makers: &[Ix], n: Name) -> bool {
+        let (c, r) = (self.krate_of(f), self.rs(f));
+        let made = |d: u32, n: Name| self.crates.get(d as usize).is_some_and(|c| c.sort != Sort::Std) && self.macros.contains_key(&(d, n));
+        let far = |n: Name| self.crates[c as usize].deps.iter().any(|(by, d)| d.map_or(*by == n, |d| made(d, n) || d == MAKES && *by == n));
+        let mut todo = vec![];
+        for m in makers.iter().map(|m| &r.makers[*m as usize]) {
+            let Some(last) = r.paths[m.path as usize].segs.last().filter(|s| self.macros.contains_key(&(c, s.name))) else { return true };
+            if m.words.contains(&n) {
+                return true;
+            }
+            todo.push(last.name);
+        }
+        let mut had = FxHashSet::default();
+        while let Some(m) = todo.pop() {
+            if !had.insert(m) {
+                continue;
+            }
+            for i in self.macros.get(&(c, m)).into_iter().flatten() {
+                let What::Macro { words, .. } = &self.item(*i).what else { return true };
+                if words.iter().any(|w| *w == n || far(*w)) {
+                    return true;
+                }
+                todo.extend(words.iter().filter(|w| self.macros.contains_key(&(c, **w))));
+            }
+        }
+        self.pasted(c) && !makers.is_empty()
+    }
+
     /// Was this type given to a macro that may do anything with it? `bitflags! { impl Flags: u8 { .. } }`
     pub fn is_fed(&self, i: It) -> bool {
-        let Some(c) = self.of_file[i.file as usize].first().map(|i| self.insts[*i as usize].krate).filter(|c| *c != NO) else { return true };
+        let Some(c) = self.of_file[i.file as usize].first().map(|i| self.insts[*i as usize].krate).filter(|c| *c != NO) else {
+            return true;
+        };
         if self.is_std(i.file) {
             return false;
         }
@@ -363,6 +421,15 @@ impl<'a> World<'a> {
         all.contains(&self.item(i).name)
     }
 
+    pub fn pasted(&self, krate: u32) -> bool {
+        self.pastes.get(krate as usize) == Some(&true)
+    }
+
+    /// The same for all of the project: what a library declares can be used anywhere.
+    pub fn is_pasted(&self, f: u32) -> bool {
+        self.pasted(self.krate_of(f)) || self.pasting
+    }
+
     pub fn krate_of(&self, f: u32) -> u32 {
         self.of_file[f as usize].first().map_or(NO, |i| self.insts[*i as usize].krate)
     }
@@ -372,6 +439,7 @@ impl<'a> World<'a> {
         self.of_file[f as usize].first().is_some_and(|i| self.holes.get(self.insts[*i as usize].krate as usize) == Some(&true))
     }
 
+    /// May a macro in the crate of file `f` have declared `n`?
     pub fn is_made_in(&self, f: u32, n: Name) -> bool {
         let Some(c) = self.of_file[f as usize].first().map(|i| self.insts[*i as usize].krate).filter(|c| *c != NO) else { return true };
         if self.is_std(f) {
@@ -388,21 +456,36 @@ impl<'a> World<'a> {
             }
             out
         });
-        all.contains(&n)
+        all.contains(&n) || self.pasted(c)
     }
 
     /// Is this line of file `f` part of the usual build on this machine? `None`: who knows.
     pub fn there(&self, f: u32, line: u32) -> Option<bool> {
         let mut out = self.dim.get(&f).copied().unwrap_or(Some(true));
-        let on = self.of_file[f as usize].first().and_then(|i| self.crates.get(self.insts[*i as usize].krate as usize)).and_then(|c| c.features.as_ref());
+        let on = self.of_file[f as usize]
+            .first()
+            .and_then(|i| self.crates.get(self.insts[*i as usize].krate as usize))
+            .and_then(|c| c.features.as_ref());
         for d in self.rs(f).dim.iter().filter(|d| (d.0..=d.1).contains(&line)) {
-            match (d.2.holds(&|n| on.map(|on| on.contains(&n))), out) {
+            let holds = match d.2 {
+                Cond::Macro(n) => self.is_plain_macro(f, n).then_some(true),
+                _ => d.2.holds(&|n| on.map(|on| on.contains(&n))),
+            };
+            match (holds, out) {
                 (Some(false), _) => return Some(false),
                 (None, Some(true)) => out = None,
                 _ => {}
             }
         }
         out
+    }
+
+    /// Does what is called so in file `f` take values and nothing else?
+    pub fn is_plain_macro(&self, f: u32, n: Name) -> bool {
+        let Some(c) = self.of_file[f as usize].first().map(|i| self.insts[*i as usize].krate) else { return false };
+        let deps = self.crates.get(c as usize).into_iter().flat_map(|c| &c.deps).filter_map(|d| d.1);
+        let Some(all) = [c].into_iter().chain(deps).find_map(|c| self.macros.get(&(c, n))) else { return false };
+        all.iter().all(|m| matches!(self.item(*m).what, What::Macro { plain: true, .. }))
     }
 
     pub fn is_own(&self, f: u32) -> bool {
@@ -724,13 +807,17 @@ impl<'w, 'a> Names<'w, 'a> {
         let many = uses.len() + out.all.len() > 1;
         for u in uses {
             let us = &r.uses[*u as usize];
-            let line = || r.paths[us.path as usize].segs.last().and_then(|s| w.files[f as usize].facts.refs.get(s.rf as usize)).map(|r| r.line);
-            if many && us.dim && line().is_some_and(|l| w.there(f, l) == Some(false)) {
+            if many && us.dim && self.line_of(f, us).is_some_and(|l| w.there(f, l) == Some(false)) {
                 continue;
             }
             self.imported(m, *u, ns, &mut out);
         }
         out
+    }
+
+    fn line_of(&self, f: u32, us: &Use) -> Option<u32> {
+        let last = self.w.rs(f).paths[us.path as usize].segs.last()?;
+        self.w.files[f as usize].facts.refs.get(last.rf as usize).map(|r| r.line)
     }
 
     /// May a macro called in `m` declare `n`?
@@ -757,7 +844,8 @@ impl<'w, 'a> Names<'w, 'a> {
             let known = self.macro_named(m, last);
             last == name("include")
                 || known.is_empty()
-                || w.pastes
+                || w.pasted(inst.krate)
+                || w.globbed.contains(&(inst.krate, last))
                 || known.iter().any(|k| matches!(&w.item(*k).what, What::Macro { words, .. } if words.contains(&n)))
         })
     }
@@ -1079,7 +1167,9 @@ impl<'w, 'a> Names<'w, 'a> {
         }
         for u in &scope.uses {
             let us = &r.uses[*u as usize];
-            if !w.sees(w.see(m, us.vis), from) {
+            if !w.sees(w.see(m, us.vis), from)
+                || us.dim && self.line_of(inst.file, us).is_some_and(|l| w.there(inst.file, l) == Some(false))
+            {
                 continue;
             }
             let Some(end) = self.following(m, *u, || self.walk(m, &r.paths[us.path as usize], Ns::Type, true).end) else { continue };

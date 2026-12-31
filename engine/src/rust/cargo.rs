@@ -7,6 +7,7 @@ use crate::disk::{Disk, slashed};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -204,8 +205,15 @@ pub fn read(root: &Path, own: &[&str], disk: &Disk, kept: &Kept) -> (Crates, Vec
         let v = manifests.iter().find(|m| m.0 == c.dir).and_then(|m| m.1.get("lib"));
         v.is_some_and(|l| l.get("proc-macro").or(l.get("proc_macro")) == Some(&Value::Bool(true)))
     };
-    libs.extend(out.list.iter().enumerate().filter(|(_, c)| c.sort == Sort::Lib).map(|(i, c)| (c.dir.clone(), if makes(c) { MAKES } else { i as u32 })));
-    let mut store = Store { root, disk, kept, places: places(), crates: FxHashMap::default(), files: vec![], shown: FxHashSet::default() };
+    libs.extend(
+        out.list
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.sort == Sort::Lib)
+            .map(|(i, c)| (c.dir.clone(), if makes(c) { MAKES } else { i as u32 })),
+    );
+    let mut store =
+        Store { root, disk, kept, places: places(), crates: FxHashMap::default(), files: vec![], shown: FxHashSet::default(), lock: None };
     let mut locks: FxHashMap<String, Option<Arc<Lock>>> = FxHashMap::default();
     for (c, m) in found {
         let (dir, v) = &manifests[m];
@@ -228,6 +236,7 @@ pub fn read(root: &Path, own: &[&str], disk: &Disk, kept: &Kept) -> (Crates, Vec
                 None => {
                     let package = d.get("package").and_then(Value::as_str).unwrap_or(&n);
                     // One of this workspace, by version alone.
+                    store.lock = lock.clone();
                     store.find(package, d, lock.as_deref()).and_then(|at| store.add(at, &mut out, 0))
                 }
             };
@@ -372,6 +381,8 @@ struct Store<'a> {
     places: Vec<PathBuf>,
     crates: FxHashMap<PathBuf, Option<u32>>,
     files: Vec<(String, Arc<FileFacts>)>,
+    /// Of the package whose dependencies are looked for.
+    lock: Option<Arc<Lock>>,
     shown: FxHashSet<Name>,
 }
 
@@ -470,7 +481,7 @@ impl Store<'_> {
             let id = ident(&n);
             let to = if deep < 6 && dep.passes.contains(&id) {
                 let package = d.get("package").and_then(Value::as_str).unwrap_or(&n).to_string();
-                self.find(&package, &d, None).and_then(|p| self.add(p, out, deep + 1))
+                self.find(&package, &d, self.lock.clone().as_deref()).and_then(|p| self.add(p, out, deep + 1))
             } else {
                 None
             };
@@ -503,6 +514,7 @@ fn load(at: &Path) -> Option<Dep> {
                 }
                 let text = std::fs::read(p).ok()?;
                 let text = String::from_utf8_lossy(&text);
+                let text = if *p == root { written_out(&text, dir) } else { text };
                 let facts = std::panic::catch_unwind(|| parse::read(&text, true).fit()).ok()?;
                 Some((p.clone(), dir.clone(), Arc::new(facts)))
             })
@@ -525,6 +537,25 @@ fn load(at: &Path) -> Option<Dep> {
         }
     }
     (!files.is_empty()).then_some(Dep { manifest, root, files, passes })
+}
+
+/// `crate_root!();` with what the macro stands for put in its place: serde has all of itself in one.
+fn written_out<'a>(text: &'a str, dir: &Path) -> Cow<'a, str> {
+    let call = |l: &'a str| l.strip_suffix("!();").filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+    let Some(n) = text.lines().find_map(call) else { return text.into() };
+    let body = |text: &str| -> Option<String> {
+        let from = text.find(&format!("macro_rules! {n} {{"))?;
+        let text = &text[from..];
+        let toks = lex::lex(text).toks;
+        // `macro_rules`, `!`, the name, `{`, `(`, `)`, `=>`, `{`
+        let open = toks.iter().enumerate().skip(6).take(3).find(|(_, t)| t.k == lex::K::Open(b'{'))?.0;
+        if toks[4].k != lex::K::Open(b'(') || toks[4].pair != 5 {
+            return None;
+        }
+        Some(text[toks[open].end as usize..toks[toks[open].pair as usize].at as usize].to_string())
+    };
+    let body = body(text).or_else(|| body(&std::fs::read_to_string(dir.join(format!("{n}.rs"))).ok()?));
+    body.map_or(text.into(), |b| text.replacen(&format!("{n}!();"), &b, 1).into())
 }
 
 /// Where `mod x;` may lead, and the folder for the `mod`s in it. `dir` is that of the file at `at`.

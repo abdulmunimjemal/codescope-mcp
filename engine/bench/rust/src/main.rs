@@ -288,6 +288,8 @@ impl Bench {
                             s = &s["expansion"]["span"];
                         }
                         let at = (s["file_name"].as_str().unwrap_or("").to_string(), s["line_start"].as_u64().unwrap_or(0) as u32);
+                        // A wrong count is shown at the parameters, which may stand below the name.
+                        let at = if code == "E0050" { (at.0.clone(), self.head(&at.0, at.1)) } else { at };
                         let all = errors.entry(at).or_default();
                         let e = Err { code: code.clone(), text: text.clone() };
                         if !all.contains(&e) {
@@ -299,6 +301,13 @@ impl Bench {
             }
         }
         (errors, seen)
+    }
+
+    /// The line with the `fn` that the parameters on this line belong to.
+    fn head(&self, file: &str, line: u32) -> u32 {
+        let text = std::fs::read_to_string(self.root.join(file)).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().take(line as usize).collect();
+        lines.iter().rposition(|l| l.contains("fn ")).map_or(line, |i| i as u32 + 1)
     }
 
     fn rel(&self, p: &str) -> Option<String> {

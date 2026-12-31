@@ -519,7 +519,9 @@ impl<'s> P<'s> {
             "test" | "debug_assertions" | "true" | "panic" => Cond::Yes,
             "unix" => of(cfg!(unix)),
             "windows" => of(cfg!(windows)),
-            "miri" | "loom" | "docsrs" | "doc" | "doctest" | "false" | "tokio_unstable" | "fuzzing" | "coverage" | "coverage_nightly" => Cond::No,
+            "miri" | "loom" | "docsrs" | "doc" | "doctest" | "false" | "tokio_unstable" | "fuzzing" | "coverage" | "coverage_nightly" => {
+                Cond::No
+            }
             _ => Cond::Unknown,
         }
     }
@@ -1386,6 +1388,39 @@ impl<'s> P<'s> {
         }
     }
 
+    /// Do all forms of a macro, from here to `end`, take values only?
+    fn is_plain_macro(&self, mut i: usize, end: usize) -> bool {
+        let mut forms = 0;
+        while i < end {
+            let K::Open(_) = self.toks[i].k else { return false };
+            let close = self.toks[i].pair as usize;
+            let mut j = i + 1;
+            while j < close {
+                match self.toks[j].k {
+                    // `$x:expr`, `$(`
+                    K::P(b'$') if matches!(self.toks[j + 1].k, K::Open(_)) => j += 2,
+                    K::P(b'$')
+                        if j + 3 < close + 1 && self.toks[j + 2].k == K::P(b':') && self.say(self.toks[j + 3]).starts_with("expr") =>
+                    {
+                        j += 4
+                    }
+                    K::P(b',' | b';' | b'?' | b'*' | b'+') | K::Close(_) => j += 1,
+                    _ => return false,
+                }
+            }
+            forms += 1;
+            i = close + 3;
+            if i >= end || !matches!(self.toks[i].k, K::Open(_)) {
+                return false;
+            }
+            i = self.toks[i].pair as usize + 1;
+            if i < end && self.toks[i].k == K::P(b';') {
+                i += 1;
+            }
+        }
+        forms > 0
+    }
+
     fn macro_def(&mut self, a: &Attrs, t: Tok, vis: Vis) -> Ok_<()> {
         let K::Open(c) = self.t().k else { return self.fail() };
         let end = self.t().pair as usize;
@@ -1395,7 +1430,11 @@ impl<'s> P<'s> {
             && words.iter().any(|w| matches!(*w, n if n == name("paste") || n == name("paste_item")));
         words.sort_unstable();
         words.dedup();
-        let i = self.add(t, Kind::Function, a, vis, What::Macro { words, exported: a.exported }, Owner::None);
+        let plain = self.is_plain_macro(self.i + 1, end);
+        let all = &self.toks[self.i..end.min(self.toks.len())];
+        let globs =
+            words.contains(&name("use")) && all.windows(3).any(|w| (w[0].k, w[1].k, w[2].k) == (K::P(b':'), K::P(b'*'), K::P(b';')));
+        let i = self.add(t, Kind::Function, a, vis, What::Macro { words, exported: a.exported, plain, globs }, Owner::None);
         let d = self.r.items[i as usize].def.expect("just added");
         self.body_at(d);
         // Its words are used, though what for depends on who calls it.
@@ -1559,12 +1598,19 @@ impl<'s> P<'s> {
         let K::Open(c) = self.t().k else { return self.fail() };
         let end = self.t().pair as usize;
         let start = self.i;
+        let mut listed = false;
         let known = match last {
             n if n == name("thread_local") || n == name("lazy_static") => self.attempt(|p| p.statics(a, end)).is_some(),
             n if n == name("bitflags") => self.attempt(|p| p.bitflags(a, end)).is_some(),
             // `cfg_if! { if #[cfg(unix)] { mod a; } else { mod b; } }`
             n if n == name("cfg_if") => self.attempt(|p| p.either(own, end)).is_some(),
-            _ => false,
+            _ => {
+                // `cfg_net! { mod tcp; }`: if it reads as items, most likely they are, with something done to them.
+                if c == b'{' && !matches!(own, Owner::Trait(_)) {
+                    listed = self.attempt(|p| p.handed_on(own, end)).is_some();
+                }
+                false
+            }
         };
         if !known {
             self.i = start;
@@ -1576,7 +1622,9 @@ impl<'s> P<'s> {
                 Owner::Trait(i) => self.r.items[i as usize].open = true,
                 Owner::None => self.r.scopes[self.scope as usize].makers.push(m),
             }
-            self.words_in(start + 1, end);
+            if !listed {
+                self.words_in(start + 1, end);
+            }
         } else {
             self.r.loose.push(path);
         }
@@ -1710,6 +1758,24 @@ impl<'s> P<'s> {
             self.ends(d);
         }
         if self.i == end { Ok(()) } else { Err(()) }
+    }
+
+    /// Items given to a macro nobody here knows.
+    fn handed_on(&mut self, own: Owner, end: usize) -> Ok_<()> {
+        let first = self.t().line;
+        self.i += 1;
+        let (n, u, m) = (self.r.items.len(), self.r.uses.len(), self.r.impls.len());
+        while self.i < end {
+            self.item(own)?;
+        }
+        if self.r.items.len() + self.r.uses.len() + self.r.impls.len() == n + u + m {
+            return Err(());
+        }
+        self.r.items[n..].iter_mut().for_each(|i| (i.dim, i.open) = (true, true));
+        self.r.uses[u..].iter_mut().for_each(|i| i.dim = true);
+        self.r.impls[m..].iter_mut().for_each(|i| (i.dim, i.open) = (true, true));
+        self.r.dim.push((first, self.toks[end].line, Cond::Unknown));
+        Ok(())
     }
 
     /// Both sides of `cfg_if!`, each only for some builds.
@@ -2888,6 +2954,17 @@ impl<'s> P<'s> {
             {
                 return go_on(self, E::Mac(k, all.into(), path));
             }
+            // `tri!(x)`, `try!(x)`: what `x?` is.
+            if matches!(last, "tri" | "try" | "r#try")
+                && let Some(e) = self.attempt(|p| {
+                    let e = p.expr()?;
+                    p.eat_sign(",");
+                    if p.i == end { Ok(e) } else { Err(()) }
+                })
+            {
+                self.r.loose.push(path);
+                return go_on(self, E::Try(e));
+            }
             if last == "vec"
                 && let Some((all, n)) = self.attempt(|p| {
                     let r = p.elements(end)?;
@@ -2915,7 +2992,8 @@ impl<'s> P<'s> {
             }
         }
         // Nothing is wrong in here as far as anybody can tell.
-        self.r.dim.push((self.toks[start].line, self.toks[end.min(self.toks.len() - 1)].line, Cond::Unknown));
+        let named = self.r.paths[path as usize].segs.last().map_or(0, |s| s.name);
+        self.r.dim.push((self.toks[start].line, self.toks[end.min(self.toks.len() - 1)].line, Cond::Macro(named)));
         // It may read as expressions, and then most likely they are.
         if let Some(all) = self.attempt(|p| p.macro_args(end, None)) {
             self.i = (end + 1).min(self.toks.len() - 1);
