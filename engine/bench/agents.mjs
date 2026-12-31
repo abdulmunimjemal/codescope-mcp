@@ -10,7 +10,7 @@
 // Patches are applied and read. Nothing of them is run.
 import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, join, resolve } from "node:path";
 
 const rows = (f) => readFileSync(f, "utf8").split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
 
@@ -37,7 +37,7 @@ function runs(dir) {
 
 function run(bin, dir, out, part = "0/1") {
   const [k, of] = part.split("/").map(Number);
-  const git = (at, args, input) => spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false", "-C", at, ...args], { input, encoding: "utf8", maxBuffer: 1 << 29 });
+  const git = (at, args) => spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.autocrlf=false", "-C", at, ...args], { encoding: "utf8", maxBuffer: 1 << 29, timeout: 120_000 });
   const agents = runs(dir), file = `${out}.${k}`;
   writeFileSync(file, "");
   mkdirSync(join(dir, "work"), { recursive: true });
@@ -50,7 +50,8 @@ function run(bin, dir, out, part = "0/1") {
       const p = patches.get(t.id);
       if (!p?.trim() || !(t.id in ok)) continue;
       if (!seen.has(p)) {
-        const v = { applied: git(at, ["apply", "--whitespace=nowarn", "-"], p.endsWith("\n") ? p : p + "\n").status === 0 };
+        writeFileSync(`${file}.patch`, p.endsWith("\n") ? p : p + "\n");
+        const v = { applied: git(at, ["apply", "--whitespace=nowarn", resolve(`${file}.patch`)]).status === 0 };
         if (v.applied) {
           const c = spawnSync(bin, ["check", "--json", "--root", at], { encoding: "utf8", maxBuffer: 1 << 29 });
           try {
