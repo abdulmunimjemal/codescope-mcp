@@ -161,6 +161,13 @@ static PY_STD: std::sync::LazyLock<FxHashMap<Name, FxHashSet<Name>>> = std::sync
         .collect()
 });
 
+/// Python: `module.Class` -> what it has in fact, though the description of the library
+/// says nothing of it. Written by `bench/py-unsaid.py`.
+static PY_UNSAID: std::sync::LazyLock<FxHashMap<&str, FxHashSet<Name>>> = std::sync::LazyLock::new(|| {
+    let lines = include_str!("py_unsaid.txt").lines();
+    lines.filter_map(|l| l.split_once(' ')).map(|(c, names)| (c, names.split(' ').map(nm).collect())).collect()
+});
+
 /// `(os, path, os.path)`: the standard modules inside standard modules.
 static PY_PARTS: std::sync::LazyLock<Vec<(&str, Name, &str)>> = std::sync::LazyLock::new(|| {
     let whole = include_str!("py_std.txt").lines().filter_map(|l| l.split(' ').next());
@@ -3745,7 +3752,13 @@ impl<'g, 'a> Eval<'g, 'a> {
             let facts = self.facts(c.file);
             let k = facts.classes.get(&c.def);
             // What a library keeps to itself is not in its description.
-            if is_hidden(name) && !self.any_stored && self.files[c.file as usize].path.ends_with(".pyi") {
+            let path = &self.files[c.file as usize].path;
+            if is_hidden(name) && !self.any_stored && path.ends_with(".pyi") {
+                return false;
+            }
+            if let Some(m) = crate::outside::std_name(path)
+                && PY_UNSAID.get(&*format!("{m}.{}", self.def(c).name)).is_some_and(|n| n.contains(&name))
+            {
                 return false;
             }
             if self.is_odd(c)
@@ -3853,12 +3866,15 @@ impl<'g, 'a> Eval<'g, 'a> {
                     // A mixin uses what the classes it is mixed into have, and a test
                     // knows which subclass it was given.
                     let in_test = crate::extract::is_test_path(&self.files[f as usize].path);
-                    if !self.any_stored && (matches!(facts.exs[o as usize], Ex::This(_) | Ex::Super(_)) || in_test) {
+                    let on_self = matches!(facts.exs[o as usize], Ex::This(_) | Ex::Super(_));
+                    if !self.any_stored {
                         let v = self.ex(f, o);
                         let vs = if let N::Union(u) = v.0 { u } else { std::slice::from_ref(self.arena.alloc(v)) };
                         let has = |v: &V| match *v.0 {
+                            // What is said to be a `Shape` may well be a `Circle`.
                             N::Inst(g, _) | N::Static(g) | N::Super(g) => self.amb.kin.get(&g).is_some_and(|k| k.contains(&name)),
                             N::Module(_) => false,
+                            _ if !on_self && !in_test => false,
                             _ => self.amb.members.contains(&name),
                         };
                         if vs.iter().any(has) {

@@ -106,6 +106,10 @@ fn read(path: &str, text: &str, outside: bool, stub: bool) -> FileFacts {
             p.member(class, &name, Kind::Property, pos, range);
         }
     }
+    if p.makes_classes {
+        let keys = std::mem::take(&mut p.keys);
+        p.f.stored.extend(keys);
+    }
     p.finish()
 }
 
@@ -187,6 +191,10 @@ struct P<'t> {
     handler: bool,
     /// Fields of the data class being read are given by name from here on.
     by_name_only: bool,
+    /// Text keys of the dictionaries written here, and whether a class is made from one:
+    /// `type("Name", (Base,), {"key": 1})`.
+    keys: FxHashSet<Name>,
+    makes_classes: bool,
     /// Where an `x.__dict__` starts that is only looked at.
     only_read: Option<u32>,
 }
@@ -820,6 +828,8 @@ impl<'t> P<'t> {
                 self.ex(Ex::Array(es.into()))
             }
             Expr::Dict(d) => {
+                let texts = d.items.iter().filter_map(|i| i.key.as_ref()?.as_string_literal_expr());
+                self.keys.extend(texts.map(|t| nm(t.value.to_str())));
                 let ks: Vec<ExId> = d.items.iter().filter_map(|i| i.key.as_ref()).map(|k| self.lower(k)).collect();
                 let vs: Vec<ExId> = d.items.iter().filter(|i| i.key.is_some()).map(|i| self.lower(&i.value)).collect();
                 let k = if ks.is_empty() { UNKNOWN } else { self.one_of(ks) };
@@ -1354,7 +1364,10 @@ impl<'t> P<'t> {
         let any = |ns: &[&str]| names.iter().any(|n| ns.contains(n));
         let imports = any(&["ImportError", "ModuleNotFoundError", "Exception", "BaseException"]);
         let all = any(&["NameError", "AttributeError"]);
-        for s in &t.body {
+        // What is imported in its place is for another version of Python.
+        let instead = t.handlers.iter().flat_map(|ast::ExceptHandler::ExceptHandler(h)| &h.body);
+        let tries = t.body.iter().any(|s| matches!(s, Stmt::Import(_) | Stmt::ImportFrom(_)));
+        for s in t.body.iter().chain(instead.filter(|_| tries && imports)) {
             if all || imports && matches!(s, Stmt::Import(_) | Stmt::ImportFrom(_)) {
                 let (a, b) = (self.line(s.range().start().to_u32()), self.line(s.range().end().to_u32()));
                 self.f.excused.extend(a..=b);
@@ -1943,6 +1956,18 @@ impl<'t> P<'t> {
                 return;
             }
         }
+        // `twin.__class__ = self.__class__`: from here on it is one of those.
+        if a.attr.as_str() == "__class__" {
+            self.open_up(&a.value);
+            if let Expr::Name(n) = &*a.value
+                && let Some((s, _)) = self.find(n.id.as_str())
+            {
+                let one = self.ex(Ex::Call(v, [].into(), [].into()));
+                self.visit_expr(t);
+                self.assign(s, one);
+                return;
+            }
+        }
         self.f.stored.push(nm(a.attr.as_str()));
         self.visit_expr(t);
     }
@@ -2464,6 +2489,7 @@ impl<'t> P<'t> {
                 _ => {}
             },
             ("vars", Some(x)) => self.open_up(x),
+            ("type", Some(_)) => self.makes_classes |= args.len() == 3,
             ("globals", None) => self.f.open = true,
             _ => {}
         }

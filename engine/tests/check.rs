@@ -1753,6 +1753,44 @@ fn python_names_made_when_asked_for() {
 }
 
 #[test]
+fn python_a_twin_made_by_hand() {
+    let text = "class Empty:\n    pass\n\n\nclass Query:\n    def limit(self, n):\n        return n\n\n    def clone(self):\n        twin = Empty()\n        twin.__class__ = self.__class__\n        return twin\n\n    def split(self):\n        return 1\n";
+    let r = Repo::with(&[("query.py", text)]);
+    r.write("query.py", &text.replace("        return 1\n", "        q = self.clone()\n        return q.limit(1)\n"));
+    assert!(!r.check().contains("BROKEN") && !r.check().contains("NO SUCH"), "{}", r.check());
+    r.write("query.py", &text.replace("        return 1\n", "        q = self.clone()\n        return q.limits(1)\n"));
+    assert!(section(&r.check(), "NO SUCH MEMBER").contains("query.py:16"), "{}", r.check());
+}
+
+#[test]
+fn python_members_from_elsewhere() {
+    let text = "from wsgiref.simple_server import ServerHandler\n\n\nclass Shape:\n    def draw(self):\n        return self\n\n\nclass Circle(Shape):\n    labels = []\n\n\nclass Handler(ServerHandler):\n    pass\n\n\ndef find(n) -> Shape:\n    return SHAPES[n]\n\n\ndef made(size):\n    return type('Form', (Shape,), {'size': size})\n";
+    let r = Repo::with(&[("a.py", text)]);
+    r.write(
+        "a.py",
+        &(text
+            .replace("        return self\n", "        return self.size\n")
+            .replace("    pass\n", "    def head(self):\n        return self.environ\n")
+            + "\n\nprint(find(1).labels)\n"),
+    );
+    assert!(!r.check().contains("NO SUCH"), "{}", r.check());
+    r.write(
+        "a.py",
+        &(text
+            .replace("        return self\n", "        return self.sizes\n")
+            .replace("    pass\n", "    def head(self):\n        return self.environs\n")
+            + "\n\nprint(find(1).label)\n"),
+    );
+    let bad = r.check();
+    for line in ["a.py:6", "a.py:15", "a.py:26"] {
+        assert!(section(&bad, "NO SUCH MEMBER").contains(line), "{line} {bad}");
+    }
+    let old = "try:\n    from collections.abc import MutableSet\nexcept ImportError:\n    from collections import MutableSet\n";
+    r.write("a.py", &format!("{old}{text}"));
+    assert!(!r.check().contains("BROKEN"), "{}", r.check());
+}
+
+#[test]
 fn python_mixins_and_paths_that_move() {
     let fields = "class Mixin:\n    def prep(self, v):\n        return v\n\n    def save(self, v):\n        return self.prep(v)\n\n\nclass Field:\n    def prep(self, v):\n        return int(v)\n\n\nclass Auto(Mixin, Field):\n    pass\n\n\nclass Alone:\n    def prep(self, v):\n        return v\n\n    def save(self, v):\n        return self.prep(v)\n";
     let load = "from tools import extend_sys_path\n\n\ndef load(d):\n    with extend_sys_path(d):\n        from settings import DEBUG\n    return DEBUG\n";

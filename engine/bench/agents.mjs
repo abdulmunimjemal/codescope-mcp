@@ -25,8 +25,9 @@ function runs(dir) {
     if (existsSync(at("resolved.json"))) ok = JSON.parse(readFileSync(at("resolved.json"), "utf8"));
     else if (existsSync(at("results.json"))) {
       const j = JSON.parse(readFileSync(at("results.json"), "utf8"));
-      ok = Object.fromEntries((j.completed_ids ?? [...j.resolved_ids, ...j.unresolved_ids]).map((i) => [i, false]));
-      for (const i of j.resolved_ids) ok[i] = true;
+      const id = (i) => i.replace("/", "__").replace(":pr-", "-");
+      ok = Object.fromEntries((j.resolved_ids ?? j.completed_ids).map((i) => [id(i), true]));
+      for (const i of j.unresolved_ids) ok[id(i)] = false;
     }
     // Without a single right answer the record is missing, not the skill.
     if (patches.size && ok && Object.values(ok).some(Boolean)) out.push({ r, patches, ok });
