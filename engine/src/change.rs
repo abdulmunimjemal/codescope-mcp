@@ -1473,6 +1473,9 @@ fn taken_away(g: &Graph, og: &Graph, p: &Pair) -> Vec<Undeclared> {
         Some((n, g.facts(at.0).nom.as_ref()?.is_member(r)))
     };
     let had: FxHashSet<(Name, bool)> = given(og, of).into_iter().filter_map(|i| word(og, (of, i))).collect();
+    // What is asked of something may be there for another reason: at that very place it was so.
+    let place = |i: u32| Some((moved(&p.change.hunks, og.rf((of, i)).line)?, nom_word(og.rf((of, i)))?));
+    let there: FxHashSet<(u32, Name)> = given(og, of).into_iter().filter_map(place).collect();
     let has: FxHashSet<u32> = given(g, nf).into_iter().collect();
     // One that had no meaning anybody could tell is not missed.
     let vague: FxHashSet<(Name, bool)> = (0..og.facts(of).refs.len() as u32)
@@ -1481,9 +1484,9 @@ fn taken_away(g: &Graph, og: &Graph, p: &Pair) -> Vec<Undeclared> {
         .collect();
     let l = &g.p.links;
     let refs = g.facts(nf).refs.iter().enumerate();
-    let gone = refs.filter(|(i, _)| {
+    let gone = refs.filter(|(i, r)| {
         let i = *i as u32;
-        word(g, (nf, i)).is_some_and(|n| had.contains(&n) && !vague.contains(&n))
+        word(g, (nf, i)).is_some_and(|n| had.contains(&n) && !vague.contains(&n) && (!n.1 || there.contains(&(r.line, n.0))))
             && !has.contains(&i)
             && [&l.possible, &l.inherited].iter().any(|all| all.binary_search(&(nf, i)).is_ok())
     });

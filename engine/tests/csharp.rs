@@ -185,6 +185,14 @@ fn across_units() {
     r.edit("src/App/Program.cs", "using Shop.Text;\n", "");
     let t = r.check();
     assert!(t.contains("Shorten"), "{t}");
+    r.undo();
+
+    // Not of a member that what is not known any more has too.
+    r.edit("src/Shop/Store.cs", "namespace Shop;\n", "using System.Text;\n\nnamespace Shop;\n\nclass Row { string Of(StringBuilder b) { b.Append(1); return b.ToString(); } string By(dynamic d) => d.ToString(); }\n");
+    r.commit();
+    r.edit("src/Shop/Store.cs", "using System.Text;\n", "");
+    let t = section(&r.check(), "UNDECLARED");
+    assert!(t.contains("StringBuilder") && !t.contains("ToString") && !t.contains("Append`"), "{t}");
 }
 
 #[test]
