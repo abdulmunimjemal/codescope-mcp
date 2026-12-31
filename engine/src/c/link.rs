@@ -963,6 +963,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 all
             }
             V::Any(a) => a.iter().all(|v| self.is_known(v)),
+            V::Std(b, _) => is_small(*b),
             _ => false,
         }
     }
@@ -1596,6 +1597,11 @@ impl<'w, 'g> Eval<'w, 'g> {
                 out.unknown &= out.hits.is_empty();
                 out
             }
+            // All that these have, for the many classes based on them.
+            V::Std(b, _) if is_small(*b) => {
+                let has = n == *b || ["what", "shared_from_this", "weak_from_this"].iter().any(|w| name(w) == n);
+                Found { unknown: has, absent: !has, ..Found::default() }
+            }
             // Of something that is not the project's.
             V::Std(..) => Found::default(),
             _ => Found { unknown: true, ..Found::default() },
@@ -2048,7 +2054,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         }));
         // A word that can only be a macro, and there is none.
         let macros = |d: DefIx| me.decls.iter().any(|x| x.def == Some(d) && x.mac.is_some());
-        let bare = loud && at.cond == 0 && matches!(at.r, R::Word(_, false)) && word.len() > 3 && !self.w.names.contains_key(&(0, n)) && !r.from.is_some_and(macros);
+        let bare = loud && at.cond == 0 && matches!(at.r, R::Word(_, false) | R::Call(_)) && word.len() > 3 && !self.w.names.contains_key(&(0, n)) && !r.from.is_some_and(macros);
         let soft = at.soft && !bare && !(at.cond != 0 && !self.w.names.contains_key(&(0, n)) && apart_from(&self.near) && self.wide.as_ref().is_none_or(apart_from));
         if apart || self.elsewhere || soft || me.strange || !self.is_seen(n) || self.is_given(at) {
             return Claim::Likely;
@@ -2110,7 +2116,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         let middle = |(a, b): &&(Str, Str)| &word[a.len()..word.len() - b.len()];
         let said = |f: &u32, n: Name| self.w.c(*f).words.contains_key(&n) || self.w.c(*f).makers.iter().any(|m| m.1.iter().any(|w| name(w) == n));
         // Or `X_##a##_##b`, by its parts.
-        let part = |w: &str| w.bytes().all(|b| b.is_ascii_digit()) || files.iter().any(|f| said(f, name(w)));
+        let part = |w: &str| w.bytes().all(|b| b.is_ascii_digit()) || self.w.names.contains_key(&(0, name(w))) || files.iter().any(|f| said(f, name(w)));
         glues.iter().any(|g| {
             let m = middle(g);
             let whole = g.0.is_empty() && g.1.is_empty();
@@ -2150,7 +2156,7 @@ impl<'w, 'g> Eval<'w, 'g> {
     fn in_reach(&mut self) -> Claim {
         let has = |f: u32| self.near.has(f) || self.wide.as_ref().is_some_and(|w| w.has(f));
         let all: Vec<Id> = self.w.usings.values().flatten().filter(|u| has(u.0)).copied().collect();
-        let std = |w: &World, (f, t): Id| matches!(&w.c(f).tys[t as usize], T::Path { segs, .. } if segs[0] == STD && (segs.len() == 1 || segs[1] == name("literals")));
+        let std = |w: &World, (f, t): Id| matches!(&w.c(f).tys[t as usize], T::Path { segs, .. } if segs[0] == STD && (segs.len() == 1 || ["literals", "string_literals", "string_view_literals", "chrono_literals", "placeholders"].iter().any(|w| segs[1] == name(w))));
         match all.into_iter().all(|(f, t)| std(self.w, (f, t)) || self.space(f, t).is_some_and(|k| !self.is_std(k))) {
             true => Claim::Sure,
             false => Claim::Likely,
@@ -2276,6 +2282,15 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
             _ => false,
         };
+        // `<process.h>` may be the one for another system, which has it too.
+        let twin = || match self.w.c(f).exs[c.callee as usize] {
+            E::Name(n, _) if self.is_doubtful() => {
+                let file = |f: u32| self.w.files[f as usize].path.rsplit('/').next();
+                self.w.called().get(&n).is_some_and(|all| all.iter().any(|h| !found.hits.contains(h) && found.hits.iter().any(|x| file(x.0) == file(h.0))))
+            }
+            _ => false,
+        };
+        let hidden = hidden || twin();
         if let Some(n) = c.argc.filter(|_| !hidden && !self.is_several(&c.args)) {
             if self.cpp && n > 0 && self.is_mixed(&found.hits, call)
                 && let Some(to) = self.targets(found.hits[0]).into_iter().next().filter(|t| (t.file as usize) < self.w.own)
@@ -2481,7 +2496,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
         }
         let word = &self.w.files[d.0 as usize].facts.defs[gid.def as usize].name;
-        if same.is_empty() && known && f.instead > 0 && x.params_known() && !word.contains('~') {
+        if same.is_empty() && known && f.instead > 0 && x.params_known() && !word.contains('~') && !word.ends_with("what") {
             out.strays.push((gid, f.instead));
         }
     }
@@ -2568,6 +2583,11 @@ fn takes(min: u32, max: Option<u32>) -> String {
 /// `unique_ptr<T>` and others that lead to a `T`.
 fn is_holder(n: Name) -> bool {
     ["unique_ptr", "shared_ptr", "weak_ptr", "optional", "auto_ptr"].iter().any(|w| name(w) == n)
+}
+
+/// Classes of `std` that many others are based on, and that have next to nothing in them.
+fn is_small(n: Name) -> bool {
+    ["exception", "runtime_error", "logic_error", "invalid_argument", "out_of_range", "domain_error", "length_error", "range_error", "bad_alloc", "enable_shared_from_this"].iter().any(|w| name(w) == n)
 }
 
 fn is_map(n: Name) -> bool {
