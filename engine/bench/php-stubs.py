@@ -9,6 +9,9 @@ SKIP = ("zend_test", "skeleton", "dl_test")
 WORDS = re.compile(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|/\*.*?\*/|//[^\n]*|\#(?!\[)[^\n]*""", re.S)
 
 
+INTERVAL = "public int $y,$m,$d,$h,$i,$s;public float $f;public int $invert;public int|false $days;public bool $from_string;public ?string $date_string;"
+
+
 def without_attributes(t):
     out, i = [], 0
     while (j := t.find("#[", i)) >= 0:
@@ -30,6 +33,8 @@ for f in sorted(src.rglob("*.stub.php")):
     t = without_attributes(t).replace("= UNKNOWN", "=0").replace("<?php", "")
     t = re.sub(r"\s+", " ", t).strip()
     t = re.sub(r" ?([{};,=|()]) ?", r"\1", t)
+    # Its properties are made in C, and only a remark in the source tells of them.
+    t = t.replace("class DateInterval{", "class DateInterval{" + INTERVAL)
     if not t:
         continue
     print("<?php " + t)

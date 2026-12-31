@@ -163,6 +163,9 @@ pub struct Class {
     pub open: bool,
 }
 
+/// From here on the number of an argument is its place among those with a name.
+pub const NAMED: u32 = 1000;
+
 #[derive(Debug, Clone)]
 pub struct Method {
     pub name: Name,
@@ -353,12 +356,24 @@ pub struct Unit {
     pub ours: Vec<String>,
     /// The same for installed packages.
     pub theirs: Vec<String>,
-    /// All it asks for is installed.
-    pub whole: bool,
+    /// The folders with a `composer.json` that asks for something that is not installed.
+    pub short: Vec<String>,
+    /// All folders with one.
+    pub homes: Vec<String>,
     /// It asks for PHP 8.2 or later.
     pub modern: bool,
     /// Classes that are not in the folder of an installed package where they would be.
     pub gone: FxHashSet<u64>,
+    /// Where paths begin.
+    pub root: std::path::PathBuf,
+}
+
+impl Unit {
+    /// Is all there that this file may need?
+    pub fn whole(&self, path: &str) -> bool {
+        let within = |all: &[String]| all.iter().any(|d| d.is_empty() || path.strip_prefix(d.as_str()).is_some_and(|p| p.starts_with('/')));
+        within(&self.homes) && !within(&self.short)
+    }
 }
 
 /// PHP's own functions and classes, read once.

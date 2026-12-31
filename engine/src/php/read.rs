@@ -1963,7 +1963,9 @@ impl<'a> Rd<'a> {
         self.n.calls.push(Args::default());
         let mut a = Args::default();
         for (i, x) in all.into_iter().flat_map(|l| l.arguments.iter()).enumerate() {
-            let v = self.passed(x.value(), Some((c, i as u32)));
+            // By its place, or by its place among those with a name.
+            let at = if matches!(x, Argument::Named(_)) { NAMED + a.named.len() as u32 } else { i as u32 };
+            let v = self.passed(x.value(), Some((c, at)));
             match x {
                 Argument::Positional(p) if p.ellipsis.is_some() => a.spread = true,
                 Argument::Positional(_) => {

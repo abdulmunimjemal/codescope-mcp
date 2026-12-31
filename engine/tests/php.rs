@@ -693,3 +693,61 @@ fn a_class_and_its_file() {
     std::fs::remove_file(r.0.join("src/Model/Money.php")).unwrap();
     assert!(!r.check().contains("COMPOSER"), "{}", r.check());
 }
+
+#[test]
+fn what_other_code_taught() {
+    let r = Repo::with(&[
+        ("composer.json", r#"{"autoload": {"psr-4": {"Acme\\": "src/"}}}"#),
+        (
+            "vendor/composer/installed.json",
+            r#"{"packages": [
+            {"name": "sa/vo", "install-path": "../sa/vo", "autoload": {"psr-4": {"Vo\\": "lib"}}},
+            {"name": "phpstan/phpstan", "install-path": "../phpstan/phpstan", "autoload": {"files": ["bootstrap.php"]}},
+            {"name": "phpstan/more", "install-path": "../phpstan/more", "autoload": {"psr-4": {"PHPStan\\": "src"}}}]}"#,
+        ),
+        ("vendor/sa/vo/lib/Node.php", "<?php\nnamespace Vo;\nabstract class Node { public function up(): ?Node { return null; } }\n"),
+        ("vendor/sa/vo/lib/Day.php", "<?php\nnamespace Vo;\nclass Day extends Node { public function getDate() { return 1; } }\n"),
+        ("vendor/phpstan/phpstan/bootstrap.php", "<?php\n"),
+        ("vendor/phpstan/more/src/Rule.php", "<?php\nnamespace PHPStan;\ninterface Rule {}\n"),
+        (
+            "src/A.php",
+            r#"<?php
+namespace Acme;
+
+use PHPStan\Trinary;
+use Vo\Node;
+
+abstract class A
+{
+    protected const MAP = [];
+
+    public static function f(Node $n, \DateInterval $i, ?Trinary $t, A $a)
+    {
+        $s = preg_replace('/a/', 'b', 'c', count: $count);
+        return $n->getDate() . $i->days . $s . $count;
+    }
+}
+
+function g(A $a) { return $a::MAP; }
+"#,
+        ),
+    ]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    r.edit("src/A.php", "$i->days", "$i->dayz\n            . $n->getDat()");
+    let all = r.check();
+    assert!(all.contains("dayz") && all.contains("getDat`"), "{all}");
+}
+
+#[test]
+fn an_example_with_packages_of_its_own() {
+    let r = Repo::with(&[
+        ("composer.json", r#"{"autoload": {"psr-4": {"Acme\\": "src/"}}}"#),
+        ("examples/composer.json", r#"{"require": {"other/tools": "^1.0"}}"#),
+        ("examples/run.php", "<?php\nfunction run() { return 1; }\n"),
+        ("src/A.php", "<?php\nnamespace Acme;\n\nfunction one() { return 1; }\n"),
+    ]);
+    r.edit("src/A.php", "return 1;", "return strlenn('a');");
+    r.edit("examples/run.php", "return 1;", "return strlenn('a');");
+    let all = r.check();
+    assert!(section(&all, "UNDECLARED").contains("src/A.php") && section(&all, "CANNOT TELL").contains("examples/run.php"), "{all}");
+}

@@ -84,6 +84,8 @@ struct World<'g> {
     renames: bool,
     /// Names of all methods there are.
     methods: FxHashSet<Name>,
+    /// And those in a package of which not all was read, by the file that is asked about.
+    near: std::sync::Mutex<FxHashMap<u32, std::sync::Arc<FxHashSet<Name>>>>,
     /// The project lives in something bigger that is not here, such as WordPress: names from
     /// outside of these kinds are often not found.
     strange: [bool; 3],
@@ -103,8 +105,19 @@ const MOCKS: [Name; 6] = [
     name("prophecy\\prophecy\\objectprophecy"),
 ];
 
-const DYNAMIC: [Name; 6] =
-    [name("stdclass"), name("simplexmlelement"), name("simplexmliterator"), name("variant"), name("com"), name("arrayobject")];
+const DYNAMIC: [Name; 8] = [
+    name("stdclass"),
+    name("simplexmlelement"),
+    name("simplexmliterator"),
+    name("variant"),
+    name("com"),
+    name("arrayobject"),
+    name("arrayiterator"),
+    name("pdorow"),
+];
+
+/// What these are asked they ask of what they go through.
+const FORWARDS: [Name; 2] = [name("iteratoriterator"), name("recursiveiteratoriterator")];
 
 impl<'g> World<'g> {
     fn new(files: &'g [File], own: usize) -> Self {
@@ -123,6 +136,7 @@ impl<'g> World<'g> {
             open: false,
             renames: false,
             methods: FxHashSet::default(),
+            near: Default::default(),
             strange: [false; 3],
         };
         let all = || files.iter().enumerate().filter_map(|(i, f)| Some((i as u32, php(f)?)));
@@ -156,22 +170,23 @@ impl<'g> World<'g> {
                 }
             }
         }
-        let mut lost: [FxHashSet<u64>; 3] = Default::default();
+        let mut lost: [FxHashMap<u64, FxHashSet<u32>>; 3] = Default::default();
         for (i, n) in all().take_while(|f| (f.0 as usize) < own) {
             for r in &n.refs {
                 match *r {
-                    R::Fun(a, b, _) if w.fun(i, a, b).is_none() && !w.asked.contains(&b) => _ = lost[0].insert(b),
-                    R::Const(a, b) if w.constant(i, a, b).is_none() && !w.asked.contains(&b) => _ = lost[1].insert(b),
+                    R::Fun(a, b, _) if w.fun(i, a, b).is_none() && !w.asked.contains(&b) => _ = lost[0].entry(b).or_default().insert(i),
+                    R::Const(a, b) if w.constant(i, a, b).is_none() && !w.asked.contains(&b) => _ = lost[1].entry(b).or_default().insert(i),
                     R::Class(k, Sure::Yes) if w.class(i, k).is_none() && !w.asked.contains(&k) => {
                         if !n.names.get(&k).is_some_and(|n| n.contains('\\')) {
-                            lost[2].insert(k);
+                            lost[2].entry(k).or_default().insert(i);
                         }
                     }
                     _ => {}
                 }
             }
         }
-        w.strange = lost.map(|l| l.len() > 5);
+        // Many of them, or the same in many files.
+        w.strange = lost.map(|l| l.len() > 5 || l.values().any(|files| files.len() > 2));
         w
     }
 
@@ -227,6 +242,18 @@ impl<'g> World<'g> {
         self.files[file as usize].path == "PHP"
     }
 
+    /// Does a class of the package that file `f` is of have such a method?
+    fn is_near(&self, f: u32, n: Name) -> bool {
+        let Some(root) = self.unit.map(|u| &u.root).filter(|_| (f as usize) >= self.own && !self.is_php(f)) else { return false };
+        let kept = self.near.lock().expect("near").get(&f).cloned();
+        let all = kept.unwrap_or_else(|| {
+            let all = std::sync::Arc::new(composer::methods_near(root, &self.files[f as usize].path));
+            self.near.lock().expect("near").insert(f, all.clone());
+            all
+        });
+        all.contains(&n)
+    }
+
     /// Is it certain that no such class is anywhere?
     fn no_class(&self, f: u32, k: u64) -> bool {
         if self.asked.contains(&k) || self.aliases.contains_key(&k) || self.classes.contains_key(&k) {
@@ -234,7 +261,7 @@ impl<'g> World<'g> {
         }
         let Some(whole) = self.nom(f).names.get(&k) else { return false };
         let low = whole.to_ascii_lowercase();
-        let all_here = self.unit.is_none_or(|u| u.whole);
+        let all_here = self.unit.is_none_or(|u| u.whole(&self.files[f as usize].path));
         let Some((space, _)) = low.rsplit_once('\\') else {
             return all_here && !self.strange[2] && !self.renames;
         };
@@ -257,13 +284,20 @@ impl<'g> World<'g> {
         // `Foo\bar()` of a namespace that is not ours.
         let far =
             a == b && self.nom(f).names.get(&a).and_then(|n| n.rsplit_once('\\')).is_some_and(|(s, _)| !self.spaces.contains(&key(s)));
-        !far && !self.asked.contains(&a) && !self.asked.contains(&b) && self.unit.is_none_or(|u| u.whole) && !self.strange[0]
+        !far && !self.asked.contains(&a)
+            && !self.asked.contains(&b)
+            && self.unit.is_none_or(|u| u.whole(&self.files[f as usize].path))
+            && !self.strange[0]
     }
 
     fn no_const(&self, a: u64, b: u64, f: u32) -> bool {
         let far =
             a == b && self.nom(f).names.get(&a).and_then(|n| n.rsplit_once('\\')).is_some_and(|(s, _)| !self.spaces.contains(&key(s)));
-        !far && !self.open && !self.asked.contains(&a) && !self.asked.contains(&b) && self.unit.is_none_or(|u| u.whole) && !self.strange[1]
+        !far && !self.open
+            && !self.asked.contains(&a)
+            && !self.asked.contains(&b)
+            && self.unit.is_none_or(|u| u.whole(&self.files[f as usize].path))
+            && !self.strange[1]
     }
 }
 
@@ -609,7 +643,9 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
             R::CConst(o, m) => {
                 let v = by_name(self.ex(f, o));
-                let found = self.member(&v, Want::Const, m);
+                let mut found = self.member(&v, Want::Const, m);
+                // `$x::NAME`: the class of `$x` may be made while it runs, and say it anew.
+                found.soft |= !matches!(w.nom(f).exs[o as usize], E::Class(_) | E::Own(..));
                 self.say(u, &found, Want::Const, within, out);
             }
             R::Var(from, to) => {
@@ -617,7 +653,13 @@ impl<'w, 'g> Eval<'w, 'g> {
                     let Some(r) = callees.get(call) else { return };
                     let Some(g) = self.callee(f, *r) else { return };
                     let g = w.fun_at(g);
-                    let p = g.params.get(*i as usize).or(g.params.last().filter(|p| p.rest));
+                    let p = match i.checked_sub(NAMED) {
+                        Some(i) => {
+                            let by = &w.nom(f).calls[*call as usize].named[i as usize].0;
+                            g.params.iter().find(|p| p.name == *by).or(g.params.last().filter(|p| p.rest))
+                        }
+                        None => g.params.get(*i as usize).or(g.params.last().filter(|p| p.rest)),
+                    };
                     // Of some only the name is known.
                     if p.is_some_and(|p| p.by_ref || p.rest && &*p.name == "a") {
                         return;
@@ -1166,6 +1208,9 @@ impl<'w, 'g> Eval<'w, 'g> {
         if want == Want::Prop && kin.0.iter().any(|k| w.def(k.0).open || DYNAMIC.contains(&w.def(k.0).key)) {
             return unknown;
         }
+        if want == Want::Method && kin.0.iter().any(|k| FORWARDS.contains(&w.def(k.0).key)) {
+            return unknown;
+        }
         if kin.0.iter().any(|k| MOCKS.contains(&w.def(k.0).key)) {
             return unknown;
         }
@@ -1187,13 +1232,13 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
         let below = self.descendants(c);
         // `catch (Throwable $e)`: it may be of any class, also of one that is not here.
-        let far = (c.0 as usize) >= w.own && class.sort != Sort::Enum && !w.unit.is_some_and(|u| u.whole);
+        let far = (c.0 as usize) >= w.own && class.sort != Sort::Enum && !w.unit.is_some_and(|u| u.whole(&w.files[self.f as usize].path));
         let has = far || below.iter().any(|d| self.find(*d, want, n).is_some() || !self.kin(*d).1 && w.def(*d).sort == Sort::Interface);
         // It may be one that answers to any name.
         let some = below.iter().any(|d| answers.iter().any(|a| self.find(*d, Want::Method, *a).is_some()));
         // Of a library not every class was read, and some class made from this one may have it.
         let open = matches!(class.sort, Sort::Interface | Sort::Abstract);
-        let soft = some || open && if want == Want::Method { w.methods.contains(&n) } else { (c.0 as usize) >= w.own };
+        let soft = some || open && if want == Want::Method { w.methods.contains(&n) || w.is_near(c.0, n) } else { (c.0 as usize) >= w.own };
         Found { absent: true, below: has, soft, ..Found::default() }
     }
 
