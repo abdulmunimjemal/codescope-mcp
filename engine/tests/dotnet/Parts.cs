@@ -48,6 +48,31 @@ namespace Parts
         public List<T> All => null;
     }
 
+    public interface ITitled
+    {
+        string Title { get; }
+        string Titled(int times);
+    }
+
+    /// <summary>Whoever is this need not have what the other asks for.</summary>
+    public interface ILabelled : ITitled
+    {
+        string Label { get; }
+        string ITitled.Title => Label;
+        string ITitled.Titled(int times) => Label;
+    }
+
+    public abstract class Reader
+    {
+        public abstract bool CanRead(string from);
+    }
+
+    public abstract class Reader<T> : Reader
+    {
+        public override bool CanRead(string from) => true;
+        public abstract T Read(string from);
+    }
+
     public enum Kind { Small, Large }
 
     public delegate int Rate(Gear g);
@@ -62,6 +87,8 @@ namespace Parts.More
 {
     public static class GearExtensions
     {
+        public static Box<int> Weighed(this int n) => null;
+        public static Gear Weighed(this object o) => null;
         public static Gear Oiled(this Gear g, int times = 1) => g;
         public static IEnumerable<T> Sorted<T>(this IEnumerable<T> all, Func<T, int> by) => all;
     }

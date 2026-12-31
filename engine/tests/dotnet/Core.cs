@@ -89,7 +89,7 @@ namespace System.Runtime.CompilerServices
     public sealed class RuntimeCompatibilityAttribute : Attribute { public bool WrapNonExceptionThrows { get; set; } }
     public sealed class CompilationRelaxationsAttribute : Attribute { public CompilationRelaxationsAttribute(int to) { } }
     public sealed class TupleElementNamesAttribute : Attribute { public TupleElementNamesAttribute(string[] names) { } }
-    public static class RuntimeFeature { }
+    public static class RuntimeFeature { public const string DefaultImplementationsOfInterfaces = "", CovariantReturnsOfClasses = ""; }
 }
 
 namespace System.Diagnostics

@@ -127,6 +127,27 @@ struct Can {
     level: usize,
 }
 
+/// Is `dir` a place like `src/**/Do*`?
+fn is_like(dir: &str, like: &str) -> bool {
+    fn word(w: &str, like: &str) -> bool {
+        match like.split_once('*') {
+            None => w == like,
+            Some((head, tail)) => w.strip_prefix(head).is_some_and(|w| (0..=w.len()).any(|i| w.is_char_boundary(i) && word(&w[i..], tail))),
+        }
+    }
+    fn all(dir: &[&str], like: &[&str]) -> bool {
+        match (like, dir) {
+            ([], _) => dir.is_empty(),
+            (["**", rest @ ..], _) => (0..=dir.len()).any(|i| all(&dir[i..], rest)),
+            ([l, rest @ ..], [d, more @ ..]) => word(d, l) && all(more, rest),
+            _ => false,
+        }
+    }
+    let of = |s: &str| s.split('/').filter(|p| !p.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    let (dir, like) = (of(dir), of(like));
+    all(&dir.iter().map(|s| &**s).collect::<Vec<_>>(), &like.iter().map(|s| &**s).collect::<Vec<_>>())
+}
+
 /// How often a type parameter of a function is in it.
 fn holes(v: &V) -> usize {
     match v {
@@ -200,11 +221,15 @@ impl More {
             match &u.sees {
                 None => m.units[me].sees = None,
                 Some(all) => {
-                    let guests: Vec<Str> = all.iter().filter(|d| unit(&m.units, d) == NONE).cloned().collect();
+                    let (like, all): (Vec<&Str>, Vec<&Str>) = all.iter().partition(|d| d.contains('*'));
+                    let like: Vec<u32> =
+                        (0..m.units.len() as u32).filter(|i| like.iter().any(|d| is_like(&m.units[*i as usize].dir, d))).collect();
+                    let guests: Vec<Str> = all.iter().filter(|d| unit(&m.units, d) == NONE).map(|d| (*d).clone()).collect();
                     m.units[me].guests.extend(guests);
                     let all: Vec<u32> = all.iter().map(|d| unit(&m.units, d)).filter(|u| *u != NONE).collect();
                     if let Some(s) = &mut m.units[me].sees {
                         s.extend(all);
+                        s.extend(like);
                         s.insert(me as u32);
                     }
                 }
@@ -522,7 +547,9 @@ impl<'w, 'g> Eval<'w, 'g> {
         if u.is_some_and(|u| u.packages.iter().any(of_package)) {
             return false;
         }
-        self.w.more.own_ways.contains(&at) || path.first().is_some_and(|n| self.w.more.own_ways.contains(&key(&[*n])))
+        // `MongoDB.Bson` may come with `MongoDB.Driver`, though something here is in `MongoDB` too.
+        let near = u.is_some_and(|u| u.blind && u.packages.iter().any(|p| p.first() == path.first()));
+        self.w.more.own_ways.contains(&at) || !near && path.first().is_some_and(|n| self.w.more.own_ways.contains(&key(&[*n])))
     }
 
     /// Was all of .NET read from what is installed, for the unit of `f`?
@@ -1011,20 +1038,24 @@ impl<'w, 'g> Eval<'w, 'g> {
             return args.get(i).cloned().unwrap_or(V::Unknown);
         }
         let found = self.in_type(*t, args, name("Deconstruct"));
-        let by = found.hits.iter().find_map(|h| match h.what {
-            What::Fun(g) if self.fun((h.file, g)).params.len() > i => Some(((h.file, g), h.env.clone())),
-            _ => None,
-        });
+        let mut by: Vec<Way> = vec![];
+        by.extend(found.hits.iter().filter_map(|h| if let What::Fun(g) = h.what { Some(((h.file, g), h.env.clone())) } else { None }));
         // A record is taken apart into what it is made of.
-        let by = by.or_else(|| {
-            let of_type =
-                |s: &Self, w: &Way| s.fun(w.0).def.is_some_and(|d| s.w.files[w.0.0 as usize].facts.defs[d as usize].kind == Kind::Class);
-            self.constructors(*t, args).into_iter().find(|w| of_type(self, w) && self.fun(w.0).params.len() > i)
+        let of_type =
+            |s: &Self, w: &Way| s.fun(w.0).def.is_some_and(|d| s.w.files[w.0.0 as usize].facts.defs[d as usize].kind == Kind::Class);
+        by.extend(self.constructors(*t, args).into_iter().filter(|w| of_type(self, w)));
+        by.retain(|w| self.fun(w.0).params.len() > i);
+        let all = by.iter().map(|w| {
+            let p = self.param(w.0, i);
+            self.fill(&p, &w.1)
         });
-        let Some(w) = by else { return V::Unknown };
-        let p = self.param(w.0, i);
-        let p = self.fill(&p, &w.1);
-        if self.is_settled(&p) { p } else { V::Unknown }
+        // Into how many parts it is taken is not known here.
+        let mut all: Vec<V> = all.collect();
+        all.dedup();
+        match all.pop() {
+            Some(p) if all.is_empty() && self.is_settled(&p) => p,
+            _ => V::Unknown,
+        }
     }
 
     /// What member function `n` of `v`, called with nothing, gives.
@@ -1227,7 +1258,9 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
             let on = self.ty(id.0, on);
             let was = std::mem::take(&mut self.unsure);
+            self.as_it_is = true;
             let fits = self.fit(&on, v).is_some();
+            self.as_it_is = false;
             let sure = !std::mem::replace(&mut self.unsure, was);
             if fits {
                 out.push((sure, on, (*id, self.none.clone())));
@@ -1924,7 +1957,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         match r {
             Some(BOXED) => Some(SAME),
             None if matches!(p, V::Out(_)) || matches!(v, V::Out(_)) => self.maybe(true),
-            None if self.converts(p, v) => Some(SAME),
+            None if !self.as_it_is && self.converts(p, v) => Some(SAME),
             r => r,
         }
     }
@@ -2256,6 +2289,10 @@ impl<'w, 'g> Eval<'w, 'g> {
             if abst.sort == Sort::Class || abst.delegate || abst.sort == Sort::Abstract && ty.sort == Sort::Abstract {
                 continue;
             }
+            // Read from another version than the one asked for, it may ask for other things.
+            if abst.open && up.0 >= own {
+                continue;
+            }
             for b in abst.members.iter().filter(|b| !b.is_static && b.of.is_none()) {
                 let need = match b.what {
                     What::Fun(j) => self.fun((up.0, j)).def.filter(|_| !self.fun((up.0, j)).has_body && !self.fun((up.0, j)).is_new),
@@ -2284,6 +2321,11 @@ impl<'w, 'g> Eval<'w, 'g> {
                             continue;
                         }
                         named |= parts.contains(s);
+                        // Of one from outside only that it does is known.
+                        if there.sort == Sort::Interface && s.0 >= own {
+                            done |= m.of.is_some_and(|o| matches!(self.ty(s.0, o), V::Inst(i, _) if i == *up));
+                            continue;
+                        }
                         // It has to be public, unless it says whose it is.
                         let hidden = m.private || matches!(m.what, What::Fun(i) if self.fun((s.0, i)).kept);
                         if face && hidden && m.of.is_none() {

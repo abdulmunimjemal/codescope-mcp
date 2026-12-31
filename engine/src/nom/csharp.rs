@@ -721,8 +721,11 @@ impl<'s> CSharp<'s> {
         for ((p, name), v) in nodes.zip(params) {
             let (word, ty) = (self.word_of(name), self.r.n.vars[v as usize].ty);
             // One that is written out as well is that.
-            let written =
-                |m: &Node| m.kind() == "property_declaration" && field(*m, "name").is_some_and(|x| self.r.say(x) == self.r.say(name));
+            let written = |m: &Node| {
+                m.kind() == "property_declaration"
+                    && child(*m, "explicit_interface_specifier").is_none()
+                    && field(*m, "name").is_some_and(|x| self.r.say(x) == self.r.say(name))
+            };
             if is_record && field(n, "body").map(children).into_iter().flatten().any(|m| written(&m)) {
                 continue;
             }

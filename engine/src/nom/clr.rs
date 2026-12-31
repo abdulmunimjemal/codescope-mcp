@@ -22,6 +22,7 @@ const EVENT: u8 = 0x14;
 const PROPERTY_MAP: u8 = 0x15;
 const PROPERTY: u8 = 0x17;
 const SEMANTICS: u8 = 0x18;
+const METHOD_IMPL: u8 = 0x19;
 const TYPE_SPEC: u8 = 0x1b;
 const NESTED: u8 = 0x29;
 const GENERIC: u8 = 0x2a;
@@ -79,7 +80,7 @@ fn columns(t: u8) -> Option<&'static [Col]> {
         0x16 => &[R(PROPERTY)],
         PROPERTY => &[N(2), S, B],
         SEMANTICS => &[N(2), R(METHOD), C(1, &[EVENT, PROPERTY])],
-        0x19 => &[R(TYPE_DEF), METHOD_OR_REF, METHOD_OR_REF],
+        METHOD_IMPL => &[R(TYPE_DEF), METHOD_OR_REF, METHOD_OR_REF],
         MODULE_REF => &[S],
         TYPE_SPEC => &[B],
         0x1c => &[N(2), C(1, &[FIELD, METHOD]), S, R(MODULE_REF)],
@@ -291,6 +292,16 @@ impl Dll {
         bound(false)..bound(true)
     }
 
+    /// The type that function `m` is of: the last one whose functions start no later.
+    fn owner(&self, m: u32) -> u32 {
+        let (mut lo, mut hi) = (0, self.rows(TYPE_DEF));
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if self.get(TYPE_DEF, mid, 5) <= m { lo = mid } else { hi = mid - 1 }
+        }
+        lo
+    }
+
     /// The rows of `of` that row `r` of `t` has: from what its column `c` says up to what the next one's does.
     fn range(&self, t: u8, r: u32, c: usize, of: u8) -> std::ops::Range<u32> {
         let end = self.rows(of) + 1;
@@ -374,13 +385,7 @@ impl Dll {
                     continue;
                 }
                 let m = on >> 5;
-                // The last type whose methods start no later.
-                let (mut lo, mut hi) = (0, self.rows(TYPE_DEF));
-                while lo < hi {
-                    let mid = lo + (hi - lo).div_ceil(2);
-                    if self.get(TYPE_DEF, mid, 5) <= m { lo = mid } else { hi = mid - 1 }
-                }
-                if let Some((t, s)) = keys.get(&lo) {
+                if let Some((t, s)) = keys.get(&self.owner(m)) {
                     adds.push((nm(self.string(self.get(METHOD, m, 3))), *t, *s));
                 }
             }
@@ -500,6 +505,27 @@ impl Dll {
             (c.r.n.funs[f as usize].is_new, c.r.n.funs[f as usize].has_body) = (true, true);
             c.r.member(0, nm(word), What::Fun(f), false);
         }
+        // `string IFoo.Name => ..` in an interface based on `IFoo`: who is one need not have it.
+        for i in self.sorted(METHOD_IMPL, 0, r).filter(|_| sort == Sort::Interface) {
+            let to = self.get(METHOD_IMPL, i, 2);
+            let of = match (to & 1, self.get(MEMBER_REF, to >> 1, 0)) {
+                (0, _) => self.owner(to >> 1) << 2,
+                (_, p) => match p & 7 {
+                    0 => p >> 3 << 2,
+                    1 => p >> 3 << 2 | 1,
+                    4 => p >> 3 << 2 | 2,
+                    _ => continue,
+                },
+            };
+            let said = if to & 1 == 0 { self.get(METHOD, to >> 1, 3) } else { self.get(MEMBER_REF, to >> 1, 1) };
+            let said = self.string(said);
+            let word = ["get_", "set_", "add_", "remove_"].iter().find_map(|p| said.strip_prefix(p)).unwrap_or(said);
+            (c.kin, c.all, c.dynamic, c.names) = (Depth::None, Depth::None, false, None);
+            let of = c.type_at(of, 0)?;
+            c.variable(word, of, false, false, false);
+            let m = c.r.n.types[0].members.last_mut().expect("just added");
+            (m.of, m.private) = (Some(of), true);
+        }
         let mentions = std::mem::take(&mut c.mentions);
         let facts = Arc::new(c.r.done().fit());
         let inner = self.inner.get(&r).into_iter().flatten().filter(|i| matches!(self.get(TYPE_DEF, **i, 0) & 7, 2 | 4 | 7));
@@ -545,7 +571,7 @@ impl Dll {
                 let count = s.number()?;
                 let word = if count > 0 { "this[]" } else { said };
                 let named = who.names.contains(&nm(word));
-                if !named && !(needed && open) {
+                if !named && !(needed && open || instead && sort == Sort::Abstract) {
                     left.push(nm(word));
                     continue;
                 }
@@ -591,7 +617,9 @@ impl Dll {
         let name = if is_new { nm(of) } else { nm(said) };
         let (is_static, needed) = (flags & 0x10 != 0, flags & 0x400 != 0);
         let named = is_new || delegate || who.names.contains(&name);
-        if !named && !(needed && matches!(sort, Sort::Interface | Sort::Abstract)) {
+        // What an abstract class does have of what the one it is based on asks for.
+        let has = sort == Sort::Abstract && flags & 0x140 == 0x40 && !matches!(said, "ToString" | "Equals" | "GetHashCode");
+        if !named && !has && !(needed && matches!(sort, Sort::Interface | Sort::Abstract)) {
             left.push(name);
             return Some(());
         }

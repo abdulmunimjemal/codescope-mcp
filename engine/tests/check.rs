@@ -1770,6 +1770,21 @@ fn java_functions_for_an_interface_of_two() {
     assert!(section(&t, "UNDECLARED").contains("Uses.java:30:"), "{t}");
 }
 
+/// A class that says nothing of what it is based on passes nothing to it.
+#[test]
+fn java_what_a_base_class_takes() {
+    let r = Repo::with(JAVA);
+    let text = "package shop;\n\nclass Base {\n  Base() {}\n\n  static class Low extends Base {}\n\n  static class Mid extends Base {\n    Mid(int a) {\n      a++;\n    }\n\n    Mid() {\n      this(1);\n    }\n\n    Mid(String s) {\n      var n = s.length();\n      super(n);\n    }\n  }\n\n  static class Lower extends Low {}\n}\n";
+    r.write("core/src/main/java/shop/Base.java", text);
+    r.commit();
+    r.write("core/src/main/java/shop/Base.java", &text.replace("  Base() {}", "  Base(int n) {}"));
+    let t = r.check();
+    let said = section(&t, "CALLS THAT DO NOT FIT");
+    assert!(["2 places", "Base.java:6:", "Base.java:9:", "`super()` is implied"].iter().all(|w| said.contains(w)), "{t}");
+    r.write("core/src/main/java/shop/Base.java", &text.replace("  Base() {}", "  Base() {}\n\n  Base(int n) {}"));
+    assert!(!r.check().contains("FIT"));
+}
+
 #[test]
 fn java_functions_that_never_end() {
     let text = "package shop;\n\nimport java.util.function.Supplier;\n\nclass Tries {\n  static int of(Supplier<Integer> s) {\n    return 1;\n  }\n\n  static int of(Runnable a, int b) {\n    return 2;\n  }\n\n  int run(int i) {\n    return of(() -> {\n      switch (i) {\n        case 0:\n          throw new IllegalStateException();\n        default:\n          throw new IllegalArgumentException();\n      }\n    });\n  }\n}\n";

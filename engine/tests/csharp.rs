@@ -648,8 +648,14 @@ fn what_compiles_is_not_doubted() {
             // A type of a unit that is not seen does not hide the one that is meant.
             ("Far/Far.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />"),
             ("Far/Gear.cs", "namespace App.Far { class Gear { } }\nclass Gear { }\n"),
+            ("Made.cs", MADE),
         ],
     );
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    // What an older one asks for, a newer one may not; and what is not there may have what one of ours is called like.
+    let old = r#"<PackageReference Include="Parts" Version="3.0.0" /><PackageReference Include="Mongo.Driver" Version="3.0.0" />"#;
+    let more = "using Mongo.Bson;\nnamespace Mongo.Driver { class Ours { ObjectId id; } }\nclass Shelf : Parts.IShelf<int> { }\n";
+    let r = packaged(old, &[("More.cs", more)]);
     assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
     let ways = r#"using System;
 using System.Threading.Tasks;
@@ -662,6 +668,51 @@ class Ways
 "#;
     let r = one("", &[("Ways.cs", ways)]);
     assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+}
+
+const MADE: &str = r#"using Parts;
+using Parts.More;
+class Loki : ILabelled { public string Label => ""; }
+class Numbers : Reader<int> { public override int Read(string from) => 1; }
+interface IHolds { object Data { get; } }
+interface IHolds<T> : IHolds { new T Data { get; } }
+record Held<T>(T Data) : IHolds<T> { object IHolds.Data => Data; }
+class Weight
+{
+    public static implicit operator int(Weight w) => 1;
+    // What it could be made into is not what is added to.
+    void Do(Weight w) => w.Weighed().Turn(1);
+}
+record Page { public void Deconstruct(out int number, out int size) { number = size = 1; } }
+record Asked(string Name, Gear Of, int Limit) : Page
+{
+    static void Do(Asked a) { var (name, of, limit) = a; of.Turn(1); }
+}
+"#;
+
+#[test]
+fn units_a_pattern_names() {
+    let all = r#"<Project>
+  <PropertyGroup><Inner>$(MSBuildThisFileDirectory)Inner\*.csproj</Inner></PropertyGroup>
+  <ItemGroup Condition="$(MSBuildProjectName.EndsWith('Api'))"><ProjectReference Include="..\Parts\**\Use\*.csproj" /></ItemGroup>
+  <ItemGroup Condition="$(MSBuildProjectFullPath.Contains('Parts$([System.IO.Path]::DirectorySeparatorChar)')) and !$(MSBuildProjectName.EndsWith('Api'))"><ProjectReference Include="$(Inner)" /></ItemGroup>
+</Project>"#;
+    let unit = r#"<Project Sdk="Microsoft.NET.Sdk" />"#;
+    let r = Repo::with(&[
+        ("Directory.Build.targets", all),
+        ("Api/Api.csproj", unit),
+        ("Api/Start.cs", "using One;\nclass Start { void Do(string s) { s.Begin(); } }\n"),
+        ("Parts/One/Use/One.csproj", unit),
+        (
+            "Parts/One/Use/Uses.cs",
+            "namespace One;\npublic static class Uses { public static void Begin(this string s) { Inner.Core.Go(); } }\n",
+        ),
+        ("Inner/Inner.csproj", unit),
+        ("Inner/Core.cs", "namespace Inner;\npublic static class Core { public static void Go() { } }\n"),
+    ]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    r.edit("Inner/Core.cs", "Go()", "Went()");
+    assert!(section(&r.check(), "BROKEN").contains("Uses.cs:2"), "{}", r.check());
 }
 
 #[test]
@@ -716,4 +767,33 @@ public static class TableExtensions
         assert!(lines.iter().all(|l| said.contains(&format!("Table.cs:{l}:"))), "{to}:\n{t}");
         r.undo();
     }
+}
+
+/// A class that says nothing of what it is based on passes nothing to it.
+#[test]
+fn what_a_base_class_takes() {
+    let a = r#"namespace A;
+public class Base { public Base() { } }
+public class Low : Base { }
+public class Mid : Base
+{
+    public Mid(int a) { }
+    public Mid() : this(1) { }
+    public Mid(string s) : base() { }
+    static Mid() { }
+}
+public class Head(int a) : Base { public int A => a; }
+public class Lower : Low { }
+"#;
+    let r = one("", &[("Base.cs", a)]);
+    r.edit("Base.cs", "public Base() { }", "public Base(int n) { }");
+    let t = r.check();
+    let said = section(&t, "CALLS THAT DO NOT FIT");
+    assert!(
+        ["4 places", "Base.cs:3:", "Base.cs:6:", "Base.cs:8:", "Base.cs:11:", "`base()` is implied"].iter().all(|w| said.contains(w)),
+        "{t}"
+    );
+    r.undo();
+    r.edit("Base.cs", "public Base() { }", "public Base(int n = 1) { }");
+    assert!(!r.check().contains("FIT"));
 }

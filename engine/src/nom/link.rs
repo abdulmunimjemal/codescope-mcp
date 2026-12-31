@@ -311,6 +311,8 @@ struct Eval<'w, 'g> {
     shy: Option<usize>,
     /// The type parameters of what is called are filled in: one that is left is a type of its own.
     strict: bool,
+    /// Only what it is counts, not what it could be made into: `this Foo x`.
+    as_it_is: bool,
     none: Env,
     views: FxHashMap<Id, Rc<more::View>>,
 }
@@ -336,6 +338,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             unsure: false,
             shy: None,
             strict: false,
+            as_it_is: false,
             none: Rc::new([]),
             views: FxHashMap::default(),
         }
@@ -442,6 +445,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         for t in 0..n.types.len() as u32 {
             self.steps = 0;
             self.contract((f, t), out);
+            self.silent_base((f, t), out);
         }
         if self.w.lang.extends() {
             self.calm(f, out);
@@ -669,17 +673,53 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
             return;
         }
-        let mut said: Vec<String> = takes
-            .into_iter()
-            .map(|(a, b)| match b {
-                None => format!("{a} or more"),
-                Some(b) if a == b => a.to_string(),
-                Some(b) => format!("{a} to {b}"),
-            })
+        out.misfits.push(Misfit { at: (f, r), to, why: format!("takes {}, passes {}", counts(takes), args.len()), line: None });
+    }
+
+    /// Constructors that call none of what the class is based on pass nothing to it: does one there take nothing?
+    fn silent_base(&mut self, t: Id, out: &mut Links) {
+        let n = self.w.nom(t.0);
+        let ty = &n.types[t.1 as usize];
+        let is_class = |t: &Type| matches!(t.sort, Sort::Class | Sort::Abstract) && !t.open && !t.partial;
+        let Some(def) = ty.def.filter(|_| is_class(ty) && !ty.bases.is_empty()) else { return };
+        let base = ty.bases.iter().find_map(|b| match self.ty(t.0, *b) {
+            V::Inst(i, a) if (i.0 as usize) < self.w.own && i != t && is_class(self.typ(i)) => Some((*b, i, a)),
+            _ => None,
+        });
+        let Some((at, b, a)) = base else { return };
+        let takes = self.constructors(b, &a);
+        if takes.is_empty() || takes.iter().any(|w| arity(self.fun(w.0), 0)) {
+            return;
+        }
+        // `: base(1)`, or `this(1)`
+        let calls = |e: &E| match e {
+            E::Call(c, ..) => match n.exs[*c as usize] {
+                E::Super(s) | E::This(s) => Some(&n.scopes[s as usize]).filter(|s| s.ty == Some(t.1)).map(|s| s.fun),
+                _ => None,
+            },
+            _ => None,
+        };
+        let calls: Vec<Option<Ix>> = n.exs.iter().filter_map(calls).collect();
+        let line = |d: DefIx| self.w.files[t.0 as usize].facts.defs[d as usize].line;
+        let made: Vec<Ix> =
+            ty.members.iter().filter(|m| !m.is_static).filter_map(|m| if let What::Fun(i) = m.what { Some(i) } else { None }).collect();
+        let made: Vec<Ix> = made.into_iter().filter(|i| n.funs[*i as usize].is_new).collect();
+        let mut lines: Vec<u32> = made
+            .iter()
+            .filter(|i| !calls.iter().any(|c| c.is_none_or(|c| c == **i)))
+            .map(|i| line(n.funs[*i as usize].def.unwrap_or(def)))
             .collect();
-        said.sort_unstable();
-        said.dedup();
-        out.misfits.push(Misfit { at: (f, r), to, why: format!("takes {}, passes {}", said.join(" or "), args.len()), line: None });
+        if made.is_empty() && calls.is_empty() {
+            lines.push(line(def));
+        }
+        let Some(r) = n.refs.iter().rposition(|r| matches!(r, R::Ty(x, _) if *x == at)) else { return };
+        let to = takes.iter().find_map(|w| Some(Gid { file: w.0.0, def: self.fun(w.0).def? }));
+        let to = to.or_else(|| Some(Gid { file: b.0, def: self.typ(b).def? }));
+        let Some(to) = to else { return };
+        let word = if self.w.lang.extends() { "base" } else { "super" };
+        let takes = counts(takes.iter().map(|w| self.fun(w.0)).map(|f| (f.required, (!f.rest).then_some(f.params.len() as u32))).collect());
+        let why = format!("takes {takes}, passes 0: `{word}()` is implied");
+        out.misfits.extend(lines.into_iter().map(|l| Misfit { at: (t.0, r as u32), to, why: why.clone(), line: Some(l) }));
     }
 
     /// Which argument cannot go where it is passed, whatever is not known.
@@ -2527,6 +2567,19 @@ fn is_open(t: Id, args: &[V]) -> bool {
 }
 
 /// Can it be called with `n` arguments?
+/// `1 or 3 to 4`
+fn counts(takes: Vec<(u32, Option<u32>)>) -> String {
+    let say = |(a, b): (u32, Option<u32>)| match b {
+        None => format!("{a} or more"),
+        Some(b) if a == b => a.to_string(),
+        Some(b) => format!("{a} to {b}"),
+    };
+    let mut said: Vec<String> = takes.into_iter().map(say).collect();
+    said.sort_unstable();
+    said.dedup();
+    said.join(" or ")
+}
+
 fn arity(f: &Fun, n: usize) -> bool {
     n >= f.required as usize && (f.rest || n <= f.params.len())
 }

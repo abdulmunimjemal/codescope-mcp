@@ -60,6 +60,7 @@ pub fn read<'a>(root: &Path, files: impl Iterator<Item = (&'a str, &'a Arc<FileF
                 set(&mut all, "MSBuildProjectName", p.trim_end_matches(".csproj"));
                 set(&mut all, "MSBuildProjectDirectory", &at.to_string_lossy());
                 let own = at.join(&p);
+                set(&mut all, "MSBuildProjectFullPath", &own.to_string_lossy().replace('\\', "/"));
                 for f in [shared[0].as_deref(), shared[2].as_deref(), Some(&own), shared[1].as_deref()].into_iter().flatten() {
                     all.take_in(f, 0);
                 }
@@ -179,12 +180,34 @@ impl Said<'_> {
                     at = &rest[e + 1..];
                 }
                 _ => {
-                    out.push_str("$(");
-                    at = rest;
+                    let known = self.asked(rest);
+                    out.push_str(known.as_ref().map_or("$(", |k| &k.0));
+                    at = known.map_or(rest, |k| k.1);
                 }
             }
         }
         out + at
+    }
+
+    /// `[System.IO.Path]::DirectorySeparatorChar)`, or `MSBuildProjectName.EndsWith('Tests'))`: what that is, and what follows.
+    fn asked<'t>(&self, s: &'t str) -> Option<(String, &'t str)> {
+        const BETWEEN: &str = "[System.IO.Path]::DirectorySeparatorChar)";
+        if let Some(rest) = s.strip_prefix(BETWEEN) {
+            return Some(("/".into(), rest));
+        }
+        let (of, rest) = s.split_once('.')?;
+        let v = self.props.get(&of.to_ascii_lowercase())?;
+        let (how, rest) = rest.split_once('(')?;
+        let quote = rest.chars().next().filter(|c| matches!(c, '\'' | '"' | '`'))?;
+        let (word, rest) = rest[1..].split_once(quote)?;
+        let word = word.replace("$([System.IO.Path]::DirectorySeparatorChar)", "/");
+        let is = match how {
+            "EndsWith" => v.ends_with(&word),
+            "StartsWith" => v.starts_with(&word),
+            "Contains" => v.contains(&word),
+            _ => return None,
+        };
+        Some((if is { "true" } else { "false" }.into(), rest.strip_prefix("))")?))
     }
 
     /// `Condition="'$(A)' == 'b' And ..."`
@@ -383,7 +406,9 @@ impl Said<'_> {
                             }
                             // Files of another unit compiled here as well: it is as if that were seen.
                             let at = plain(&root.join(dir).join(&p));
-                            let to = at.ancestors().skip(1).find(|a| !a.to_string_lossy().contains('*'));
+                            // `../Modules/**/Domain/*.csproj` is every unit in a place like that.
+                            let any = t.name == "ProjectReference";
+                            let to = at.ancestors().skip(1).find(|a| any || !a.to_string_lossy().contains('*'));
                             let to = to.and_then(|a| a.strip_prefix(root).ok()).map(|a| a.to_string_lossy().replace('\\', "/"));
                             sees.extend(to.filter(|a| a != dir).map(Str::from));
                         }
