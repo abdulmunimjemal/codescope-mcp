@@ -434,10 +434,40 @@ fn source(out: &mut String, g: &Graph, t: &Texts, d: Gid, all: bool) {
             let _ = writeln!(out, "  … {} more", to.len() - n);
         }
     }
+    let others = calls_outside(g, d);
+    if !others.is_empty() {
+        let v: Vec<&str> = others.iter().map(String::as_str).collect();
+        let _ = writeln!(out, "Also calls, from outside or not followed: {}", some(&v, if all { usize::MAX } else { 12 }));
+    }
     if !u.all.is_empty() {
         let _ = writeln!(out, "Used by:");
         list(out, g, t, &u.all, if all { usize::MAX } else { 10 });
     }
+}
+
+/// What a definition calls that is not in this project, or that nobody can tell: `mixin`, `app.init`.
+fn calls_outside(g: &Graph, d: Gid) -> Vec<String> {
+    let (def, facts) = (g.def(d), g.facts(d.file));
+    let mut out: Vec<String> = vec![];
+    if def.kind == Kind::Class {
+        return out;
+    }
+    let path = g.path(d.file);
+    let text = std::fs::read_to_string(g.p.root.join(path)).unwrap_or_default();
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    for (i, r) in facts.refs.iter().enumerate() {
+        if r.pos < def.start || r.pos >= def.end || !r.kind.is_call() || g.targets(d.file, i as u32).next().is_some() {
+            continue;
+        }
+        let (Some(before), Some(after)) = (text.get(..r.pos as usize), text.get(r.pos as usize..)) else { continue };
+        let name = &after[..after.find(|c| !part(c)).unwrap_or(after.len())];
+        let from = before.rfind(|c| !part(c) && c != '.').map_or(0, |at| at + before[at..].chars().next().map_or(1, char::len_utf8));
+        let said = format!("{}{name}", before[from..].trim_start_matches('.'));
+        if !name.is_empty() && !out.contains(&said) {
+            out.push(said);
+        }
+    }
+    out
 }
 
 fn member_line(g: &Graph, t: &Texts, m: Gid) -> String {

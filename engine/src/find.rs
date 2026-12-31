@@ -102,20 +102,23 @@ pub struct Weights {
     pub long: f32,
     pub class: f32,
     pub value: f32,
+    /// `req` where `request` was asked for.
+    pub short: f32,
 }
 
 pub const WEIGHTS: Weights = Weights {
-    name: 3.0,
+    name: 5.0,
     around: 1.2,
     above: 1.2,
-    body: 1.0,
-    enough: 1.2,
-    met: 0.7,
-    apt: 0.5,
+    body: 0.5,
+    enough: 2.0,
+    met: 0.2,
+    apt: 0.6,
     used: 0.06,
     long: 1500.0,
     class: 1.15,
     value: 0.5,
+    short: 0.5,
 };
 
 struct Hit {
@@ -282,17 +285,25 @@ fn in_file(g: &Graph, f: u32, asked: &[String], by: &Weights) -> Vec<Hit> {
         let mut of = std::mem::take(&mut of[k]);
         let long = 1.0 + (d.end - d.start) as f32 / by.long;
         of.iter_mut().for_each(|o| (o[2], o[3]) = (o[2].min(4.0) / 1.5, o[3] / long));
-        for (_, w) in words(&d.name) {
-            if let Some(i) = which(w) {
-                of[i][0] = 1.0;
-            }
-        }
-        if let Some(o) = d.owner {
-            for (_, w) in words(&facts.defs[o as usize].name) {
-                if let Some(i) = which(w) {
-                    of[i][1] = 1.0;
+        // `req` and `config` in a name stand for `request` and `configuration`.
+        let short = |w: &str| {
+            let w = w.to_ascii_lowercase();
+            let like = |a: &String| {
+                w.len() > 2 && a.len() > w.len() && a.starts_with(&w) || a.len() > 3 && w.len() > a.len() + 2 && w.starts_with(&**a)
+            };
+            asked.iter().position(like)
+        };
+        let mut said = |name: &str, at: usize| {
+            for (_, w) in words(name) {
+                match which(w) {
+                    Some(i) => of[i][at] = 1.0,
+                    None => short(w).into_iter().for_each(|i| of[i][at] = of[i][at].max(by.short)),
                 }
             }
+        };
+        said(&d.name, 0);
+        if let Some(o) = d.owner {
+            said(&facts.defs[o as usize].name, 1);
         }
         place.iter().for_each(|i| of[*i][1] = of[*i][1].max(0.5));
         // A place alone is no answer.

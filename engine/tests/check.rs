@@ -2649,3 +2649,13 @@ fn finds_a_place_by_a_question() {
     assert!(answer::uses_of(&p, "Cart total", false).starts_with("cart.ts:3 Cart.total"));
     assert!(answer::is_missing(&answer::find(&p, "kubernetes", false)));
 }
+
+#[test]
+fn show_names_calls_that_leave_the_project() {
+    let r = Repo::with(&[(
+        "app.js",
+        "const mixin = require('merge-descriptors')\nfunction make() {\n  const app = {}\n  mixin(app, {})\n  app.init()\n  return own(app)\n}\nfunction own(a) { return a }\nmodule.exports = make\n",
+    )]);
+    let t = answer::show(&project::load(&r.0, None), "make", false);
+    assert!(t.contains("not followed: mixin, app.init\n") && t.contains("Uses 1 definition"), "{t}");
+}
