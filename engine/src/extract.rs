@@ -118,15 +118,26 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
 
 /// `inner`: the text is what is inside `declare module "x" {..}`.
 fn read(path: &str, text: &str, inner: bool) -> FileFacts {
-    let allocator = Allocator::default();
+    thread_local! {
+        static SPARE: std::cell::RefCell<Allocator> = std::cell::RefCell::default();
+    }
+    // One file after the other in the same memory.
+    let mut allocator = SPARE.with(|a| a.take());
+    let facts = read_in(&allocator, path, text, inner);
+    allocator.reset();
+    SPARE.with(|a| a.replace(allocator));
+    facts
+}
+
+fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFacts {
     let mut st = SourceType::from_path(path).unwrap_or_else(|_| SourceType::tsx());
     if st.is_javascript() {
         st = st.with_jsx(true);
     }
     let opts = ParseOptions { preserve_parens: false, ..ParseOptions::default() };
-    let ret = Parser::new(&allocator, text, st).with_options(opts).parse();
+    let ret = Parser::new(allocator, text, st).with_options(opts).parse();
     let is_module = ret.module_record.as_ref().is_some_and(|m| m.has_module_syntax);
-    let program = allocator_ref(&allocator, ret.program);
+    let program = allocator_ref(allocator, ret.program);
     let sem = SemanticBuilder::new().build(program);
     let scoping = sem.semantic.scoping();
 
@@ -148,6 +159,7 @@ fn read(path: &str, text: &str, inner: bool) -> FileFacts {
             ..Default::default()
         },
         ex_memo: FxHashMap::default(),
+        shared: Shared::default(),
         fn_memo: FxHashMap::default(),
         shape_memo: FxHashMap::default(),
         class_memo: FxHashMap::default(),
@@ -246,6 +258,7 @@ struct X<'s> {
     sc: &'s Scoping,
     f: FileFacts,
     ex_memo: FxHashMap<(u32, u32), ExId>,
+    shared: Shared,
     fn_memo: FxHashMap<u32, FnIx>,
     shape_memo: FxHashMap<u32, ShapeIx>,
     class_memo: FxHashMap<u32, DefIx>,
@@ -279,8 +292,7 @@ impl<'s> X<'s> {
     }
 
     fn ex(&mut self, e: Ex) -> ExId {
-        self.f.exs.push(e);
-        self.f.exs.len() as u32 - 1
+        self.shared.add(&mut self.f.exs, e)
     }
 
     fn ty(&mut self, t: Ty) -> TyId {

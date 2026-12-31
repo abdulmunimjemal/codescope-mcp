@@ -78,7 +78,7 @@ impl Installed {
                     Some(crate::extract::declarations(&path, &text))
                 }
             };
-            std::panic::catch_unwind(read).ok()?.map(Arc::new)
+            std::panic::catch_unwind(read).ok()?.map(|f| Arc::new(f.fit()))
         })
     }
 }

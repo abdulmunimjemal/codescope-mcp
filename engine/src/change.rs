@@ -249,6 +249,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     });
     let mut changes = changes?;
     let ((mut files, skipped), times) = read_now;
+    crate::project::trace("changes known");
 
     let mut unread: Vec<String> = vec![];
     changes.retain(|c| {
@@ -293,9 +294,12 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     let mut old_files: Vec<Parsed> = files.iter().filter(|f| !changed_now.contains(f.path.as_str())).cloned().collect();
     old_files.extend(old_texts.iter().map(|(p, t)| parse_text(p, t)));
     old_files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    let big = files.len() > 2000;
 
-    let (now, old) =
-        rayon::join(|| build(&root, files, skipped, times, cache), || build(&root, old_files, vec![], Times::default(), cache));
+    let one = || build(&root, files, skipped, times, cache);
+    let two = || build(&root, old_files, vec![], Times::default(), cache);
+    // Each of them keeps every core busy on a big project; at once they only take more memory.
+    let (now, old) = if big { (one(), two()) } else { rayon::join(one, two) };
     let ix = |p: &Project| -> FxHashMap<String, u32> { p.own().iter().enumerate().map(|(i, f)| (f.path.clone(), i as u32)).collect() };
     let (now_ix, old_ix) = (ix(&now), ix(&old));
     let pairs: Vec<Pair> = changes
@@ -309,7 +313,8 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         })
         .collect();
 
-    let (g, og) = (Graph::new(&now), Graph::new(&old));
+    let (g, og) = rayon::join(|| Graph::new(&now), || Graph::new(&old));
+    crate::project::trace("graphs");
     let (mut changed, survives, top_level) = compare(&g, &og, &pairs);
     let mut bad_calls = bad_calls(&g, &og, &changed, &pairs);
     let mut lacks = lacks(&g, &og, &pairs, &now_ix);
@@ -317,8 +322,10 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     let (no_member, undeclared) = invented(&g, &og, &pairs, &broken);
     let doubtful = no_members(&g, &og, &pairs, &broken, |l| &l.doubtful);
     prune(&g, &og, &mut changed);
+    crate::project::trace("compared");
     let bad_imports = bad_imports(&g, &og, &pairs, &broken);
     let (tests, loading_tests) = tests_to_run(&g, &og, &changed, &broken, &top_level);
+    crate::project::trace("tests");
     let unsure = changed
         .iter()
         .filter(|c| c.what != What::Added)
@@ -537,12 +544,15 @@ fn broken(
 ) -> (Vec<Broken>, Vec<Retargeted>) {
     let by_old: FxHashMap<u32, &Pair> = pairs.iter().filter_map(|p| Some((p.old?.0, p))).collect();
     let moved_to: FxHashMap<Gid, Gid> = changed.iter().filter_map(|c| Some((c.def, c.moved_to?))).collect();
+    // Files that did not change, by their number before: their number now.
+    let kept: Vec<Option<u32>> =
+        (0..og.p.own().len() as u32).map(|f| now_ix.get(og.path(f)).copied().filter(|_| !by_old.contains_key(&f))).collect();
     // The same definition in the current project.
     let today = |d: Gid| -> Option<Gid> {
-        if by_old.contains_key(&d.file) {
-            survives.get(&d).or_else(|| moved_to.get(&d)).copied()
-        } else {
-            Some(Gid { file: *now_ix.get(og.path(d.file))?, def: d.def })
+        match kept[d.file as usize] {
+            Some(file) => Some(Gid { file, def: d.def }),
+            None if by_old.contains_key(&d.file) => survives.get(&d).or_else(|| moved_to.get(&d)).copied(),
+            None => None,
         }
     };
     let by_line = |facts: &FileFacts| -> FxHashMap<u32, Vec<u32>> {
@@ -560,7 +570,21 @@ fn broken(
     let mut out: Vec<Broken> = vec![];
     let mut other: Vec<Retargeted> = vec![];
     let mut seen: FxHashSet<(u32, u32)> = FxHashSet::default();
-    for e in &og.p.links.edges {
+    // Most files mean exactly what they meant.
+    let same = |of: u32| {
+        let Some(nf) = kept[of as usize] else { return false };
+        let (was, is) = (og.targets_of(of), g.targets_of(nf));
+        was.len() == is.len()
+            && was.iter().zip(is).all(|(a, b)| {
+                let steady = |f: u32| kept[f as usize].is_some() || og.facts(f).built == g.facts(b.2.file).built;
+                a.1 == b.1 && today(a.2) == Some(b.2) && steady(a.2.file)
+            })
+    };
+    let same: Vec<bool> = {
+        use rayon::prelude::*;
+        (0..og.p.own().len() as u32).into_par_iter().map(same).collect()
+    };
+    for e in og.p.links.edges.iter().filter(|e| !same[e.file as usize]) {
         let (of, or) = (e.file, e.rf);
         let facts = og.facts(of);
         let (nf, nr) = match by_old.get(&of) {

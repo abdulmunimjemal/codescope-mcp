@@ -89,6 +89,7 @@ type Versions = FxHashMap<SymIx, SymIx>;
 #[derive(Default)]
 struct P<'t> {
     text: &'t str,
+    shared: Shared,
     /// Installed, not the project's own.
     outside: bool,
     /// Only signatures: what is not said is not known.
@@ -276,8 +277,7 @@ impl<'t> P<'t> {
     }
 
     fn ex(&mut self, e: Ex) -> ExId {
-        self.f.exs.push(e);
-        self.f.exs.len() as u32 - 1
+        self.shared.add(&mut self.f.exs, e)
     }
 
     fn ty(&mut self, t: Ty) -> TyId {

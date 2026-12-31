@@ -141,7 +141,7 @@ pub enum Ex {
     MapKey(ExId, ExId, ExId),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ThisCtx {
     None,
     Inst(DefIx),
@@ -538,7 +538,50 @@ pub struct FileFacts {
     pub panicked: bool,
 }
 
+/// Expressions that say the same wherever they stand, by what they say.
+#[derive(Default)]
+pub struct Shared(rustc_hash::FxHashMap<(u8, u32, Name), ExId>);
+
+impl Shared {
+    pub fn add(&mut self, exs: &mut Vec<Ex>, e: Ex) -> ExId {
+        let key = match e {
+            Ex::Sym(s) => (0, s, 0),
+            Ex::Global(n) => (1, 0, n),
+            Ex::Lit(n) => (2, 0, n),
+            Ex::Member(o, n) => (3, o, n),
+            Ex::This(ThisCtx::Inst(d)) => (4, d, 0),
+            Ex::This(ThisCtx::Static(d)) => (5, d, 0),
+            Ex::This(ThisCtx::Shape(s)) => (6, s, 0),
+            Ex::This(ThisCtx::None) => (7, 0, 0),
+            Ex::Str => (8, 0, 0),
+            _ => {
+                exs.push(e);
+                return exs.len() as u32 - 1;
+            }
+        };
+        *self.0.entry(key).or_insert_with(|| {
+            exs.push(e);
+            exs.len() as u32 - 1
+        })
+    }
+}
+
 impl FileFacts {
+    /// Gives back what the vectors took for growing.
+    pub fn fit(mut self) -> Self {
+        self.exs.shrink_to_fit();
+        self.tys.shrink_to_fit();
+        self.defs.shrink_to_fit();
+        self.shapes.shrink_to_fit();
+        self.shapes.iter_mut().for_each(|s| s.members.shrink_to_fit());
+        self.funcs.shrink_to_fit();
+        self.syms.shrink_to_fit();
+        self.refs.shrink_to_fit();
+        self.ctxs.shrink_to_fit();
+        self.given.shrink_to_fit();
+        self
+    }
+
     /// Go: is this only a stand-in for a type another file declares?
     pub fn is_part(&self, d: DefIx) -> bool {
         self.parts.iter().any(|p| p.1 == d)

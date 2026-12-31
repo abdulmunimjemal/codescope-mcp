@@ -59,7 +59,7 @@ impl<'p> Graph<'p> {
             i = j;
         }
         let mut targets: Vec<_> = edges.iter().map(|e| (e.file, e.rf, e.to)).collect();
-        targets.sort_unstable();
+        rayon::slice::ParallelSliceMut::par_sort_unstable(&mut targets[..]);
         let mut possible: FxHashMap<Name, Vec<(u32, u32)>> = FxHashMap::default();
         for &(f, r) in &p.links.possible {
             let facts = &p.files[f as usize].facts;
@@ -99,6 +99,13 @@ impl<'p> Graph<'p> {
     }
 
     /// What a reference means.
+    /// All proven references of file `f`: (file, ref, definition), in order.
+    pub fn targets_of(&self, f: u32) -> &[(u32, u32, Gid)] {
+        let i = self.targets.partition_point(|t| t.0 < f);
+        let n = self.targets[i..].partition_point(|t| t.0 == f);
+        &self.targets[i..i + n]
+    }
+
     pub fn targets(&self, f: u32, r: u32) -> impl Iterator<Item = Gid> + '_ {
         let i = self.targets.partition_point(|t| (t.0, t.1) < (f, r));
         self.targets[i..].iter().take_while(move |t| (t.0, t.1) == (f, r)).map(|t| t.2)

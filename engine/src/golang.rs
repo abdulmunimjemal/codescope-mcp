@@ -12,6 +12,7 @@ use rustc_hash::FxHashMap;
 
 struct G<'s> {
     f: FileFacts,
+    shared: Shared,
     lines: Vec<u32>,
     is_test: bool,
     scopes: Vec<FxHashMap<&'s str, SymIx>>,
@@ -132,6 +133,7 @@ fn lower(is_test: bool, text: &str, mut file: goparse::File) -> FileFacts {
     let mut g = G {
         f: FileFacts { go: true, parse_errors: file.errors.count, first_error, ..FileFacts::default() },
         lines,
+        shared: Shared::default(),
         is_test,
         scopes: vec![FxHashMap::default()],
         cur: None,
@@ -258,8 +260,7 @@ impl<'s> G<'s> {
     }
 
     fn ex(&mut self, e: Ex) -> ExId {
-        self.f.exs.push(e);
-        self.f.exs.len() as u32 - 1
+        self.shared.add(&mut self.f.exs, e)
     }
 
     fn ty(&mut self, t: Ty) -> TyId {

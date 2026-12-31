@@ -170,6 +170,17 @@ fn rel(root: &Path, p: &Path) -> String {
     p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
+/// With `CODESCOPE_TRACE` set: when `what` was done, and the memory held then.
+pub fn trace(what: &str) {
+    static START: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();
+    if let Some(t) = START.get_or_init(|| std::env::var_os("CODESCOPE_TRACE").map(|_| Instant::now())) {
+        let me = std::process::id().to_string();
+        let rss = std::process::Command::new("ps").args(["-o", "rss=", "-p", &me]).output();
+        let kb: u64 = rss.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok()).unwrap_or_default();
+        eprintln!("{:6} ms {:6} MB  {what}", t.elapsed().as_millis(), kb / 1024);
+    }
+}
+
 const CONDITIONS: [&str; 7] = ["source", "types", "import", "module", "node", "default", "require"];
 
 fn resolver() -> Resolver {
@@ -222,6 +233,7 @@ pub struct Cache {
 /// Every source file under `root`, parsed, and the files left out.
 pub fn read(root: &Path, cache: Option<&Cache>, times: &mut Times) -> (Vec<Parsed>, Vec<String>) {
     let t = Instant::now();
+    trace("start");
     let (paths, mut skipped) = walk(root);
     times.walk = t.elapsed();
     let t = Instant::now();
@@ -244,7 +256,7 @@ pub fn read(root: &Path, cache: Option<&Cache>, times: &mut Times) -> (Vec<Parse
             let Ok(facts) = std::panic::catch_unwind(|| extract(&path, &text)) else {
                 return Err(path);
             };
-            let facts = Arc::new(facts);
+            let facts = Arc::new(facts.fit());
             if let (Some(c), Some(st)) = (cache, st) {
                 c.own.lock().expect("cache").insert(p.clone(), (st, facts.clone()));
             }
@@ -259,11 +271,12 @@ pub fn read(root: &Path, cache: Option<&Cache>, times: &mut Times) -> (Vec<Parse
         }
     }
     times.parse = t.elapsed();
+    trace("read");
     (files, skipped)
 }
 
 pub fn parse_text(path: &str, text: &str) -> Parsed {
-    Parsed { path: path.to_string(), facts: Arc::new(extract(path, text)) }
+    Parsed { path: path.to_string(), facts: Arc::new(extract(path, text).fit()) }
 }
 
 /// Is this a file the engine can read?
@@ -309,10 +322,12 @@ pub fn build(root: &Path, files: Vec<Parsed>, skipped: Vec<String>, mut times: T
         crate::outside::Python::new(root).add(&mut files, &cache.installed);
     }
     times.resolve = t.elapsed();
+    trace("resolved");
 
     let t = Instant::now();
     let links = link(&files, own, complete);
     times.link = t.elapsed();
+    trace("linked");
     let mut skipped = skipped;
     let mut failed: Vec<String> = links.failed.iter().map(|f| files[*f as usize].path.clone()).collect();
     failed.sort_unstable();
@@ -377,19 +392,15 @@ fn targets(v: &serde_json::Value, out: &mut dyn FnMut(&str)) {
 impl Package {
     /// The source behind entry `sub`, whether or not it was built.
     fn source(&self, sub: &str, index: &FxHashMap<PathBuf, u32>) -> Option<u32> {
-        for (k, t) in &self.entries {
-            let t = match k.split_once('*') {
-                Some((a, b)) => match sub.strip_prefix(a).and_then(|s| s.strip_suffix(b)) {
-                    Some(star) => t.replace('*', star),
-                    None => continue,
-                },
-                None if k == sub => t.clone(),
-                None => continue,
-            };
-            let t = t.trim_start_matches("./");
-            if let Some(&i) = index.get(&self.dir.join(t)) {
-                return Some(i);
-            }
+        let meant = |(k, t): &(String, String)| match k.split_once('*') {
+            Some((a, b)) => Some(t.replace('*', sub.strip_prefix(a)?.strip_suffix(b)?)),
+            None => (k == sub).then(|| t.clone()),
+        };
+        let all: Vec<String> = self.entries.iter().filter_map(meant).map(|t| t.trim_start_matches("./").to_string()).collect();
+        if let Some(i) = all.iter().find_map(|t| index.get(&self.dir.join(t))) {
+            return Some(*i);
+        }
+        for t in &all {
             // `dist/react/index.d.mts` was made from `src/react/index.ts`.
             let ends = [".d.ts", ".d.mts", ".d.cts", ".mjs", ".cjs", ".js", ".jsx"];
             let Some(stem) = ends.iter().find_map(|e| t.strip_suffix(e)) else { continue };

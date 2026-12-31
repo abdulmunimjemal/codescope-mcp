@@ -404,6 +404,9 @@ fn kin(files: &[File], own: usize, amb: &Ambient) -> FxHashMap<Gid, FxHashSet<Na
     out
 }
 
+/// Bytes of values that a thread remembers before it starts afresh.
+const KEPT: usize = 48 << 20;
+
 /// References of one file that a thread takes at a time.
 const PART: usize = 600;
 
@@ -437,10 +440,16 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(own.max(1));
     let parts: Vec<Links> = std::thread::scope(|s| {
         let work = || {
-            let arena = Bump::new();
-            let mut ev = Eval::new(files, amb, &arena);
             let mut out = Links::default();
+            let mut arena = Bump::new();
+            let mut ev = Eval::new(files, amb, &arena);
             while let Some(&(f, part)) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                // What is remembered is for speed only; on a big project it is too much to keep.
+                if arena.allocated_bytes() > KEPT {
+                    drop(ev);
+                    arena = Bump::new();
+                    ev = Eval::new(files, amb, &arena);
+                }
                 // A mistake in here must cost one file, not the answer.
                 let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ev.link_part(f, part, &mut out)));
                 if done.is_err() {
