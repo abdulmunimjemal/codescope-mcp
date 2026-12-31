@@ -1,0 +1,81 @@
+@@ api/__init__.py
+@@ api/models.py
+from django.conf import settings
+from django.contrib.auth.models import AbstractUser
+from django.db import models
+class User(AbstractUser):
+    def greet(self): ...
+class Project(models.Model):
+    name = models.CharField(max_length=100)
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, models.CASCADE, related_name="projects")
+    def rename(self): ...
+class CheckQuerySet(models.QuerySet):
+    def alive(self):
+        return self.filter(status="up") #> status=Check.status
+    def newest(self):
+        return self.order_by("-created").first()
+class CheckManager(models.Manager):
+    def due(self):
+        for c in self.filter(alert__lt=1):
+            c.get_status() #> get_status=Check.get_status
+        return self.first()
+class Check(models.Model):
+    status = models.CharField(max_length=9)
+    created = models.DateTimeField()
+    project = models.ForeignKey(Project, models.CASCADE)
+    parent = models.ForeignKey("self", models.CASCADE, null=True)
+    tags = models.ManyToManyField("Tag")
+    objects = CheckManager()
+    fast = CheckQuerySet.as_manager()
+    def get_status(self): ...
+    def up(self):
+        self.project.rename() #> project=Check.project rename=Project.rename
+        self.project.owner.greet() #> owner=Project.owner greet=User.greet
+        self.parent.get_status() #> get_status=Check.get_status
+        self.tags.first().paint() #> paint=Tag.paint
+        self.tags.filter(colour="red") #> colour=Tag.colour
+        self.whatever() #> whatever=-
+class Tag(models.Model):
+    colour = models.CharField(max_length=9)
+    def paint(self): ...
+class Ping(models.Model):
+    owner = models.ForeignKey("api.Check", models.CASCADE) #> Check=Check
+    extra = models.OneToOneField(to="Tag", on_delete=models.CASCADE, related_name="ping")
+    def body(self): ...
+@@ api/views.py
+from django.contrib.auth import get_user_model
+from django.db.models import Q
+from django.shortcuts import get_list_or_404, get_object_or_404, render
+from api.models import Check, Ping, Project, Tag
+def one(request, code):
+    check = get_object_or_404(Check, code=code)
+    check.get_status() #> get_status=Check.get_status
+    get_object_or_404(Check.objects.filter(status="up"), code=code).get_status() #> get_status=Check.get_status status=Check.status
+    get_object_or_404(Check.objects, code=code).get_status() #> get_status=Check.get_status
+    get_list_or_404(Check, code=code)[0].get_status() #> get_status=Check.get_status
+    for c in Check.objects.filter(project__name="x").exclude(status__in=[]): #> project__name=- status=Check.status
+        c.get_status() #> get_status=Check.get_status
+    Check.objects.get(code=code).get_status() #> get_status=Check.get_status
+    Check.objects.first().get_status() #> get_status=Check.get_status
+    Check.objects.due().get_status() #> due=CheckManager.due get_status=Check.get_status
+    Check.objects.all()[0].get_status() #> get_status=Check.get_status
+    for c in Check.objects.all()[:5]:
+        c.get_status() #> get_status=Check.get_status
+    c, made = Check.objects.get_or_create(status="new") #> status=Check.status
+    c.get_status() #> get_status=Check.get_status
+    Check.fast.alive().newest().get_status() #> alive=CheckQuerySet.alive newest=CheckQuerySet.newest get_status=Check.get_status
+    Check.fast.filter().alive().last().get_status() #> alive=CheckQuerySet.alive get_status=Check.get_status
+    [c.get_status() for c in Check.objects.order_by("status")] #> get_status=Check.get_status status=Check.status
+def back(project: Project, tag: Tag):
+    for c in project.check_set.all():
+        c.get_status() #> get_status=Check.get_status
+    project.check_set.due() #> due=CheckManager.due
+    tag.ping.body() #> body=Ping.body
+    Project.objects.create(name="x").rename() #> name=Project.name rename=Project.rename
+    Project(name="x") #> name=Project.name
+    get_user_model().objects.get(id=1).projects.first().rename() #> rename=Project.rename
+    project.objects_of_no_kind.rename() #> rename=-
+async def late(code):
+    (await Check.objects.aget(code=code)).get_status() #> get_status=Check.get_status
+    async for c in Check.objects.all():
+        c.get_status() #> get_status=Check.get_status

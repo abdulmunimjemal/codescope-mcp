@@ -862,6 +862,8 @@ fn lost(g: &Graph, at: (u32, u32), word: &str) -> Lost {
         Target::Ex(e) => match facts.exs[e as usize] {
             Ex::Sym(s) => sym(s),
             Ex::Global(_) => global(),
+            // `ForeignKey("api.Check")`: no such class any more.
+            Ex::Called(..) => Lost::Yes,
             _ => member(),
         },
         Target::Ty(t) => match facts.tys[t as usize] {

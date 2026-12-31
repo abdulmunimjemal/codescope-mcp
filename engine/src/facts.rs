@@ -133,6 +133,8 @@ pub enum Ex {
     Op(Box<[ExId]>, Name, Name),
     /// What the pytest fixture of that name provides.
     Fixture(Name),
+    /// Django: the class a text names, `"Check"` or `"api.Check"`: all of it, and the last word.
+    Called(Name, Name),
     /// `.0` if anything is known about it, else `.1`.
     Known(ExId, ExId),
     /// `.0` if that is an object of some class, else `.1`, its declared type.
@@ -482,6 +484,17 @@ pub struct Given {
     pub line: u32,
 }
 
+/// Django: `check = ForeignKey(Check, related_name="pings")` in a class.
+#[derive(Debug, Clone)]
+pub struct Points {
+    pub from: DefIx,
+    pub to: ExId,
+    /// What the other class calls its way back: `pings`, or `ping_set` where nothing is said.
+    pub back: Name,
+    /// `OneToOneField`: one object, and not a manager of many.
+    pub one: bool,
+}
+
 /// Python: one parameter, and how it can be given.
 #[derive(Debug, Clone)]
 pub struct PyParam {
@@ -631,6 +644,8 @@ pub struct FileFacts {
     pub tuples: Vec<DefIx>,
     /// Classes anything with the same members fits.
     pub protocols: Vec<DefIx>,
+    /// Django: fields that refer to another class.
+    pub points: Vec<Points>,
     /// pytest fixtures.
     pub fixtures: Vec<(Name, DefIx)>,
     /// `(a, b)` of `from a import b` -> `a.b`, which may be a module.
