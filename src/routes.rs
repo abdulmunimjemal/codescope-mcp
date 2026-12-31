@@ -483,6 +483,8 @@ struct Local {
     marks: bool,
     /// Where it is put on `recv`, when that is another place.
     put: Option<u32>,
+    /// A class whose methods `get`, `post`.. answer: Flask-RESTful, and `add_resource`.
+    resource: bool,
     /// Django: it is all of a view set, or one of its things.
     view: Option<bool>,
 }
@@ -518,6 +520,8 @@ struct Said {
     mounts: Vec<Mount>,
     /// Annotations on classes: where, and the address.
     classes: Vec<(u32, String)>,
+    /// The same, said inside of the class.
+    bases: Vec<(u32, String)>,
     /// Nest: `app.setGlobalPrefix("api")`
     all: Option<String>,
     /// Nest: `app.enableVersioning({ defaultVersion: "1" })`: what stands before a version, and it.
@@ -539,6 +543,7 @@ impl Said {
         v.extend(self.mounts.iter().map(|m| format!("{} {}", m.prefix, m.recv)));
         v.extend(self.classes.iter().map(|c| c.1.clone()));
         v.extend(self.all.clone());
+        v.extend(self.bases.iter().map(|c| c.1.clone()));
         v.extend(self.actions.iter().map(|a| format!("{} {} {:?}", a.1, a.2, a.3)));
         v.extend(self.versions.iter().map(|x| format!("{x:?}")));
         v.extend(self.version.iter().filter_map(|x| x.1.clone()));
@@ -587,7 +592,7 @@ fn read(path: &str, src: &Src) -> Said {
         let first = s.text_arg(c, 0);
         let mut route = |verb: &str, path: &str, recv: &str, by: Option<(u32, u32)>, method: Option<String>| {
             let (verb, path, recv) = (verb.to_string(), path.to_string(), recv.to_string());
-            out.routes.push(Local { verb, path, recv, pos, by, method, marks: c.marks, put: None, view: None });
+            out.routes.push(Local { verb, path, recv, pos, by, method, marks: c.marks, put: None, resource: false, view: None });
         };
         let handler = c.args.last().filter(|_| c.args.len() > 1).map(|a| span(*a));
         match s.l {
@@ -702,6 +707,33 @@ fn read(path: &str, src: &Src) -> Said {
                     out.actions.push((pos, v, one, s.given(c, "url_path").map(plain)));
                     continue;
                 }
+                // Flask-RESTful: `api.add_resource(User, "/users/<id>", ..)`
+                if w == "add_resource" && c.args.len() > 1 {
+                    for i in 1..c.args.len() {
+                        if let Some(p) = s.text_arg(c, i).filter(|p| p.starts_with('/') && c.args[i].1 == c.args[i].0 + 1) {
+                            let (verb, path, recv, by) = ("ANY".into(), p.into(), recv.into(), Some(span(c.args[0])));
+                            out.routes.push(Local {
+                                verb,
+                                path,
+                                recv,
+                                pos,
+                                by,
+                                method: None,
+                                marks: false,
+                                put: None,
+                                resource: true,
+                                view: None,
+                            });
+                        }
+                    }
+                    continue;
+                }
+                // Flask-AppBuilder: `@expose("/<id>", methods=("GET",))`
+                if c.marks && w == "expose" && first.is_some() {
+                    let v = s.verbs(c, "methods");
+                    route(&if v.is_empty() { "GET".into() } else { v.join("|") }, first.unwrap_or(""), "", None, None);
+                    continue;
+                }
                 if c.marks && !recv.is_empty() {
                     let sum = || s.first_or(c).filter(|p| first.is_none() && p.contains('\u{1}'));
                     let said = first.filter(|p| is_path(p)).or(s.given(c, "path").or(s.given(c, "rule")));
@@ -745,7 +777,18 @@ fn read(path: &str, src: &Src) -> Said {
                     for (path, one) in [(p.clone(), false), (format!("{p}{{pk}}/"), true)] {
                         let (recv, by) = (recv.to_string(), Some(span(c.args[1])));
                         let verb = "ANY".to_string();
-                        out.routes.push(Local { verb, path, recv, pos, by, method: None, marks: false, put: None, view: Some(one) });
+                        out.routes.push(Local {
+                            verb,
+                            path,
+                            recv,
+                            pos,
+                            by,
+                            method: None,
+                            marks: false,
+                            put: None,
+                            resource: false,
+                            view: Some(one),
+                        });
                     }
                 } else if matches!(w, "include_router" | "register_blueprint") && !c.args.is_empty() {
                     let (a, b) = span(c.args[0]);
@@ -1070,6 +1113,13 @@ fn read(path: &str, src: &Src) -> Said {
                 }
             }
             Lang::Rust if axum => {
+                if c.marks && w == "path" && c.words.len() > 1 {
+                    // `#[utoipa::path(get, path = "/users")]`, and then `routes!(users)`
+                    if let (Some(v), Some(p)) = (c.args.first().and_then(|a| verb(s.s(a.0))), s.given(c, "path")) {
+                        route(v, p, "\u{4}", None, None);
+                    }
+                    continue;
+                }
                 if c.marks {
                     if let (Some(v), Some(p)) = (verb(w), first) {
                         route(v, p, "", None, None);
@@ -1125,6 +1175,19 @@ fn read(path: &str, src: &Src) -> Said {
                 }
             }
             _ => {}
+        }
+    }
+    // Flask-AppBuilder: `resource_name = "chart"`, `route_base = "/x"` in a class.
+    if s.l == Lang::Py && s.text.contains("@expose") {
+        for i in 1..s.t.len().saturating_sub(2) {
+            if !s.is(i + 1, b'=') {
+                continue;
+            }
+            match (s.s(i), s.quoted(i + 2)) {
+                ("resource_name", Some(n)) => out.bases.push((s.t[i].s, format!("/api/v1/{n}"))),
+                ("route_base", Some(n)) => out.bases.push((s.t[i].s, n.to_string())),
+                _ => {}
+            }
         }
     }
     if s.l == Lang::Go {
@@ -1197,6 +1260,7 @@ fn tables(s: &Src) -> Vec<Local> {
                             method: None,
                             marks: false,
                             put: Some(s.pos(c)),
+                            resource: false,
                             view: None,
                         });
                     }
@@ -1421,8 +1485,11 @@ pub fn web(p: &Project, g: &Graph, text: &(dyn Fn(&str) -> Option<String> + Sync
                 "setGlobalPrefix",
                 "register",
                 "@action",
+                "@expose",
+                "utoipa",
                 "enableVersioning",
                 "ApiVersion",
+                "@Path",
                 "@GET",
                 "@POST",
                 ".use(",
@@ -1454,6 +1521,7 @@ pub fn web(p: &Project, g: &Graph, text: &(dyn Fn(&str) -> Option<String> + Sync
                             method: None,
                             marks: true,
                             put: None,
+                            resource: false,
                             view: None,
                         });
                     }
@@ -1486,7 +1554,11 @@ pub fn web(p: &Project, g: &Graph, text: &(dyn Fn(&str) -> Option<String> + Sync
         }
     });
     let find = Find::new(p, g, &all);
-    let mut routes: Vec<Route> = (0..all.len() as u32).into_par_iter().flat_map_iter(|f| find.routes(f)).collect();
+    let routes: Vec<Route> = (0..all.len() as u32).into_par_iter().flat_map_iter(|f| find.routes(f)).collect();
+    let (told, mut routes): (Vec<Route>, Vec<Route>) = routes.into_iter().partition(|r| r.path.starts_with('\u{4}'));
+    let put: FxHashSet<Gid> = routes.iter().filter_map(|r| r.by).collect();
+    let told = told.into_iter().filter(|r| r.by.is_some_and(|d| !put.contains(&d)));
+    routes.extend(told.map(|r| Route { path: r.path.trim_start_matches('\u{4}').to_string(), ..r }));
     routes.extend(by_place(p, g));
     routes.sort_by(|a, b| (segments(&a.path), &a.verb, a.file, a.line).cmp(&(segments(&b.path), &b.verb, b.file, b.line)));
     // Two programs of one project may say the same.
@@ -1728,7 +1800,8 @@ impl<'a, 'p> Find<'a, 'p> {
             above: Default::default(),
             below: Default::default(),
         };
-        let told = |s: &Said| !s.classes.is_empty() || !s.actions.is_empty() || s.routes.iter().any(|r| r.marks || r.view.is_some());
+        let told =
+            |s: &Said| !s.classes.is_empty() || !s.actions.is_empty() || s.routes.iter().any(|r| r.marks || r.resource || r.view.is_some());
         let kinds: Vec<Lang> = all.iter().filter(|(_, s)| told(s)).map(|(s, _)| s.l).collect();
         let of_kind = |f: &u32| kinds.contains(&all[*f as usize].0.l);
         for file in (0..all.len() as u32).filter(|_| !kinds.is_empty()).filter(of_kind) {
@@ -2013,8 +2086,42 @@ impl<'a, 'p> Find<'a, 'p> {
         out.into_iter().map(whole).collect()
     }
 
+    /// `get`, `post` and so on of a class and what it is based on.
+    fn methods(&self, c: Gid) -> Vec<(&'static str, Gid)> {
+        let mut out: Vec<(&'static str, Gid)> = vec![];
+        let mut at = Some(c);
+        for _ in 0..6 {
+            let Some(c) = at else { break };
+            for (i, d) in self.g.facts(c.file).defs.iter().enumerate().filter(|(_, d)| d.owner == Some(c.def)) {
+                let v =
+                    verb(&d.name).filter(|_| d.name.chars().all(|c| c.is_ascii_lowercase()) && !matches!(&*d.name, "all" | "any" | "del"));
+                if let Some(v) = v.filter(|v| !out.iter().any(|o| o.0 == *v)) {
+                    out.push((v, Gid { file: c.file, def: i as u32 }));
+                }
+            }
+            at = self.above(c).first().copied();
+        }
+        out
+    }
+
     fn above(&self, d: Gid) -> &[Gid] {
         self.above.get(&d).map_or(&[], |v| v)
+    }
+
+    /// ASP.NET: `v{version:apiVersion}` with what `[ApiVersion("2.0")]` says.
+    fn versioned(&self, path: String, d: Gid, class: Option<Gid>) -> String {
+        let Some((a, b)) = path.split_once(":apiVersion}") else { return path };
+        let mut at = vec![d];
+        at.extend(class);
+        while let Some(b) = at.last().filter(|_| at.len() < 9).and_then(|c| self.above(*c).first()) {
+            at.push(*b);
+        }
+        let said =
+            |d: &Gid| self.all[d.file as usize].1.version.iter().find(|v| self.next(d.file, v.0) == Some(*d)).and_then(|v| v.1.clone());
+        match at.iter().find_map(said) {
+            Some(v) => format!("{}{v}{b}", a.rsplit_once('{').map_or(a, |x| x.0)),
+            None => path,
+        }
     }
 
     /// Nest: what the program this file belongs to puts before everything, and the version.
@@ -2055,6 +2162,10 @@ impl<'a, 'p> Find<'a, 'p> {
             let mut at = Gid { file: f, def: g.def(d).owner? };
             for _ in 0..8 {
                 let said = &self.all[at.file as usize].1;
+                let def = g.def(at);
+                if let Some(c) = said.bases.iter().find(|c| def.start <= c.0 && c.0 < def.end) {
+                    return Some(c.1.clone());
+                }
                 if let Some(c) = said.classes.iter().find(|c| self.next(at.file, c.0) == Some(at)) {
                     return Some(self.told(at.file, &c.1));
                 }
@@ -2063,14 +2174,14 @@ impl<'a, 'p> Find<'a, 'p> {
             None
         };
         // Those that are a kind of it and say where they are, when it does not say so itself.
-        let heirs = |d: Gid| -> Vec<(String, String)> {
+        let heirs = |d: Gid| -> Vec<(String, Gid)> {
             let Some(o) = g.def(d).owner else { return vec![] };
             let (mut todo, mut out) = (vec![Gid { file: f, def: o }], vec![]);
             while let Some(c) = todo.pop().filter(|_| out.len() < 200) {
                 for h in self.below.get(&c).into_iter().flatten() {
                     let said = &self.all[h.file as usize].1;
                     match said.classes.iter().find(|c| self.next(h.file, c.0) == Some(*h)) {
-                        Some(c) => out.push((self.told(h.file, &c.1), g.def(*h).name.to_string())),
+                        Some(c) => out.push((self.told(h.file, &c.1), *h)),
                         None => todo.push(*h),
                     }
                 }
@@ -2134,7 +2245,9 @@ impl<'a, 'p> Find<'a, 'p> {
                 continue;
             }
             let mut before = vec![String::new()];
-            if r.marks && r.recv.is_empty() {
+            if r.recv == "\u{4}" {
+                path = format!("\u{4}{}", join("", &path));
+            } else if r.marks && r.recv.is_empty() {
                 let Some(d) = by else { continue };
                 // What stands on a class is said for its methods.
                 if matches!(g.def(d).kind, Kind::Class | Kind::Interface) {
@@ -2143,8 +2256,10 @@ impl<'a, 'p> Find<'a, 'p> {
                 let class = class_path(d);
                 let heirs = if class.is_none() { heirs(d) } else { vec![] };
                 if !heirs.is_empty() {
-                    for (class, name) in heirs {
-                        let path = join(&class, &path)
+                    for (class, heir) in heirs {
+                        let name = &g.def(heir).name;
+                        let path = self
+                            .versioned(join(&class, &path), d, Some(heir))
                             .replace("[controller]", &name.trim_end_matches("Controller").to_lowercase())
                             .replace("[action]", &g.def(d).name);
                         let first = if src.l == Lang::Js { self.first(f, None, d) } else { String::new() };
@@ -2170,19 +2285,7 @@ impl<'a, 'p> Find<'a, 'p> {
                 } else {
                     path = join(class, &path);
                 }
-                if path.contains(":apiVersion}") {
-                    let mut at = vec![d];
-                    at.extend(g.def(d).owner.map(|def| Gid { file: f, def }));
-                    while let Some(b) = at.last().filter(|_| at.len() < 9).and_then(|c| self.above(*c).first()) {
-                        at.push(*b);
-                    }
-                    let said = |d: &Gid| {
-                        self.all[d.file as usize].1.version.iter().find(|v| self.next(d.file, v.0) == Some(*d)).and_then(|v| v.1.clone())
-                    };
-                    if let (Some(v), Some((a, b))) = (at.iter().find_map(said), path.split_once(":apiVersion}")) {
-                        path = format!("{}{v}{b}", a.rsplit_once('{').map_or(a, |x| x.0));
-                    }
-                }
+                path = self.versioned(path, d, g.def(d).owner.map(|def| Gid { file: f, def }));
                 if src.l == Lang::Js {
                     before = vec![self.first(f, g.def(d).owner.map(|def| Gid { file: f, def }), d)];
                 }
@@ -2211,7 +2314,20 @@ impl<'a, 'p> Find<'a, 'p> {
                 }
             }
             for b in before {
-                out.push(Route { verb: r.verb.clone(), path: join(&b, &path), file: f, line, by, calls: calls.clone() });
+                if r.recv == "\u{4}" {
+                    out.push(Route { verb: r.verb.clone(), path: path.clone(), file: f, line, by, calls: vec![] });
+                    continue;
+                }
+                // Its `get`, `post`..: each is one.
+                let class = by.filter(|d| (r.resource || r.marks && src.l == Lang::Py) && g.def(*d).kind == Kind::Class);
+                let methods = class.map_or(vec![], |c| self.methods(c));
+                for (verb, d) in &methods {
+                    let line = g.def(*d).line;
+                    out.push(Route { verb: verb.to_string(), path: join(&b, &path), file: d.file, line, by: Some(*d), calls: vec![] });
+                }
+                if methods.is_empty() {
+                    out.push(Route { verb: r.verb.clone(), path: join(&b, &path), file: f, line, by, calls: calls.clone() });
+                }
             }
         }
         // `@GET` alone under `@Path` on the class

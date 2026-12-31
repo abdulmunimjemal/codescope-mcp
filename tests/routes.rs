@@ -236,3 +236,165 @@ fn frameworks_say_it_in_their_own_way() {
         line("POST", "id", save);
     }
 }
+
+/// What real projects do beyond the first page of a framework's guide.
+#[test]
+fn addresses_are_followed_through_what_projects_make_of_a_framework() {
+    let cases: &[(&str, &[(&str, &str)], &[&str])] = &[
+        (
+            "asp.net, attributes of its own and a controller others are based on",
+            &[
+                (
+                    "Http.cs",
+                    "using System;\nnamespace A {\n  public static class Paths { public const string Api = \"/api/\"; public const string Item = \"items\"; }\n  public class ApiRouteAttribute : RouteAttribute {\n    public ApiRouteAttribute(string template) : base($\"{Paths.Api}v{{version:apiVersion}}/{template.TrimStart('/')}\") { }\n  }\n  public class RestDeleteByIdAttribute : HttpDeleteAttribute {\n    public RestDeleteByIdAttribute() : base(\"{id:int}\") { }\n  }\n  public class RestGetByIdAttribute : Attribute, IActionHttpMethodProvider {\n    public IEnumerable<string> HttpMethods => new[] { \"GET\" };\n    public string Template => \"{id:int}\";\n  }\n}\n",
+                ),
+                (
+                    "Base.cs",
+                    "namespace A {\n  public abstract class RestController : Controller {\n    [RestGetById]\n    public string One(int id) { return \"\"; }\n  }\n}\n",
+                ),
+                (
+                    "Items.cs",
+                    "namespace A {\n  [ApiVersion(\"2.0\")]\n  [ApiRoute(Paths.Item)]\n  public class ItemsController : RestController {\n    [RestDeleteById]\n    public string Gone(int id) { return \"\"; }\n  }\n}\n",
+                ),
+            ],
+            &[
+                "DELETE /api/v2/items/{id:int}  -> Items.cs:6 ItemsController.Gone",
+                "GET /api/v2/items/{id:int}  -> Base.cs:4 RestController.One",
+            ],
+        ),
+        (
+            "jax-rs, methods of an abstract class",
+            &[
+                (
+                    "src/a/Base.java",
+                    "package a;\npublic abstract class Base<T> {\n  @GET\n  @Path(\"{id}\")\n  public T one(@PathParam(\"id\") long id) { return null; }\n  @POST\n  public T add(T t) { return t; }\n}\n",
+                ),
+                ("src/a/Simple.java", "package a;\npublic abstract class Simple<T> extends Base<T> {}\n"),
+                ("src/a/Cars.java", "package a;\n@Path(\"cars\")\npublic class Cars extends Simple<String> {}\n"),
+            ],
+            &["GET /cars/{id}  -> src/a/Base.java:5 Base.one", "POST /cars  -> src/a/Base.java:7 Base.add"],
+        ),
+        (
+            "go, groups in functions, closures and chains",
+            &[
+                ("go.mod", "module a\n\ngo 1.22\n"),
+                ("names.go", "package main\n\nconst UserID = \"user_id\"\n"),
+                (
+                    "main.go",
+                    "package main\n\nimport \"fmt\"\n\nfunc list() {}\nfunc one() {}\nfunc save() {}\nfunc drop() {}\nfunc guard() {}\n\nfunc main() {\n\tm := NewRouter()\n\taddAll := func() {\n\t\tm.Combo(\"/{id}\").Get(one).\n\t\t\tDelete(guard, drop)\n\t}\n\tm.Route(\"/v1\", func(m Router) {\n\t\tsetup(m)\n\t\tm.Group(\"/teams\", addAll, guard)\n\t\tm.Group(\"/orgs\", func() {\n\t\t\tm.Group(\"/rules\", addAll)\n\t\t}, guard)\n\t})\n}\n\nfunc setup(m Router) {\n\tm.Route(\"/users\", func(m Router) {\n\t\tm.Get(\"/\", list)\n\t\tm.Post(fmt.Sprintf(\"/{%s}\", UserID), save)\n\t})\n}\n",
+                ),
+            ],
+            &[
+                "GET /v1/teams/{id}  -> main.go:6 one",
+                "DELETE /v1/orgs/rules/{id}  -> main.go:8 drop",
+                "GET /v1/users  -> main.go:5 list",
+                "POST /v1/users/{UserID}  -> main.go:7 save",
+            ],
+        ),
+        (
+            "go, a table of routes, and beego",
+            &[
+                ("go.mod", "module a\n\ngo 1.22\n"),
+                (
+                    "main.go",
+                    "package main\n\ntype route struct{ Method, Path string; H func() }\n\ntype Api struct{}\n\nfunc (a *Api) Login() {}\nfunc list() {}\n\nfunc main() {\n\tapi := router.PathPrefix(\"/api\").Subrouter()\n\troutes := map[string]route{\n\t\t\"list\": {\"GET\", \"/users\", list},\n\t}\n\tfor _, r := range routes {\n\t\tapi.Methods(r.Method).Path(r.Path).Handler(r.H)\n\t}\n\tweb.Router(\"/api/login\", &Api{}, \"POST:Login\")\n}\n",
+                ),
+            ],
+            &["GET /api/users  -> main.go:8 list", "POST /api/login  -> main.go:7 Api.Login"],
+        ),
+        (
+            "django rest framework, routers in routers and actions",
+            &[
+                (
+                    "urls.py",
+                    "from django.urls import include, path\nfrom rest_framework_nested import routers\nfrom views import Shops, Orders\n\nrouter = routers.DefaultRouter()\nrouter.register('shops', Shops)\norders = routers.NestedSimpleRouter(router, 'shops', lookup='shop')\norders.register('orders', Orders)\nurlpatterns = [path('api/', include(router.urls)), path('api/', include(orders.urls))]\n",
+                ),
+                (
+                    "views.py",
+                    "class Shops(ModelViewSet):\n    pass\n\n\nclass Orders(ModelViewSet):\n    @action(detail=True, methods=['POST'], url_path='pay-now')\n    def pay(self, request): ...\n\n    @action(detail=False)\n    def late(self, request): ...\n",
+                ),
+            ],
+            &[
+                "ANY /api/shops/{pk}/  -> views.py:1 Shops",
+                "ANY /api/shops/{shop_pk}/orders/  -> views.py:5 Orders",
+                "POST /api/shops/{shop_pk}/orders/{pk}/pay-now/  -> views.py:7 Orders.pay",
+                "GET /api/shops/{shop_pk}/orders/late/  -> views.py:10 Orders.late",
+            ],
+        ),
+        (
+            "flask-restful",
+            &[(
+                "app.py",
+                "from flask_restful import Api, Resource\n\napi = Api(app)\n\n\nclass User(Resource):\n    def get(self, id): ...\n\n    def delete(self, id): ...\n\n\napi.add_resource(User, '/users/<id>', '/me')\n",
+            )],
+            &["GET /users/<id>  -> app.py:7 User.get", "DELETE /me  -> app.py:9 User.delete"],
+        ),
+        (
+            "nest, versions, and two programs side by side",
+            &[
+                (
+                    "apps/api/src/main.ts",
+                    "const app = await NestFactory.create(AppModule)\napp.setGlobalPrefix('api')\napp.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' })\n",
+                ),
+                ("apps/jobs/src/main.ts", "const app = await NestFactory.create(AppModule)\napp.setGlobalPrefix('jobs')\n"),
+                (
+                    "apps/api/src/users.ts",
+                    "@Controller('users')\nexport class Users {\n  @Get()\n  list() {}\n  @Version('2')\n  @Get('all')\n  all() {}\n}\n@Controller({ path: 'health', version: VERSION_NEUTRAL })\nexport class Health {\n  @Get()\n  up() {}\n}\n",
+                ),
+                ("apps/jobs/src/run.ts", "@Controller('run')\nexport class Run {\n  @Post()\n  go() {}\n}\n"),
+            ],
+            &[
+                "GET /api/v1/users  -> apps/api/src/users.ts:4 Users.list",
+                "GET /api/v2/users/all  -> apps/api/src/users.ts:7 Users.all",
+                "GET /api/health  -> apps/api/src/users.ts:12 Health.up",
+                "POST /jobs/run  -> apps/jobs/src/run.ts:4 Run.go",
+            ],
+        ),
+        (
+            "axum, a mount in a mount, and utoipa",
+            &[
+                ("Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+                (
+                    "src/main.rs",
+                    "mod users;\n\nfn app() -> Router {\n    Router::new().nest(\"/api\", Router::new().nest(\"/users\", users::service()))\n}\n\nfn docs() -> Router {\n    OpenApiRouter::new().routes(routes!(users::gone))\n}\n",
+                ),
+                (
+                    "src/users.rs",
+                    "pub fn service() -> Router {\n    Router::new().route(\"/{id}\", get(one))\n}\n\nasync fn one() {}\n\n#[utoipa::path(delete, path = \"/api/old/{id}\")]\npub async fn gone() {}\n",
+                ),
+            ],
+            &["GET /api/users/{id}  -> src/users.rs:5 one", "DELETE /api/old/{id}  -> src/users.rs:8 gone"],
+        ),
+        (
+            "hono, one chain",
+            &[
+                (
+                    "app.ts",
+                    "import { Hono } from 'hono'\nimport users from './users'\nconst app = new Hono<{ Variables: { a: string } }>().basePath('/api').route('/users', users)\nexport default app\n",
+                ),
+                (
+                    "users.ts",
+                    "import { Hono } from 'hono'\nfunction list() {}\nconst users = new Hono().use(auth).get('/', list)\nexport default users\n",
+                ),
+            ],
+            &["GET /api/users  -> users.ts:2 list"],
+        ),
+        (
+            "spring in kotlin, several addresses",
+            &[(
+                "src/main/kotlin/Users.kt",
+                "@RestController\n@RequestMapping(\"api\", produces = [\"application/json\"])\nclass Users {\n  @GetMapping(value = [\"/users\", \"/people\"])\n  fun list(): String = \"\"\n}\n",
+            )],
+            &["GET /api/users  -> src/main/kotlin/Users.kt:5 Users.list", "GET /api/people  -> src/main/kotlin/Users.kt:5 Users.list"],
+        ),
+    ];
+    let mut wrong = String::new();
+    for (name, files, want) in cases {
+        let r = Repo::with(files);
+        let t = routes::routes(&r.load(), "", true);
+        for l in want.iter().filter(|l| !t.contains(**l)) {
+            wrong += &format!("{name}: {l:?} is not in\n{t}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}

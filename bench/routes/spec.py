@@ -4,7 +4,7 @@
     spec.py CODESCOPE DIR=SPEC.json ...
 
 The descriptions are made by the projects from their running code or annotations, not by us."""
-import json, re, subprocess, sys
+import json, re, sqlite3, subprocess, sys
 
 VERBS = ("get", "post", "put", "patch", "delete", "head", "options")
 
@@ -28,7 +28,15 @@ for a in sys.argv[2:]:
                 p = m[1]
             elif p and (m := re.match(r"    (\w+):$", l)) and m[1] in VERBS:
                 want.add((m[1].upper(), shape(p)))
-    out = subprocess.run([sys.argv[1], "routes", "--all", "--root", d], capture_output=True, text=True).stdout
+    if other := sys.argv[1].startswith("codegraph:"):
+        # What codegraph keeps as routes, in the folder where the same projects were indexed.
+        db = sqlite3.connect(f"{sys.argv[1][10:]}/{d.rstrip('/').split('/')[-1]}/.codegraph/codegraph.db")
+        rows = db.execute("select name, id in (select source from edges where kind != 'contains') from nodes where kind = 'route'")
+        rows = [(n if " " in n else f"ANY {n}", t) for n, t in rows]
+        rows = [(n.split(" ", 1)[0], n.split(" ", 1)[1], t) for n, t in rows]
+        out = "\n".join(f"  {v} /{p.lstrip('/')}  -> {'x' if t else 'written there'}" for v, p, t in rows)
+    else:
+        out = subprocess.run([sys.argv[1], "routes", "--all", "--root", d], capture_output=True, text=True).stdout
     got, tied = set(), set()
     for m in re.finditer(r"^  (\S+) (/.*?)  -> (.*)", out, re.M):
         for v in m[1].split("|"):
@@ -52,4 +60,8 @@ for a in sys.argv[2:]:
             want, got, tied = cut(want, a), cut(got, b), cut(tied, b)
     hit = want & got
     print(f"{d.rstrip('/').split('/')[-1]:12} {len(hit)}/{len(want)} = {100 * len(hit) / max(1, len(want)):.1f}% found, {len(want & tied)} tied to a function")
+    if other:
+        # In its favour: only the end of the address, which is what stands in the source.
+        part = {(v, p) for v, p in want if any((v, "/".join(p.split("/")[i:])) in got for i in range(p.count("/") + 1))}
+        print(f"{'':12} {len(part)}/{len(want)} with only the end of the address")
     print("   missing:", sorted(want - got)[:9])
