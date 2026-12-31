@@ -98,6 +98,10 @@ pub struct Links {
     pub outward: FxHashSet<Gid>,
     /// Go: stand-in for a type -> the type.
     pub parts: FxHashMap<Gid, Gid>,
+    /// C: declarations that do not agree: file, line, and what is wrong.
+    pub odd: Vec<(u32, u32, String)>,
+    /// C: functions declared and used, but nowhere defined.
+    pub orphans: Vec<Gid>,
     /// References whose evaluation hit a safety limit.
     pub limited: u32,
     /// Files this engine broke down on, a bug of its own.
@@ -488,7 +492,7 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
     let amb = &ambient(files, own, complete);
     // Big files first and in parts, so no thread is left holding one at the end.
     let mut order: Vec<(u32, Part)> = vec![];
-    for f in (0..own as u32).filter(|f| files[*f as usize].facts.nom.is_none()) {
+    for f in (0..own as u32).filter(|f| files[*f as usize].facts.nom.is_none() && files[*f as usize].facts.c.is_none()) {
         let n = files[f as usize].facts.refs.len();
         order.extend((0..n.div_ceil(PART)).map(|i| (f, Part::Refs(i * PART, n.min((i + 1) * PART)))));
         order.push((f, Part::Shapes));
@@ -553,6 +557,7 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
     }
     go::implementations(files, own, amb, &mut out);
     crate::nom::link::link(files, own, &mut out);
+    crate::c::link::link(files, own, &mut out);
     for (t, ps) in amb.adds.iter().filter(|(t, _)| (t.file as usize) < own && files[t.file as usize].facts.go) {
         out.parts.extend(ps.iter().map(|p| (*p, *t)));
     }
@@ -636,6 +641,9 @@ pub fn explain(files: &[File], own: usize, complete: bool, path: &str, line: u32
         return format!("no file {path}");
     };
     let facts = &files[f].facts;
+    if facts.c.is_some() {
+        return crate::c::link::explain(files, own, f as u32, line);
+    }
     if facts.nom.is_some() {
         return crate::nom::link::explain(files, own, f as u32, line);
     }

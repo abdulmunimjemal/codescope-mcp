@@ -150,6 +150,10 @@ impl<'p> Graph<'p> {
     pub fn kind(&self, g: Gid) -> &'static str {
         match self.def(g).kind {
             Kind::Class if self.facts(g.file).go => "struct",
+            Kind::Class if let Some(c) = self.facts(g.file).c.as_deref().filter(|c| !c.cpp) => {
+                let union = c.recs.iter().any(|r| r.union && r.decl.is_some_and(|d| c.decls[d as usize].def == Some(g.def)));
+                if union { "union" } else { "struct" }
+            }
             k => k.label(),
         }
     }
@@ -171,7 +175,9 @@ impl<'p> Graph<'p> {
     /// Definitions a user might mean by `what`: `name`, `Owner.name`, `file:name`,
     /// `file:line`, or a file. Best matches only.
     pub fn find(&self, what: &str) -> Vec<Gid> {
-        let what = what.trim().trim_end_matches("()");
+        // `Foo::bar` of C++ is told apart from `file:bar`.
+        let what = what.trim().trim_end_matches("()").replace("::", ".");
+        let what = what.trim_start_matches('.');
         let (file, rest) = match what.rsplit_once(':') {
             Some((f, r)) if !f.is_empty() && !r.is_empty() => (Some(f), r),
             _ => (None, what),
@@ -197,6 +203,10 @@ impl<'p> Graph<'p> {
                         continue;
                     }
                     let g = Gid { file: f as u32, def: i as u32 };
+                    // In C, what a header declares and a source defines is one thing.
+                    if file.facts.c.is_some() && self.p.links.parts.contains_key(&g) {
+                        continue;
+                    }
                     if parts.len() == 1 || ends_with_parts(&title(&file.facts, i as u32), &parts, fold) {
                         best.push(g);
                     }
@@ -406,10 +416,12 @@ pub fn title(f: &FileFacts, d: DefIx) -> String {
         at = if def.kind == Kind::Test { up.parent } else { up.owner.or(up.parent) };
     }
     parts.reverse();
-    parts.join(if def.kind == Kind::Test { " > " } else { "." })
+    let cpp = || f.c.as_ref().is_some_and(|c| c.cpp);
+    parts.join(if def.kind == Kind::Test { " > " } else if cpp() { "::" } else { "." })
 }
 
 fn ends_with_parts(title: &str, parts: &[&str], fold: bool) -> bool {
+    let title = title.replace("::", ".");
     let t: Vec<&str> = title.split('.').collect();
     t.len() >= parts.len()
         && t[t.len() - parts.len()..].iter().zip(parts).all(|(a, b)| if fold { a.eq_ignore_ascii_case(b) } else { a == b })

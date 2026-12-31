@@ -2,6 +2,7 @@
 
 pub mod answer;
 pub mod auto;
+pub mod c;
 pub mod change;
 pub mod disk;
 pub mod extract;

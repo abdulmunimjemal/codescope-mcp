@@ -567,6 +567,7 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
         lacks.add_line(format!("`{}` is required ({})", g.title(l.member), g.at(l.member)), l.at, what);
     }
     let (mut twice, mut counts, mut uneven, mut unused, mut stray) = (section(), section(), section(), section(), section());
+    let (mut odd, mut bare) = (section(), section());
     for f in &c.faults {
         let to = match f.kind {
             FaultKind::Twice => &mut twice,
@@ -574,6 +575,8 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
             FaultKind::Uneven => &mut uneven,
             FaultKind::Unused => &mut unused,
             FaultKind::Stray => &mut stray,
+            FaultKind::Odd => &mut odd,
+            FaultKind::Undefined => &mut bare,
         };
         to.add_line(f.what.clone(), f.at, String::new());
     }
@@ -582,6 +585,8 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
         ("WRONG NUMBER OF VALUES", counts),
         ("EXPORTED IN PART", uneven),
         ("OVERRIDES NOTHING", stray),
+        ("DECLARED ANOTHER WAY", odd),
+        ("DECLARED, NOT DEFINED", bare),
         (UNUSED, unused),
         ("BROKEN", gone),
         ("BROKEN IMPORTS", imports),
@@ -826,12 +831,13 @@ fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
     if tests.len() <= 12 && !tests.is_empty() {
         let (classes, rest): (Vec<_>, Vec<_>) = tests.iter().partition(|h| g.facts(h.file).nom.is_some());
         let (java, dotnet): (Vec<_>, Vec<_>) = classes.into_iter().partition(|h| g.path(h.file).ends_with(".java"));
+        let (c, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).c.is_some());
         let (go, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).go);
         let (py, js): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).py);
         let js: Vec<&str> = js.iter().map(|h| g.path(h.file)).collect();
         let cmds = [command(&g.p.root, &js), (!py.is_empty()).then(|| pytest(g, &py))];
         let classes = java_test(g, &java).into_iter().chain(dotnet_test(g, &dotnet));
-        cmds.into_iter().flatten().chain(go_test(g, &go)).chain(classes).for_each(|c| {
+        cmds.into_iter().flatten().chain(go_test(g, &go)).chain(classes).chain(c_test(g, &c)).for_each(|c| {
             let _ = writeln!(out, "  {c}");
         });
     }
@@ -1016,6 +1022,23 @@ fn dotnet_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
     out
 }
 
+/// `ctest` by name where a `CMakeLists.txt` says which test a file belongs to.
+fn c_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Option<String> {
+    let mut names: Vec<String> = vec![];
+    for h in tests {
+        let p = g.path(h.file);
+        let file = p.rsplit('/').next().unwrap_or(p);
+        let said = Path::new(p).ancestors().skip(1).find_map(|d| {
+            let text = std::fs::read_to_string(g.p.root.join(d).join("CMakeLists.txt")).ok()?;
+            crate::c::paths::ctest(&text, file, &h.names)
+        });
+        names.extend(said?);
+    }
+    names.sort_unstable();
+    names.dedup();
+    (1..=12).contains(&names.len()).then(|| format!("ctest --test-dir build -R '^({})$'", names.join("|")))
+}
+
 /// How this project runs single test files, when package.json makes it plain.
 fn command(root: &Path, files: &[&str]) -> Option<String> {
     let first = root.join(files.first()?);
@@ -1131,6 +1154,8 @@ pub fn check_json(c: &Check) -> String {
             FaultKind::Uneven => "exported in part",
             FaultKind::Unused => "unused",
             FaultKind::Stray => "overrides nothing",
+            FaultKind::Odd => "declared another way",
+            FaultKind::Undefined => "not defined",
         };
         json!({"file": g.path(f.at.0), "line": f.at.1, "problem": problem, "about": f.what})
     }));

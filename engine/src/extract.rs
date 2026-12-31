@@ -121,6 +121,9 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
     if path.ends_with(".go") {
         return crate::golang::extract(path, text);
     }
+    if crate::c::is_c(path) {
+        return crate::c::read(path, text);
+    }
     if let Some(lang) = crate::nom::Lang::of(path) {
         return lang.read(path, text);
     }
@@ -1950,6 +1953,7 @@ pub fn is_test_path(p: &str) -> bool {
         || file.ends_with("_test.py")
         || file == "conftest.py"
         || dirs.split('/').any(|d| matches!(d, "test" | "tests" | "__tests__" | "e2e" | "spec" | "testing"))
+        || crate::c::is_c(file) && crate::c::is_test(file, dirs)
         || file.ends_with(".cs") && (file.ends_with("Tests.cs") || dirs.split('/').any(|d| d.ends_with("Tests") || d.ends_with(".Test")))
 }
 

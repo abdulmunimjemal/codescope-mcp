@@ -1,0 +1,74 @@
+//! What the headers of C, POSIX and the usual systems declare: `libc.txt`, collected from
+//! those of macOS, musl and Android. A name is listed with every header that brings it.
+
+use crate::facts::{Name, name};
+use rustc_hash::FxHashMap;
+use std::sync::LazyLock;
+
+struct Table {
+    headers: FxHashMap<&'static str, u16>,
+    names: FxHashMap<Name, u32>,
+    groups: Vec<Box<[u16]>>,
+}
+
+static TABLE: LazyLock<Table> = LazyLock::new(|| {
+    let mut t = Table { headers: FxHashMap::default(), names: FxHashMap::default(), groups: vec![] };
+    let mut lines = include_str!("libc.txt").lines();
+    let heads = lines.next().unwrap_or("").split(' ').skip(1);
+    t.headers.extend(heads.enumerate().map(|(i, h)| (h, i as u16)));
+    for l in lines {
+        let mut words = l.split(' ');
+        let group = words.next().unwrap_or("").split(',').filter_map(|n| n.parse().ok()).collect();
+        t.groups.push(group);
+        t.names.extend(words.map(|w| (name(w), t.groups.len() as u32 - 1)));
+    }
+    t
+});
+
+/// Headers of the C++ library.
+const CPP: &str = " algorithm any array atomic barrier bit bitset cassert cctype cerrno cfenv cfloat charconv chrono cinttypes \
+climits clocale cmath codecvt compare complex concepts condition_variable coroutine csetjmp csignal cstdarg cstddef cstdint \
+cstdio cstdlib cstring ctgmath ctime cuchar cwchar cwctype deque exception execution expected filesystem format forward_list \
+fstream functional future generator initializer_list iomanip ios iosfwd iostream istream iterator latch limits list locale map \
+mdspan memory memory_resource mutex new numbers numeric optional ostream print queue random ranges ratio regex scoped_allocator \
+semaphore set shared_mutex source_location span spanstream sstream stack stacktrace stdexcept stdfloat stop_token streambuf \
+string string_view strstream syncstream system_error thread tuple type_traits typeindex typeinfo unordered_map unordered_set \
+utility valarray variant vector version cxxabi.h ";
+
+/// Known to some C library, though not to those the list was made from.
+const MORE: &str = " fcloseall strdupa strndupa mempcpy wmempcpy rawmemchr canonicalize_file_name program_invocation_name \
+program_invocation_short_name get_current_dir_name secure_getenv getauxval error error_at_line on_exit cfmakeraw register_printf_function \
+fgets_unlocked fputs_unlocked fread_unlocked fwrite_unlocked feof_unlocked ferror_unlocked cookie_io_functions_t fopencookie funopen \
+strlcpy strlcat strtonum reallocarray recallocarray freezero pledge unveil setproctitle arc4random arc4random_buf arc4random_uniform \
+getprogname setprogname getentropy explicit_bzero timingsafe_bcmp timingsafe_memcmp gettid tgkill environ closefrom getdtablesize \
+qsort_r qsort_s memset_s alloca min max stricmp strnicmp _stricmp _strnicmp snprintf vsnprintf strsep stpcpy stpncpy \
+WINVER ssize_t off64_t lseek64 fseeko64 ftello64 stat64 fstat64 lstat64 open64 uint u_int u_char ulong ushort caddr_t ";
+
+/// `stdio.h` -> its number, for those whose names are listed.
+pub fn header(path: &str) -> Option<u16> {
+    TABLE.headers.get(path.strip_suffix(".h")?).copied()
+}
+
+pub fn is_known(path: &str) -> bool {
+    header(path).is_some() || is_cpp(path)
+}
+
+pub fn is_cpp(path: &str) -> bool {
+    !path.is_empty() && CPP.contains(&format!(" {path} "))
+}
+
+/// The headers that bring `n`, if one of them does.
+pub fn sources(n: Name) -> Option<&'static [u16]> {
+    TABLE.names.get(&n).map(|g| &TABLE.groups[*g as usize][..])
+}
+
+/// May a system's own header declare `word`?
+pub fn may_have(word: &str) -> bool {
+    word.starts_with('_') || sources(name(word)).is_some() || MORE.contains(&format!(" {word} "))
+}
+
+/// The header a person would take for it.
+pub fn usual(n: Name) -> Option<&'static str> {
+    let first = *sources(n)?.first()?;
+    TABLE.headers.iter().find(|h| *h.1 == first).map(|h| *h.0)
+}

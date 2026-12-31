@@ -111,6 +111,10 @@ pub enum FaultKind {
     Uneven,
     /// Said to replace something that is not there.
     Stray,
+    /// C: a declaration that says something else than the definition.
+    Odd,
+    /// C: declared and used, and defined no more.
+    Undefined,
     /// Declared or imported and not used. While work goes on this is no mistake.
     Unused,
 }
@@ -327,6 +331,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         [".json", ".csproj", ".props", ".targets"].iter().any(|e| p.ends_with(e))
             || matches!(name, "go.mod" | "go.work")
             || crate::nom::depends::says(name)
+            || crate::c::paths::says(name)
     };
     let configs: Vec<&str> = changes.iter().filter_map(|c| c.old.as_deref()).filter(|p| says(p)).collect();
     let texts = git::show(&root, &commit, &configs)?;
@@ -367,8 +372,13 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     let set_aside = |c: &FileChange| {
         let Some(f) = c.new.as_deref().and_then(|p| files.iter_mut().find(|f| f.path == p)) else { return false };
         let Some((line, what)) = f.facts.first_error.clone() else { return false };
+        let was = c.old.as_deref().and_then(|p| Some(parse_text(&f.path, old_texts.get(p)?)));
+        // In C a macro may have the brace that is missing: then it was so before.
+        if f.facts.c.is_some() && was.as_ref().is_some_and(|w| w.facts.parse_errors > 0) {
+            return false;
+        }
         syntax.push((f.path.clone(), line, what));
-        let Some(was) = c.old.as_deref().and_then(|p| Some(parse_text(&f.path, old_texts.get(p)?))) else { return false };
+        let Some(was) = was else { return false };
         if was.facts.parse_errors > 0 {
             return false;
         }
@@ -621,6 +631,16 @@ fn prune(g: &Graph, og: &Graph, out: &mut Vec<Changed>) {
             drop.insert((side(c), c.def));
         }
     }
+    // C: a function is named once, not again where a header declares it.
+    for c in out.iter() {
+        let graph = if side(c) { og } else { g };
+        if graph.facts(c.def.file).c.is_some()
+            && let Some(to) = graph.p.links.parts.get(&c.def)
+            && set.contains_key(&(side(c), *to))
+        {
+            drop.insert((side(c), c.def));
+        }
+    }
     out.retain(|c| !drop.contains(&(side(c), c.def)));
 }
 
@@ -765,6 +785,8 @@ fn broken(
                 && (!member(first) || g.def(first).kind == Kind::Method)
                 // One that does not fit means nothing.
                 && !(misfit.contains(&(nf, nr)) && g.path(nf).ends_with(".cs"))
+                // C: a declaration, and now its definition.
+                && !(g.facts(nf).c.is_some() && og.def(e.to).kind == g.def(first).kind && (og.p.links.parts.contains_key(&e.to) || g.p.links.parts.len() != og.p.links.parts.len()))
                 && seen.insert((nf, nr))
             {
                 other.push(Retargeted { at: (nf, nr), was: e.to, now: first });
@@ -1127,7 +1149,9 @@ pub fn audit(p: &Project) -> Vec<String> {
     out.extend(faults(&g, None, &new).iter().map(|f| format!("fault     {}:{} {}", g.path(f.at.0), f.at.1, f.what)));
     for m in &p.links.misfits {
         let r = g.rf(m.at);
-        if ok(m.at.0, r.line) {
+        // In a branch that is perhaps never built, nobody would have noticed.
+        let soft = g.facts(m.at.0).c.as_ref().is_some_and(|c| c.refs[m.at.1 as usize].soft);
+        if ok(m.at.0, r.line) && !soft {
             out.push(format!("arguments {}:{} {}: {}", g.path(m.at.0), m.line.unwrap_or(r.line), g.title(m.to), m.why));
         }
     }
@@ -1310,6 +1334,17 @@ fn faults(g: &Graph, og: Option<&Graph>, pairs: &[Pair]) -> Vec<Fault> {
     for (d, line) in g.p.links.shut.iter().filter(|(d, _)| !before.contains(&called(g, d))) {
         let what = format!("`{}` is private, but said to override something", g.title(*d));
         out.push(Fault { at: (d.file, *line), what, kind: FaultKind::Stray });
+    }
+    let before: FxHashSet<&str> = og.map(|g| g.p.links.odd.iter().map(|o| &*o.2).collect()).unwrap_or_default();
+    for (f, line, what) in g.p.links.odd.iter().filter(|o| !before.contains(&*o.2)) {
+        out.push(Fault { at: (*f, *line), what: what.clone(), kind: FaultKind::Odd });
+    }
+    if let Some(og) = og.filter(|_| !g.p.links.orphans.is_empty()) {
+        let had: FxHashSet<(String, String)> = og.p.links.parts.keys().filter(|d| og.facts(d.file).c.is_some()).map(|d| called(og, d)).collect();
+        for d in g.p.links.orphans.iter().filter(|d| had.contains(&called(g, d))) {
+            let what = format!("`{}` is still declared and used, but nothing defines it any more", g.title(*d));
+            out.push(Fault { at: (d.file, g.def(*d).line), what, kind: FaultKind::Undefined });
+        }
     }
     for p in pairs {
         let Some((f, _)) = p.new else { continue };
@@ -1697,5 +1732,6 @@ pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestH
 pub fn has_tests(g: &Graph, f: u32) -> bool {
     let p = g.path(f);
     let n = p.rsplit('/').next().unwrap_or(p);
-    g.facts(f).defs.iter().any(|d| d.kind == Kind::Test) || n.contains(".test.") || n.contains(".spec.")
+    let main = || g.facts(f).c.as_ref().is_some_and(|c| c.main || crate::c::is_source(p));
+    g.facts(f).defs.iter().any(|d| d.kind == Kind::Test) || n.contains(".test.") || n.contains(".spec.") || main()
 }
