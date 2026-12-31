@@ -11,8 +11,8 @@ A new program under the same name, written from nothing in Rust.
   fit, required members that are missing, names declared twice. Then what is affected and which tests
   to run, with the command to run them.
 - **By meaning, not by name.** Scopes, imports, re-exports, inheritance and types are followed the way
-  each language does it: @@LANGS@@. Each is measured against its
-  own compiler or type checker.
+  each language does it: TypeScript, JavaScript, Python, Java, C#, C++, C, Go, Rust and PHP. Each is
+  measured against its own compiler or type checker.
 - **`codescope find`** answers "where is that?" for a question in words, without an index or a model.
 - **No index.** Every answer reads the files as they are. There is no `.codescope/` folder and no watcher.
 - **A hook for Claude Code** that speaks up after an edit only if the edit broke something.
