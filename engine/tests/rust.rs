@@ -387,6 +387,9 @@ pub mod inner {
 #[nowhere::extension(pub trait Longer)]
 impl u32 { fn longer(&self) -> u32 { *self } }
 
+pub struct Held(u32);
+impl nowhere::Save for Held { fn save(&self) { self.0.save() } }
+
 pub mod user { use super::Longer; pub fn h() -> u32 { 1.longer() } }
 "#,
         ),
@@ -425,6 +428,14 @@ pub trait Wrap { type Out<T>; fn wrap<T>(t: T) -> Self::Out<T>; }
 pub struct Plain;
 impl Wrap for Plain { type Out<T> = T; fn wrap<T>(t: T) -> T { t } }
 pub fn wrapped() -> u32 { let r: <Plain as Wrap>::Out<Row> = Plain::wrap(Row { at: 1 }); r.at }
+
+pub fn sort(all: &mut [impl AsRef<Row>]) { all.reverse(); }
+impl AsRef<Row> for Row { fn as_ref(&self) -> &Row { self } }
+pub fn find() -> Option<usize> {
+    let mut all: Vec<_> = [1, 2].iter().map(|n| Row { at: *n }).collect();
+    sort(&mut all);
+    all.iter().position(|r| r.at == 1)
+}
 
 extern "C" { fn printf(format: *const i8, ...,) -> i32; }
 

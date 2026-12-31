@@ -181,6 +181,8 @@ pub struct Found {
     pub me: Ty,
     pub via: Option<It>,
     pub sure: bool,
+    /// When not sure: another of this name may be meant.
+    pub rival: bool,
 }
 
 /// What was found out about the references of one file.
@@ -224,6 +226,8 @@ pub struct Infer<'w, 'a> {
     base: ModId,
     /// The trait this is part of, or of an `impl` of.
     here: Option<It>,
+    /// That trait is not known: any method may be one of its.
+    strange: bool,
     fuel: u32,
     /// What was selected before for types with nothing open.
     chosen: FxHashMap<(Ty, It, Box<[Ty]>), Sel>,
@@ -266,6 +270,7 @@ impl<'w, 'a> Infer<'w, 'a> {
             f: 0,
             base: 0,
             here: None,
+            strange: false,
             fuel: 0,
             chosen: Default::default(),
             choosing: vec![],
@@ -1169,8 +1174,9 @@ impl<'w, 'a> Infer<'w, 'a> {
                 best.push((*im, sure));
             }
         }
-        // One made for this type goes before one for all.
-        if best.len() > 1 && best.iter().any(|b| b.0.head != Head::Any) && best.iter().any(|b| b.0.head == Head::Any) {
+        // One made for this type goes before one for all, but `into` is mostly that by `From`.
+        let by_from = self.w.is_std(of.file) && self.w.item(of).name == name("Into") && args.iter().any(|a| self.pool.has_var(*a));
+        if best.len() > 1 && !by_from && best.iter().any(|b| b.0.head != Head::Any) && best.iter().any(|b| b.0.head == Head::Any) {
             best.retain(|b| b.0.head != Head::Any);
         }
         match best[..] {
@@ -1524,7 +1530,7 @@ impl<'w, 'a> Infer<'w, 'a> {
         let (near, far): (Vec<_>, Vec<_>) = all.into_iter().partition(|x| self.can_use(&traits, x.0));
         let mut doubt = false;
         let mut hidden = None;
-        let mut open = !whole || steps.is_empty();
+        let mut open = !whole || steps.is_empty() || self.strange;
         for t in &steps {
             if self.is_blank(*t) {
                 return Pick::Unknown;
@@ -1561,7 +1567,7 @@ impl<'w, 'a> Infer<'w, 'a> {
                         doubt = true;
                     }
                     let sub = self.trying(|s| (s.fits(im, me), true)).unwrap_or_default();
-                    return Pick::Found(Box::new(Found { it: c.it, sub, me, via: None, sure: !doubt }));
+                    return Pick::Found(Box::new(Found { it: c.it, sub, me, via: None, sure: !doubt, rival: true }));
                 }
                 let mut found: Option<(It, It, Ty, bool)> = None;
                 let mut said = false;
@@ -1640,8 +1646,10 @@ impl<'w, 'a> Infer<'w, 'a> {
                         }
                     }
                     let sub = Sub(vec![(of.file, self.w.item(of).gens, args, Some(me))]);
+                    let head = self.head(*t);
+                    let rival = near.len() > 1 || own.iter().any(|c| c.im.head == head);
                     let via = (to != it).then_some(to);
-                    return Pick::Found(Box::new(Found { it, sub, me, via, sure: sure && !doubt }));
+                    return Pick::Found(Box::new(Found { it, sub, me, via, sure: sure && !doubt, rival }));
                 }
             }
         }
@@ -1752,7 +1760,7 @@ impl<'w, 'a> Infer<'w, 'a> {
     /// `T::n` among values: a function, a constant or a variant.
     fn associated(&mut self, t: Ty, n: Name) -> Pick {
         let t = self.see(t);
-        let mut open = false;
+        let mut open = self.strange;
         match self.k(t) {
             K::Unknown | K::Never => return Pick::Unknown,
             K::Var(v) if self.vars[*v as usize].1 == Sort::Any => return Pick::Unknown,
@@ -1781,7 +1789,7 @@ impl<'w, 'a> Infer<'w, 'a> {
         }
         if let Some((c, _)) = hits.first() {
             let sub = self.trying(|s| (s.fits(c.im, t), true)).unwrap_or_default();
-            return Pick::Found(Box::new(Found { it: c.it, sub, me: t, via: None, sure: hits.len() == 1 }));
+            return Pick::Found(Box::new(Found { it: c.it, sub, me: t, via: None, sure: hits.len() == 1, rival: true }));
         }
         let traits = self.n.traits(self.m);
         let all: Vec<(It, It)> = self.tab.traits.get(&n).cloned().unwrap_or_default();
@@ -1816,7 +1824,7 @@ impl<'w, 'a> Infer<'w, 'a> {
                 via = r.impls[im.ix as usize].items.iter().find(|x| r.items[**x as usize].name == n).map(|x| It { file: im.file, ix: *x });
             }
             let sub = Sub(vec![(of.file, self.w.item(of).gens, args, Some(t))]);
-            let f = Found { it, sub, me: t, via, sure };
+            let f = Found { it, sub, me: t, via, sure, rival: true };
             if sure {
                 return Pick::Found(Box::new(f));
             }
@@ -1835,6 +1843,24 @@ impl<'w, 'a> Infer<'w, 'a> {
 
     /// Parameters of a function (without `self`) and what it gives. Its own type
     /// parameters are `turbo`, or found out from here on.
+    /// `&mut [impl Foo]` as a parameter takes any type that is a `Foo`.
+    fn any_such(&mut self, t: Ty) -> Ty {
+        let k = match self.k(t).clone() {
+            K::Opaque(bs) if self.by_fn_bound(&bs).is_none() => {
+                let v = self.var(Sort::Any);
+                self.pending.extend(bs.iter().map(|b| (v, b.clone())));
+                return v;
+            }
+            K::Ref(m, x) => K::Ref(m, self.any_such(x)),
+            K::Slice(x) => K::Slice(self.any_such(x)),
+            K::Array(x) => K::Array(self.any_such(x)),
+            K::Tuple(a) => K::Tuple(a.iter().map(|x| self.any_such(*x)).collect()),
+            K::Adt(i, a) => K::Adt(i, a.iter().map(|x| self.any_such(*x)).collect()),
+            _ => return t,
+        };
+        self.mk(k)
+    }
+
     fn signature(&mut self, f: It, sub: &Sub, turbo: Option<Vec<Ty>>) -> (Vec<Ty>, Ty) {
         let it = self.w.item(f);
         let What::Fn(x) = &it.what else { return (vec![], UNKNOWN) };
@@ -1851,7 +1877,8 @@ impl<'w, 'a> Infer<'w, 'a> {
             .iter()
             .map(|p| {
                 let t = self.lower(f.file, p.1, false);
-                self.pool.subst(t, &sub)
+                let t = self.pool.subst(t, &sub);
+                self.any_such(t)
             })
             .collect();
         let mut ret = x.ret.map_or(UNIT, |t| self.lower(f.file, t, false));
@@ -2047,7 +2074,7 @@ impl<'w, 'a> Infer<'w, 'a> {
         self.m = self.base + scope;
         let env = self.written_bounds(self.f, around, UNKNOWN);
         self.env = Rc::new(env);
-        self.here = self.trait_here(around);
+        (self.here, self.strange) = self.trait_here(around);
         if let Some(t) = me.filter(|t| *t != Take::Typed && *t != Take::Not) {
             let s = self.me(self.f, around);
             let s = match t {
@@ -2072,18 +2099,24 @@ impl<'w, 'a> Infer<'w, 'a> {
         self.fuel = 0;
     }
 
-    fn trait_here(&mut self, around: Ix) -> Option<It> {
+    fn trait_here(&mut self, around: Ix) -> (Option<It>, bool) {
         let r = self.w.rs(self.f);
         let mut at = Some(around);
         while let Some(a) = at {
             let a = r.around[a as usize];
             match a.me {
-                Me::Impl(i) => return r.impls[i as usize].of.and_then(|p| self.trait_at(self.f, p)),
-                Me::Item(i) if matches!(r.items[i as usize].what, What::Trait { .. }) => return Some(It { file: self.f, ix: i }),
+                Me::Impl(i) => {
+                    let of = r.impls[i as usize].of;
+                    let t = of.and_then(|p| self.trait_at(self.f, p));
+                    return (t, of.is_some() && t.is_none());
+                }
+                Me::Item(i) if matches!(r.items[i as usize].what, What::Trait { .. }) => {
+                    return (Some(It { file: self.f, ix: i }), false);
+                }
                 _ => at = a.up,
             }
         }
-        None
+        (None, false)
     }
 
     /// Starts afresh, in this file.
@@ -3121,9 +3154,14 @@ impl<'w, 'a> Infer<'w, 'a> {
                         let [(res, _)] = all[..] else { return odd };
                         return match res {
                             Res::Item(i, _) => match &self.w.item(i).what {
-                                What::Fn(_) => {
-                                    Named::Fn(Box::new(Found { it: i, sub: Sub::default(), me: UNKNOWN, via: None, sure: true }))
-                                }
+                                What::Fn(_) => Named::Fn(Box::new(Found {
+                                    it: i,
+                                    sub: Sub::default(),
+                                    me: UNKNOWN,
+                                    via: None,
+                                    sure: true,
+                                    rival: false,
+                                })),
                                 What::Struct(_) => {
                                     let t = self.res_type(res, self.f, args, true);
                                     Named::Make(i, None, t)
@@ -3208,7 +3246,7 @@ impl<'w, 'a> Infer<'w, 'a> {
         let sub = Sub(vec![(o.file, self.w.item(o).gens, args.clone(), Some(me))]);
         self.pending.push((me, B { of: o, args: args.into(), named: [].into() }));
         match &self.w.item(it).what {
-            What::Fn(_) => Named::Fn(Box::new(Found { it, sub, me, via: None, sure: true })),
+            What::Fn(_) => Named::Fn(Box::new(Found { it, sub, me, via: None, sure: true, rival: false })),
             What::Const { ty, .. } => {
                 let ty = self.lower(it.file, *ty, false);
                 Named::Ty(self.pool.subst(ty, &sub))
@@ -3360,8 +3398,7 @@ impl<'w, 'a> Infer<'w, 'a> {
         }
         let t = self.arguments(&ps, given, ret, want);
         // Of two that may be meant, what the first gives says nothing.
-        let two = || self.tab.traits.get(&m.name).map_or(0, |a| a.len()) + self.tab.own.get(&m.name).map_or(0, |a| a.len()) > 1;
-        if f.sure || !self.pool.has_unknown(t) && !two() { t } else { UNKNOWN }
+        if f.sure || !self.pool.has_unknown(t) && !f.rival { t } else { UNKNOWN }
     }
 
     pub fn trait_of(&self, f: It) -> Option<It> {
