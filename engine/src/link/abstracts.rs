@@ -84,6 +84,8 @@ pub(super) fn sort_out(files: &[File], out: &mut Links) {
     let (used, rest): (Vec<Lack>, Vec<Lack>) =
         std::mem::take(&mut out.unmade).into_iter().partition(|l| l.by.is_some_and(|c| made.contains_key(&c)));
     out.lacking.extend(used.into_iter().map(|l| Lack { made: l.by.and_then(|c| made.get(&c).copied()), ..l }));
-    out.unmade = rest.into_iter().filter(|l| l.by.is_some_and(|c| !out.based_on.contains(&c))).collect();
+    // One that asks for something itself is for others to finish.
+    let asks = |c: &Gid| files[c.file as usize].facts.classes.get(&c.def).is_some_and(|k| !k.asks.is_empty());
+    out.unmade = rest.into_iter().filter(|l| l.by.is_some_and(|c| !out.based_on.contains(&c) && !asks(&c))).collect();
     out.unmade.sort_unstable();
 }

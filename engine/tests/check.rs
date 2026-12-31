@@ -2105,6 +2105,11 @@ fn python_class_that_lacks_what_its_base_asks_for() {
     assert!(m.contains("kinds.py:5") && m.contains("Circle has none, and is made at main.py:4"), "{a}");
     assert!(m.contains("kinds.py:10") && m.contains("Square has none"), "{a}");
     assert!(m.contains("Job has none, and is made at main.py:4"), "{a}");
+    r.undo();
+    // It is made to be finished elsewhere now.
+    r.edit("kinds.py", "        return 4\n", "        return 4\n\n    @abstractmethod\n    def side(self):\n        ...\n");
+    r.edit("kinds.py", "from outside", "from abc import abstractmethod\nfrom outside");
+    assert!(!r.check().contains("MISSING A MEMBER"), "{}", r.check());
     // Others finish it, have it, get it from who knows where, or never asked to be used.
     for other in ["Round", "Oval", "Mixed", "Base"] {
         assert!(!m.contains(other), "{other}: {a}");
