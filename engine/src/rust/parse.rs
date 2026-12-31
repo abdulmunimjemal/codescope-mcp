@@ -35,6 +35,8 @@ struct P<'s> {
 #[derive(Default, Clone)]
 struct Attrs {
     dim: bool,
+    /// When `dim`: the condition.
+    cond: Option<Cond>,
     test: bool,
     open: bool,
     grown: bool,
@@ -368,6 +370,14 @@ impl<'s> P<'s> {
             if matches!(self.say(self.ahead(3)), "no_std" | "no_implicit_prelude" | "no_core") {
                 self.r.bare = true;
             }
+            // `#![cfg(feature = "x")]`
+            if self.say(self.ahead(3)) == "cfg" && self.ahead(4).k == K::Open(b'(') {
+                let c = self.cond(self.i + 5);
+                if !c.is_plain() {
+                    let from = if self.scope == 0 { 0 } else { self.t().line };
+                    self.r.dim.push((from, u32::MAX, c));
+                }
+            }
             self.i = (end + 1).min(self.toks.len() - 1);
         }
     }
@@ -403,7 +413,11 @@ impl<'s> P<'s> {
         let whole = &self.text[self.toks[from].at as usize..last.end as usize];
         let (first, word) = (whole.split("::").next().unwrap_or(""), self.say(last));
         match whole {
-            "cfg" => a.dim |= self.open(b'(') && !self.holds(self.i + 1, end - 1),
+            "cfg" if self.open(b'(') => {
+                let c = self.cond(self.i + 1);
+                a.dim |= !c.is_plain();
+                a.cond = Some(a.cond.take().unwrap_or(Cond::Yes).and(c));
+            }
             "cfg_attr" if self.open(b'(') => {
                 // What is after the condition may be there or not.
                 let mut j = self.i + 1;
@@ -453,44 +467,63 @@ impl<'s> P<'s> {
         }
     }
 
-    /// Is this condition true in every build that matters? Code for tests counts as there.
-    fn holds(&self, from: usize, end: usize) -> bool {
-        let t = self.toks[from];
-        let parts = |s: &Self| {
-            let (mut out, mut j) = (vec![], from + 2);
-            let mut start = j;
-            while j < end.saturating_sub(0) && j < s.toks.len() {
-                match s.toks[j].k {
-                    K::Open(_) => j = s.toks[j].pair as usize,
-                    K::P(b',') | K::Close(_) => {
-                        if start < j {
-                            out.push(start);
-                        }
-                        start = j + 1;
-                        if let K::Close(_) = s.toks[j].k {
-                            break;
-                        }
-                    }
-                    _ => {}
+    /// The condition that starts at `i`. Code for tests counts as there.
+    fn cond(&self, i: usize) -> Cond {
+        let t = self.toks[i];
+        let word = self.say(t);
+        let parts = || {
+            let (mut out, mut j) = (vec![], i + 2);
+            let end = self.toks[(i + 1).min(self.toks.len() - 1)].pair as usize;
+            while j < end && j < self.toks.len() {
+                out.push(self.cond(j));
+                while j < end && self.toks[j].k != K::P(b',') {
+                    j = if let K::Open(_) = self.toks[j].k { self.toks[j].pair as usize + 1 } else { j + 1 };
                 }
                 j += 1;
             }
-            if start < j && j >= end {
-                out.push(start);
-            }
             out
         };
-        match self.say(t) {
-            "test" => true,
-            "any" => parts(self).iter().any(|p| self.holds(*p, end)),
-            "all" => parts(self).iter().all(|p| self.holds(*p, end)),
-            _ => false,
+        let next = self.toks.get(i + 1).map_or(K::End, |t| t.k);
+        if next == K::Open(b'(') {
+            return match word {
+                "any" => Cond::Any(parts()),
+                "all" => Cond::All(parts()),
+                "not" => match parts().pop() {
+                    // What is left out of tests is there all the same.
+                    Some(Cond::Yes) if self.say(self.toks[i + 2]) == "test" => Cond::Yes,
+                    Some(c) => Cond::Not(Box::new(c)),
+                    None => Cond::Unknown,
+                },
+                _ => Cond::Unknown,
+            };
+        }
+        let of = |yes: bool| if yes { Cond::Yes } else { Cond::No };
+        if next == K::P(b'=') {
+            let v = self.toks.get(i + 2).map_or("", |t| self.say(*t)).trim_matches('"');
+            use std::env::consts::{ARCH, FAMILY, OS};
+            return match word {
+                "feature" => Cond::Feature(name(v)),
+                "target_os" => of(v == OS),
+                "target_family" => of(v == FAMILY),
+                "target_arch" => of(v == ARCH),
+                "target_vendor" => of(v == "apple" && OS == "macos" || v == "pc" && OS == "windows" || v == "unknown" && OS == "linux"),
+                "target_pointer_width" => of(v.parse() == Ok(usize::BITS)),
+                "target_endian" => of((v == "little") == cfg!(target_endian = "little")),
+                "target_env" if OS == "macos" => of(v.is_empty()),
+                "target_has_atomic" => of(true),
+                "panic" => of(v == "unwind"),
+                _ => Cond::Unknown,
+            };
+        }
+        match word {
+            "test" | "debug_assertions" | "true" | "panic" => Cond::Yes,
+            "unix" => of(cfg!(unix)),
+            "windows" => of(cfg!(windows)),
+            "miri" | "loom" | "docsrs" | "doc" | "doctest" | "false" | "tokio_unstable" | "fuzzing" | "coverage" | "coverage_nightly" => Cond::No,
+            _ => Cond::Unknown,
         }
     }
 
-    // ── items ───────────────────────────────────────────────────────────────
-
-    /// To the end, or the closing bracket at `end`.
     fn items(&mut self, end: Option<usize>) {
         let end = end.unwrap_or(self.toks.len() - 1);
         while self.i < end {
@@ -650,7 +683,7 @@ impl<'s> P<'s> {
     fn note_dim(&mut self, a: &Attrs) {
         if a.dim {
             let to = self.toks[self.i.max(1) - 1].line;
-            self.r.dim.push((a.line, to));
+            self.r.dim.push((a.line, to, a.cond.clone().unwrap_or_default()));
         }
     }
 
@@ -901,10 +934,12 @@ impl<'s> P<'s> {
                     let t = self.word()?;
                     self.want_sign(":")?;
                     self.typ()?;
+                    let mut default = None;
                     if self.eat_sign("=") {
                         self.const_arg()?;
+                        default = Some(self.ty(T::Unknown));
                     }
-                    self.r.gens[g as usize].params.push(GParam { name: t.name, is_const: true, bounds: [].into(), default: None });
+                    self.r.gens[g as usize].params.push(GParam { name: t.name, is_const: true, bounds: [].into(), default });
                 } else {
                     let t = self.word()?;
                     // Its own bounds may name it.
@@ -1422,7 +1457,8 @@ impl<'s> P<'s> {
         let end = self.want_open(b'(')?;
         let mut first = true;
         while self.i < end {
-            self.attrs();
+            let a = self.attrs();
+            f.rest |= a.dim || a.cond.is_some();
             if first && self.takes_self(f)? {
                 first = false;
                 if !self.eat_sign(",") {
@@ -1527,7 +1563,7 @@ impl<'s> P<'s> {
             n if n == name("thread_local") || n == name("lazy_static") => self.attempt(|p| p.statics(a, end)).is_some(),
             n if n == name("bitflags") => self.attempt(|p| p.bitflags(a, end)).is_some(),
             // `cfg_if! { if #[cfg(unix)] { mod a; } else { mod b; } }`
-            n if n == name("cfg_if") => self.attempt(|p| p.either(end)).is_some(),
+            n if n == name("cfg_if") => self.attempt(|p| p.either(own, end)).is_some(),
             _ => false,
         };
         if !known {
@@ -1575,6 +1611,7 @@ impl<'s> P<'s> {
         while self.i < end {
             let mut b = self.attrs();
             b.dim |= a.dim;
+            b.cond = b.cond.or(a.cond.clone());
             let vis = self.vis();
             if !self.eat(STATIC) {
                 return Err(());
@@ -1613,6 +1650,7 @@ impl<'s> P<'s> {
             let mut b = self.attrs();
             b.open = true;
             b.dim |= a.dim;
+            b.cond = b.cond.or(a.cond.clone());
             let vis = self.vis();
             if self.at(IMPL) {
                 return Err(());
@@ -1675,30 +1713,41 @@ impl<'s> P<'s> {
     }
 
     /// Both sides of `cfg_if!`, each only for some builds.
-    fn either(&mut self, end: usize) -> Ok_<()> {
+    fn either(&mut self, own: Owner, end: usize) -> Ok_<()> {
         self.i += 1;
+        // That none of those before did.
+        let mut left = Cond::Yes;
+        let mut now;
         while self.i < end {
             let first = self.t().line;
             if self.eat(IF) {
-                if !self.sign("#") {
+                if !self.sign("#") || self.i + 5 >= self.toks.len() {
                     return Err(());
                 }
+                // `#`, `[`, `cfg`, `(`
+                now = self.cond(self.i + 4);
                 self.i = self.ahead(1).pair as usize + 1;
             } else if !self.eat(ELSE) {
                 return Err(());
             } else if self.at(IF) {
                 continue;
+            } else {
+                now = Cond::Yes;
             }
             let close = self.want_open(b'{')?;
             let (n, u, m) = (self.r.items.len(), self.r.uses.len(), self.r.impls.len());
             while self.i < close {
-                self.item(Owner::None)?;
+                self.item(own)?;
             }
             self.close(close)?;
-            self.r.items[n..].iter_mut().for_each(|i| i.dim = true);
-            self.r.uses[u..].iter_mut().for_each(|i| i.dim = true);
-            self.r.impls[m..].iter_mut().for_each(|i| i.dim = true);
-            self.r.dim.push((first, self.toks[self.i - 1].line));
+            let c = left.clone().and(now.clone());
+            left = left.and(Cond::Not(Box::new(now.clone())));
+            if !c.is_plain() {
+                self.r.items[n..].iter_mut().for_each(|i| i.dim = true);
+                self.r.uses[u..].iter_mut().for_each(|i| i.dim = true);
+                self.r.impls[m..].iter_mut().for_each(|i| i.dim = true);
+                self.r.dim.push((first, self.toks[self.i - 1].line, c));
+            }
         }
         Ok(())
     }
@@ -2487,12 +2536,17 @@ impl<'s> P<'s> {
 
     /// `(a, b)`
     fn given(&mut self) -> Ok_<Vec<Ix>> {
+        let line = self.t().line;
         let end = self.want_open(b'(')?;
         let mut all = vec![];
         while self.i < end {
             let a = self.attrs();
             all.push(self.expr()?);
             self.note_dim(&a);
+            if a.dim || a.cond.is_some() {
+                // How many there are depends.
+                self.r.dim.push((line, self.toks[end].line, Cond::Unknown));
+            }
             if !self.eat_sign(",") {
                 break;
             }
@@ -2861,7 +2915,7 @@ impl<'s> P<'s> {
             }
         }
         // Nothing is wrong in here as far as anybody can tell.
-        self.r.dim.push((self.toks[start].line, self.toks[end.min(self.toks.len() - 1)].line));
+        self.r.dim.push((self.toks[start].line, self.toks[end.min(self.toks.len() - 1)].line, Cond::Unknown));
         // It may read as expressions, and then most likely they are.
         if let Some(all) = self.attempt(|p| p.macro_args(end, None)) {
             self.i = (end + 1).min(self.toks.len() - 1);
@@ -2922,6 +2976,11 @@ impl<'s> P<'s> {
         while i < b.len() {
             if b[i] == b'\n' {
                 line += 1;
+            }
+            // `\u{FEFF}`
+            if b[i] == b'\\' && !s.starts_with('r') {
+                i += if b.get(i + 1) == Some(&b'u') { s[i..].find('}').unwrap_or(1) + 1 } else { 2 };
+                continue;
             }
             if b[i] != b'{' {
                 i += 1;

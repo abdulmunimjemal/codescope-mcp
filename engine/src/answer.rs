@@ -827,11 +827,12 @@ fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
         let (classes, rest): (Vec<_>, Vec<_>) = tests.iter().partition(|h| g.facts(h.file).nom.is_some());
         let (java, dotnet): (Vec<_>, Vec<_>) = classes.into_iter().partition(|h| g.path(h.file).ends_with(".java"));
         let (go, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).go);
+        let (rust, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).rust.is_some());
         let (py, js): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).py);
         let js: Vec<&str> = js.iter().map(|h| g.path(h.file)).collect();
         let cmds = [command(&g.p.root, &js), (!py.is_empty()).then(|| pytest(g, &py))];
         let classes = java_test(g, &java).into_iter().chain(dotnet_test(g, &dotnet));
-        cmds.into_iter().flatten().chain(go_test(g, &go)).chain(classes).for_each(|c| {
+        cmds.into_iter().flatten().chain(go_test(g, &go)).chain(cargo_test(g, &rust)).chain(classes).for_each(|c| {
             let _ = writeln!(out, "  {c}");
         });
     }
@@ -952,6 +953,43 @@ fn java_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
         format!("{run} {at}{}", hs.iter().map(of).collect::<String>())
     });
     each.collect()
+}
+
+/// One `cargo test` for each package, by test name when they are few.
+fn cargo_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
+    let mut out = vec![];
+    for (dir, hs) in by_module(g, tests, &["Cargo.toml"]) {
+        let Ok(text) = std::fs::read_to_string(g.p.root.join(&dir).join("Cargo.toml")) else { continue };
+        let called = text.split("[package]").nth(1).and_then(|t| {
+            let line = t.lines().take_while(|l| !l.starts_with('[')).find(|l| l.split('=').next().is_some_and(|k| k.trim() == "name"))?;
+            line.split(['"', '\'']).nth(1)
+        });
+        let mut cmd = "cargo test".to_string();
+        if let Some(n) = called {
+            let _ = write!(cmd, " -p {n}");
+        }
+        // `tests/api.rs` is a program of its own.
+        let own = |h: &&crate::change::TestHit| {
+            let p = g.path(h.file).strip_prefix(dir.as_str()).unwrap_or(g.path(h.file)).trim_start_matches('/');
+            let n = p.strip_prefix("tests/")?;
+            n.strip_suffix("/main.rs").or(n.strip_suffix(".rs")).filter(|n| !n.contains('/')).map(String::from)
+        };
+        let targets: Option<Vec<String>> = hs.iter().map(own).collect();
+        for t in targets.into_iter().flatten() {
+            let _ = write!(cmd, " --test {t}");
+        }
+        let mut names: Vec<&str> = hs.iter().flat_map(|h| h.names.iter().map(|n| n.as_str())).collect();
+        names.sort_unstable();
+        names.dedup();
+        match names[..] {
+            [] => {}
+            [one] => cmd.push_str(&format!(" {one}")),
+            _ if names.len() <= 8 => cmd.push_str(&format!(" -- {}", names.join(" "))),
+            _ => {}
+        }
+        out.push(cmd);
+    }
+    out
 }
 
 /// One `go test` for each module, by test name when they are few.

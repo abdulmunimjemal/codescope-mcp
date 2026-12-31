@@ -506,6 +506,21 @@ use core::mem::Alignment;
 use core::ptr::{self,NonNull};
 use core::{cmp,hint};
 pub struct Global;
+impl::core::clone::Clone for Global{}
+impl::core::default::Default for Global{}
+impl::core::marker::Copy for Global{}
+impl::core::fmt::Debug for Global{}
+impl core::alloc::AllocatorClone for Global{}
+impl core::alloc::StaticAllocator for Global{}
+pub fn alloc(layout:Layout)-> *mut u8;
+pub fn dealloc(ptr: *mut u8,layout:Layout);
+pub fn realloc(ptr: *mut u8,layout:Layout,new_size:usize)-> *mut u8;
+pub fn alloc_zeroed(layout:Layout)-> *mut u8;
+pub fn handle_alloc_error(layout:Layout)-> !;
+pub mod __alloc_error_handler {
+pub fn __rdl_alloc_error_handler(size:usize,_align:usize)-> !;
+}
+impl AllocatorNightly for Global{}
 }
 pub mod borrow {
 pub use core::borrow::{Borrow,BorrowMut};

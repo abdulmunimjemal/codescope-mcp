@@ -159,7 +159,7 @@ impl Walk<'_> {
             || self.toks[i].k == K::Str
         {
             // `const X: T`, `extern crate`, `extern {`
-            if self.say(i) == "const" && (matches!(self.toks[i + 1].k, K::Raw) || matches!(self.say(i + 2), ":"))
+            if self.say(i) == "const" && self.say(i + 1) != "impl" && (matches!(self.toks[i + 1].k, K::Raw) || matches!(self.say(i + 2), ":"))
                 || self.say(i + 1) == "crate"
             {
                 break;
@@ -177,6 +177,22 @@ impl Walk<'_> {
         }
         let next = if stop >= end { end } else { self.past(stop) };
         let braces = stop < end && self.toks[stop].k == K::Open(b'{');
+        // `cfg_select! { unix => { pub mod unix; } _ => {} }`
+        if !test && kind == "cfg_select" && place == In::Mod && braces {
+            for j in stop + 1..next - 1 {
+                if self.say(j) == ">" && self.say(j - 1) == "=" && self.toks[j + 1].k == K::Open(b'{') {
+                    self.all(j + 2, self.toks[j + 1].pair as usize, place, out);
+                }
+            }
+            return next;
+        }
+        // `alias_core_ffi! { c_char c_int }` of `std::os::raw`
+        if kind == "alias_core_ffi" && braces {
+            for j in stop + 1..next - 1 {
+                out.push_str(&format!("pub use core::ffi::{};\n", self.say(j)));
+            }
+            return next;
+        }
         if test || kind == "macro_rules" || kind == "macro" || self.say(i + 1) == "!" && kind != "impl" {
             return next;
         }
@@ -191,6 +207,11 @@ impl Walk<'_> {
                 }
             }
             "mod" => {
+                if name == "arch" {
+                    // Too much, and another for each machine.
+                    out.push_str("pub mod arch {\ninclude!();\n}\n");
+                    return next;
+                }
                 if self.skip.iter().any(|s| *s == name) || matches!(&*name, "tests" | "test") {
                     return next;
                 }

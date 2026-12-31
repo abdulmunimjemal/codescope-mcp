@@ -44,15 +44,25 @@ fn table(w: &World) -> Table {
             let r = w.rs(f);
             for (ix, im) in r.impls.iter().enumerate() {
                 let head = inf.head_of(f, im.ty);
+                if im.dim && w.there(f, im.line) == Some(false) {
+                    continue;
+                }
                 let me = Im { file: f, ix: ix as u32, head };
+                // For what, nobody can say here.
+                let of = im.of.and_then(|p| inf.trait_at(f, p));
+                if (head == Head::Odd || im.of.is_some() && of.is_none()) && !w.is_std(f) {
+                    let c = w.krate_of(f);
+                    t.astray.extend(im.items.iter().map(|x| (c, r.items[*x as usize].name)));
+                    t.strays.extend(of.filter(|_| head == Head::Odd).map(|o| (c, o)));
+                }
                 match im.of {
                     None => {
                         for x in &im.items {
                             t.own.entry(r.items[*x as usize].name).or_default().push(Cand { im: me, it: It { file: f, ix: *x } });
                         }
                     }
-                    Some(p) => {
-                        if let Some(of) = inf.trait_at(f, p) {
+                    Some(_) => {
+                        if let Some(of) = of {
                             t.by_trait.entry(of).or_default().push(me);
                         }
                     }
@@ -87,6 +97,8 @@ fn table(w: &World) -> Table {
         p.own.into_iter().for_each(|(k, v)| out.own.entry(k).or_default().extend(v));
         p.traits.into_iter().for_each(|(k, v)| out.traits.entry(k).or_default().extend(v));
         out.derives.extend(p.derives);
+        out.astray.extend(p.astray);
+        out.strays.extend(p.strays);
     }
     out.by_trait.values_mut().for_each(|v| v.sort_unstable_by_key(|i| (i.file, i.ix)));
     out.own.values_mut().for_each(|v| v.sort_unstable_by_key(|c| c.it));
@@ -115,7 +127,6 @@ pub fn link(files: &[File], own: usize, out: &mut Links) {
             parts.extend((0..=w.rs(f).items.len().div_ceil(PART)).map(|p| (f, p)));
         }
     }
-    let dims: Vec<bool> = (0..own as u32).map(|f| w.is_dim(f)).collect();
     let all = on_all(
         parts.len(),
         || (Infer::new(&w, &tab), Found::default()),
@@ -130,7 +141,7 @@ pub fn link(files: &[File], own: usize, out: &mut Links) {
                 return;
             }
             let o = std::mem::take(&mut inf.out);
-            keep(&w, found, f, o, dims[f as usize]);
+            keep(&w, found, f, o);
             inf.tidy();
         },
         |s| s.1.links,
@@ -153,10 +164,9 @@ pub fn link(files: &[File], own: usize, out: &mut Links) {
 }
 
 /// Takes over what was found out about file `f`.
-fn keep(w: &World, to: &mut Found, f: u32, o: Out, dim: bool) {
+fn keep(w: &World, to: &mut Found, f: u32, o: Out) {
     let facts = &w.files[f as usize].facts;
-    let r = w.rs(f);
-    let quiet = |line: u32| dim || r.dim.iter().any(|d| (d.0..=d.1).contains(&line));
+    let quiet = |line: u32| w.there(f, line) != Some(true);
     let sure = |rf: &Ix| !quiet(facts.refs[*rf as usize].line);
     let l = &mut to.links;
     let linked: FxHashSet<Ix> = o.edges.iter().map(|e| e.0).collect();
@@ -166,7 +176,7 @@ fn keep(w: &World, to: &mut Found, f: u32, o: Out, dim: bool) {
     l.absent.extend(at(o.absent));
     l.inherited.extend(at(o.inherited));
     l.undeclared.extend(at(o.undeclared));
-    let bad = o.misfits.into_iter().filter(|m| sure(&m.0) && w.is_own(m.1.file));
+    let bad = o.misfits.into_iter().filter(|m| sure(&m.0));
     l.misfits.extend(bad.map(|(rf, to, why)| Misfit { at: (f, rf), to, why, line: None }));
     let lacks = o.lacks.into_iter().filter(|l| !quiet(l.0));
     l.lacking.extend(lacks.map(|(line, member, by, differs)| Lack { file: f, line, member, by, differs }));
@@ -274,11 +284,15 @@ fn implements(inf: &mut Infer, found: &mut Found, f: u32, base: ModId, i: Ix, im
         What::Alias { .. } => 1,
         _ => 2,
     };
-    let dim = im.dim || w.is_dim(f);
+    let dim = w.there(f, im.line) != Some(true);
     for x in &im.items {
         let it = &r.items[*x as usize];
         let mine = It { file: f, ix: *x };
-        let same = items.iter().find(|t| there.items[**t as usize].name == it.name && kind(&there.items[**t as usize]) == kind(it));
+        let same = |t: &&Ix| there.items[**t as usize].name == it.name && kind(&there.items[**t as usize]) == kind(it);
+        // Written twice, each for other builds.
+        let here = |t: &&Ix| same(t) && w.there(of.file, there.items[**t as usize].line) == Some(true);
+        let firm = firm && items.iter().filter(same).count() < 2;
+        let same = items.iter().find(here).or_else(|| items.iter().find(same));
         match same {
             Some(t) => {
                 let t = It { file: of.file, ix: *t };
@@ -294,7 +308,7 @@ fn implements(inf: &mut Infer, found: &mut Found, f: u32, base: ModId, i: Ix, im
                     }
                     let count = |x: &Fun| x.params.len() + !matches!(x.take, Take::Typed | Take::Not) as usize;
                     let (n, m) = (count(a), count(o));
-                    if firm && !it.open && !w.item(t).open && a.ref_ != NO {
+                    if firm && !a.rest && !o.rest && !it.open && !w.item(t).open && a.ref_ != NO {
                         if n != m {
                             inf.out.misfits.push((a.ref_, b, format!("takes {n}, the trait says {m}")));
                         } else if (a.take == Take::Not) != (o.take == Take::Not) {
@@ -304,7 +318,7 @@ fn implements(inf: &mut Infer, found: &mut Found, f: u32, base: ModId, i: Ix, im
                     }
                 }
             }
-            None if firm && !dim && !it.dim && !inf.is_made(it.name) => {
+            None if firm && !dim && w.there(f, it.line) == Some(true) && !inf.is_made(it.name) => {
                 if let Some(a) = gid(mine) {
                     found.links.strays.push((a, it.line));
                 }
@@ -327,7 +341,7 @@ fn implements(inf: &mut Infer, found: &mut Found, f: u32, base: ModId, i: Ix, im
         let has = im.items.iter().any(|i| r.items[*i as usize].name == x.name);
         if needed
             && !has
-            && !x.dim
+            && w.there(of.file, x.line) == Some(true)
             && let Some(member) = gid(It { file: of.file, ix: *t })
         {
             inf.out.lacks.push((im.line, member, by, false));
@@ -354,6 +368,11 @@ pub fn explain(files: &[File], own: usize, f: u32, line: u32) -> String {
             let mut out = String::new();
             let refs = &files[f as usize].facts.refs;
             let o = &inf.out;
+            let base = w.of_file[f as usize].first().map_or(0, |i| w.insts[*i as usize].base);
+            for (i, u) in w.rs(f).uses.iter().enumerate().filter(|(i, u)| inf.n.may_be_trait(base + u.scope, *i as u32)) {
+                let last = w.rs(f).paths[u.path as usize].segs.last().and_then(|s| refs.get(s.rf as usize));
+                let _ = writeln!(out, "use {i}, line {}: may be a trait nobody knows", last.map_or(0, |r| r.line));
+            }
             for (i, r) in refs.iter().enumerate().filter(|(_, r)| r.line == line) {
                 let i = i as u32;
                 let _ = write!(out, "{:?} @{}", r.kind, r.pos);

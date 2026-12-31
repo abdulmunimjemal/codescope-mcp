@@ -106,12 +106,16 @@ pub struct World<'a> {
     /// Words that macros of a crate, or what is given to them, may turn into names.
     pub made: FxHashSet<Name>,
     pub pastes: bool,
+    /// Crates with a `mod` whose file is not there.
+    pub holes: Vec<bool>,
     /// The same words for each crate.
     mades: Vec<OnceLock<FxHashSet<Name>>>,
+    /// Of each crate, the words given to macros that are not its own.
+    feeds: Vec<OnceLock<FxHashSet<Name>>>,
     /// The `mod x` of a module.
     homes: FxHashMap<ModId, It>,
-    /// Files that only some builds have.
-    dim: FxHashSet<u32>,
+    /// Files that only some builds have, and whether this is one.
+    dim: FxHashMap<u32, Option<bool>>,
 }
 
 pub fn rs(files: &[File], f: u32) -> &Rs {
@@ -148,9 +152,11 @@ impl<'a> World<'a> {
             macros: FxHashMap::default(),
             made: FxHashSet::default(),
             pastes: false,
+            holes: vec![false; crates.list.len()],
             mades: (0..crates.list.len()).map(|_| OnceLock::new()).collect(),
+            feeds: (0..crates.list.len()).map(|_| OnceLock::new()).collect(),
             homes: FxHashMap::default(),
-            dim: FxHashSet::default(),
+            dim: FxHashMap::default(),
         };
         for (c, krate) in crates.list.iter().enumerate() {
             let Some(&f) = by_path.get(krate.root.as_str()) else { continue };
@@ -168,7 +174,9 @@ impl<'a> World<'a> {
                     let Some(first) = ways.first().cloned() else { continue };
                     let there = ways.into_iter().find_map(|(p, d)| Some((*by_path.get(&*crate::disk::slashed(&p))?, d)));
                     let Some((to, d)) = there else {
-                        if (f as usize) < own && !rs(files, f).items[i as usize].dim {
+                        let there = w.there(f, rs(files, f).items[i as usize].line);
+                        w.holes[c] |= there != Some(false);
+                        if (f as usize) < own && there == Some(true) {
                             w.lost.push((f, i));
                         }
                         let _: (PathBuf, PathBuf) = first;
@@ -181,9 +189,9 @@ impl<'a> World<'a> {
                     let base = w.place(to, c as u32, Some(up));
                     w.led.insert((inst, i), base);
                     w.homes.insert(base, It { file: f, ix: i });
-                    let (r, line) = (rs(files, f), rs(files, f).items[i as usize].line);
-                    if w.dim.contains(&f) || r.items[i as usize].dim || r.dim.iter().any(|d| (d.0..=d.1).contains(&line)) {
-                        w.dim.insert(to);
+                    let there = w.there(f, rs(files, f).items[i as usize].line);
+                    if there != Some(true) {
+                        w.dim.insert(to, there);
                     }
                     todo.push((base, d));
                 }
@@ -335,6 +343,35 @@ impl<'a> World<'a> {
     }
 
     /// May a macro in the crate of file `f` have declared `n`?
+    /// Was this type given to a macro that may do anything with it? `bitflags! { impl Flags: u8 { .. } }`
+    pub fn is_fed(&self, i: It) -> bool {
+        let Some(c) = self.of_file[i.file as usize].first().map(|i| self.insts[*i as usize].krate).filter(|c| *c != NO) else { return true };
+        if self.is_std(i.file) {
+            return false;
+        }
+        let all = self.feeds[c as usize].get_or_init(|| {
+            let mut out = FxHashSet::default();
+            for r in self.insts.iter().filter(|i| i.krate == c).map(|i| self.rs(i.file)) {
+                let far = r.makers.iter().filter(|m| {
+                    let last = r.paths[m.path as usize].segs.last().map_or(0, |s| s.name);
+                    !self.macros.contains_key(&(c, last))
+                });
+                out.extend(far.flat_map(|m| &m.words));
+            }
+            out
+        });
+        all.contains(&self.item(i).name)
+    }
+
+    pub fn krate_of(&self, f: u32) -> u32 {
+        self.of_file[f as usize].first().map_or(NO, |i| self.insts[*i as usize].krate)
+    }
+
+    /// Is part of the crate that `f` belongs to missing?
+    pub fn has_holes(&self, f: u32) -> bool {
+        self.of_file[f as usize].first().is_some_and(|i| self.holes.get(self.insts[*i as usize].krate as usize) == Some(&true))
+    }
+
     pub fn is_made_in(&self, f: u32, n: Name) -> bool {
         let Some(c) = self.of_file[f as usize].first().map(|i| self.insts[*i as usize].krate).filter(|c| *c != NO) else { return true };
         if self.is_std(f) {
@@ -354,8 +391,18 @@ impl<'a> World<'a> {
         all.contains(&n)
     }
 
-    pub fn is_dim(&self, f: u32) -> bool {
-        self.dim.contains(&f)
+    /// Is this line of file `f` part of the usual build on this machine? `None`: who knows.
+    pub fn there(&self, f: u32, line: u32) -> Option<bool> {
+        let mut out = self.dim.get(&f).copied().unwrap_or(Some(true));
+        let on = self.of_file[f as usize].first().and_then(|i| self.crates.get(self.insts[*i as usize].krate as usize)).and_then(|c| c.features.as_ref());
+        for d in self.rs(f).dim.iter().filter(|d| (d.0..=d.1).contains(&line)) {
+            match (d.2.holds(&|n| on.map(|on| on.contains(&n))), out) {
+                (Some(false), _) => return Some(false),
+                (None, Some(true)) => out = None,
+                _ => {}
+            }
+        }
+        out
     }
 
     pub fn is_own(&self, f: u32) -> bool {
@@ -497,7 +544,7 @@ impl<'w, 'a> Names<'w, 'a> {
                     return self.w.roots.get(self.w.inst(m).krate as usize).copied().flatten().map(Res::Mod);
                 }
                 let d = self.w.krate(m)?.deps.iter().find(|d| d.0 == *name)?.1?;
-                self.w.roots[d as usize].map(Res::Mod)
+                self.w.roots.get(d as usize)?.map(Res::Mod)
             }
             _ => Some(Res::Item(i, m)),
         }
@@ -597,13 +644,10 @@ impl<'w, 'a> Names<'w, 'a> {
             let seen = g.all.iter().filter(|(_, s)| t == m || w.sees(*s, by));
             out.all.extend(seen.map(|(r, s)| (*r, narrower(w, *s, see))));
             out.unknown |= g.unknown;
-            if !g.all.is_empty() || g.unknown {
+            if !g.all.is_empty() {
                 continue;
             }
-            if self.may_make(t, n) {
-                out.unknown = true;
-                continue;
-            }
+            out.unknown |= self.may_make(t, n);
             let all = self.globs(t);
             out.unknown |= all.unknown;
             for (res, s) in &all.to {
@@ -643,12 +687,22 @@ impl<'w, 'a> Names<'w, 'a> {
         let (f, s, r) = (inst.file, m - inst.base, w.rs(inst.file));
         let x = w.index(f);
         let mut out = Got::default();
+        // Of `#[cfg(unix)] fn a` and `#[cfg(windows)] fn a`, the one for this machine.
+        let mut off: Vec<Ix> = vec![];
+        if let Some(all) = x.items.get(&(s, n)).filter(|a| a.len() > 1 && a.iter().any(|i| r.items[*i as usize].dim)) {
+            let there: Vec<Option<bool>> = all.iter().map(|i| w.there(f, r.items[*i as usize].line)).collect();
+            if there.contains(&Some(true)) {
+                off.extend(all.iter().zip(&there).filter(|(_, t)| **t != Some(true)).map(|x| *x.0));
+            }
+        }
         for i in x.items.get(&(s, n)).into_iter().flatten() {
             let it = &r.items[*i as usize];
             // `#[cfg(not(feature = "std"))] extern crate core as std;`
-            let other = it.dim && matches!(it.what, What::Crate { .. }) && n == name("std");
+            let other = it.dim && matches!(it.what, What::Crate { .. }) && n == name("std") || off.contains(i);
             if is_in(it, ns) && !other {
                 match self.enter(m, It { file: f, ix: *i }) {
+                    // The outline leaves out who else may see a module.
+                    Some(res @ Res::Mod(_)) if w.is_std(f) => out.all.push((res, None)),
                     Some(res) => out.all.push((res, w.see(m, it.vis))),
                     None => out.unknown = true,
                 }
@@ -666,7 +720,14 @@ impl<'w, 'a> Names<'w, 'a> {
             // The outline of the library has no macros.
             out.unknown |= w.is_std(f) && STD_MACROS.contains(&n);
         }
-        for u in x.uses.get(&(s, n)).into_iter().flatten() {
+        let uses = x.uses.get(&(s, n)).map_or(&[][..], |u| u);
+        let many = uses.len() + out.all.len() > 1;
+        for u in uses {
+            let us = &r.uses[*u as usize];
+            let line = || r.paths[us.path as usize].segs.last().and_then(|s| w.files[f as usize].facts.refs.get(s.rf as usize)).map(|r| r.line);
+            if many && us.dim && line().is_some_and(|l| w.there(f, l) == Some(false)) {
+                continue;
+            }
             self.imported(m, *u, ns, &mut out);
         }
         out
@@ -688,7 +749,8 @@ impl<'w, 'a> Names<'w, 'a> {
         }
         makers.iter().any(|x| {
             let x = &r.makers[*x as usize];
-            if x.words.contains(&n) {
+            // `os_only! { mod unix; pub use unix::*; }`
+            if x.words.contains(&n) || x.words.contains(&name("use")) {
                 return true;
             }
             let last = r.paths[x.path as usize].segs.last().map_or(0, |s| s.name);
@@ -792,7 +854,7 @@ impl<'w, 'a> Names<'w, 'a> {
         let mut out = Got::default();
         let Some(c) = w.krate(m) else { return out };
         for d in c.deps.iter().filter(|d| d.0 == n) {
-            match d.1.and_then(|d| w.roots[d as usize]) {
+            match d.1.and_then(|d| *w.roots.get(d as usize)?) {
                 Some(r) => {
                     out.all.push((Res::Mod(r), None));
                     return out;
@@ -820,7 +882,8 @@ impl<'w, 'a> Names<'w, 'a> {
         let w = self.w;
         let krate = w.krate(m)?;
         let root = w.roots[w.inst(m).krate as usize]?;
-        let bare = w.rs(w.inst(root).file).bare || krate.sort == Sort::Std;
+        // std has the one it gives to others.
+        let bare = w.rs(w.inst(root).file).bare || krate.sort == Sort::Std && w.roots[2] != Some(root);
         let key = (krate.edition, bare);
         if let Some(p) = self.preludes.borrow().get(&key) {
             return *p;
@@ -879,6 +942,11 @@ impl<'w, 'a> Names<'w, 'a> {
         };
         let mut all: Vec<(Res, See)> = here.all;
         if all.is_empty() {
+            // `use serde_derive::Serialize`: a macro if anything.
+            let makes = |c: &Crate| c.deps.iter().any(|d| d.0 == first.name && d.1 == Some(super::cargo::MAKES));
+            if here.unknown && last > 0 && ns != Ns::Macro && w.krate(m).is_some_and(makes) {
+                return done(steps, End::Missing(last, None));
+            }
             return done(steps, if here.unknown || w.krate(m).is_none() { End::Unknown } else { End::Missing(0, None) });
         }
         // What the first name means is seen already, unless it was looked up in the first module.
@@ -1029,14 +1097,7 @@ impl<'w, 'a> Names<'w, 'a> {
                         }
                     }
                 }
-                // A function or a macro is no trait; something from an unknown crate may be.
-                End::Unknown => {
-                    let p = &r.paths[us.path as usize];
-                    let elsewhere = us.name.is_some()
-                        && [Ns::Value, Ns::Macro].iter().any(|ns| matches!(self.walk(m, p, *ns, true).end, End::Found(_)));
-                    let low = us.name.is_some_and(|_| p.segs.last().is_some_and(|s| self.is_low(inst.file, s)));
-                    out.unknown |= !elsewhere && !low;
-                }
+                End::Unknown => out.unknown |= self.may_be_trait(m, *u),
                 _ => {}
             }
         }
@@ -1057,11 +1118,13 @@ impl<'w, 'a> Names<'w, 'a> {
         out
     }
 
-    /// Is it spelled like a function or module?
-    fn is_low(&self, f: u32, s: &Seg) -> bool {
-        let Some(r) = self.w.files[f as usize].facts.refs.get(s.rf as usize) else { return false };
-        let _ = r;
-        false
+    /// A function or a macro is no trait; something from an unknown crate may be.
+    pub fn may_be_trait(&self, m: ModId, u: Ix) -> bool {
+        let r = self.w.rs(self.w.inst(m).file);
+        let us = &r.uses[u as usize];
+        let p = &r.paths[us.path as usize];
+        matches!(self.walk(m, p, Ns::Type, true).end, End::Unknown)
+            && !(us.name.is_some() && [Ns::Value, Ns::Macro].iter().any(|ns| matches!(self.walk(m, p, *ns, true).end, End::Found(_))))
     }
 }
 

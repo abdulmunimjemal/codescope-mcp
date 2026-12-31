@@ -44,6 +44,54 @@ pub enum Vis {
     All,
 }
 
+/// The condition of a `#[cfg(..)]`.
+#[derive(Debug, Clone, Default)]
+pub enum Cond {
+    Yes,
+    No,
+    /// Set by a build script, or in a way nobody here knows.
+    #[default]
+    Unknown,
+    /// `feature = "x"`, by the name of the feature.
+    Feature(Name),
+    Not(Box<Cond>),
+    Any(Vec<Cond>),
+    All(Vec<Cond>),
+}
+
+impl Cond {
+    /// Whether it holds, where that can be told. `has`: is this feature on?
+    pub fn holds(&self, has: &dyn Fn(Name) -> Option<bool>) -> Option<bool> {
+        match self {
+            Cond::Yes => Some(true),
+            Cond::No => Some(false),
+            Cond::Unknown => None,
+            Cond::Feature(n) => has(*n),
+            Cond::Not(c) => c.holds(has).map(|x| !x),
+            Cond::Any(all) => {
+                let all: Vec<_> = all.iter().map(|c| c.holds(has)).collect();
+                if all.contains(&Some(true)) { Some(true) } else if all.contains(&None) { None } else { Some(false) }
+            }
+            Cond::All(all) => {
+                let all: Vec<_> = all.iter().map(|c| c.holds(has)).collect();
+                if all.contains(&Some(false)) { Some(false) } else if all.contains(&None) { None } else { Some(true) }
+            }
+        }
+    }
+
+    fn and(self, c: Cond) -> Cond {
+        match (self, c) {
+            (Cond::Yes, c) | (c, Cond::Yes) => c,
+            (a, b) => Cond::All(vec![a, b]),
+        }
+    }
+
+    /// In every build on this machine?
+    fn is_plain(&self) -> bool {
+        self.holds(&|_| None) == Some(true)
+    }
+}
+
 /// What is inside `<>` of something declared, and its `where`.
 #[derive(Debug, Clone, Default)]
 pub struct Generics {
@@ -450,8 +498,8 @@ pub struct Rs {
     pub loose: Vec<Ix>,
     /// Values outside every function, such as how long an array is; with scope and surroundings.
     pub extra: Vec<(Ix, Ix, Ix)>,
-    /// Lines that only some builds have, from and to.
-    pub dim: Vec<(u32, u32)>,
+    /// Lines that only some builds have, from and to, and which.
+    pub dim: Vec<(u32, u32, Cond)>,
     /// `paste!`: names here are put together from parts.
     pub pastes: bool,
     /// `#![no_std]`, `#![no_implicit_prelude]`

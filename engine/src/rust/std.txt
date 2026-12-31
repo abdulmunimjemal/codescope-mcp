@@ -332,6 +332,7 @@ use crate::sys::thread as imp;
 use crate::sys::thread_local::local_pointer;
 mod id {
 use super::*;
+use crate::cell::Cell;
 }
 pub fn current_id()->ThreadId;
 pub fn current()->Thread;
@@ -470,6 +471,13 @@ pub fn from_raw(ptr: *const())->Thread;
 impl fmt::Debug for Thread{}
 }
 mod main_thread {
+use super::id::ThreadId;
+use crate::sync::atomic::Ordering::Relaxed;
+use crate::sync::atomic::{Atomic,AtomicU64};
+use super::id::ThreadId;
+use crate::mem::MaybeUninit;
+use crate::sync::atomic::Ordering::{Acquire,Release};
+use crate::sync::atomic::{Atomic,AtomicBool};
 }
 pub use builder::Builder;
 pub use current::current;
@@ -1742,6 +1750,1212 @@ pub use core::num::{NonZeroU8,NonZeroU16,NonZeroU32,NonZeroU64,NonZeroU128,NonZe
 }
 pub mod os {
 pub mod raw {
+pub use core::ffi::c_char;
+pub use core::ffi::c_schar;
+pub use core::ffi::c_uchar;
+pub use core::ffi::c_short;
+pub use core::ffi::c_ushort;
+pub use core::ffi::c_int;
+pub use core::ffi::c_uint;
+pub use core::ffi::c_long;
+pub use core::ffi::c_ulong;
+pub use core::ffi::c_longlong;
+pub use core::ffi::c_ulonglong;
+pub use core::ffi::c_float;
+pub use core::ffi::c_double;
+pub use core::ffi::c_void;
+}
+pub mod unix {
+mod platform {
+pub use crate::os::aix::*;
+pub use crate::os::android::*;
+pub use crate::os::cygwin::*;
+pub use crate::os::darwin::*;
+pub use crate::os::dragonfly::*;
+pub use crate::os::emscripten::*;
+pub use crate::os::espidf::*;
+pub use crate::os::freebsd::*;
+pub use crate::os::fuchsia::*;
+pub use crate::os::haiku::*;
+pub use crate::os::horizon::*;
+pub use crate::os::hurd::*;
+pub use crate::os::illumos::*;
+pub use crate::os::l4re::*;
+pub use crate::os::linux::*;
+pub use crate::os::netbsd::*;
+pub use crate::os::nto::*;
+pub use crate::os::nuttx::*;
+pub use crate::os::openbsd::*;
+pub use crate::os::redox::*;
+pub use crate::os::rtems::*;
+pub use crate::os::solaris::*;
+pub use crate::os::vita::*;
+pub use crate::os::vxworks::*;
+}
+pub mod ffi {
+mod os_str {
+use crate::ffi::{OsStr,OsString};
+use crate::macros::rustdoc_skip_body;
+use crate::mem;
+use crate::sys::os_str::Buf;
+use crate::sys::{AsInner,FromInner,IntoInner};
+pub trait OsStringExt{
+fn from_vec(vec:Vec<u8>)->Self;
+fn into_vec(self)->Vec<u8>;
+}
+impl OsStringExt for OsString{}
+pub trait OsStrExt{
+fn from_bytes(slice: &[u8])-> &Self;
+fn as_bytes(&self)-> &[u8];
+}
+impl OsStrExt for OsStr{}
+}
+pub use self::os_str::{OsStrExt,OsStringExt};
+}
+pub mod fs {
+use io::{Read,Write};
+use super::platform::fs::MetadataExt as _;
+use crate::ffi::OsStr;
+use crate::fs::{self,OpenOptions,Permissions};
+use crate::io::BorrowedCursor;
+use crate::macros::rustdoc_skip_body;
+use crate::os::unix::io::{AsFd,AsRawFd};
+use crate::path::Path;
+use crate::sys::{AsInner,AsInnerMut,FromInner};
+use crate::{io,sys};
+mod dirs {
+use crate::env::{self,SplitPathsRef};
+use crate::ffi::{OsStr,OsString};
+use crate::fs::{self,HomeDirs,MediaDirs};
+use crate::io::{self,ErrorKind,const_error};
+use crate::macros::rustdoc_skip_body;
+use crate::path::{Path,PathBuf};
+pub struct ExtraHomeDirs{}
+pub struct ExtraMediaDirs{}
+pub trait HomeDirsExt:Sized{
+fn xdg()->io::Result<Self>;
+fn runtime_home(&self)->Option<&Path>;
+fn config_dirs(&self)->Option<XdgDirs<'_>>;
+fn data_dirs(&self)->Option<XdgDirs<'_>>;
+fn set_runtime_home(&mut self,path:PathBuf)-> &mut Self;
+fn set_config_dirs(&mut self,paths:OsString)-> &mut Self;
+fn set_data_dirs(&mut self,paths:OsString)-> &mut Self;
+}
+pub trait MediaDirsExt:Sized{
+fn xdg()->io::Result<Self>;
+fn templates(&self)->Option<&Path>;
+fn set_templates(&mut self,path:PathBuf)-> &mut Self;
+}
+pub struct XdgDirs<'a>(SplitPathsRef<'a>);
+impl HomeDirsExt for HomeDirs{}
+impl MediaDirsExt for MediaDirs{}
+impl<'a>Iterator for XdgDirs<'a>{
+type Item= &'a Path;
+}
+mod xdg {
+use super::{MediaDirs,split_paths_ref};
+use crate::env::{self,join_paths,var_os};
+use crate::ffi::OsString;
+use crate::io::{self,ErrorKind,const_error};
+use crate::macros::rustdoc_skip_body;
+use crate::ops::Deref;
+use crate::os::unix::ffi::{OsStrExt,OsStringExt};
+use crate::path::{Path,PathBuf};
+pub fn user_home()->io::Result<PathBuf>;
+pub fn dir(env: &str)->Option<PathBuf>;
+pub fn dir_or_else(fallback:impl FnOnce()->PathBuf,env: &str)->PathBuf;
+pub fn dirs_or(fallback:impl Into<OsString>,env: &str)->OsString;
+pub fn parse_user_dirs<'a>(spec: &'a[u8],user_home: &Path)->MediaDirs;
+}
+}
+pub use dirs::MediaDirsExt;
+pub use dirs::{HomeDirsExt,XdgDirs};
+pub trait FileExt{
+fn read_at(&self,buf: &mut[u8],offset:u64)->io::Result<usize>;
+fn read_vectored_at(&self,bufs: &mut[io::IoSliceMut<'_>],offset:u64)->io::Result<usize>{}
+fn read_exact_at(&self,mut buf: &mut[u8],mut offset:u64)->io::Result<()>{}
+fn read_buf_at(&self,buf:BorrowedCursor<'_,u8>,offset:u64)->io::Result<()>{}
+fn read_buf_exact_at(&self,mut buf:BorrowedCursor<'_,u8>,mut offset:u64,)->io::Result<()>{}
+fn write_at(&self,buf: &[u8],offset:u64)->io::Result<usize>;
+fn write_vectored_at(&self,bufs: &[io::IoSlice<'_>],offset:u64)->io::Result<usize>{}
+fn write_all_at(&self,mut buf: &[u8],mut offset:u64)->io::Result<()>{}
+}
+impl FileExt for fs::File{}
+pub trait PermissionsExt{
+fn mode(&self)->u32;
+fn set_mode(&mut self,mode:u32);
+fn from_mode(mode:u32)->Self;
+}
+impl PermissionsExt for Permissions{}
+pub trait OpenOptionsExt{
+fn mode(&mut self,mode:u32)-> &mut Self;
+fn custom_flags(&mut self,flags:i32)-> &mut Self;
+}
+impl OpenOptionsExt for OpenOptions{}
+pub trait MetadataExt{
+fn dev(&self)->u64;
+fn ino(&self)->u64;
+fn mode(&self)->u32;
+fn nlink(&self)->u64;
+fn uid(&self)->u32;
+fn gid(&self)->u32;
+fn rdev(&self)->u64;
+fn size(&self)->u64;
+fn atime(&self)->i64;
+fn atime_nsec(&self)->i64;
+fn mtime(&self)->i64;
+fn mtime_nsec(&self)->i64;
+fn ctime(&self)->i64;
+fn ctime_nsec(&self)->i64;
+fn blksize(&self)->u64;
+fn blocks(&self)->u64;
+fn attrib(&self)->u8;
+}
+impl MetadataExt for fs::Metadata{}
+pub trait FileTypeExt{
+fn is_block_device(&self)->bool;
+fn is_char_device(&self)->bool;
+fn is_fifo(&self)->bool;
+fn is_socket(&self)->bool;
+}
+impl FileTypeExt for fs::FileType{}
+pub trait DirEntryExt{
+fn ino(&self)->u64;
+}
+impl DirEntryExt for fs::DirEntry{}
+pub trait DirEntryExt2{
+fn file_name_ref(&self)-> &OsStr;
+}
+impl DirEntryExt2 for fs::DirEntry{}
+pub fn symlink<P:AsRef<Path>,Q:AsRef<Path>>(original:P,link:Q)->io::Result<()>;
+pub trait DirBuilderExt{
+fn mode(&mut self,mode:u32)-> &mut Self;
+}
+impl DirBuilderExt for fs::DirBuilder{}
+pub fn chown<P:AsRef<Path>>(dir:P,uid:Option<u32>,gid:Option<u32>)->io::Result<()>;
+pub fn fchown<F:AsFd>(fd:F,uid:Option<u32>,gid:Option<u32>)->io::Result<()>;
+pub fn lchown<P:AsRef<Path>>(dir:P,uid:Option<u32>,gid:Option<u32>)->io::Result<()>;
+pub fn chroot<P:AsRef<Path>>(dir:P)->io::Result<()>;
+pub fn mkfifo<P:AsRef<Path>>(path:P,permissions:Permissions)->io::Result<()>;
+}
+pub mod io {
+use crate::io::{self,Stderr,StderrLock,Stdin,StdinLock,Stdout,StdoutLock,Write};
+use crate::macros::rustdoc_skip_body;
+pub use crate::os::fd::*;
+use crate::sys::cvt;
+pub trait StdioExt{
+fn set_fd<T:Into<OwnedFd>>(&mut self,fd:T)->io::Result<()>;
+fn replace_fd<T:Into<OwnedFd>>(&mut self,replace_with:T)->io::Result<OwnedFd>;
+fn take_fd(&mut self)->io::Result<OwnedFd>;
+}
+}
+pub mod net {
+mod addr {
+use crate::byte_str::ByteStr;
+use crate::ffi::OsStr;
+use crate::macros::rustdoc_skip_body;
+use crate::os::net::linux_ext;
+use crate::os::unix::ffi::OsStrExt;
+use crate::path::Path;
+use crate::sys::cvt;
+use crate::{fmt,io,mem,ptr};
+mod libc {
+pub use core::ffi::c_int;
+pub type socklen_t=u32;
+pub struct sockaddr;
+pub struct sockaddr_un{pub sun_path:[u8;1],}
+}
+enum AddressKind<'a>{Unnamed,Pathname(&'a Path),Abstract(&'a ByteStr),}
+pub struct SocketAddr{}
+impl SocketAddr{
+pub fn from_pathname<P>(path:P)->io::Result<SocketAddr>where P:AsRef<Path>,;
+pub fn is_unnamed(&self)->bool;
+pub fn as_pathname(&self)->Option<&Path>;
+}
+impl linux_ext::addr::SocketAddrExt for SocketAddr{}
+impl fmt::Debug for SocketAddr{}
+}
+mod ancillary {
+use super::{SocketAddr,sockaddr_un};
+use crate::io::{self,IoSlice,IoSliceMut};
+use crate::macros::rustdoc_skip_body;
+use crate::marker::PhantomData;
+use crate::mem::zeroed;
+use crate::os::unix::io::RawFd;
+use crate::path::Path;
+use crate::ptr::{eq,read_unaligned};
+use crate::slice::from_raw_parts;
+use crate::sys::net::Socket;
+mod libc {
+pub use core::ffi::c_int;
+pub struct ucred;
+pub struct cmsghdr;
+pub struct sockcred2;
+pub type pid_t=i32;
+pub type gid_t=u32;
+pub type uid_t=u32;
+}
+struct AncillaryDataIter<'a,T>{}
+impl<'a,T>Iterator for AncillaryDataIter<'a,T>{
+type Item=T;
+}
+pub struct SocketCred(());
+pub struct SocketCred(libc::ucred);
+pub struct SocketCred(libc::sockcred);
+pub struct SocketCred(libc::sockcred2);
+impl SocketCred{
+pub fn new()->SocketCred;
+pub fn set_pid(&mut self,pid:libc::pid_t);
+pub fn get_pid(&self)->libc::pid_t;
+pub fn set_uid(&mut self,uid:libc::uid_t);
+pub fn get_uid(&self)->libc::uid_t;
+pub fn set_gid(&mut self,gid:libc::gid_t);
+pub fn get_gid(&self)->libc::gid_t;
+}
+impl SocketCred{
+pub fn new()->SocketCred;
+pub fn set_pid(&mut self,pid:libc::pid_t);
+pub fn get_pid(&self)->libc::pid_t;
+pub fn set_uid(&mut self,uid:libc::uid_t);
+pub fn get_uid(&self)->libc::uid_t;
+pub fn set_gid(&mut self,gid:libc::gid_t);
+pub fn get_gid(&self)->libc::gid_t;
+}
+impl SocketCred{
+pub fn new()->SocketCred;
+pub fn set_pid(&mut self,pid:libc::pid_t);
+pub fn get_pid(&self)->libc::pid_t;
+pub fn set_uid(&mut self,uid:libc::uid_t);
+pub fn get_uid(&self)->libc::uid_t;
+pub fn set_gid(&mut self,gid:libc::gid_t);
+pub fn get_gid(&self)->libc::gid_t;
+}
+pub struct ScmRights<'a>(AncillaryDataIter<'a,RawFd>);
+impl<'a>Iterator for ScmRights<'a>{
+type Item=RawFd;
+}
+pub struct ScmCredentials<'a>(AncillaryDataIter<'a,()>);
+pub struct ScmCredentials<'a>(AncillaryDataIter<'a,libc::ucred>);
+pub struct ScmCredentials<'a>(AncillaryDataIter<'a,libc::sockcred2>);
+pub struct ScmCredentials<'a>(AncillaryDataIter<'a,libc::sockcred>);
+impl<'a>Iterator for ScmCredentials<'a>{
+type Item=SocketCred;
+}
+pub enum AncillaryError{Unknown{cmsg_level:i32,cmsg_type:i32},}
+pub enum AncillaryData<'a>{ScmRights(ScmRights<'a>),ScmCredentials(ScmCredentials<'a>),}
+pub struct Messages<'a>{}
+impl<'a>Iterator for Messages<'a>{
+type Item=Result<AncillaryData<'a>,AncillaryError>;
+}
+pub struct SocketAncillary<'a>{}
+impl<'a>SocketAncillary<'a>{
+pub fn new(buffer: &'a mut[u8])->Self;
+pub fn capacity(&self)->usize;
+pub fn is_empty(&self)->bool;
+pub fn len(&self)->usize;
+pub fn messages(&self)->Messages<'_>;
+pub fn truncated(&self)->bool;
+pub fn add_fds(&mut self,fds: &[RawFd])->bool;
+pub fn add_creds(&mut self,creds: &[SocketCred])->bool;
+pub fn clear(&mut self);
+}
+}
+mod datagram {
+use libc::MSG_NOSIGNAL;
+use super::{SocketAddr,sockaddr_un};
+use super::{SocketAncillary,recv_vectored_with_ancillary_from,send_vectored_with_ancillary_to};
+use crate::io::{IoSlice,IoSliceMut};
+use crate::macros::rustdoc_skip_body;
+use crate::net::Shutdown;
+use crate::os::unix::io::{AsFd,AsRawFd,BorrowedFd,FromRawFd,IntoRawFd,OwnedFd,RawFd,unsafe_impl_fd_asrefs,};
+use crate::path::Path;
+use crate::sys::net::Socket;
+use crate::sys::{AsInner,FromInner,IntoInner,cvt};
+use crate::time::Duration;
+use crate::{fmt,io};
+pub struct UnixDatagram(Socket);
+impl fmt::Debug for UnixDatagram{}
+impl UnixDatagram{
+pub fn bind<P:AsRef<Path>>(path:P)->io::Result<UnixDatagram>;
+pub fn bind_addr(socket_addr: &SocketAddr)->io::Result<UnixDatagram>;
+pub fn unbound()->io::Result<UnixDatagram>;
+pub fn pair()->io::Result<(UnixDatagram,UnixDatagram)>;
+pub fn connect<P:AsRef<Path>>(&self,path:P)->io::Result<()>;
+pub fn connect_addr(&self,socket_addr: &SocketAddr)->io::Result<()>;
+pub fn try_clone(&self)->io::Result<UnixDatagram>;
+pub fn local_addr(&self)->io::Result<SocketAddr>;
+pub fn peer_addr(&self)->io::Result<SocketAddr>;
+pub fn recv_from(&self,buf: &mut[u8])->io::Result<(usize,SocketAddr)>;
+pub fn recv(&self,buf: &mut[u8])->io::Result<usize>;
+pub fn recv_vectored_with_ancillary_from(&self,bufs: &mut[IoSliceMut<'_>],ancillary: &mut SocketAncillary<'_>,)->io::Result<(usize,bool,SocketAddr)>;
+pub fn recv_vectored_with_ancillary(&self,bufs: &mut[IoSliceMut<'_>],ancillary: &mut SocketAncillary<'_>,)->io::Result<(usize,bool)>;
+pub fn send_to<P:AsRef<Path>>(&self,buf: &[u8],path:P)->io::Result<usize>;
+pub fn send_to_addr(&self,buf: &[u8],socket_addr: &SocketAddr)->io::Result<usize>;
+pub fn send(&self,buf: &[u8])->io::Result<usize>;
+pub fn send_vectored_with_ancillary_to<P:AsRef<Path>>(&self,bufs: &[IoSlice<'_>],ancillary: &mut SocketAncillary<'_>,path:P,)->io::Result<usize>;
+pub fn send_vectored_with_ancillary(&self,bufs: &[IoSlice<'_>],ancillary: &mut SocketAncillary<'_>,)->io::Result<usize>;
+pub fn set_read_timeout(&self,timeout:Option<Duration>)->io::Result<()>;
+pub fn set_write_timeout(&self,timeout:Option<Duration>)->io::Result<()>;
+pub fn read_timeout(&self)->io::Result<Option<Duration>>;
+pub fn write_timeout(&self)->io::Result<Option<Duration>>;
+pub fn set_nonblocking(&self,nonblocking:bool)->io::Result<()>;
+pub fn set_mark(&self,mark:u32)->io::Result<()>;
+pub fn take_error(&self)->io::Result<Option<io::Error>>;
+pub fn shutdown(&self,how:Shutdown)->io::Result<()>;
+pub fn peek(&self,buf: &mut[u8])->io::Result<usize>;
+pub fn peek_from(&self,buf: &mut[u8])->io::Result<(usize,SocketAddr)>;
+}
+impl AsRawFd for UnixDatagram{}
+impl FromRawFd for UnixDatagram{}
+impl IntoRawFd for UnixDatagram{}
+impl AsFd for UnixDatagram{}
+impl From<UnixDatagram>for OwnedFd{}
+impl From<OwnedFd>for UnixDatagram{}
+impl AsInner<Socket>for UnixDatagram{}
+}
+mod listener {
+use super::{SocketAddr,UnixStream,sockaddr_un};
+use crate::macros::rustdoc_skip_body;
+use crate::os::unix::io::{AsFd,AsRawFd,BorrowedFd,FromRawFd,IntoRawFd,OwnedFd,RawFd,unsafe_impl_fd_asrefs,};
+use crate::path::Path;
+use crate::sys::net::Socket;
+use crate::sys::{AsInner,FromInner,IntoInner,cvt};
+use crate::{fmt,io,mem};
+pub struct UnixListener(Socket);
+impl fmt::Debug for UnixListener{}
+impl UnixListener{
+pub fn bind<P:AsRef<Path>>(path:P)->io::Result<UnixListener>;
+pub fn bind_addr(socket_addr: &SocketAddr)->io::Result<UnixListener>;
+pub fn accept(&self)->io::Result<(UnixStream,SocketAddr)>;
+pub fn try_clone(&self)->io::Result<UnixListener>;
+pub fn local_addr(&self)->io::Result<SocketAddr>;
+pub fn set_nonblocking(&self,nonblocking:bool)->io::Result<()>;
+pub fn take_error(&self)->io::Result<Option<io::Error>>;
+pub fn incoming(&self)->Incoming<'_>;
+}
+impl AsRawFd for UnixListener{}
+impl FromRawFd for UnixListener{}
+impl IntoRawFd for UnixListener{}
+impl AsFd for UnixListener{}
+impl From<OwnedFd>for UnixListener{}
+impl From<UnixListener>for OwnedFd{}
+impl<'a>IntoIterator for&'a UnixListener{
+type Item=io::Result<UnixStream>;
+type IntoIter=Incoming<'a>;
+}
+pub struct Incoming<'a>{}
+impl<'a>Iterator for Incoming<'a>{
+type Item=io::Result<UnixStream>;
+}
+}
+mod stream {
+use libc::MSG_NOSIGNAL;
+use super::{SocketAddr,sockaddr_un};
+use super::{SocketAncillary,recv_vectored_with_ancillary_from,send_vectored_with_ancillary_to};
+use super::{UCred,peer_cred};
+use crate::fmt;
+use crate::io::{self,IoSlice,IoSliceMut};
+use crate::macros::rustdoc_skip_body;
+use crate::net::Shutdown;
+use crate::os::unix::io::{AsFd,AsRawFd,BorrowedFd,FromRawFd,IntoRawFd,OwnedFd,RawFd,unsafe_impl_fd_asrefs,};
+use crate::path::Path;
+use crate::sys::net::Socket;
+use crate::sys::{AsInner,FromInner,cvt};
+use crate::time::Duration;
+pub struct UnixStream(pub(super)Socket);
+impl fmt::Debug for UnixStream{}
+impl UnixStream{
+pub fn connect<P:AsRef<Path>>(path:P)->io::Result<UnixStream>;
+pub fn connect_addr(socket_addr: &SocketAddr)->io::Result<UnixStream>;
+pub fn pair()->io::Result<(UnixStream,UnixStream)>;
+pub fn try_clone(&self)->io::Result<UnixStream>;
+pub fn local_addr(&self)->io::Result<SocketAddr>;
+pub fn peer_addr(&self)->io::Result<SocketAddr>;
+pub fn peer_cred(&self)->io::Result<UCred>;
+pub fn set_read_timeout(&self,timeout:Option<Duration>)->io::Result<()>;
+pub fn set_write_timeout(&self,timeout:Option<Duration>)->io::Result<()>;
+pub fn read_timeout(&self)->io::Result<Option<Duration>>;
+pub fn write_timeout(&self)->io::Result<Option<Duration>>;
+pub fn set_nonblocking(&self,nonblocking:bool)->io::Result<()>;
+pub fn set_mark(&self,mark:u32)->io::Result<()>;
+pub fn take_error(&self)->io::Result<Option<io::Error>>;
+pub fn shutdown(&self,how:Shutdown)->io::Result<()>;
+pub fn peek(&self,buf: &mut[u8])->io::Result<usize>;
+pub fn recv_vectored_with_ancillary(&self,bufs: &mut[IoSliceMut<'_>],ancillary: &mut SocketAncillary<'_>,)->io::Result<usize>;
+pub fn send_vectored_with_ancillary(&self,bufs: &[IoSlice<'_>],ancillary: &mut SocketAncillary<'_>,)->io::Result<usize>;
+}
+impl io::Read for UnixStream{}
+impl<'a>io::Read for&'a UnixStream{}
+impl io::Write for UnixStream{}
+impl<'a>io::Write for&'a UnixStream{}
+impl AsRawFd for UnixStream{}
+impl FromRawFd for UnixStream{}
+impl IntoRawFd for UnixStream{}
+impl AsFd for UnixStream{}
+impl From<UnixStream>for OwnedFd{}
+impl From<OwnedFd>for UnixStream{}
+impl AsInner<Socket>for UnixStream{}
+}
+mod ucred {
+use libc::{gid_t,pid_t,uid_t};
+pub struct UCred{pub uid:uid_t,pub gid:gid_t,pub pid:Option<pid_t>,}
+use self::impl_apple::peer_cred;
+use self::impl_bsd::peer_cred;
+use self::impl_linux::peer_cred;
+mod impl_linux {
+use libc::{SO_PEERCRED,SOL_SOCKET,c_void,getsockopt,socklen_t,ucred};
+use super::UCred;
+use crate::io;
+use crate::os::unix::io::AsRawFd;
+use crate::os::unix::net::UnixStream;
+pub fn peer_cred(socket: &UnixStream)->io::Result<UCred>;
+}
+mod impl_bsd {
+use super::UCred;
+use crate::io;
+use crate::os::unix::io::AsRawFd;
+use crate::os::unix::net::UnixStream;
+pub fn peer_cred(socket: &UnixStream)->io::Result<UCred>;
+}
+mod impl_apple {
+use libc::{LOCAL_PEERPID,SOL_LOCAL,c_void,getpeereid,getsockopt,pid_t,socklen_t};
+use super::UCred;
+use crate::io;
+use crate::os::unix::io::AsRawFd;
+use crate::os::unix::net::UnixStream;
+pub fn peer_cred(socket: &UnixStream)->io::Result<UCred>;
+}
+}
+pub use self::addr::*;
+pub use self::ancillary::*;
+pub use self::datagram::*;
+pub use self::listener::*;
+pub use self::stream::*;
+pub use self::ucred::*;
+}
+pub mod process {
+use crate::ffi::OsStr;
+use crate::macros::rustdoc_skip_body;
+use crate::os::unix::io::{AsFd,AsRawFd,BorrowedFd,FromRawFd,IntoRawFd,OwnedFd,RawFd};
+use crate::path::Path;
+use crate::sys::process::ChildPipe;
+use crate::sys::{AsInner,AsInnerMut,FromInner,IntoInner};
+use crate::{io,process,sys};
+type UserId=u16;
+type GroupId=u16;
+type UserId=i32;
+type GroupId=i32;
+type UserId=u32;
+type GroupId=u32;
+pub trait CommandExt{
+fn uid(&mut self,id:UserId)-> &mut process::Command;
+fn gid(&mut self,id:GroupId)-> &mut process::Command;
+fn groups(&mut self,groups: &[GroupId])-> &mut process::Command;
+fn pre_exec<F>(&mut self,f:F)-> &mut process::Command where F:FnMut()->io::Result<()> +Send+Sync+'static;
+fn before_exec<F>(&mut self,f:F)-> &mut process::Command where F:FnMut()->io::Result<()> +Send+Sync+'static,{}
+fn exec(&mut self)->io::Error;
+fn arg0<S>(&mut self,arg:S)-> &mut process::Command where S:AsRef<OsStr>;
+fn process_group(&mut self,pgroup:i32)-> &mut process::Command;
+fn chroot<P:AsRef<Path>>(&mut self,dir:P)-> &mut process::Command;
+fn setsid(&mut self,setsid:bool)-> &mut process::Command;
+}
+impl CommandExt for process::Command{}
+pub trait ExitStatusExt{
+fn from_raw(raw:i32)->Self;
+fn signal(&self)->Option<i32>;
+fn core_dumped(&self)->bool;
+fn stopped_signal(&self)->Option<i32>;
+fn continued(&self)->bool;
+fn into_raw(self)->i32;
+}
+impl ExitStatusExt for process::ExitStatus{}
+impl ExitStatusExt for process::ExitStatusError{}
+pub trait ChildExt{
+fn send_signal(&self,signal:i32)->io::Result<()>;
+fn send_process_group_signal(&self,signal:i32)->io::Result<()>;
+fn kill_process_group(&mut self)->io::Result<()>;
+}
+impl ChildExt for process::Child{}
+impl FromRawFd for process::Stdio{}
+impl From<OwnedFd>for process::Stdio{}
+impl AsRawFd for process::ChildStdin{}
+impl AsRawFd for process::ChildStdout{}
+impl AsRawFd for process::ChildStderr{}
+impl IntoRawFd for process::ChildStdin{}
+impl IntoRawFd for process::ChildStdout{}
+impl IntoRawFd for process::ChildStderr{}
+impl AsFd for crate::process::ChildStdin{}
+impl From<crate::process::ChildStdin>for OwnedFd{}
+impl From<OwnedFd>for process::ChildStdin{}
+impl AsFd for crate::process::ChildStdout{}
+impl From<crate::process::ChildStdout>for OwnedFd{}
+impl From<OwnedFd>for process::ChildStdout{}
+impl AsFd for crate::process::ChildStderr{}
+impl From<crate::process::ChildStderr>for OwnedFd{}
+impl From<OwnedFd>for process::ChildStderr{}
+pub fn parent_id()->u32;
+}
+pub mod raw {
+pub type uid_t=u32;
+pub type gid_t=u32;
+pub type pid_t=i32;
+pub use super::platform::raw::pthread_t;
+pub use super::platform::raw::{blkcnt_t,time_t};
+pub use super::platform::raw::{blksize_t,dev_t,ino_t,mode_t,nlink_t,off_t};
+}
+pub mod thread {
+use crate::macros::rustdoc_skip_body;
+use crate::os::unix::raw::pthread_t;
+use crate::sys::{AsInner,IntoInner};
+use crate::thread::JoinHandle;
+pub type RawPthread=pthread_t;
+pub trait JoinHandleExt{
+fn as_pthread_t(&self)->RawPthread;
+fn into_pthread_t(self)->RawPthread;
+}
+impl<T>JoinHandleExt for JoinHandle<T>{}
+}
+pub mod prelude {
+pub use super::ffi::{OsStrExt,OsStringExt};
+pub use super::fs::DirEntryExt;
+pub use super::fs::FileExt;
+pub use super::fs::{FileTypeExt,MetadataExt,OpenOptionsExt,PermissionsExt};
+pub use super::io::{AsFd,AsRawFd,BorrowedFd,FromRawFd,IntoRawFd,OwnedFd,RawFd};
+pub use super::process::ChildExt;
+pub use super::process::{CommandExt,ExitStatusExt};
+pub use super::thread::JoinHandleExt;
+}
+}
+pub mod darwin {
+pub mod fs {
+use crate::fs::{self,Metadata};
+use crate::macros::rustdoc_skip_body;
+use crate::sys::{AsInner,AsInnerMut,IntoInner};
+use crate::time::SystemTime;
+mod dirs {
+use crate::env;
+use crate::fs::{HomeDirs,MediaDirs};
+use crate::io::{self,ErrorKind,const_error};
+use crate::path::PathBuf;
+pub trait HomeDirsExt:Sized{
+fn sysdir()->io::Result<Self>;
+}
+pub trait MediaDirsExt:Sized{
+fn sysdir()->io::Result<Self>;
+}
+impl HomeDirsExt for HomeDirs{}
+impl MediaDirsExt for MediaDirs{}
+}
+pub use dirs::HomeDirsExt;
+pub use dirs::MediaDirsExt;
+pub trait MetadataExt{
+fn as_raw_stat(&self)-> &super::raw::stat;
+fn st_dev(&self)->u64;
+fn st_ino(&self)->u64;
+fn st_mode(&self)->u32;
+fn st_nlink(&self)->u64;
+fn st_uid(&self)->u32;
+fn st_gid(&self)->u32;
+fn st_rdev(&self)->u64;
+fn st_size(&self)->u64;
+fn st_atime(&self)->i64;
+fn st_atime_nsec(&self)->i64;
+fn st_mtime(&self)->i64;
+fn st_mtime_nsec(&self)->i64;
+fn st_ctime(&self)->i64;
+fn st_ctime_nsec(&self)->i64;
+fn st_birthtime(&self)->i64;
+fn st_birthtime_nsec(&self)->i64;
+fn st_blksize(&self)->u64;
+fn st_blocks(&self)->u64;
+fn st_flags(&self)->u32;
+fn st_gen(&self)->u32;
+fn st_lspare(&self)->u32;
+fn st_qspare(&self)->[u64;2];
+}
+impl MetadataExt for Metadata{}
+pub trait FileTimesExt{
+fn set_created(self,t:SystemTime)->Self;
+}
+impl FileTimesExt for fs::FileTimes{}
+}
+pub mod objc {
+pub use core::os::darwin::objc::*;
+}
+mod raw {
+use crate::os::raw::c_long;
+pub type blkcnt_t=u64;
+pub type blksize_t=u64;
+pub type dev_t=u64;
+pub type ino_t=u64;
+pub type mode_t=u32;
+pub type nlink_t=u64;
+pub type off_t=u64;
+pub type time_t=i64;
+pub type pthread_t=usize;
+pub struct stat{pub st_dev:i32,pub st_mode:u16,pub st_nlink:u16,pub st_ino:u64,pub st_uid:u32,pub st_gid:u32,pub st_rdev:i32,pub st_atime:c_long,pub st_atime_nsec:c_long,pub st_mtime:c_long,pub st_mtime_nsec:c_long,pub st_ctime:c_long,pub st_ctime_nsec:c_long,pub st_birthtime:c_long,pub st_birthtime_nsec:c_long,pub st_size:i64,pub st_blocks:i64,pub st_blksize:i32,pub st_flags:u32,pub st_gen:u32,pub st_lspare:i32,pub st_qspare:[i64;2],}
+}
+}
+pub mod linux {
+pub mod fs {
+use crate::fs::Metadata;
+use crate::macros::rustdoc_skip_body;
+use crate::os::linux::raw;
+use crate::sys::AsInner;
+pub trait MetadataExt{
+fn as_raw_stat(&self)-> &raw::stat;
+fn st_dev(&self)->u64;
+fn st_ino(&self)->u64;
+fn st_mode(&self)->u32;
+fn st_nlink(&self)->u64;
+fn st_uid(&self)->u32;
+fn st_gid(&self)->u32;
+fn st_rdev(&self)->u64;
+fn st_size(&self)->u64;
+fn st_atime(&self)->i64;
+fn st_atime_nsec(&self)->i64;
+fn st_mtime(&self)->i64;
+fn st_mtime_nsec(&self)->i64;
+fn st_ctime(&self)->i64;
+fn st_ctime_nsec(&self)->i64;
+fn st_blksize(&self)->u64;
+fn st_blocks(&self)->u64;
+}
+impl MetadataExt for Metadata{}
+}
+pub mod net {
+pub use crate::os::net::linux_ext::addr::SocketAddrExt;
+pub use crate::os::net::linux_ext::socket::UnixSocketExt;
+pub use crate::os::net::linux_ext::tcp::TcpStreamExt;
+}
+pub mod process {
+use crate::io::Result;
+use crate::macros::rustdoc_skip_body;
+use crate::os::unix::io::{AsFd,AsRawFd,BorrowedFd,FromRawFd,IntoRawFd,OwnedFd,RawFd};
+use crate::process::{self,ExitStatus};
+use crate::sys::{AsInner,AsInnerMut,FromInner,IntoInner};
+use crate::sys::{fd::FileDesc,process::PidFd as InnerPidFd};
+pub struct PidFd{}
+impl PidFd{
+pub fn kill(&self)->Result<()>;
+pub fn wait(&self)->Result<ExitStatus>;
+pub fn try_wait(&self)->Result<Option<ExitStatus>>;
+}
+impl AsInner<InnerPidFd>for PidFd{}
+impl FromInner<InnerPidFd>for PidFd{}
+impl IntoInner<InnerPidFd>for PidFd{}
+impl AsRawFd for PidFd{}
+impl FromRawFd for PidFd{}
+impl IntoRawFd for PidFd{}
+impl AsFd for PidFd{}
+impl From<OwnedFd>for PidFd{}
+impl From<PidFd>for OwnedFd{}
+pub trait ChildExt{
+fn pidfd(&self)->Result<&PidFd>;
+fn into_pidfd(self)->crate::result::Result<PidFd,Self>where Self:Sized;
+}
+pub trait CommandExt{
+fn create_pidfd(&mut self,val:bool)-> &mut process::Command;
+}
+impl CommandExt for process::Command{}
+}
+pub mod raw {
+use crate::os::raw::c_ulong;
+pub type dev_t=u64;
+pub type mode_t=u32;
+pub type pthread_t=c_ulong;
+pub use self::arch::{blkcnt_t,blksize_t,ino_t,nlink_t,off_t,stat,time_t};
+pub mod arch {
+include!();
+}
+pub mod arch {
+include!();
+}
+pub mod arch {
+include!();
+}
+pub mod arch {
+include!();
+}
+pub mod arch {
+include!();
+}
+pub mod arch {
+include!();
+}
+}
+}
+pub mod windows {
+pub mod ffi {
+use alloc::wtf8::Wtf8Buf;
+use crate::ffi::{OsStr,OsString};
+use crate::fmt;
+use crate::iter::FusedIterator;
+use crate::macros::rustdoc_skip_body;
+use crate::sys::os_str::Buf;
+use crate::sys::{AsInner,FromInner};
+pub trait OsStringExt{
+fn from_wide(wide: &[u16])->Self;
+}
+impl OsStringExt for OsString{}
+pub trait OsStrExt{
+fn encode_wide(&self)->EncodeWide<'_>;
+}
+impl OsStrExt for OsStr{}
+pub struct EncodeWide<'a>{}
+impl fmt::Debug for EncodeWide<'_>{}
+impl Iterator for EncodeWide<'_>{
+type Item=u16;
+}
+impl FusedIterator for EncodeWide<'_>{}
+}
+pub mod fs {
+use crate::fs::{self,Metadata,OpenOptions,Permissions};
+use crate::io::BorrowedCursor;
+use crate::macros::rustdoc_skip_body;
+use crate::path::Path;
+use crate::sys::{AsInner,AsInnerMut,FromInner,IntoInner};
+use crate::time::SystemTime;
+use crate::{io,sys};
+mod dirs {
+use crate::fs::{HomeDirs,MediaDirs};
+use crate::io::{ErrorKind,const_error};
+use crate::path::PathBuf;
+use crate::{env,io};
+pub trait HomeDirsExt:Sized{
+fn appdata_env()->io::Result<Self>;
+fn known_folders()->io::Result<Self>;
+}
+pub trait MediaDirsExt:Sized{
+fn known_folders()->io::Result<Self>;
+}
+impl HomeDirsExt for HomeDirs{}
+impl MediaDirsExt for MediaDirs{}
+}
+pub use dirs::HomeDirsExt;
+pub use dirs::MediaDirsExt;
+pub trait FileExt{
+fn seek_read(&self,buf: &mut[u8],offset:u64)->io::Result<usize>;
+fn seek_read_exact(&self,mut buf: &mut[u8],mut offset:u64)->io::Result<()>{}
+fn seek_read_buf(&self,buf:BorrowedCursor<'_,u8>,offset:u64)->io::Result<()>{}
+fn seek_read_buf_exact(&self,mut buf:BorrowedCursor<'_,u8>,mut offset:u64,)->io::Result<()>{}
+fn seek_write(&self,buf: &[u8],offset:u64)->io::Result<usize>;
+fn seek_write_all(&self,mut buf: &[u8],mut offset:u64)->io::Result<()>{}
+}
+impl FileExt for fs::File{}
+pub trait OpenOptionsExt{
+fn access_mode(&mut self,access:u32)-> &mut Self;
+fn share_mode(&mut self,val:u32)-> &mut Self;
+fn custom_flags(&mut self,flags:u32)-> &mut Self;
+fn attributes(&mut self,val:u32)-> &mut Self;
+fn security_qos_flags(&mut self,flags:u32)-> &mut Self;
+}
+impl OpenOptionsExt for OpenOptions{}
+pub trait OpenOptionsExt2{
+fn freeze_last_access_time(&mut self,freeze:bool)-> &mut Self;
+fn freeze_last_write_time(&mut self,freeze:bool)-> &mut Self;
+}
+impl OpenOptionsExt2 for OpenOptions{}
+pub trait PermissionsExt{
+fn file_attributes(&self)->u32;
+fn set_file_attributes(&mut self,mask:u32);
+fn from_file_attributes(mask:u32)->Self;
+}
+impl PermissionsExt for fs::Permissions{}
+pub trait MetadataExt{
+fn file_attributes(&self)->u32;
+fn creation_time(&self)->u64;
+fn last_access_time(&self)->u64;
+fn last_write_time(&self)->u64;
+fn file_size(&self)->u64;
+fn volume_serial_number(&self)->Option<u32>;
+fn number_of_links(&self)->Option<u32>;
+fn file_index(&self)->Option<u64>;
+fn change_time(&self)->Option<u64>;
+}
+impl MetadataExt for Metadata{}
+pub trait FileTypeExt{
+fn is_symlink_dir(&self)->bool;
+fn is_symlink_file(&self)->bool;
+}
+impl FileTypeExt for fs::FileType{}
+pub trait FileTimesExt{
+fn set_created(self,t:SystemTime)->Self;
+}
+impl FileTimesExt for fs::FileTimes{}
+pub fn symlink_file<P:AsRef<Path>,Q:AsRef<Path>>(original:P,link:Q)->io::Result<()>;
+pub fn symlink_dir<P:AsRef<Path>,Q:AsRef<Path>>(original:P,link:Q)->io::Result<()>;
+pub fn junction_point<P:AsRef<Path>,Q:AsRef<Path>>(original:P,link:Q)->io::Result<()>;
+}
+pub mod io {
+mod handle {
+use super::raw::{AsRawHandle,FromRawHandle,IntoRawHandle,RawHandle};
+use crate::alloc::Allocator;
+use crate::macros::rustdoc_skip_body;
+use crate::marker::PhantomData;
+use crate::mem::ManuallyDrop;
+use crate::sys::{AsInner,FromInner,IntoInner,cvt};
+use crate::{fmt,fs,io,ptr,sys};
+pub struct BorrowedHandle<'handle>{}
+pub struct OwnedHandle{}
+pub struct HandleOrNull(RawHandle);
+pub struct HandleOrInvalid(RawHandle);
+impl BorrowedHandle<'_>{
+pub fn borrow_raw(handle:RawHandle)->Self;
+pub fn to_view<T>(&self)-> &T where Self:AsRef<T>,;
+}
+impl TryFrom<HandleOrNull>for OwnedHandle{
+type Error=NullHandleError;
+}
+impl OwnedHandle{
+pub fn try_clone(&self)->io::Result<Self>;
+}
+impl BorrowedHandle<'_>{
+pub fn try_clone_to_owned(&self)->io::Result<OwnedHandle>;
+}
+impl TryFrom<HandleOrInvalid>for OwnedHandle{
+type Error=InvalidHandleError;
+}
+pub struct NullHandleError(());
+impl fmt::Display for NullHandleError{}
+impl crate::error::Error for NullHandleError{}
+pub struct InvalidHandleError(());
+impl fmt::Display for InvalidHandleError{}
+impl crate::error::Error for InvalidHandleError{}
+impl AsRawHandle for BorrowedHandle<'_>{}
+impl AsRawHandle for OwnedHandle{}
+impl IntoRawHandle for OwnedHandle{}
+impl FromRawHandle for OwnedHandle{}
+impl HandleOrNull{
+pub fn from_raw_handle(handle:RawHandle)->Self;
+}
+impl HandleOrInvalid{
+pub fn from_raw_handle(handle:RawHandle)->Self;
+}
+impl fmt::Debug for BorrowedHandle<'_>{}
+impl fmt::Debug for OwnedHandle{}
+pub trait AsHandle{
+fn as_handle(&self)->BorrowedHandle<'_>;
+}
+impl<T:AsHandle+ ?Sized>AsHandle for&T{}
+impl<T:AsHandle+ ?Sized>AsHandle for&mut T{}
+impl<T:AsHandle+ ?Sized>AsHandle for crate::sync::Arc<T>{}
+impl<T:AsHandle+ ?Sized>AsHandle for crate::rc::Rc<T>{}
+impl<T:AsHandle+ ?Sized>AsHandle for crate::rc::UniqueRc<T>{}
+impl<T:AsHandle+ ?Sized,A:Allocator>AsHandle for Box<T,A>{}
+impl AsHandle for BorrowedHandle<'_>{}
+impl AsHandle for OwnedHandle{}
+impl AsHandle for fs::File{}
+impl From<fs::File>for OwnedHandle{}
+impl From<OwnedHandle>for fs::File{}
+impl AsHandle for io::Stdin{}
+impl<'a>AsHandle for io::StdinLock<'a>{}
+impl AsHandle for io::Stdout{}
+impl<'a>AsHandle for io::StdoutLock<'a>{}
+impl AsHandle for io::Stderr{}
+impl<'a>AsHandle for io::StderrLock<'a>{}
+impl AsHandle for crate::process::ChildStdin{}
+impl From<crate::process::ChildStdin>for OwnedHandle{}
+impl AsHandle for crate::process::ChildStdout{}
+impl From<crate::process::ChildStdout>for OwnedHandle{}
+impl AsHandle for crate::process::ChildStderr{}
+impl From<crate::process::ChildStderr>for OwnedHandle{}
+impl<T>AsHandle for crate::thread::JoinHandle<T>{}
+impl<T>From<crate::thread::JoinHandle<T>>for OwnedHandle{}
+impl AsHandle for io::PipeReader{}
+impl From<io::PipeReader>for OwnedHandle{}
+impl AsHandle for io::PipeWriter{}
+impl From<io::PipeWriter>for OwnedHandle{}
+impl From<OwnedHandle>for io::PipeReader{}
+impl From<OwnedHandle>for io::PipeWriter{}
+}
+mod raw {
+use crate::macros::rustdoc_skip_body;
+use crate::os::windows::io::{OwnedHandle,OwnedSocket};
+use crate::os::windows::raw;
+use crate::sys::{AsInner,FromInner,IntoInner};
+use crate::{fs,io,net,ptr,sys};
+pub type RawHandle=raw::HANDLE;
+pub type RawSocket=raw::SOCKET;
+pub trait AsRawHandle{
+fn as_raw_handle(&self)->RawHandle;
+}
+pub trait FromRawHandle{
+fn from_raw_handle(handle:RawHandle)->Self;
+}
+pub trait IntoRawHandle{
+fn into_raw_handle(self)->RawHandle;
+}
+impl AsRawHandle for fs::File{}
+impl AsRawHandle for io::Stdin{}
+impl AsRawHandle for io::Stdout{}
+impl AsRawHandle for io::Stderr{}
+impl<'a>AsRawHandle for io::StdinLock<'a>{}
+impl<'a>AsRawHandle for io::StdoutLock<'a>{}
+impl<'a>AsRawHandle for io::StderrLock<'a>{}
+impl FromRawHandle for fs::File{}
+impl IntoRawHandle for fs::File{}
+pub trait AsRawSocket{
+fn as_raw_socket(&self)->RawSocket;
+}
+pub trait FromRawSocket{
+fn from_raw_socket(sock:RawSocket)->Self;
+}
+pub trait IntoRawSocket{
+fn into_raw_socket(self)->RawSocket;
+}
+impl AsRawSocket for net::TcpStream{}
+impl AsRawSocket for net::TcpListener{}
+impl AsRawSocket for net::UdpSocket{}
+impl FromRawSocket for net::TcpStream{}
+impl FromRawSocket for net::TcpListener{}
+impl FromRawSocket for net::UdpSocket{}
+impl IntoRawSocket for net::TcpStream{}
+impl IntoRawSocket for net::TcpListener{}
+impl IntoRawSocket for net::UdpSocket{}
+impl AsRawHandle for io::PipeReader{}
+impl FromRawHandle for io::PipeReader{}
+impl IntoRawHandle for io::PipeReader{}
+impl AsRawHandle for io::PipeWriter{}
+impl FromRawHandle for io::PipeWriter{}
+impl IntoRawHandle for io::PipeWriter{}
+}
+mod socket {
+use super::raw::{AsRawSocket,FromRawSocket,IntoRawSocket,RawSocket};
+use crate::alloc::Allocator;
+use crate::macros::rustdoc_skip_body;
+use crate::marker::PhantomData;
+use crate::mem::{self,ManuallyDrop};
+use crate::sys::cvt;
+use crate::{fmt,io,sys};
+type ValidRawSocket=core::num::niche_types::NotAllOnes<RawSocket>;
+pub struct BorrowedSocket<'socket>{}
+pub struct OwnedSocket{}
+impl BorrowedSocket<'_>{
+pub fn borrow_raw(socket:RawSocket)->Self;
+}
+impl OwnedSocket{
+pub fn try_clone(&self)->io::Result<Self>;
+}
+impl BorrowedSocket<'_>{
+pub fn try_clone_to_owned(&self)->io::Result<OwnedSocket>;
+}
+impl AsRawSocket for BorrowedSocket<'_>{}
+impl AsRawSocket for OwnedSocket{}
+impl IntoRawSocket for OwnedSocket{}
+impl FromRawSocket for OwnedSocket{}
+impl fmt::Debug for BorrowedSocket<'_>{}
+impl fmt::Debug for OwnedSocket{}
+pub trait AsSocket{
+fn as_socket(&self)->BorrowedSocket<'_>;
+}
+impl<T:AsSocket>AsSocket for&T{}
+impl<T:AsSocket>AsSocket for&mut T{}
+impl<T:AsSocket>AsSocket for crate::sync::Arc<T>{}
+impl<T:AsSocket>AsSocket for crate::rc::Rc<T>{}
+impl<T:AsSocket+ ?Sized>AsSocket for crate::rc::UniqueRc<T>{}
+impl<T:AsSocket,A:Allocator>AsSocket for Box<T,A>{}
+impl AsSocket for BorrowedSocket<'_>{}
+impl AsSocket for OwnedSocket{}
+impl AsSocket for crate::net::TcpStream{}
+impl From<crate::net::TcpStream>for OwnedSocket{}
+impl From<OwnedSocket>for crate::net::TcpStream{}
+impl AsSocket for crate::net::TcpListener{}
+impl From<crate::net::TcpListener>for OwnedSocket{}
+impl From<OwnedSocket>for crate::net::TcpListener{}
+impl AsSocket for crate::net::UdpSocket{}
+impl From<crate::net::UdpSocket>for OwnedSocket{}
+impl From<OwnedSocket>for crate::net::UdpSocket{}
+}
+pub use handle::*;
+pub use raw::*;
+pub use socket::*;
+use crate::io::{self,Stderr,StderrLock,Stdin,StdinLock,Stdout,StdoutLock,Write};
+use crate::ptr;
+use crate::sys::c;
+pub trait StdioExt{
+fn set_handle<T:Into<OwnedHandle>>(&mut self,handle:Option<T>)->io::Result<()>;
+fn replace_handle<T:Into<OwnedHandle>>(&mut self,replace_with:T,)->io::Result<Option<BorrowedHandle<'static>>>;
+fn take_handle(&mut self)->io::Result<Option<BorrowedHandle<'static>>>;
+}
+}
+pub mod net {
+mod addr {
+use crate::byte_str::ByteStr;
+use crate::ffi::OsStr;
+use crate::macros::rustdoc_skip_body;
+use crate::path::Path;
+use crate::sys::c::{AF_UNIX,SOCKADDR,SOCKADDR_UN};
+use crate::sys::cvt_nz;
+use crate::{fmt,io,mem,ptr};
+pub fn sockaddr_un(path: &Path)->io::Result<(SOCKADDR_UN,usize)>;
+pub struct SocketAddr{}
+impl fmt::Debug for SocketAddr{}
+impl SocketAddr{
+pub fn as_pathname(&self)->Option<&Path>;
+pub fn from_pathname<P>(path:P)->io::Result<SocketAddr>where P:AsRef<Path>,;
+pub fn is_unnamed(&self)->bool;
+}
+enum AddressKind<'a>{Unnamed,Pathname(&'a Path),Abstract(&'a ByteStr),}
+}
+mod listener {
+use crate::macros::rustdoc_skip_body;
+use crate::os::windows::io::{AsRawSocket,FromRawSocket,IntoRawSocket,RawSocket};
+use crate::os::windows::net::{SocketAddr,UnixStream};
+use crate::path::Path;
+use crate::sys::c::{AF_UNIX,SOCK_STREAM,SOCKADDR_UN,bind,getsockname,listen};
+use crate::sys::net::Socket;
+use crate::sys::winsock::startup;
+use crate::sys::{AsInner,cvt_nz};
+use crate::{fmt,io};
+pub struct UnixListener(Socket);
+impl fmt::Debug for UnixListener{}
+impl UnixListener{
+pub fn bind<P:AsRef<Path>>(path:P)->io::Result<UnixListener>;
+pub fn bind_addr(socket_addr: &SocketAddr)->io::Result<UnixListener>;
+pub fn accept(&self)->io::Result<(UnixStream,SocketAddr)>;
+pub fn local_addr(&self)->io::Result<SocketAddr>;
+pub fn try_clone(&self)->io::Result<UnixListener>;
+pub fn set_nonblocking(&self,nonblocking:bool)->io::Result<()>;
+pub fn take_error(&self)->io::Result<Option<io::Error>>;
+pub fn incoming(&self)->Incoming<'_>;
+}
+pub struct Incoming<'a>{}
+impl<'a>Iterator for Incoming<'a>{
+type Item=io::Result<UnixStream>;
+}
+impl AsRawSocket for UnixListener{}
+impl FromRawSocket for UnixListener{}
+impl IntoRawSocket for UnixListener{}
+impl<'a>IntoIterator for&'a UnixListener{
+type Item=io::Result<UnixStream>;
+type IntoIter=Incoming<'a>;
+}
+}
+mod stream {
+use crate::macros::rustdoc_skip_body;
+use crate::net::Shutdown;
+use crate::os::windows::io::{AsRawSocket,AsSocket,BorrowedSocket,FromRawSocket,IntoRawSocket,RawSocket,};
+use crate::os::windows::net::SocketAddr;
+use crate::path::Path;
+use crate::sys::c::{AF_UNIX,SO_RCVTIMEO,SO_SNDTIMEO,SOCK_STREAM,connect,getpeername,getsockname,};
+use crate::sys::net::Socket;
+use crate::sys::winsock::startup;
+use crate::sys::{AsInner,cvt_nz};
+use crate::time::Duration;
+use crate::{fmt,io};
+pub struct UnixStream(pub(super)Socket);
+impl fmt::Debug for UnixStream{}
+impl UnixStream{
+pub fn connect<P:AsRef<Path>>(path:P)->io::Result<UnixStream>;
+pub fn connect_addr(socket_addr: &SocketAddr)->io::Result<UnixStream>;
+pub fn local_addr(&self)->io::Result<SocketAddr>;
+pub fn peer_addr(&self)->io::Result<SocketAddr>;
+pub fn read_timeout(&self)->io::Result<Option<Duration>>;
+pub fn set_nonblocking(&self,nonblocking:bool)->io::Result<()>;
+pub fn set_read_timeout(&self,dur:Option<Duration>)->io::Result<()>;
+pub fn set_write_timeout(&self,dur:Option<Duration>)->io::Result<()>;
+pub fn shutdown(&self,how:Shutdown)->io::Result<()>;
+pub fn take_error(&self)->io::Result<Option<io::Error>>;
+pub fn try_clone(&self)->io::Result<UnixStream>;
+pub fn write_timeout(&self)->io::Result<Option<Duration>>;
+}
+impl io::Read for UnixStream{}
+impl<'a>io::Read for&'a UnixStream{}
+impl io::Write for UnixStream{}
+impl<'a>io::Write for&'a UnixStream{}
+impl AsSocket for UnixStream{}
+impl AsRawSocket for UnixStream{}
+impl FromRawSocket for UnixStream{}
+impl IntoRawSocket for UnixStream{}
+}
+pub use addr::*;
+pub use listener::*;
+pub use stream::*;
+}
+pub mod process {
+use crate::ffi::{OsStr,c_void};
+use crate::macros::rustdoc_skip_body;
+use crate::mem::MaybeUninit;
+use crate::os::windows::io::{AsHandle,AsRawHandle,BorrowedHandle,FromRawHandle,IntoRawHandle,OwnedHandle,RawHandle,};
+use crate::sys::{AsInner,AsInnerMut,FromInner,IntoInner};
+use crate::{io,marker,process,ptr,sys};
+impl FromRawHandle for process::Stdio{}
+impl From<OwnedHandle>for process::Stdio{}
+impl AsRawHandle for process::Child{}
+impl AsHandle for process::Child{}
+impl IntoRawHandle for process::Child{}
+impl From<process::Child>for OwnedHandle{}
+impl AsRawHandle for process::ChildStdin{}
+impl AsRawHandle for process::ChildStdout{}
+impl AsRawHandle for process::ChildStderr{}
+impl IntoRawHandle for process::ChildStdin{}
+impl IntoRawHandle for process::ChildStdout{}
+impl IntoRawHandle for process::ChildStderr{}
+impl From<OwnedHandle>for process::ChildStdin{}
+impl From<OwnedHandle>for process::ChildStdout{}
+impl From<OwnedHandle>for process::ChildStderr{}
+pub trait ExitStatusExt{
+fn from_raw(raw:u32)->Self;
+}
+impl ExitStatusExt for process::ExitStatus{}
+pub trait CommandExt{
+fn creation_flags(&mut self,flags:u32)-> &mut process::Command;
+fn desktop<S:AsRef<OsStr>>(&mut self,desktop:S)-> &mut process::Command;
+fn show_window(&mut self,cmd_show:u16)-> &mut process::Command;
+fn force_quotes(&mut self,enabled:bool)-> &mut process::Command;
+fn raw_arg<S:AsRef<OsStr>>(&mut self,text_to_append_as_is:S)-> &mut process::Command;
+fn async_pipes(&mut self,always_async:bool)-> &mut process::Command;
+fn spawn_with_attributes(&mut self,attribute_list: &ProcThreadAttributeList<'_>,)->io::Result<process::Child>;
+fn startupinfo_fullscreen(&mut self,enabled:bool)-> &mut process::Command;
+fn startupinfo_untrusted_source(&mut self,enabled:bool)-> &mut process::Command;
+fn startupinfo_force_feedback(&mut self,enabled:Option<bool>)-> &mut process::Command;
+fn inherit_handles(&mut self,inherit_handles:bool)-> &mut process::Command;
+}
+impl CommandExt for process::Command{}
+pub trait ChildExt{
+fn main_thread_handle(&self)->BorrowedHandle<'_>;
+}
+impl ChildExt for process::Child{}
+pub trait ExitCodeExt{
+fn from_raw(raw:u32)->Self;
+}
+impl ExitCodeExt for process::ExitCode{}
+pub struct ProcThreadAttributeList<'a>{}
+impl<'a>ProcThreadAttributeList<'a>{
+pub fn build()->ProcThreadAttributeListBuilder<'a>;
+pub fn as_ptr(&self)-> *const MaybeUninit<u8>;
+}
+pub struct ProcThreadAttributeListBuilder<'a>{}
+impl<'a>ProcThreadAttributeListBuilder<'a>{
+pub fn attribute<T>(self,attribute:usize,value: &'a T)->Self;
+pub fn raw_attribute<T>(mut self,attribute:usize,value_ptr: *const T,value_size:usize,)->Self;
+pub fn finish(&self)->io::Result<ProcThreadAttributeList<'a>>;
+}
+struct ProcThreadAttributeValue{}
+}
+pub mod raw {
+use crate::os::raw::c_void;
+pub type HANDLE= *mut c_void;
+pub type SOCKET=u32;
+pub type SOCKET=u64;
+}
+pub mod thread {
+use crate::macros::rustdoc_skip_body;
+use crate::os::windows::io::{AsRawHandle,IntoRawHandle,RawHandle};
+use crate::sys::{AsInner,IntoInner};
+use crate::thread;
+impl<T>AsRawHandle for thread::JoinHandle<T>{}
+impl<T>IntoRawHandle for thread::JoinHandle<T>{}
+}
+pub use core::os::windows::{CodeViewAnnotationArgs,codeview_annotation};
+pub mod prelude {
+pub use super::ffi::{OsStrExt,OsStringExt};
+pub use super::fs::FileExt;
+pub use super::fs::{MetadataExt,OpenOptionsExt};
+pub use super::io::{AsHandle,AsSocket,BorrowedHandle,BorrowedSocket,FromRawHandle,FromRawSocket,HandleOrInvalid,IntoRawHandle,IntoRawSocket,OwnedHandle,OwnedSocket,};
+pub use super::io::{AsRawHandle,AsRawSocket,RawHandle,RawSocket};
+}
 }
 pub mod fd {
 mod raw {
@@ -1947,6 +3161,15 @@ pub mod raw {
 use crate::os::raw::c_long;
 pub type pthread_t=c_long;
 pub use self::arch::{blkcnt_t,blksize_t,dev_t,ino_t,mode_t,nlink_t,off_t,stat,time_t};
+pub mod arch {
+include!();
+}
+pub mod arch {
+include!();
+}
+pub mod arch {
+include!();
+}
 }
 }
 pub mod emscripten {
@@ -2001,6 +3224,9 @@ pub use crate::sys::abi::usercalls::raw::{ByteBuffer,Cancel,EV_RETURNQ_NOT_EMPTY
 }
 pub mod mem {
 pub use crate::sys::abi::mem::*;
+}
+pub mod arch {
+include!();
 }
 pub mod ffi {
 mod os_str {
@@ -3355,6 +4581,9 @@ pub use core::offload::{offload,offload_kernel};
 pub mod task {
 pub use alloc::task::*;
 pub use core::task::*;
+}
+pub mod arch {
+include!();
 }
 pub use std_detect::is_x86_feature_detected;
 pub mod alloc {

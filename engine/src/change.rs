@@ -1303,7 +1303,11 @@ fn faults(g: &Graph, og: Option<&Graph>, pairs: &[Pair]) -> Vec<Fault> {
     let called = |g: &Graph, d: &Gid| (g.path(d.file).to_string(), g.title(*d));
     let before: FxHashSet<(String, String)> = og.map(|g| g.p.links.strays.iter().map(|(d, _)| called(g, d)).collect()).unwrap_or_default();
     for (d, line) in g.p.links.strays.iter().filter(|(d, _)| !before.contains(&called(g, d))) {
-        let what = format!("`{}` is said to override something, but nothing it is based on has it with these parameters", g.title(*d));
+        let what = if g.facts(d.file).rust.is_some() {
+            format!("`{}` is written for a trait that has no such item", g.title(*d))
+        } else {
+            format!("`{}` is said to override something, but nothing it is based on has it with these parameters", g.title(*d))
+        };
         out.push(Fault { at: (d.file, *line), what, kind: FaultKind::Stray });
     }
     let before: FxHashSet<(String, String)> = og.map(|g| g.p.links.shut.iter().map(|(d, _)| called(g, d)).collect()).unwrap_or_default();
@@ -1614,7 +1618,8 @@ pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestH
                 (*f, None)
             }
         };
-        if g.is_test(f) && has_tests(g, f) {
+        // In Rust the tests stand among the code.
+        if if g.facts(f).rust.is_some() { name.is_some() } else { g.is_test(f) && has_tests(g, f) } {
             hits.entry(f).or_default().push((*d, name, *n));
         }
     }

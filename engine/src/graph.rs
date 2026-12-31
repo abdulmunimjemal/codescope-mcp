@@ -150,6 +150,13 @@ impl<'p> Graph<'p> {
     pub fn kind(&self, g: Gid) -> &'static str {
         match self.def(g).kind {
             Kind::Class if self.facts(g.file).go => "struct",
+            k if self.facts(g.file).rust.is_some() => match k {
+                Kind::Class => "struct",
+                Kind::Interface => "trait",
+                Kind::Namespace => "module",
+                Kind::Property => "field",
+                _ => k.label(),
+            },
             k => k.label(),
         }
     }
@@ -172,6 +179,12 @@ impl<'p> Graph<'p> {
     /// `file:line`, or a file. Best matches only.
     pub fn find(&self, what: &str) -> Vec<Gid> {
         let what = what.trim().trim_end_matches("()");
+        // `Store::open` of Rust; pytest writes its names so too, with the file before them.
+        let path = what.contains("::").then(|| what.replace("::", "."));
+        let what = match &path {
+            Some(p) if !what.contains(".py::") => p.strip_prefix("crate.").unwrap_or(p),
+            _ => what,
+        };
         let (file, rest) = match what.rsplit_once(':') {
             Some((f, r)) if !f.is_empty() && !r.is_empty() => (Some(f), r),
             _ => (None, what),
@@ -394,6 +407,14 @@ pub fn title(f: &FileFacts, d: DefIx) -> String {
             Some(o) => format!("{}::{}", f.defs[o as usize].name, def.name),
             None => def.name.to_string(),
         };
+    }
+    // `tests::saves`, as cargo writes it.
+    if f.rust.is_some() && def.kind == Kind::Test {
+        let up = std::iter::successors(def.parent, |p| f.defs[*p as usize].parent).map(|p| &f.defs[p as usize]);
+        let mut parts: Vec<&str> = up.filter(|d| d.kind == Kind::Namespace).map(|d| &*d.name).collect();
+        parts.reverse();
+        parts.push(&def.name);
+        return parts.join("::");
     }
     let mut parts = vec![&*def.name];
     let mut at = if def.kind == Kind::Test { def.parent } else { def.owner.or(def.parent) };

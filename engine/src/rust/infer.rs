@@ -11,7 +11,7 @@ use super::ty::Ty;
 use super::ty::*;
 use super::*;
 use crate::link::Gid;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::rc::Rc;
 
 /// The outermost thing of a type, to find what is implemented for it.
@@ -138,6 +138,9 @@ pub struct Table {
     pub traits: FxHashMap<Name, Vec<(It, It)>>,
     pub derives: FxHashMap<It, Vec<It>>,
     pub known: Known,
+    /// Items and traits of `impl`s for a type that could not be made out.
+    pub astray: FxHashSet<(u32, Name)>,
+    pub strays: FxHashSet<(u32, It)>,
 }
 
 /// The answer to "is this trait implemented for that".
@@ -226,6 +229,9 @@ pub struct Infer<'w, 'a> {
     depth: u32,
     /// Macros called as statements in this function, which may declare what they like.
     softs: Vec<Ix>,
+    /// Types with bounds that lead nowhere.
+    fuzzy: FxHashSet<Ty>,
+    given: Option<(u32, Rc<FxHashSet<Name>>)>,
     pub out: Out,
     /// Types seen, for debugging.
     pub notes: Option<Vec<(Ix, String)>>,
@@ -263,6 +269,8 @@ impl<'w, 'a> Infer<'w, 'a> {
             choosing: vec![],
             depth: 0,
             softs: vec![],
+            fuzzy: FxHashSet::default(),
+            given: None,
             out: Out::default(),
             notes: None,
         }
@@ -340,16 +348,17 @@ impl<'w, 'a> Infer<'w, 'a> {
                 K::Fn(a, ret.map_or(UNIT, |r| self.lower(file, r, holes)))
             }
             T::Dyn(b) => {
+                let n = b.iter().filter(|b| !b.maybe).count();
                 let b = self.all_bounds(file, b, UNKNOWN);
-                if b.is_empty() {
+                if b.len() < n {
                     return UNKNOWN;
                 }
                 K::Dyn(b)
             }
             T::Impl(b) => {
-                let n = b.len();
+                let n = b.iter().filter(|b| !b.maybe).count();
                 let b = self.all_bounds(file, b, UNKNOWN);
-                if b.is_empty() || b.len() < n && b.is_empty() {
+                if b.len() < n {
                     return UNKNOWN;
                 }
                 K::Opaque(b)
@@ -359,7 +368,16 @@ impl<'w, 'a> Infer<'w, 'a> {
     }
 
     fn all_bounds(&mut self, file: u32, b: &[Bound], me: Ty) -> Box<[B]> {
-        b.iter().filter(|b| !b.maybe).filter_map(|b| self.bound(file, b.path, me)).collect()
+        b.iter().filter(|b| !b.maybe).filter_map(|b| self.bound_for(file, b.path, me)).collect()
+    }
+
+    /// Remembers `me` where it is said to be something nobody here knows.
+    fn bound_for(&mut self, file: u32, p: Ix, me: Ty) -> Option<B> {
+        let b = self.bound(file, p, me);
+        if b.is_none() && me != UNKNOWN {
+            self.fuzzy.insert(me);
+        }
+        b
     }
 
     /// `Trait<..>` as written at path `p`, for type `me`.
@@ -615,7 +633,7 @@ impl<'w, 'a> Infer<'w, 'a> {
                     continue;
                 }
                 for b in p.bounds.iter().filter(|b| !b.maybe) {
-                    out.extend(self.bound(file, b.path, me).map(|b| (me, b)));
+                    out.extend(self.bound_for(file, b.path, me).map(|b| (me, b)));
                 }
             }
             for (t, bs) in &g.wheres {
@@ -625,7 +643,7 @@ impl<'w, 'a> Infer<'w, 'a> {
                 }
                 let me = self.lower(file, *t, false);
                 for b in bs.iter().filter(|b| !b.maybe) {
-                    out.extend(self.bound(file, b.path, me).map(|b| (me, b)));
+                    out.extend(self.bound_for(file, b.path, me).map(|b| (me, b)));
                 }
             }
             if let Me::Item(i) = a.me
@@ -776,6 +794,7 @@ impl<'w, 'a> Infer<'w, 'a> {
         self.fuel -= 1;
         let (a, b) = (self.see(a), self.see(b));
         if a == b {
+            self.vague |= self.pool.has_unknown(a);
             return true;
         }
         match (self.k(a).clone(), self.k(b).clone()) {
@@ -953,7 +972,13 @@ impl<'w, 'a> Infer<'w, 'a> {
         let sub = self.open_impl(im);
         let me = self.lower(im.file, self.w.rs(im.file).impls[im.ix as usize].ty, false);
         let me = self.pool.subst(me, &sub);
-        self.unify(me, t).then_some(sub)
+        (self.same_ref(me, t) && self.unify(me, t)).then_some(sub)
+    }
+
+    /// `&T` and `&mut T` are two types where an `impl` is looked for.
+    fn same_ref(&mut self, a: Ty, b: Ty) -> bool {
+        let (a, b) = (self.see(a), self.see(b));
+        !matches!((self.k(a), self.k(b)), (K::Ref(x, _), K::Ref(y, _)) if x != y)
     }
 
     /// Is trait `of` with `args` implemented for `t`?
@@ -1103,11 +1128,11 @@ impl<'w, 'a> Infer<'w, 'a> {
     }
 
     fn by_impl(&mut self, t: Ty, of: It, args: &[Ty], deep: u32) -> Sel {
+        // Of `Allocator` or `Step` the outline of the library does not say who has them.
+        if self.w.is_std(of.file) && super::outline::QUIET.iter().any(|q| name(q) == self.w.item(of).name) {
+            return Sel::Yes(None);
+        }
         let Some(all) = self.tab.by_trait.get(&of) else {
-            // Of `Allocator` or `Step` the outline of the library does not say who has them.
-            if self.w.is_std(of.file) && super::outline::QUIET.iter().any(|q| name(q) == self.w.item(of).name) {
-                return Sel::Yes(None);
-            }
             return if self.is_loose(t, of) { Sel::Maybe } else { Sel::No };
         };
         let mut best: Vec<(Im, bool)> = vec![];
@@ -1148,10 +1173,26 @@ impl<'w, 'a> Infer<'w, 'a> {
         let mut names = vec![];
         if let K::Adt(i, _) = self.k(t) {
             let it = self.w.item(*i);
-            if it.open || it.grown {
+            if it.open || it.grown || self.w.is_fed(*i) {
                 return true;
             }
             names.push((i.file, it.name));
+        }
+        let from = names.first().map(|n| n.0).into_iter().chain([of.file]);
+        if from.into_iter().any(|f| self.tab.strays.contains(&(self.w.krate_of(f), of))) {
+            return true;
+        }
+        let of_name = self.w.item(of).name;
+        if !self.w.is_own(of.file) {
+            // Only the crate of the type or of the trait may say so.
+            let Some(&(f, n)) = names.first() else { return !self.w.is_std(of.file) && self.w.is_made_in(of.file, of_name) };
+            if !self.w.is_own(f) {
+                let both = |w: &World, at: u32| !w.is_std(at) && w.is_made_in(at, of_name) && w.is_made_in(at, n);
+                return self.w.has_holes(f) || both(self.w, f) || both(self.w, of.file);
+            }
+        }
+        if self.w.has_holes(of.file) {
+            return true;
         }
         // Both named in some macro, or in what is given to one.
         self.w.made.contains(&self.w.item(of).name) && names.iter().all(|n| !self.w.is_own(n.0) || self.w.made.contains(&n.1))
@@ -1166,7 +1207,7 @@ impl<'w, 'a> Infer<'w, 'a> {
         let sub = self.fits(im, t)?;
         let b = self.bound(im.file, i.of?, t)?;
         let b = self.pool.subst_bound(&b, &sub);
-        if !self.each(&b.args, args) {
+        if b.args.iter().zip(args).any(|(a, b)| !self.same_ref(*a, *b)) || !self.each(&b.args, args) {
             return None;
         }
         let mut sure = !self.vague && !i.dim;
@@ -1453,8 +1494,13 @@ impl<'w, 'a> Infer<'w, 'a> {
             if self.is_blank(*t) {
                 return Pick::Unknown;
             }
+            if let K::Param(..) | K::Proj(..) | K::Dyn(_) | K::Opaque(_) = self.k(*t) {
+                self.bounds_of(*t);
+                open |= self.fuzzy.contains(t);
+            }
             if let K::Adt(i, _) = self.k(*t) {
-                open |= self.w.item(*i).open || self.w.item(*i).grown || self.w.is_made_in(i.file, n);
+                open |= self.w.item(*i).open || self.w.item(*i).grown || self.w.is_made_in(i.file, n) || self.w.has_holes(i.file) || self.w.is_fed(*i);
+                open |= self.tab.astray.contains(&(self.w.krate_of(i.file), n));
             }
             // As it is, then by `&`, then by `&mut`.
             for way in 0..3 {
@@ -1479,6 +1525,7 @@ impl<'w, 'a> Infer<'w, 'a> {
                     return Pick::Found(Box::new(Found { it: c.it, sub, me, via: None, sure: !doubt }));
                 }
                 let mut found: Option<(It, It, Ty, bool)> = None;
+                let mut said = false;
                 for &(of, it) in near.iter().chain(&far) {
                     let Some(me) = self.fits_take(it, *t, way) else { continue };
                     let me = self.see(me);
@@ -1490,7 +1537,13 @@ impl<'w, 'a> Infer<'w, 'a> {
                     }
                     let count = self.w.rs(of.file).gens[self.w.item(of).gens as usize].params.len();
                     let got = if by_bound && self.bounds_of(me).iter().any(|b| b.of == of) {
+                        // What `T` is said to do goes before what everything does.
+                        if !said {
+                            (said, found) = (true, None);
+                        }
                         Some(true)
+                    } else if said {
+                        None
                     } else if !in_scope {
                         None
                     } else {
@@ -1628,7 +1681,15 @@ impl<'w, 'a> Infer<'w, 'a> {
         match self.k(t) {
             K::Unknown | K::Never => return Pick::Unknown,
             K::Var(v) if self.vars[*v as usize].1 == Sort::Any => return Pick::Unknown,
-            K::Adt(i, _) => open = self.w.item(*i).open || self.w.item(*i).grown || self.w.is_made_in(i.file, n),
+            K::Param(..) | K::Proj(..) | K::Dyn(_) | K::Opaque(_) => {
+                self.bounds_of(t);
+                open |= self.fuzzy.contains(&t);
+            }
+            K::Adt(i, _) => {
+                let it = self.w.item(*i);
+                open |= it.open || it.grown || self.w.is_made_in(i.file, n) || self.w.has_holes(i.file) || self.w.is_fed(*i);
+                open |= self.tab.astray.contains(&(self.w.krate_of(i.file), n));
+            }
             _ => {}
         }
         let own: Vec<Cand> = self.tab.own.get(&n).cloned().unwrap_or_default();
@@ -1857,9 +1918,33 @@ impl<'w, 'a> Infer<'w, 'a> {
         if let End::Missing(i, _) = w.end
             && segs[i].rf != NO
         {
-            let soft = i == 0 && self.is_soft(segs[i].name) || !self.w.scope(self.m).module && self.is_made(segs[i].name);
+            let inner = !self.w.scope(self.m).module;
+            let n = segs[i].name;
+            let soft = i == 0 && (self.is_soft(n) || self.given().contains(&n)) || inner && self.is_made(n);
             let to = if soft { &mut self.out.possible } else { &mut self.out.undeclared };
             to.push(segs[i].rf);
+        }
+    }
+
+    /// `Result<T>` where two types belong.
+    fn arity(&mut self, s: &Seg, i: It) {
+        let it = self.w.item(i);
+        if !matches!(it.what, What::Struct(_) | What::Enum(_) | What::Union(_) | What::Alias { .. }) || it.open || it.owner != Owner::None {
+            return;
+        }
+        let none = Args::default();
+        let args = self.w.rs(self.f).args.get(s.args as usize).unwrap_or(&none);
+        let all = &self.w.rs(i.file).gens[it.gens as usize].params;
+        let (n, least) = (args.tys.len(), all.iter().filter(|p| p.default.is_none()).count());
+        if (n < least || n > all.len()) && args.call.is_none() && s.rf != NO {
+            let some = if least < all.len() { format!("{least} to {}", all.len()) } else { least.to_string() };
+            self.count_types(s.rf, i, format!("needs {some} types in `<>`, given {n}"));
+        }
+    }
+
+    fn count_types(&mut self, rf: Ix, i: It, why: String) {
+        if let Some(g) = gid(self.w, i) {
+            self.out.misfits.push((rf, g, why));
         }
     }
 
@@ -1956,6 +2041,7 @@ impl<'w, 'a> Infer<'w, 'a> {
             self.lowered.clear();
             self.bounds.clear();
             self.chosen.clear();
+            self.fuzzy.clear();
         }
     }
 
@@ -2008,8 +2094,20 @@ impl<'w, 'a> Infer<'w, 'a> {
             Start::Plain if segs[0].name == SELF_TY => (UNKNOWN, 1),
             Start::Plain if let Some((g, x, _)) = self.param(self.f, path.around, segs[0].name) => (self.mk(K::Param(self.f, g, x)), 1),
             _ => {
-                let w = self.n.walk(self.m, path, Ns::Type, false);
+                let mut w = self.n.walk(self.m, path, Ns::Type, false);
+                // `Few<u8, SIZE>`: a constant, if there is no such type.
+                if let (End::Missing(..), [_]) = (&w.end, &segs[..]) {
+                    let v = self.n.walk(self.m, path, Ns::Value, false);
+                    if !matches!(v.end, End::Missing(..)) {
+                        w = v;
+                    }
+                }
                 self.link_steps(segs, &w, true);
+                if let End::Found(all) = &w.end
+                    && let [(Res::Item(i, _), _)] = all[..]
+                {
+                    self.arity(&segs[segs.len() - 1], i);
+                }
                 return;
             }
         };
@@ -2026,13 +2124,18 @@ impl<'w, 'a> Infer<'w, 'a> {
                             let g = gid(self.w, It { file: self.f, ix: *x });
                             self.edge(s.rf, g);
                         }
+                        if self.by_where(path.around, s) {
+                            return;
+                        }
                         if let Some(t) = im.of.and_then(|p| self.trait_at(self.f, p)) {
                             self.link_inner(t, s);
                         }
                         return;
                     }
                     Me::Item(i) => {
-                        if let What::Trait { .. } = r.items[i as usize].what {
+                        if let What::Trait { .. } = r.items[i as usize].what
+                            && !self.by_where(path.around, s)
+                        {
                             self.link_inner(It { file: self.f, ix: i }, s);
                         }
                         return;
@@ -2047,6 +2150,18 @@ impl<'w, 'a> Infer<'w, 'a> {
                 return self.link_inner(b.of, s);
             }
         }
+    }
+
+    /// `Self::Item` with `where Self: Iterator`.
+    fn by_where(&mut self, around: Ix, s: &Seg) -> bool {
+        let me = self.me(self.f, around);
+        for (t, b) in self.written_bounds(self.f, around, me) {
+            if t == me && self.owner_of(b.of, s.name, 0).is_some() {
+                self.link_inner(b.of, s);
+                return true;
+            }
+        }
+        false
     }
 
     /// `T::Item`, of trait `t` or one it is based on.
@@ -2072,6 +2187,30 @@ impl<'w, 'a> Infer<'w, 'a> {
     }
 
     /// May a macro called as a statement here have declared `n`?
+    /// Words given to macros that stand like statements in this file: they may declare any of them.
+    fn given(&mut self) -> Rc<FxHashSet<Name>> {
+        if let Some((f, all)) = &self.given
+            && *f == self.f
+        {
+            return all.clone();
+        }
+        let r = self.w.rs(self.f);
+        let mut all = FxHashSet::default();
+        for e in &r.exs {
+            let E::Block(stmts, ..) = e else { continue };
+            for s in stmts.iter() {
+                if let Stmt::Ex(e, _) = s
+                    && let E::Soft(_, _, words) = &r.exs[*e as usize]
+                {
+                    all.extend(words.iter().copied());
+                }
+            }
+        }
+        let all = Rc::new(all);
+        self.given = Some((self.f, all.clone()));
+        all
+    }
+
     fn is_soft(&self, n: Name) -> bool {
         self.softs.iter().any(|p| {
             let last = self.w.rs(self.f).paths[*p as usize].segs.last().map_or(0, |s| s.name);
@@ -2597,10 +2736,12 @@ impl<'w, 'a> Infer<'w, 'a> {
                 K::Array(x) | K::Slice(x) => {
                     return if is_range {
                         self.mk(K::Slice(x))
-                    } else if matches!(self.k(i), K::Unknown) {
-                        UNKNOWN
-                    } else {
+                    } else if matches!(self.k(i), K::Prim(_) | K::Var(_)) {
                         x
+                    } else {
+                        // `impl Index<Span> for [u8]`
+                        let Some(o) = self.known("Index") else { return UNKNOWN };
+                        self.project(t, Some(o), OUTPUT, &[i]).unwrap_or(UNKNOWN)
                     };
                 }
                 K::Prim(Prim::Str) => return STR,
@@ -2979,6 +3120,7 @@ impl<'w, 'a> Infer<'w, 'a> {
         }
         if let Some(g) = gid(self.w, f)
             && self.w.is_own(f.file)
+            && !(it.dim && self.w.there(f.file, it.line) != Some(true))
         {
             self.out.misfits.push((rf, g, passes(given, takes)));
         }
@@ -3134,7 +3276,7 @@ impl<'w, 'a> Infer<'w, 'a> {
             return;
         };
         for (n, x) in f.list.iter().enumerate() {
-            if !had.contains(&n)
+            if !had.iter().any(|h| *h == n || f.list[*h].name == x.name)
                 && !x.dim
                 && let Some(def) = x.def
                 && self.w.is_own(i.file)

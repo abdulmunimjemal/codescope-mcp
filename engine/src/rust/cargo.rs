@@ -10,6 +10,9 @@ use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
+/// In place of a crate's number: one that gives macros only.
+pub const MAKES: u32 = u32::MAX;
+
 #[derive(Debug, Default)]
 pub struct Crates {
     pub list: Vec<Crate>,
@@ -41,6 +44,8 @@ pub struct Crate {
     pub dir: String,
     /// All `mod`s could be followed, and nothing is written while it is built.
     pub whole: bool,
+    /// Those that are on in a usual build, where that is known.
+    pub features: Option<Arc<FxHashSet<Name>>>,
 }
 
 /// Crates from outside, by folder. They do not change while a process runs.
@@ -118,6 +123,7 @@ pub fn read(root: &Path, own: &[&str], disk: &Disk, kept: &Kept) -> (Crates, Vec
             package: (*n).into(),
             dir: String::new(),
             whole: false,
+            features: None,
         });
         files.push((path.clone(), facts.clone()));
     }
@@ -133,6 +139,7 @@ pub fn read(root: &Path, own: &[&str], disk: &Disk, kept: &Kept) -> (Crates, Vec
         };
         let package = p.get("name").and_then(Value::as_str).unwrap_or("").to_string();
         let edition = said("edition").and_then(Value::as_str).and_then(|e| e.parse().ok()).unwrap_or(2015);
+        let features = Arc::new(features(&manifests, dir, v));
         let at = |f: &str| join(dir, f);
         let has = |f: &str| there.contains(&*at(f));
         let mut add = |n: &str, path: &str, sort: Sort| {
@@ -150,6 +157,7 @@ pub fn read(root: &Path, own: &[&str], disk: &Disk, kept: &Kept) -> (Crates, Vec
                 package: (&*package).into(),
                 dir: dir.to_string(),
                 whole: true,
+                features: Some(features.clone()),
             });
         };
         let lib = v.get("lib");
@@ -191,7 +199,12 @@ pub fn read(root: &Path, own: &[&str], disk: &Disk, kept: &Kept) -> (Crates, Vec
             }
         }
     }
-    libs.extend(out.list.iter().enumerate().filter(|(_, c)| c.sort == Sort::Lib).map(|(i, c)| (c.dir.clone(), i as u32)));
+    // What a macro crate gives is not what it declares.
+    let makes = |c: &Crate| {
+        let v = manifests.iter().find(|m| m.0 == c.dir).and_then(|m| m.1.get("lib"));
+        v.is_some_and(|l| l.get("proc-macro").or(l.get("proc_macro")) == Some(&Value::Bool(true)))
+    };
+    libs.extend(out.list.iter().enumerate().filter(|(_, c)| c.sort == Sort::Lib).map(|(i, c)| (c.dir.clone(), if makes(c) { MAKES } else { i as u32 })));
     let mut store = Store { root, disk, kept, places: places(), crates: FxHashMap::default(), files: vec![], shown: FxHashSet::default() };
     let mut locks: FxHashMap<String, Option<Arc<Lock>>> = FxHashMap::default();
     for (c, m) in found {
@@ -220,19 +233,43 @@ pub fn read(root: &Path, own: &[&str], disk: &Disk, kept: &Kept) -> (Crates, Vec
             };
             // `foo = ..` whose library is called otherwise.
             let called = match to {
-                Some(t) if d.get("package").is_none() => out.list[t as usize].name,
+                Some(t) if t != MAKES && d.get("package").is_none() => out.list[t as usize].name,
                 _ => ident(&n),
             };
             deps.push((called, to));
         }
         if let Some(l) = libs.get(*dir).filter(|l| **l != c && sort != Sort::Build) {
-            deps.push((out.list[*l as usize].name, Some(*l)));
+            deps.push((out.list.iter().find(|c| c.dir == *dir && c.sort == Sort::Lib).expect("in libs").name, Some(*l)));
         }
         std_too(&mut deps);
         out.list[c as usize].deps = deps;
     }
     files.append(&mut store.files);
     (out, files)
+}
+
+/// The features of a package that are on when the whole project is built.
+fn features(all: &[(&str, Value)], dir: &str, v: &Value) -> FxHashSet<Name> {
+    let empty = Map::new();
+    let said = v.get("features").and_then(Value::as_object).unwrap_or(&empty);
+    let mut todo: Vec<String> = vec!["default".into()];
+    // Another package here may ask for more.
+    for (d, m) in all {
+        for (_, x) in depends(m, false) {
+            if x.get("path").and_then(Value::as_str).is_some_and(|p| join(d, p) == dir) {
+                todo.extend(x.get("features").and_then(Value::as_array).into_iter().flatten().filter_map(|f| f.as_str()).map(String::from));
+            }
+        }
+    }
+    let mut on = FxHashSet::default();
+    while let Some(f) = todo.pop() {
+        // `dep:x`, `x/std`
+        let f = f.strip_prefix("dep:").unwrap_or(&f).split(['/', '?']).next().unwrap_or("").to_string();
+        if on.insert(name(&f)) {
+            todo.extend(said.get(&f).and_then(Value::as_array).into_iter().flatten().filter_map(|f| f.as_str()).map(String::from));
+        }
+    }
+    on
 }
 
 fn std_too(deps: &mut Vec<(Name, Option<u32>)>) {
@@ -409,7 +446,8 @@ impl Store<'_> {
         // What a macro crate has inside is no business of those who use it.
         let lib = dep.manifest.get("lib");
         if lib.is_some_and(|l| l.get("proc-macro").or(l.get("proc_macro")) == Some(&Value::Bool(true))) {
-            return None;
+            self.crates.insert(at, Some(MAKES));
+            return Some(MAKES);
         }
         let package = p.get("name")?.as_str()?;
         let called = lib.and_then(|l| l.get("name")?.as_str()).unwrap_or(package);
@@ -424,6 +462,7 @@ impl Store<'_> {
             package: package.into(),
             dir: slashed(&at).into_owned(),
             whole: false,
+            features: None,
         });
         self.files.extend(dep.files.iter().cloned());
         let mut deps = vec![];
