@@ -83,9 +83,37 @@ One of the 14, msw, crashed the frozen build. The figures use a build with that
 crash fixed. codegraph reads far more languages than codescope and is the better
 choice for those.
 
-**Finding what an edit broke.** @@BROKE@@
+**Finding what an edit broke.** 660 random edits to 11 other projects the engine was
+not tuned on: renames, dropped imports, deleted members, new parameters, invented
+names. 541 of them broke something.
 
-**Speed.** @@SPEED@@
+| | edits that broke something | noticed |
+|---|---:|---:|
+| Go: mux, logrus, bubbletea | 169 | **99.4%** |
+| Python: httpie, poetry, mkdocs, tornado | 178 | **92.1%** |
+| TypeScript: ky, jotai, h3, swr | 194 | **90.2%** |
+
+Of the 6,379 lines it reported, the compiler or pyright objected to 97.4%. Of 98 edits
+that broke nothing by their account, it spoke up on 5. Read by hand, four of those
+are real mistakes in code that pyright passes over, and one is a name that happens to
+exist twice.
+
+**Staying quiet.** Over 2,227 commits that had been merged in 20 projects it spoke up
+on 14, and 11 of those had a real problem.
+
+**Speed.** Nothing is kept between runs: each answer reads the whole project. On a
+laptop with an Apple M-series chip, running on battery:
+
+| | files | read everything | check an edit |
+|---|---:|---:|---:|
+| Django | 2,988 | 0.2 s | 0.4 s |
+| Kubernetes | 13,995 | 1.1 s | 1.8 s |
+| VS Code | 16,324 | 2.0 s | 3.6 s |
+
+For comparison, codegraph 1.6.7 took 11, 62 and 183 seconds to build its index of the
+same three. After that it answers from the index.
+
+Checking an edit in VS Code takes about 3.3 GB of memory while it runs.
 
 The harnesses are in [`bench/`](./bench). Each takes any project you have.
 

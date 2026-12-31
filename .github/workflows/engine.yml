@@ -1,0 +1,80 @@
+name: engine
+
+on:
+  push:
+    branches: [main]
+    paths: [engine/**, .github/workflows/engine.yml]
+  pull_request:
+    paths: [engine/**, .github/workflows/engine.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: engine
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - run: cargo test --locked --profile fast
+      - if: runner.os == 'Linux'
+        run: cargo fmt --check
+
+  # Builds every package and tries one. Publishes nothing.
+  package:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: darwin-arm64, os: macos-latest, target: aarch64-apple-darwin }
+          - { name: darwin-x64, os: macos-latest, target: x86_64-apple-darwin }
+          - { name: linux-x64, os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { name: win32-x64, os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup default stable && rustup target add ${{ matrix.target }}
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --locked --release --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: engine/target/${{ matrix.target }}/release/codescope${{ runner.os == 'Windows' && '.exe' || '' }}
+
+  npm:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          path: engine/built
+      - run: |
+          node npm/pack.mjs dist $(for d in built/*; do echo "$(basename "$d")=$(ls "$d"/codescope*)"; done)
+          for d in dist/*; do (cd "$d" && npm pack --pack-destination ../..); done
+          mkdir try && cd try && npm init -y > /dev/null
+          npm install --no-audit --no-fund ../codescope-mcp-linux-x64-*.tgz ../codescope-mcp-[0-9]*.tgz
+          npx --no-install codescope --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm
+          path: engine/*.tgz
