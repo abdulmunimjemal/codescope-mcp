@@ -78,3 +78,47 @@ jobs:
         with:
           name: npm
           path: engine/*.tgz
+
+  # What a user does: install the packages, let it set itself up, break something, ask.
+  try:
+    needs: npm
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: win32-x64 }
+          - { os: macos-latest, name: darwin-arm64 }
+          - { os: ubuntu-latest, name: linux-x64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: .
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm
+          path: packed
+      - run: |
+          npm install -g --no-audit --no-fund ./packed/codescope-mcp-${{ matrix.name }}-*.tgz ./packed/codescope-mcp-[0-9]*.tgz
+          codescope --version
+          mkdir demo && cd demo && git init -q
+          git config user.name t && git config user.email t@example.com
+          printf 'export function total(n: number) {\n  return n\n}\n' > cart.ts
+          printf 'import { total } from "./cart"\nexport const x = total(1)\n' > app.ts
+          git add -A && git commit -qm x
+          codescope install claude && cat .claude/settings.json .mcp.json
+          sed -i.bak 's/total/sum/' cart.ts && rm cart.ts.bak
+          codescope check | tee out.txt
+          grep -q 'app.ts:2' out.txt
+          node -e '
+            const { hooks } = JSON.parse(require("fs").readFileSync(".claude/settings.json", "utf8"));
+            const { command } = hooks.PostToolUse[0].hooks[0];
+            const input = JSON.stringify({ hook_event_name: "PostToolUse", cwd: process.cwd(), tool_input: { file_path: "cart.ts" } });
+            const r = require("child_process").spawnSync(command, { shell: true, input, encoding: "utf8" });
+            console.log(command, r.status, r.stdout, r.stderr);
+            process.exit((r.stdout + r.stderr).includes("app.ts:2") ? 0 : 1)'
+          codescope uninstall claude

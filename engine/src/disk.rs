@@ -81,3 +81,16 @@ impl FileSystem for Disk {
         }
     }
 }
+
+/// The real path. Windows puts `\\?\` before it, and then no longer takes `/` for `\`.
+pub fn canonical(p: &Path) -> io::Result<PathBuf> {
+    let p = p.canonicalize()?;
+    let plain = p.to_str().and_then(|s| s.strip_prefix(r"\\?\")).filter(|s| s.as_bytes().get(1) == Some(&b':') && s.len() < 250);
+    Ok(plain.map_or(p.clone(), PathBuf::from))
+}
+
+/// A path as text, with `/` between its parts on every system.
+pub fn slashed(p: &Path) -> std::borrow::Cow<'_, str> {
+    let s = p.to_string_lossy();
+    if cfg!(windows) && s.contains('\\') { s.replace('\\', "/").into() } else { s }
+}

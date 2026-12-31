@@ -4,6 +4,7 @@
 //! Python's own library offers comes along in `typeshed.txt`. Only what types can lead
 //! to is read. What is not installed stays unknown.
 
+use crate::disk::{canonical, slashed};
 use crate::facts::*;
 use crate::link::{Dest, File};
 use oxc_resolver::{ResolveOptions, Resolver};
@@ -61,7 +62,7 @@ impl Installed {
 
     fn facts(&self, p: &PathBuf) -> Option<Arc<FileFacts>> {
         once(&self.files, p, || {
-            let path = p.to_string_lossy();
+            let path = slashed(p);
             let text = match path.strip_prefix(TYPESHED) {
                 Some(p) => STUBS.get(p)?.as_bytes().into(),
                 None if path.starts_with(TSLIB) => LIBS.iter().find(|l| l.0 == &path[TSLIB.len()..])?.1.as_bytes().into(),
@@ -278,7 +279,7 @@ impl Go {
                     first.get_or_insert(ix);
                 }
                 files.push(File {
-                    path: p.to_string_lossy().into_owned(),
+                    path: slashed(&p).into_owned(),
                     facts,
                     dests: FxHashMap::default(),
                     jsx: None,
@@ -341,8 +342,9 @@ fn for_this_version(json: &Path, file: &Path) -> Option<PathBuf> {
     }
     let all: serde_json::Value = serde_json::from_str(&text).ok()?;
     let dir = json.parent()?;
-    let here = std::fs::canonicalize(dir).ok()?;
-    let at = file.strip_prefix(dir).or(file.strip_prefix(&here)).ok()?.to_str()?;
+    let here = canonical(dir).ok()?;
+    let at = file.strip_prefix(dir).or(file.strip_prefix(&here)).ok()?;
+    let at = &*slashed(at);
     let recent = |range: &str| {
         let r = range.trim();
         r == "*"
@@ -469,7 +471,7 @@ impl Node {
             });
         }
         let any_ts = files.iter().any(|f| [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| f.path.ends_with(e)));
-        let lib = lib.and_then(|l| l.canonicalize().ok());
+        let lib = lib.and_then(|l| canonical(&l).ok());
         if lib.is_none() && any_ts {
             missing = true;
             out.splice(0..0, LIBS.iter().map(|l| PathBuf::from(format!("{TSLIB}{}", l.0))));
@@ -519,7 +521,7 @@ impl Node {
                 .collect();
             // Of a package that declares globals, one version is enough, and two are at odds.
             let mut one = |p: PathBuf| {
-                let s = p.to_string_lossy();
+                let s = slashed(&p);
                 let Some(at) = s.rfind("/node_modules/@types/").map(|i| i + 21) else { return p };
                 let Some((name, rest)) = s[at..].split_once('/').filter(|(n, _)| is_global(n)) else { return p };
                 let dir = s[..at + name.len()].to_string();
@@ -540,7 +542,7 @@ impl Node {
             for (p, facts) in new.into_iter().zip(read) {
                 let Some(facts) = facts else { continue };
                 at.insert(p.clone(), Some(files.len() as u32));
-                let path = p.to_string_lossy().into_owned();
+                let path = slashed(&p).into_owned();
                 let inner = facts.modules.iter().map(|(n, m)| (Some(n.clone()), format!("{path}#{n}"), m.clone())).collect::<Vec<_>>();
                 files.push(File { path, facts, dests: FxHashMap::default(), jsx: None, lost: vec![], nowhere: vec![], auto: None });
                 for (name, path, facts) in inner {
@@ -606,7 +608,7 @@ const TSLIB: &str = "typescript/";
 /// they are in a package of their own for each system, next to it.
 fn compiler_lib(modules: &Path) -> Option<PathBuf> {
     let has = |p: PathBuf| p.join("lib.es5.d.ts").is_file().then_some(p);
-    let ts = modules.join("typescript").canonicalize().ok()?;
+    let ts = canonical(&modules.join("typescript")).ok()?;
     has(ts.join("lib")).or_else(|| {
         let near = std::fs::read_dir(ts.parent()?.join("@typescript")).ok()?;
         near.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("typescript-")).find_map(|e| has(e.path().join("lib")))
@@ -701,7 +703,7 @@ impl Python {
         }
         let (top, rest) = spec.split_once('.').map_or((spec, ""), |(t, r)| (t, r));
         self.site.iter().find_map(|s| {
-            let s = s.to_string_lossy();
+            let s = slashed(s);
             self.at(&format!("{s}/{top}-stubs"), rest, installed).or_else(|| self.at(&s, spec, installed))
         })
     }
@@ -735,7 +737,7 @@ impl Python {
                 let Some(facts) = facts else { continue };
                 at.insert(p.clone(), Some(files.len() as u32));
                 files.push(File {
-                    path: p.to_string_lossy().into_owned(),
+                    path: slashed(&p).into_owned(),
                     facts,
                     dests: FxHashMap::default(),
                     jsx: None,
@@ -796,7 +798,7 @@ fn goroot(wanted: &str, cache: Option<&Path>) -> Option<PathBuf> {
     let exe = if cfg!(windows) { "go.exe" } else { "go" };
     let on_path = || {
         let p = std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(exe)).find(|p| p.is_file())?;
-        Some(p.canonicalize().ok()?.parent()?.parent()?.to_path_buf())
+        Some(canonical(&p).ok()?.parent()?.parent()?.to_path_buf())
     };
     let usual = ["/usr/local/go", "/opt/homebrew/opt/go/libexec", "/usr/lib/go", "C:\\Program Files\\Go"].map(PathBuf::from);
     let mut roots = setting("GOROOT").map(PathBuf::from).into_iter().chain(on_path()).chain(usual);

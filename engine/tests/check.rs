@@ -1669,3 +1669,20 @@ fn types_in_a_circle_are_survived() {
     r.write("a.ts", &format!("{text}export const done = nowhereToBeFound\n"));
     assert!(section(&r.check(), "UNDECLARED NAMES").contains("nowhereToBeFound"), "{}", r.check());
 }
+
+/// Git for Windows keeps `\n` and writes `\r\n`.
+#[test]
+fn line_endings_are_not_a_change() {
+    let r = Repo::new();
+    r.git(&["config", "core.autocrlf", "true"]);
+    for (p, t) in FILES {
+        r.write(p, &t.replace('\n', "\r\n"));
+    }
+    r.git(&["add", "-A"]);
+    let c = change::check(&r.0, Some("HEAD"), None).unwrap();
+    assert_eq!((c.changed.len(), c.broken.len()), (0, 0));
+    r.write("src/store.ts", &FILES[1].1.replace("helper(n", "helped(n").replace('\n', "\r\n"));
+    let c = change::check(&r.0, Some("HEAD"), None).unwrap();
+    assert_eq!(c.changed.len(), 1, "one renamed");
+    assert!(!c.broken.is_empty(), "its uses are found");
+}

@@ -480,7 +480,7 @@ pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, 
 }
 
 pub fn load(root: &Path, cache: Option<&Cache>) -> Project {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let root = crate::disk::canonical(root).unwrap_or_else(|_| root.to_path_buf());
     let mut times = Times::default();
     let (files, left) = read(&root, cache, &mut times);
     build(&root, files, left, times, cache.unwrap_or(&Cache::default()), &Disk::default())

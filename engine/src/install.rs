@@ -28,7 +28,7 @@ fn read(path: &Path) -> Result<Value, String> {
 fn write(path: &Path, text: &str) -> Result<(), String> {
     let e = |e: std::io::Error| format!("{}: {e}", path.display());
     // Follow a link, so that it stays one.
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let path = crate::disk::canonical(path).unwrap_or_else(|_| path.to_path_buf());
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).map_err(e)?;
     }

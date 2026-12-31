@@ -286,7 +286,7 @@ struct Pair<'a> {
 pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<Check, String> {
     let fresh = Cache::default();
     let cache = cache.unwrap_or(&fresh);
-    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let root = crate::disk::canonical(root).map_err(|e| e.to_string())?;
     if !git::has_head(&root) {
         return Err("no git commit here to compare with".into());
     }
