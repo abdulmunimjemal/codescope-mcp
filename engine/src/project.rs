@@ -30,6 +30,16 @@ impl Project {
         &self.files[..self.own]
     }
 
+    /// Python: is `name` a compiled module beside installed package `d`?
+    fn is_compiled(&self, d: u32, f: u32, spec: &Str, name: Name) -> bool {
+        let sub = self.files[f as usize].facts.subs.get(&(spec.clone(), name));
+        let (Some(sub), Some((dir, _))) = (sub.and_then(|s| s.rsplit('.').next()), self.files[d as usize].path.rsplit_once('/')) else {
+            return false;
+        };
+        let named = |n: std::ffi::OsString| n.to_str().is_some_and(|n| n.strip_prefix(sub).is_some_and(|r| r.starts_with('.')));
+        std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| named(e.file_name()))
+    }
+
     /// Does `(module, name)` in file `f` ask a project file for something it does not export?
     pub fn is_missing(&self, f: u32, (spec, name): &(Str, Name)) -> bool {
         let file = &self.files[f as usize];
@@ -40,8 +50,11 @@ impl Project {
             let sub = file.facts.subs.get(&(spec.clone(), *name)).and_then(|s| file.dests.get(s));
             return match file.dests.get(spec) {
                 _ if matches!(sub, Some(Dest::File(_))) => false,
+                Some(Dest::File(d)) if *d >= self.own as u32 && self.is_compiled(*d, f, spec, *name) => false,
                 Some(Dest::File(d)) => {
                     *name != crate::facts::WHOLE
+                        && (*d < self.own as u32 || crate::link::closed(&self.files, *d, 0))
+                        && (!self.files[*d as usize].path.starts_with(crate::outside::TYPESHED) || crate::link::std_lacks(spec, *name))
                         && !crate::link::exports(&self.files, *d, *name)
                         && !crate::link::exports(&self.files, *d, crate::facts::name("__getattr__"))
                 }
@@ -85,9 +98,17 @@ fn is_noise(name: &str) -> bool {
 }
 
 /// Folders that usually hold output. Git ignores them when they do, so what is
-/// left is taken seriously if it is TypeScript.
+/// left is taken seriously if it is a language nothing is compiled to.
 fn is_output(p: &Path) -> bool {
-    p.components().any(|c| matches!(c.as_os_str().to_str(), Some("dist" | "build" | "coverage" | "out" | "vendor")))
+    let has = |names: &[&str]| p.components().any(|c| c.as_os_str().to_str().is_some_and(|c| names.contains(&c)));
+    match p.extension().and_then(|x| x.to_str()) {
+        Some("go") => has(&["vendor"]),
+        // `setup.py build` copies the package to `build/lib`.
+        Some("py" | "pyi") => p.components().zip(p.components().skip(1)).any(|(a, b)| {
+            a.as_os_str() == "build" && b.as_os_str().to_str().is_some_and(|b| b.starts_with("lib") || b.starts_with("bdist"))
+        }),
+        _ => !is_typescript(p) && has(&["dist", "build", "coverage", "out", "vendor"]),
+    }
 }
 
 fn is_typescript(p: &Path) -> bool {
@@ -108,7 +129,7 @@ fn walk(root: &Path) -> (Vec<PathBuf>, Vec<String>) {
                 if let Ok(e) = e
                     && e.file_type().is_some_and(|t| t.is_file())
                     && e.path().extension().and_then(|x| x.to_str()).is_some_and(|x| EXTS.contains(&x))
-                    && !(is_output(e.path().strip_prefix(root).unwrap_or(e.path())) && !is_typescript(e.path()))
+                    && !is_output(e.path().strip_prefix(root).unwrap_or(e.path()))
                 {
                     let big = e.metadata().is_ok_and(|m| m.len() > MAX_BYTES);
                     let _ = tx.send((e.into_path(), big));
@@ -260,6 +281,9 @@ pub fn build(root: &Path, files: Vec<Parsed>, skipped: Vec<String>, mut times: T
     }
     if let Some(m) = &golang {
         crate::outside::Go::new(root, &m.folders()).add(&mut files, &cache.installed);
+    }
+    if files.iter().any(|f| f.facts.py) {
+        crate::outside::Python::new(root).add(&mut files, &cache.installed);
     }
     times.resolve = t.elapsed();
 

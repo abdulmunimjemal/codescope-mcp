@@ -566,3 +566,94 @@ fn typescript_classes_behind_interfaces() {
     let m = section(&a, "MISSING A MEMBER");
     assert!([2, 5, 6, 8].iter().all(|l| m.contains(&format!("src/main.ts:{l}"))) && !m.contains("src/main.ts:10"), "{a}");
 }
+
+#[test]
+fn python_knows_the_standard_library() {
+    let r = Repo::with(&[("app.py", "from pathlib import Path\n\n\ndef load(p: Path):\n    return p.read_text()\n")]);
+    r.edit(
+        "app.py",
+        "    return p.read_text()\n",
+        "    import datetime as dt, json, os, subprocess\n    p.read_txt()\n    (p / 'a').exist()\n    (dt.datetime.now() - dt.datetime.now()).hours\n    subprocess.run(['a']).std_out\n    json.loadz('')\n    os.path.joinz('a')\n    p.read_text(encodng='x')\n    (dt.datetime.now() - dt.timedelta(days=1)).isoformat()\n    [x.name for x in p.iterdir()]\n    return p.read_text()\n",
+    );
+    let a = r.check();
+    let m = section(&a, "NO SUCH MEMBER");
+    for l in 6..=11 {
+        assert!(m.contains(&format!("app.py:{l}")), "line {l}\n{a}");
+    }
+    assert!(section(&a, "CALLS THAT DO NOT FIT").contains("app.py:12"), "{a}");
+    assert!([13, 14, 15].iter().all(|l| !a.contains(&format!("app.py:{l}"))), "{a}");
+}
+
+#[test]
+fn python_reads_installed_packages() {
+    let site = ".venv/lib/python3.12/site-packages";
+    let r = Repo::with(&[
+        (".gitignore", ".venv\n"),
+        ("app.py", "from shop import Client\n\n\ndef main():\n    c = Client('x')\n    return c.order(1)\n"),
+        ("compat.py", "from shop import Client, helper\n"),
+        ("other.py", "from compat import helper\n"),
+    ]);
+    r.write(&format!("{site}/shop/__init__.py"), "from .client import Client\n\ndef helper(): pass\n");
+    r.write(
+        &format!("{site}/shop/client.py"),
+        "class Order:\n    total = 1\n\n\nclass Client:\n    def __init__(self, host): self.host = host\n    def order(self, n) -> Order: return Order()\n",
+    );
+    quiet(&r.check());
+    r.edit("app.py", "return c.order(1)", "c.ordr(1)\n    c.order(1).totl\n    c.order()\n    return c.host");
+    r.edit("compat.py", ", helper", "");
+    let a = r.check();
+    let m = section(&a, "NO SUCH MEMBER");
+    assert!(m.contains("app.py:6") && m.contains("app.py:7"), "{a}");
+    assert!(section(&a, "CALLS THAT DO NOT FIT").contains("app.py:8"), "{a}");
+    assert!(section(&a, "BROKEN IMPORTS").contains("other.py:1"), "{a}");
+}
+
+#[test]
+fn python_class_families() {
+    let r = Repo::with(&[(
+        "app.py",
+        "import enum\nfrom typing import NamedTuple\n\n\nclass Meta(type):\n    def make(cls): return cls()\n\n\ndef mark(cls):\n    return cls\n\n\n@mark\nclass Base(metaclass=Meta):\n    def run(self): return self.step()\n    def step(self): return 1\n    def alone(self): return self.gone()\n    def gone(self): return 1\n\n\nclass Child(Base):\n    def step(self): return 2\n\n\nclass Point(NamedTuple):\n    x: int\n\n\nclass Unrelated:\n    def gone(self): pass\n\n\nBase.make()\nPoint(1)._replace(x=2)\n",
+    )]);
+    r.edit("app.py", "    def gone(self): return 1\n", "");
+    let a = r.check();
+    assert!(section(&a, "BROKEN").contains("app.py:17"), "{a}");
+    r.edit("app.py", "Base.make()", "Base.makes()\nPoint(1).y\nBase.make()");
+    let a = r.check();
+    let m = section(&a, "NO SUCH MEMBER");
+    assert!(m.contains("app.py:32") && m.contains("app.py:33") && !m.contains("app.py:34") && !m.contains("app.py:35"), "{a}");
+}
+
+#[test]
+fn python_knows_what_a_condition_proves() {
+    let r = Repo::with(&[("app.py", "import ast\n")]);
+    r.edit(
+        "app.py",
+        "import ast\n",
+        "import ast\nimport asyncio\n\n\ndef keep(node: ast.ClassDef):\n    return [s for s in node.body if not (isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name) and s.target.id == 'a')]\n\n\ndef walrus(node):\n    return isinstance(node, ast.Call) and isinstance(f := node.func, ast.Attribute) and f.attr == 'x' and f.nope\n\n\ndef either(node: ast.stmt):\n    if not (isinstance(node, ast.AnnAssign) or isinstance(node, ast.Assign)):\n        return node.targets\n    return node.value\n\n\ndef late(get):\n    return lambda: tuple(found) if (found := get()) else missing\n\n\nclass Shell:\n    p: asyncio.subprocess.Process\n\n    def ids(self): return self.p.pid, self.p.gone\n",
+    );
+    let a = r.check();
+    let m = section(&a, "NO SUCH MEMBER");
+    for (line, there) in [(6, false), (10, true), (15, true), (16, false), (24, false), (26, true)] {
+        assert_eq!(m.contains(&format!("app.py:{line}")), there, "line {line}: {a}");
+    }
+    assert!(!a.contains("Process") && !a.contains("`found`") && a.contains("missing"), "{a}");
+}
+
+#[test]
+fn python_package_in_several_folders() {
+    let r = Repo::with(&[
+        ("pyproject.toml", "[project]\nname = 'acme'\n"),
+        ("src/acme/__init__.py", ""),
+        ("src/acme/vendor/__init__.py", "def third(a): return a\n"),
+        ("src/acme/names.py", "from acme.other import *\n"),
+        ("src/acme/other.py", "__all__ = ['shown']\n\n\ndef shown(): pass\n\n\ndef kept(): pass\n"),
+        ("packages/client/pyproject.toml", "[project]\nname = 'acme-client'\n"),
+        ("packages/client/src/acme/client/__init__.py", "def connect(): pass\n"),
+        ("use.py", "from acme.client import connect\nfrom acme.vendor import third\nfrom acme.names import shown\n\nconnect()\nthird(1)\nshown()\n"),
+    ]);
+    r.edit("packages/client/src/acme/client/__init__.py", "def connect(): pass", "def connect(url): pass");
+    r.edit("src/acme/vendor/__init__.py", "third(a)", "third(a, b)");
+    r.edit("use.py", "import shown\n", "import shown, kept\n");
+    let a = r.check();
+    assert!(a.contains("use.py:5") && a.contains("use.py:6") && a.contains("kept") && !a.contains("use.py:7"), "{a}");
+}

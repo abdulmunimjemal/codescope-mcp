@@ -86,5 +86,7 @@ show(".list", of(list, tuple, set, frozenset, collections.deque, range, dict) | 
 show(".map", of(dict, collections.OrderedDict, collections.Counter, collections.defaultdict, collections.ChainMap, collections.UserDict, queue.Queue, contextvars.ContextVar) | stubs["Mapping"] | stubs["MutableMapping"])
 show(".enum", of(enum.Enum, enum.Flag, int, str) | {"name", "value", "_name_", "_value_", "_sort_order_", "_ignore_", "_order_", "_generate_next_value_", "_missing_"})
 show(".error", set().union(*(of(e) for e in vars(builtins).values() if isinstance(e, type) and issubclass(e, BaseException))))
+show(".type", set(dir(type)) | {"register"})
+show(".namedtuple", set(dir(collections.namedtuple("A", "a"))) - {"a"})
 for m in sorted(names):
     show(m, names[m])

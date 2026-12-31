@@ -26,7 +26,14 @@ pub const fn name(s: &str) -> Name {
     }
     h ^= h >> 32;
     h = h.wrapping_mul(0xd6e8_feb8_6659_fd93);
-    h ^ (h >> 32)
+    h ^= h >> 32;
+    let hidden = !b.is_empty() && b[0] == b'_' && !(b.len() > 4 && b[1] == b'_' && b[b.len() - 1] == b'_');
+    h & !1 | hidden as u64
+}
+
+/// `_name`, by convention nobody's business.
+pub const fn is_hidden(n: Name) -> bool {
+    n & 1 == 1
 }
 
 /// Stands for a whole module where a name in it is expected.
@@ -95,14 +102,18 @@ pub enum Ex {
     /// A list, set or generator of such elements.
     ListOf(ExId),
     Dict(ExId, ExId),
-    /// An arithmetic operator: usually the kind of value on the left.
-    Op(ExId, ExId),
+    /// An arithmetic operator, and its method on the left and on the right side.
+    Op(Box<[ExId]>, Name, Name),
     /// What the pytest fixture of that name provides.
     Fixture(Name),
     /// `.0` if anything is known about it, else `.1`.
     Known(ExId, ExId),
+    /// `.0` if that is an object of some class, else `.1`, its declared type.
+    Assigned(ExId, ExId),
     /// `partial(f, ..)`: called like `f`, with other arguments.
     Partial(ExId),
+    /// `x[key]`
+    Of(ExId, Box<[ExId]>),
     // Go only, from here on.
     /// The first or second value of `range x`.
     Range(ExId, u8),
@@ -133,6 +144,10 @@ pub enum Ty {
     Typeof(ExId),
     /// Python: the value, but none of these types: after `if isinstance(x, A): return`.
     Without(ExId, TyId),
+    /// Python: `TypeGuard[T]`
+    Guard(TyId),
+    /// Python: the value `.1` once `.0(value)` was true.
+    Checked(ExId, ExId),
     Array(TyId),
     Tuple(Box<[TyId]>),
     Union(Box<[TyId]>),
@@ -406,6 +421,10 @@ pub struct Passed {
 pub struct PyClass {
     /// A metaclass or an unknown decorator may change anything.
     pub odd: bool,
+    /// Its metaclass, unless that is `ABCMeta`.
+    pub meta: Option<ExId>,
+    /// Decorators to look at, and the class as their argument.
+    pub remade: Vec<(ExId, Box<[ExId]>)>,
     /// `__init__` is written by `@dataclass` or `NamedTuple` from the fields.
     pub from_fields: bool,
     pub fields: Vec<PyParam>,
@@ -448,6 +467,8 @@ pub struct FileFacts {
     pub spec_refs: Vec<(Str, Name)>,
     pub exports: Vec<(Name, Export)>,
     pub stars: Vec<Str>,
+    /// Python: the names in `__all__`, when they are written out.
+    pub listed: Option<Vec<Name>>,
     /// Declarations inside `declare module "x"` (or `declare global`, `None`),
     /// and top-level ones of a `.d.ts` that is not a module.
     pub ambient: Vec<(Option<Str>, DefIx)>,
@@ -466,6 +487,8 @@ pub struct FileFacts {
     pub parts: Vec<(Name, DefIx)>,
     /// Go: `type A = B`.
     pub aliases: Vec<DefIx>,
+    /// Python: attributes with computed names are set on something here.
+    pub dynamic: bool,
     /// Classes that are also tuples of their fields.
     pub tuples: Vec<DefIx>,
     /// Classes anything with the same members fits.

@@ -97,6 +97,9 @@ struct Ambient {
     outside_members: FxHashSet<Name>,
     /// Python: attributes set or asked for from outside a class.
     stored: FxHashSet<Name>,
+    /// Python: class -> the members of every class that is a kind of it, and of what
+    /// else those are based on.
+    kin: FxHashMap<Gid, FxHashSet<Name>>,
     /// Every member name of every type and object here.
     members: FxHashSet<Name>,
     go: go::Packages,
@@ -230,6 +233,34 @@ fn ambient(files: &[File], own: usize) -> Ambient {
         out.stored.extend(&f.facts.stored);
         out.members.extend(f.facts.shapes.iter().flat_map(|s| s.members.iter().map(|m| m.name)));
     }
+    if files[..own].iter().any(|f| f.facts.py) {
+        out.kin = kin(files, own, &out);
+    }
+    out
+}
+
+fn kin(files: &[File], own: usize, amb: &Ambient) -> FxHashMap<Gid, FxHashSet<Name>> {
+    let arena = Bump::new();
+    let mut ev = Eval::new(files, amb, &arena);
+    let mut out: FxHashMap<Gid, FxHashSet<Name>> = FxHashMap::default();
+    for (i, f) in files[..own].iter().enumerate().filter(|(_, f)| f.facts.py) {
+        for (def, d) in f.facts.defs.iter().enumerate() {
+            if d.kind != Kind::Class || d.bases.is_empty() {
+                continue;
+            }
+            ev.start();
+            let v = ev.inst(Gid { file: i as u32, def: def as u32 }, &[]);
+            let line: Vec<Gid> = ev.order(v, 0).iter().filter_map(|v| if let N::Inst(g, _) = *v.0 { Some(g) } else { None }).collect();
+            let names: Vec<Name> = line
+                .iter()
+                .filter_map(|g| ev.def(*g).shape.map(|s| &files[g.file as usize].facts.shapes[s as usize]))
+                .flat_map(|s| s.members.iter().map(|m| m.name))
+                .collect();
+            for g in &line[1.min(line.len())..] {
+                out.entry(*g).or_default().extend(&names);
+            }
+        }
+    }
     out
 }
 
@@ -304,9 +335,9 @@ pub fn exports(files: &[File], f: u32, name: Name) -> bool {
 }
 
 /// What the engine believes about every reference on a line. For debugging.
-pub fn explain(files: &[File], path: &str, line: u32) -> String {
+pub fn explain(files: &[File], own: usize, path: &str, line: u32) -> String {
     use std::fmt::Write;
-    let (amb, arena) = (ambient(files, files.len()), Bump::new());
+    let (amb, arena) = (ambient(files, own), Bump::new());
     let mut ev = Eval::new(files, &amb, &arena);
     let mut out = String::new();
     let Some(f) = files.iter().position(|f| f.path == path) else {
@@ -329,7 +360,14 @@ pub fn explain(files: &[File], path: &str, line: u32) -> String {
             && let Ex::Member(o, _) = facts.exs[e as usize]
         {
             let v = ev.ex(f as u32, o);
-            let s = format!("{v:?}");
+            let mut s = format!("{v:?}");
+            while let Some((a, b)) = s.split_once("Gid { file: ")
+                && let Some((x, c)) = b.split_once(" }")
+                && let Some((i, d)) = x.split_once(", def: ")
+                && let (Ok(i), Ok(d)) = (i.parse::<usize>(), d.parse::<usize>())
+            {
+                s = format!("{a}<{} in {}>{c}", files[i].facts.defs[d].name, files[i].path);
+            }
             let _ = write!(out, "\n    on {:?}\n    = {}", facts.exs[o as usize], s.chars().take(700).collect::<String>());
         }
         out.push('\n');
@@ -1115,6 +1153,8 @@ impl<'g, 'a> Eval<'g, 'a> {
         if name != DEFAULT {
             for s in &facts.stars {
                 match via(s) {
+                    // Python: `*` takes what `__all__` lists.
+                    Ok(d) if self.facts(d).listed.as_ref().is_some_and(|l| !l.contains(&name)) => {}
                     Ok(d) => match self.export_in(d, name, seen) {
                         Exported::Missing => {}
                         Exported::External => external = true,
@@ -1220,6 +1260,11 @@ impl<'g, 'a> Eval<'g, 'a> {
                 Exported::Defs(self.amb.modules[&(spec.clone(), *n)].clone())
             }
             SymSrc::Import(spec, name) => match (self.dest(f, spec), name) {
+                // `from . import path` in the package itself.
+                (Dest::File(d), ImportName::Sub(_, sub)) if d == f && matches!(self.dest(f, sub), Dest::File(_)) => {
+                    let Dest::File(d) = self.dest(f, sub) else { return Exported::Missing };
+                    Exported::Module(d)
+                }
                 (d, ImportName::Sub(n, sub)) => {
                     let found = match d {
                         Dest::File(d) => self.export_in(d, *n, seen),
@@ -1607,6 +1652,8 @@ impl<'g, 'a> Eval<'g, 'a> {
     fn known(&mut self, vs: Vec<V<'a>>) -> V<'a> {
         let k: Vec<_> = vs.iter().copied().filter(|v| *v != self.unknown && *v != self.ext).collect();
         if !k.is_empty() {
+            // It may also be something nobody here knows.
+            self.tainted |= self.py && k.len() < vs.len();
             return self.union(k);
         }
         // "Outside" only when nothing is in doubt.
@@ -1811,9 +1858,21 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let kv = [self.ex(f, *k), self.ex(f, *v)];
                 self.std(Std::Map, &kv)
             }
-            Ex::Op(l, r) => {
-                let v = self.ex(f, *l);
-                if matches!(v.0, N::Prim) { self.ex(f, *r) } else { v }
+            Ex::Op(of, left, right) => {
+                let (l, r) = (self.ex(f, of[0]), self.ex(f, of[1]));
+                if l == self.unknown || l == self.ext {
+                    return l;
+                }
+                for (v, name, other) in [(l, *left, &of[1..]), (r, *right, &of[..1])] {
+                    let vs = if let N::Union(u) = v.0 { u } else { std::slice::from_ref(self.arena.alloc(v)) };
+                    if vs.iter().any(|v| matches!(v.0, N::Inst(..)) && !self.member_defs(*v, name).0.is_empty()) {
+                        let ms: Vec<_> = vs.iter().map(|v| self.member_value(*v, name)).collect();
+                        let made = ms.into_iter().map(|m| self.call(m, f, other, &[])).collect();
+                        return self.known(made);
+                    }
+                }
+                // Usually the kind of value on the left.
+                if matches!(l.0, N::Prim) { r } else { l }
             }
             Ex::Fixture(n) => match self.fixture(f, *n) {
                 Some(g) => {
@@ -1878,6 +1937,14 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let v = self.ex(f, *o);
                 self.index(v)
             }
+            Ex::Of(o, key) => {
+                let v = self.ex(f, *o);
+                if let N::Inst(..) = v.0 {
+                    let m = self.member_value(v, GETITEM);
+                    return self.call(m, f, key, &[]);
+                }
+                self.index(v)
+            }
             Ex::IndexBy(o, name) => {
                 let v = self.ex(f, *o);
                 let l = self.lookup(v, *name);
@@ -1923,6 +1990,10 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let v = self.ex(f, *v);
                 let l = self.list(&[v]);
                 self.v(N::Inter(l))
+            }
+            Ex::Assigned(v, or) => {
+                let v = self.ex(f, *v);
+                if matches!(v.0, N::Inst(..)) { v } else { self.ex(f, *or) }
             }
             Ex::Known(v, or) => {
                 let v = self.ex(f, *v);
@@ -2020,6 +2091,12 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn ty_new(&mut self, f: u32, t: TyId, env: Env<'a>) -> V<'a> {
+        let v = self.ty_of(f, t, env);
+        // What a library does not say about its own is no reason to guess.
+        if v == self.unknown && f as usize >= self.amb.own { self.ext } else { v }
+    }
+
+    fn ty_of(&mut self, f: u32, t: TyId, env: Env<'a>) -> V<'a> {
         let facts = self.facts(f);
         match &facts.tys[t as usize] {
             Ty::Sym(s, args) => {
@@ -2073,6 +2150,17 @@ impl<'g, 'a> Eval<'g, 'a> {
                     Exported::External => self.outside(&a),
                     _ => self.unknown,
                 }
+            }
+            Ty::Guard(_) => self.prim,
+            Ty::Checked(check, e) => {
+                if let N::Over(g, _) = *self.ex(f, *check).0
+                    && let Some(fx) = self.def(g).funcs.first()
+                    && let Some(r) = self.facts(g.file).funcs[*fx as usize].ret
+                    && let Ty::Guard(t) = self.facts(g.file).tys[r as usize]
+                {
+                    return self.ty(g.file, t, &[]);
+                }
+                self.ex(f, *e)
             }
             Ty::Without(e, t) => {
                 let v = self.ex(f, *e);
@@ -2234,7 +2322,10 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
         let mut out: Vec<((u32, SymIx), V<'a>)> = vec![];
         for (i, p) in ps.iter().enumerate() {
-            if let Some(v) = args.get(i).copied().or_else(|| self.default_of(f, *p, &out)) {
+            let given = args.get(i).copied().or_else(|| self.default_of(f, *p, &out));
+            // Not said, and nothing here to say what it can do.
+            let unsaid = self.facts(f).py && f as usize >= self.amb.own;
+            if let Some(v) = given.or(unsaid.then_some(self.ext)) {
                 out.push(((f, *p), v));
             }
         }
@@ -2571,13 +2662,14 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let mut classes = vec![];
                 for v in order {
                     let N::Inst(c, _) = *v.0 else { return None };
+                    let odd = self.is_odd(c);
                     let facts = self.facts(c.file);
                     let member = |n: Name| {
                         let s = self.def(c).shape?;
                         facts.shapes[s as usize].members.iter().find(|m| m.name == n)
                     };
                     let k = facts.classes.get(&c.def);
-                    if k.is_some_and(|k| k.odd) || member(DUNDER_NEW).is_some() || facts.protocols.contains(&c.def) {
+                    if odd || member(DUNDER_NEW).is_some() || facts.protocols.contains(&c.def) {
                         return None;
                     }
                     let init = member(INIT).map(|m| m.def);
@@ -2586,7 +2678,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                     if init.is_some() {
                         break;
                     }
-                    if k.is_some_and(|k| k.std.is_some()) {
+                    if k.is_some_and(|k| k.std.is_some() && !k.from_fields || k.meta.is_some()) {
                         return None;
                     }
                 }
@@ -2642,6 +2734,43 @@ impl<'g, 'a> Eval<'g, 'a> {
         Some(!PY_STD[&nm(list)].contains(&name) && !self.on_py_object.contains(&name))
     }
 
+    /// Python: may something have made another class of `c`?
+    fn is_odd(&mut self, c: Gid) -> bool {
+        let Some(k) = self.facts(c.file).classes.get(&c.def) else { return false };
+        k.odd
+            || k.meta.is_some_and(|m| {
+                // A metaclass that is written out, and sets nothing by a computed name.
+                let N::Static(m) = *self.ex(c.file, m).0 else { return true };
+                let v = self.inst(m, &[]);
+                let line = self.order(v, 0);
+                let odd = |v: &V| match *v.0 {
+                    N::Inst(g, _) => self.facts(g.file).dynamic || self.facts(g.file).classes.get(&g.def).is_some_and(|k| k.odd),
+                    _ => true,
+                };
+                line.iter().any(odd)
+            })
+            || k.remade.iter().any(|(deco, class)| {
+                let v = self.ex(c.file, *deco);
+                // `def mark(cls): ..; return cls`
+                if let N::Over(g, _) = *v.0
+                    && let [fx] = self.def(g).funcs[..]
+                {
+                    let facts = self.facts(g.file);
+                    let fun = &facts.funcs[fx as usize];
+                    let first = |e: &ExId| match facts.exs[*e as usize] {
+                        Ex::Param(of, i) => of == fx && i == 0,
+                        Ex::Sym(s) => fun.params.first().is_some_and(|p| p.0 == Some(s)) || matches!(facts.syms[s as usize].src, SymSrc::Init(e) if matches!(facts.exs[e as usize], Ex::Param(of, 0) if of == fx)),
+                        _ => false,
+                    };
+                    if !fun.rets.is_empty() && fun.rets.iter().all(first) {
+                        return false;
+                    }
+                }
+                let made = self.call(v, c.file, class, &[]);
+                !matches!(*made.0, N::Static(g) if g == c)
+            })
+    }
+
     /// Python: `v` has no attribute `name`, and nothing can have added it.
     fn py_lacks(&mut self, g: Gid, name: Name) -> bool {
         let v = self.inst(g, &[]);
@@ -2649,9 +2778,21 @@ impl<'g, 'a> Eval<'g, 'a> {
             let N::Inst(c, _) = *v.0 else { return self.builtin_lacks(*v, name) == Some(true) };
             let facts = self.facts(c.file);
             let k = facts.classes.get(&c.def);
-            if k.is_some_and(|k| {
-                k.odd || k.open && self.amb.members.contains(&name) || k.std.is_some_and(|s| PY_STD[&nm(s)].contains(&name))
-            }) || facts.tuples.contains(&c.def)
+            // What a library keeps to itself is not in its description.
+            if is_hidden(name) && !self.any_stored && self.files[c.file as usize].path.ends_with(".pyi") {
+                return false;
+            }
+            if self.is_odd(c)
+                || k.is_some_and(|k| {
+                    k.open && !self.any_stored && self.amb.members.contains(&name) || k.std.is_some_and(|s| PY_STD[&nm(s)].contains(&name))
+                })
+            {
+                return false;
+            }
+            // `Model.objects` may come from the metaclass.
+            if let Some(m) = k.and_then(|k| k.meta)
+                && let N::Static(m) = *self.ex(c.file, m).0
+                && !self.py_lacks(m, name)
             {
                 return false;
             }
@@ -2665,7 +2806,9 @@ impl<'g, 'a> Eval<'g, 'a> {
     /// Python: nothing in module `f` can be called `name`.
     fn py_module_lacks(&self, f: u32, name: Name) -> bool {
         let facts = self.facts(f);
+        let std = crate::outside::std_name(&self.files[f as usize].path);
         matches!(self.export(f, name), Exported::Missing)
+            && std.is_none_or(|s| std_lacks(&s, name))
             && matches!(self.export(f, GETATTR), Exported::Missing)
             && !self.amb.submodules.contains_key(&(f, name))
             && !facts.open
@@ -2734,11 +2877,23 @@ impl<'g, 'a> Eval<'g, 'a> {
                     }
                     // A mixin uses what the classes it is mixed into have, and a test
                     // knows which subclass it was given.
-                    if (matches!(facts.exs[o as usize], Ex::This(_) | Ex::Super(_))
-                        || crate::extract::is_test_path(&self.files[f as usize].path))
-                        && self.amb.members.contains(&name)
-                    {
-                        return false;
+                    let in_test = crate::extract::is_test_path(&self.files[f as usize].path);
+                    if !self.any_stored && (matches!(facts.exs[o as usize], Ex::This(_) | Ex::Super(_)) || in_test) {
+                        let v = self.ex(f, o);
+                        let vs = if let N::Union(u) = v.0 { u } else { std::slice::from_ref(self.arena.alloc(v)) };
+                        let has = |v: &V| match *v.0 {
+                            N::Inst(g, _) | N::Static(g) | N::Super(g) => self.amb.kin.get(&g).is_some_and(|k| k.contains(&name)),
+                            N::Module(_) => false,
+                            _ => self.amb.members.contains(&name),
+                        };
+                        if vs.iter().any(has) {
+                            return false;
+                        }
+                        // `p.db.filename`, where a test gave `p` a `db` of its own.
+                        let from_outside = |v: &V| matches!(*v.0, N::Inst(g, _) if g.file as usize >= self.amb.own);
+                        if in_test && matches!(facts.exs[o as usize], Ex::Member(..)) && vs.iter().any(from_outside) {
+                            return false;
+                        }
                     }
                 }
                 if let Ex::Global(g) = facts.exs[o as usize]
@@ -2874,7 +3029,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         self.any_stored = true;
         let yes = self.is_absent(f, r);
         self.any_stored = false;
-        yes && !self.opened && !self.limited && !self.tainted
+        yes && !self.limited && !self.tainted
     }
 
     fn is_inherited(&mut self, f: u32, r: &Ref) -> bool {
@@ -3721,7 +3876,14 @@ impl<'g, 'a> Eval<'g, 'a> {
                     return v;
                 }
                 let r = self.returns(f);
-                if is_async { self.awaited(r) } else { r }
+                let r = if is_async { self.awaited(r) } else { r };
+                // `-> Base` where the object gives back itself.
+                if let N::Inst(g, _) = *r.0
+                    && self.order(v, 0).iter().any(|b| matches!(*b.0, N::Inst(b, _) if b == g))
+                {
+                    return v;
+                }
+                r
             }
             // A generator function made into a context manager.
             N::Std(Std::Array, _) => self.elem(v),
@@ -3876,8 +4038,15 @@ impl<'g, 'a> Eval<'g, 'a> {
                 }
             }
             match ok {
-                Some(true) => return Some(*fx),
-                None => maybe = maybe.or(Some(*fx)),
+                Some(true) => {
+                    self.tainted |= self.py && maybe.is_some();
+                    return Some(*fx);
+                }
+                None => {
+                    // Which of them it is decides what comes out.
+                    self.tainted |= self.py && maybe.is_some();
+                    maybe = maybe.or(Some(*fx))
+                }
                 Some(false) => {}
             }
         }
@@ -4064,6 +4233,11 @@ impl<'g, 'a> Eval<'g, 'a> {
     fn call_new(&mut self, callee: V<'a>, f: u32, args: &'g [ExId], targs: &'g [TyId]) -> V<'a> {
         match *callee.0 {
             N::Over(g, env) => match self.pick(g.file, &self.def(g).funcs, env, f, args, None) {
+                // A decorator may make it give something else.
+                Some(fx) if self.facts(g.file).py && self.facts(g.file).loose.contains(&g.def) => {
+                    self.tainted = true;
+                    self.call_fn(g.file, fx, env, f, args, targs)
+                }
                 Some(fx) => self.call_fn(g.file, fx, env, f, args, targs),
                 None => self.unknown,
             },
@@ -4117,6 +4291,11 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn call_fn(&mut self, cf: u32, fx: FnIx, env: Env<'a>, f: u32, args: &'g [ExId], targs: &'g [TyId]) -> V<'a> {
+        let v = self.call_fn_new(cf, fx, env, f, args, targs);
+        if v == self.unknown && cf as usize >= self.amb.own { self.ext } else { v }
+    }
+
+    fn call_fn_new(&mut self, cf: u32, fx: FnIx, env: Env<'a>, f: u32, args: &'g [ExId], targs: &'g [TyId]) -> V<'a> {
         let func = &self.facts(cf).funcs[fx as usize];
         if let Some(r) = func.ret {
             let env = self.infer(cf, func, env, f, args, targs, None, None);

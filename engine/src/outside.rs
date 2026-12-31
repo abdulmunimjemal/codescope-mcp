@@ -1,15 +1,16 @@
 //! Code a project uses but did not write, read from where it is installed: Go's
-//! standard library and the modules in the download cache, and the type declarations
-//! of npm packages. Only what types can lead to is read. What is not installed stays
-//! unknown.
+//! standard library and the modules in the download cache, the type declarations of
+//! npm packages, and the Python packages in the project's virtual environment. What
+//! Python's own library offers comes along in `typeshed.txt`. Only what types can lead
+//! to is read. What is not installed stays unknown.
 
 use crate::facts::*;
 use crate::link::{Dest, File};
 use oxc_resolver::{ResolveOptions, Resolver};
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 type Slot<T> = Arc<OnceLock<T>>;
 
@@ -18,6 +19,7 @@ type Slot<T> = Arc<OnceLock<T>>;
 pub struct Installed {
     files: Mutex<FxHashMap<PathBuf, Slot<Option<Arc<FileFacts>>>>>,
     dirs: Mutex<FxHashMap<PathBuf, Slot<Vec<PathBuf>>>>,
+    names: Mutex<FxHashMap<PathBuf, Slot<Arc<FxHashSet<String>>>>>,
 }
 
 fn once<K: std::hash::Hash + Eq + Clone, T: Clone>(m: &Mutex<FxHashMap<K, Slot<T>>>, k: &K, make: impl FnOnce() -> T) -> T {
@@ -43,12 +45,26 @@ impl Installed {
         })
     }
 
+    /// What is in `dir`, by name.
+    fn names(&self, dir: &Path) -> Arc<FxHashSet<String>> {
+        once(&self.names, &dir.to_path_buf(), || {
+            let all = std::fs::read_dir(dir).into_iter().flatten().flatten();
+            Arc::new(all.filter_map(|e| e.file_name().into_string().ok()).collect())
+        })
+    }
+
     fn facts(&self, p: &PathBuf) -> Option<Arc<FileFacts>> {
         once(&self.files, p, || {
-            let text = std::fs::read(p).ok()?;
-            let text = String::from_utf8_lossy(&text);
             let path = p.to_string_lossy();
+            let text = match path.strip_prefix(TYPESHED) {
+                Some(p) => STUBS.get(p)?.as_bytes().into(),
+                None => std::borrow::Cow::Owned(std::fs::read(p).ok()?),
+            };
+            let text = String::from_utf8_lossy(&text);
             let read = || {
+                if path.ends_with(".pyi") || path.ends_with(".py") {
+                    return Some(crate::python::declarations(&path, &text));
+                }
                 if path.ends_with(".go") {
                     crate::golang::declarations(&path, &text)
                 } else {
@@ -365,6 +381,129 @@ impl Node {
 }
 
 /// In the download cache, `A` is written `!a`.
+/// Where the types of Python's own library are said to be.
+pub const TYPESHED: &str = "typeshed/";
+
+/// Path below `stdlib` -> text.
+static STUBS: LazyLock<FxHashMap<&str, &str>> =
+    LazyLock::new(|| include_str!("typeshed.txt").split('\x01').skip(1).filter_map(|f| f.split_once('\n')).collect());
+
+/// `os.path` for `typeshed/os/path.pyi`.
+pub fn std_name(path: &str) -> Option<String> {
+    let p = path.strip_prefix(TYPESHED)?;
+    Some(p.strip_suffix("/__init__.pyi").or(p.strip_suffix(".pyi"))?.replace('/', "."))
+}
+
+/// Reads the packages of a Python project's virtual environment.
+pub struct Python {
+    site: Vec<PathBuf>,
+}
+
+/// Beyond this much text a dependency costs more than it tells.
+const MAX_MODULES: usize = 2500;
+
+impl Python {
+    pub fn new(root: &Path) -> Self {
+        let own = [".venv", "venv", "env", ".env"].iter().map(|d| root.join(d));
+        let active = ["VIRTUAL_ENV", "CONDA_PREFIX"].iter().filter_map(std::env::var_os).map(PathBuf::from);
+        let packages = |env: PathBuf| {
+            let windows = env.join("Lib/site-packages");
+            if windows.is_dir() {
+                return Some(windows);
+            }
+            let mut found: Vec<PathBuf> =
+                std::fs::read_dir(env.join("lib")).ok()?.flatten().map(|e| e.path().join("site-packages")).filter(|p| p.is_dir()).collect();
+            found.sort_unstable();
+            found.pop()
+        };
+        Python { site: own.chain(active).find_map(packages).into_iter().collect() }
+    }
+
+    /// The file of module `dotted` in folder `dir`.
+    fn at(&self, dir: &str, dotted: &str, installed: &Installed) -> Option<PathBuf> {
+        let base = match (dir, dotted) {
+            (d, "") => d.to_string(),
+            (d, m) => format!("{d}/{}", m.replace('.', "/")),
+        };
+        if let Some(p) = base.strip_prefix(TYPESHED) {
+            let files = [format!("{p}/__init__.pyi"), format!("{p}.pyi")];
+            return files.into_iter().find(|f| STUBS.contains_key(f.as_str())).map(|f| PathBuf::from(format!("{TYPESHED}{f}")));
+        }
+        let (up, last) = base.rsplit_once('/')?;
+        let beside = installed.names(Path::new(up));
+        if beside.contains(last) {
+            let inside = installed.names(Path::new(&base));
+            if let Some(f) = ["__init__.pyi", "__init__.py"].iter().find(|f| inside.contains(**f)) {
+                return Some(PathBuf::from(format!("{base}/{f}")));
+            }
+        }
+        [".pyi", ".py"].iter().map(|e| format!("{last}{e}")).find(|f| beside.contains(f)).map(|f| PathBuf::from(format!("{up}/{f}")))
+    }
+
+    /// The file module `spec` is read from, for a file at `from` or one of the project.
+    fn find(&self, from: Option<&str>, spec: &str, installed: &Installed) -> Option<PathBuf> {
+        let level = spec.bytes().take_while(|b| *b == b'.').count();
+        if level > 0 {
+            let mut dir = from?;
+            for _ in 0..level {
+                dir = dir.rsplit_once('/')?.0;
+            }
+            return self.at(dir, &spec[level..], installed);
+        }
+        if let Some(p) = self.at(TYPESHED.trim_end_matches('/'), spec, installed) {
+            return Some(p);
+        }
+        let (top, rest) = spec.split_once('.').map_or((spec, ""), |(t, r)| (t, r));
+        self.site.iter().find_map(|s| {
+            let s = s.to_string_lossy();
+            self.at(&format!("{s}/{top}-stubs"), rest, installed).or_else(|| self.at(&s, spec, installed))
+        })
+    }
+
+    /// Adds the modules the project's types can lead to.
+    pub fn add(&self, files: &mut Vec<File>, installed: &Installed) {
+        let own = files.len();
+        let mut at: FxHashMap<PathBuf, Option<u32>> = FxHashMap::default();
+        let mut from = 0;
+        while from < files.len() && files.len() - own < MAX_MODULES {
+            let asks: Vec<(u32, Str, PathBuf)> = (from..files.len())
+                .into_par_iter()
+                .filter(|i| files[*i].facts.py)
+                .flat_map_iter(|i| {
+                    let f = &files[i];
+                    let open = f.facts.specs.iter().filter(|s| i >= own || f.dests.get(*s) == Some(&Dest::External));
+                    let here = (i >= own).then_some(f.path.as_str());
+                    open.filter_map(|s| self.find(here, s, installed).map(|p| (i as u32, s.clone(), p))).collect::<Vec<_>>()
+                })
+                .collect();
+            let mut new: Vec<PathBuf> = vec![];
+            for (_, _, p) in &asks {
+                if !at.contains_key(p) {
+                    at.insert(p.clone(), None);
+                    new.push(p.clone());
+                }
+            }
+            let read: Vec<Option<Arc<FileFacts>>> = new.par_iter().map(|p| installed.facts(p)).collect();
+            from = files.len();
+            for (p, facts) in new.into_iter().zip(read) {
+                let Some(facts) = facts else { continue };
+                at.insert(p.clone(), Some(files.len() as u32));
+                files.push(File { path: p.to_string_lossy().into_owned(), facts, dests: FxHashMap::default() });
+            }
+            for (f, spec, p) in asks {
+                if let Some(Some(d)) = at.get(&p) {
+                    files[f as usize].dests.insert(spec, Dest::File(*d));
+                }
+            }
+        }
+        for f in files[own..].iter_mut().filter(|f| f.facts.py) {
+            for s in &f.facts.specs {
+                f.dests.entry(s.clone()).or_insert(Dest::External);
+            }
+        }
+    }
+}
+
 fn escaped(m: &str) -> String {
     m.chars().flat_map(|c| if c.is_ascii_uppercase() { vec!['!', c.to_ascii_lowercase()] } else { vec![c] }).collect()
 }

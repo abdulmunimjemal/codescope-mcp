@@ -43,7 +43,10 @@ impl<'f> Modules<'f> {
             .filter(|d| !m.is_package(d))
             .filter(|d| {
                 let has_package = m.files.keys().any(|p| parent(parent(p)) == **d && p.ends_with("/__init__.py"));
-                has_package || ["pyproject.toml", "setup.py", "setup.cfg"].iter().any(|f| root.join(d).join(f).exists())
+                let project = |d: &str| ["pyproject.toml", "setup.py", "setup.cfg"].iter().any(|f| root.join(d).join(f).exists());
+                // `src/` of a project may hold a part of a package that others share:
+                // `client/src/acme/client/` and `otel/src/acme/otel/`.
+                has_package || project(d) || d.rsplit('/').next() == Some("src") && project(parent(d))
             })
             .map(|d| d.to_string())
             .collect();
@@ -119,8 +122,10 @@ impl<'f> Modules<'f> {
         // A module beside the file, when a script or test runs with its folder on the path.
         let mut d = parent(from);
         while self.is_package(d) && !self.is_library(from, own) {
+            // Never a package this file is in: that is `import redis` in `app/redis/x.py`.
             if let Some(f) = self.at(d, dotted)
                 && self.files.get(from) != Some(&f)
+                && !from.starts_with(&format!("{}/", join(d, top)))
             {
                 return Dest::File(f);
             }
@@ -135,8 +140,9 @@ impl<'f> Modules<'f> {
             files.iter().enumerate().filter(|(_, f)| f.facts.py).map(|(i, f)| (f.path.as_str(), i as u32)).collect();
         ix.iter()
             .filter_map(|(p, i)| {
-                let me = p.strip_suffix("/__init__.py").or_else(|| p.strip_suffix(".py"))?;
-                let up = *ix.get(join(parent(me), "__init__.py").as_str())?;
+                let me = p.trim_end_matches('i').strip_suffix(".py")?;
+                let me = me.strip_suffix("/__init__").unwrap_or(me);
+                let up = ["__init__.py", "__init__.pyi"].iter().find_map(|n| ix.get(join(parent(me), n).as_str()).copied())?;
                 (up != *i).then(|| ((up, crate::facts::name(me.rsplit('/').next().unwrap_or(me))), *i))
             })
             .collect()

@@ -984,10 +984,19 @@ fn bad_imports(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> Vec<
         for (i, r) in file.facts.refs.iter().enumerate() {
             let Target::Spec(s) = r.target else { continue };
             let what = &file.facts.spec_refs[s as usize];
+            let Some(o) = old_ix.get(file.path.as_str()) else { continue };
+            // `from .compat import quote`, where `compat` passed on something from outside.
+            let gone = || {
+                what.1 != WHOLE
+                    && g.targets(f as u32, i as u32).next().is_none()
+                    && !g.facts(f as u32).excused.contains(&r.line)
+                    && g.p.is_missing(f as u32, what)
+                    && !og.p.is_missing(*o, what)
+            };
             if what.1 == WHOLE
                 && matches!(file.dests.get(&what.0), Some(crate::link::Dest::Missing))
-                && let Some(o) = old_ix.get(file.path.as_str())
                 && matches!(og.p.files[*o as usize].dests.get(&what.0), Some(crate::link::Dest::File(_)))
+                || gone()
             {
                 out.push((f as u32, i as u32));
             }

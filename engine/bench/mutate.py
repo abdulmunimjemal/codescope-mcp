@@ -13,7 +13,8 @@ RULES = {"reportAttributeAccessIssue", "reportCallIssue", "reportUndefinedVariab
 
 conf = tempfile.mkdtemp()
 rel = os.path.relpath(root, os.path.realpath(conf))
-json.dump({"include": [rel], "extraPaths": [rel, rel + "/src"], "typeCheckingMode": "off", "reportMissingModuleSource": "none", "reportAbstractUsage": "none"}
+venv = {"venvPath": rel, "venv": ".venv"} if os.path.isdir(os.path.join(root, ".venv")) else {}
+json.dump(venv | {"include": [rel], "extraPaths": [rel, rel + "/src"], "typeCheckingMode": "off", "reportMissingModuleSource": "none", "reportAbstractUsage": "none"}
           | {r: "error" for r in RULES}, open(conf + "/pyrightconfig.json", "w"))
 
 
@@ -117,6 +118,9 @@ for i in range(count):
     if want:
         s["broke"] += 1
         s["noticed"] += bool(want & got.keys())
+        if not want & got.keys():
+            k = min(want)
+            detail.append(f"UNNOTICED {kind} {f}:{line} {name}: {len(want)} lines, {k[0]}:{k[1]} {new[k][:140]}")
     else:
         s["quiet"] += 1
         s["cried"] += bool(got)

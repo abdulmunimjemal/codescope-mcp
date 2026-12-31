@@ -12,9 +12,23 @@ use ruff_text_size::{Ranged, TextRange};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 pub fn extract(path: &str, text: &str) -> FileFacts {
-    let parsed = ruff_python_parser::parse_unchecked_source(text, PySourceType::Python);
+    read(path, text, false, false)
+}
+
+/// An installed module: only what others see of it matters.
+pub fn declarations(path: &str, text: &str) -> FileFacts {
+    let mut f = read(path, text, true, path.ends_with(".pyi"));
+    f.refs = vec![];
+    f.quiet = vec![];
+    f
+}
+
+fn read(path: &str, text: &str, outside: bool, stub: bool) -> FileFacts {
+    let parsed = ruff_python_parser::parse_unchecked_source(text, if stub { PySourceType::Stub } else { PySourceType::Python });
     let mut p = P {
         text,
+        outside,
+        stub,
         lines: std::iter::once(0).chain(text.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i as u32 + 1)).collect(),
         f: FileFacts {
             py: true,
@@ -67,6 +81,10 @@ type Versions = FxHashMap<SymIx, SymIx>;
 #[derive(Default)]
 struct P<'t> {
     text: &'t str,
+    /// Installed, not the project's own.
+    outside: bool,
+    /// Only signatures: what is not said is not known.
+    stub: bool,
     lines: Vec<u32>,
     f: FileFacts,
     is_test: bool,
@@ -92,6 +110,9 @@ struct P<'t> {
     origin: FxHashMap<SymIx, (String, Option<String>)>,
     /// `import a.b.c` makes `a.b` and `a.b.c` modules.
     dotted: FxHashMap<SymIx, Vec<String>>,
+    /// The names in `__all__`, and whether some of it is computed.
+    listed: Option<Vec<Name>>,
+    unlisted: bool,
     typevars: Vec<SymIx>,
     /// The type variable that stands for `self` in this method.
     self_var: Option<SymIx>,
@@ -111,6 +132,19 @@ struct P<'t> {
     by_name_only: bool,
     /// Where an `x.__dict__` starts that is only looked at.
     only_read: Option<u32>,
+}
+
+/// Every name in an expression.
+#[derive(Default)]
+struct Names<'a>(Vec<&'a str>);
+
+impl<'a> Visitor<'a> for Names<'a> {
+    fn visit_expr(&mut self, e: &'a Expr) {
+        if let Expr::Name(n) = e {
+            self.0.push(n.id.as_str());
+        }
+        ast::visitor::walk_expr(self, e);
+    }
 }
 
 /// Names a block binds, without going into nested functions and classes.
@@ -211,17 +245,7 @@ struct Marks {
 fn is_typing(module: &str) -> bool {
     matches!(
         module,
-        "builtins"
-            | "typing"
-            | "typing_extensions"
-            | "collections"
-            | "collections.abc"
-            | "abc"
-            | "types"
-            | "contextlib"
-            | "re"
-            | "contextvars"
-            | "queue"
+        "builtins" | "typing" | "typing_extensions" | "collections" | "collections.abc" | "abc" | "contextlib" | "contextvars" | "queue"
     )
 }
 
@@ -349,6 +373,20 @@ impl<'t> P<'t> {
         !self.fixed.contains(&s) && self.scopes.last().is_some_and(|x| x.kind == ScopeKind::Func && x.names.values().any(|v| *v == s))
     }
 
+    /// A variable of this function, or of the comprehension in it we are in.
+    fn can_narrow(&self, s: SymIx) -> bool {
+        for x in self.scopes.iter().rev() {
+            let here = x.names.values().any(|v| *v == s);
+            match x.kind {
+                ScopeKind::Comp if here => return true,
+                ScopeKind::Comp => {}
+                ScopeKind::Func => return here && !self.fixed.contains(&s),
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// `x.a.b`, when `x` is a name of this function: a text that says which.
     fn path_of(&self, e: &Expr) -> Option<String> {
         match e {
@@ -399,8 +437,14 @@ impl<'t> P<'t> {
     fn assign(&mut self, s: SymIx, e: ExId) {
         self.vals.entry(s).or_default().push(e);
         if self.is_local(s) {
-            let src = self.declared.get(&s).map_or(SymSrc::Init(e), |t| SymSrc::Typed(*t));
-            self.new_version(s, src);
+            let e = match self.declared.get(&s) {
+                Some(&t) => {
+                    let t = self.ex(Ex::As(t));
+                    self.ex(Ex::Assigned(e, t))
+                }
+                None => e,
+            };
+            self.new_version(s, SymSrc::Init(e));
         }
     }
 
@@ -647,7 +691,10 @@ impl<'t> P<'t> {
                     Expr::Slice(_) => self.ex(Ex::Part(o)),
                     k => match whole(k) {
                         Some(i) => self.ex(Ex::Item(o, i)),
-                        None => self.ex(Ex::Index(o)),
+                        None => {
+                            let k = self.lower(k);
+                            self.ex(Ex::Of(o, [k].into()))
+                        }
                     },
                 }
             }
@@ -679,7 +726,22 @@ impl<'t> P<'t> {
             Expr::BinOp(b) => {
                 let l = self.lower(&b.left);
                 let r = self.lower(&b.right);
-                self.ex(Ex::Op(l, r))
+                let names = match b.op {
+                    ast::Operator::Add => ("__add__", "__radd__"),
+                    ast::Operator::Sub => ("__sub__", "__rsub__"),
+                    ast::Operator::Mult => ("__mul__", "__rmul__"),
+                    ast::Operator::MatMult => ("__matmul__", "__rmatmul__"),
+                    ast::Operator::Div => ("__truediv__", "__rtruediv__"),
+                    ast::Operator::FloorDiv => ("__floordiv__", "__rfloordiv__"),
+                    ast::Operator::Mod => ("__mod__", "__rmod__"),
+                    ast::Operator::Pow => ("__pow__", "__rpow__"),
+                    ast::Operator::LShift => ("__lshift__", "__rlshift__"),
+                    ast::Operator::RShift => ("__rshift__", "__rrshift__"),
+                    ast::Operator::BitOr => ("__or__", "__ror__"),
+                    ast::Operator::BitXor => ("__xor__", "__rxor__"),
+                    ast::Operator::BitAnd => ("__and__", "__rand__"),
+                };
+                self.ex(Ex::Op([l, r].into(), nm(names.0), nm(names.1)))
             }
             Expr::Await(a) => {
                 let v = self.lower(&a.value);
@@ -729,6 +791,12 @@ impl<'t> P<'t> {
                 self.enter(ScopeKind::Func);
                 if let Some(ps) = &l.parameters {
                     self.params(fx, ps, None);
+                }
+                // `lambda: x if (x := f()) else None`
+                let mut b = Binder::default();
+                b.visit_expr(&l.body);
+                for n in b.names {
+                    self.bind(n);
                 }
                 let v = self.lower(&l.body);
                 self.f.funcs[fx as usize].rets.push(v);
@@ -983,15 +1051,23 @@ impl<'t> P<'t> {
                     let ts: Vec<TyId> = args.iter().map(|a| self.lower_ty(a)).collect();
                     self.ty(Ty::Tuple(ts.into()))
                 }
-                "dict" | "Dict" | "Mapping" | "MutableMapping" | "defaultdict" | "DefaultDict" | "OrderedDict" | "Counter" | "ChainMap"
-                | "ItemsView" => {
+                "dict" | "Dict" | "Mapping" | "MutableMapping" | "defaultdict" | "DefaultDict" | "OrderedDict" | "Counter" | "ChainMap" => {
                     let kv = [first(self), last(self)];
                     self.ty(Ty::Global(nm("Map"), kv.into()))
+                }
+                "ItemsView" => {
+                    let kv = [first(self), last(self)];
+                    let t = self.ty(Ty::Tuple(kv.into()));
+                    self.ty(Ty::Array(t))
                 }
                 // `var.get()` gives what it holds, like a dictionary.
                 "ContextVar" | "Queue" => {
                     let kv = [PRIM, first(self)];
                     self.ty(Ty::Global(nm("Map"), kv.into()))
+                }
+                "TypeGuard" | "TypeIs" => {
+                    let t = first(self);
+                    self.ty(Ty::Guard(t))
                 }
                 "Optional" => first(self),
                 "Annotated" | "ClassVar" | "Final" | "Required" | "NotRequired" | "ReadOnly" | "Unpack" => first(self),
@@ -1013,9 +1089,19 @@ impl<'t> P<'t> {
                 "Callable" => {
                     let fx = self.new_func();
                     if let Some(Expr::List(ps)) = args.first() {
+                        let mut inside = Names::default();
                         for p in &ps.elts {
                             let t = self.lower_ty(p);
                             self.f.funcs[fx as usize].params.push((None, Some(t)));
+                            inside.visit_expr(p);
+                        }
+                        for n in inside.0 {
+                            if let Some((s, _)) = self.find(n)
+                                && matches!(self.f.syms[s as usize].src, SymSrc::TypeParam(..))
+                                && !self.f.funcs[fx as usize].tparams.contains(&s)
+                            {
+                                self.f.funcs[fx as usize].tparams.push(s);
+                            }
                         }
                     }
                     let r = last(self);
@@ -1255,6 +1341,22 @@ impl<'t> P<'t> {
 
     fn function(&mut self, f: &ast::StmtFunctionDef) {
         let marks = self.marks(&f.decorator_list);
+        // `@size.setter` where nothing gets `size` any more.
+        if marks.setter
+            && let Some(ScopeKind::Class(c)) = self.scopes.last().map(|s| s.kind)
+            && let Some(x) = f.decorator_list.iter().find_map(|d| match &d.expression {
+                Expr::Attribute(a) if matches!(a.attr.as_str(), "setter" | "deleter") => a.value.as_name_expr(),
+                _ => None,
+            })
+            && x.id == f.name.id
+            && let shape = self.shape_of(c)
+            && !self.f.shapes[shape as usize].members.iter().any(|m| m.name == nm(x.id.as_str()))
+            && !self.f.syms.iter().any(|s| *s.name == *x.id.as_str() && matches!(s.src, SymSrc::Import(..)))
+        {
+            let e = self.ex(Ex::Global(nm(x.id.as_str())));
+            self.push_ref(Target::Ex(e), RefKind::Use, x.range.start().to_u32());
+            return;
+        }
         for d in &f.decorator_list {
             self.visit_expr(&d.expression);
         }
@@ -1289,13 +1391,27 @@ impl<'t> P<'t> {
         let have = self.f.defs[d as usize].funcs.clone();
         self.doc_string(&f.body);
         // Defined a second time, and not as an overload: which one is meant?
-        if marks.loose || !marks.setter && have.last().is_some_and(|x| self.f.funcs[*x as usize].has_body) {
+        // An interface of `zope` describes how a method is called: without the object.
+        let on_nothing = owner.is_some()
+            && !marks.is_static
+            && f.parameters.args.is_empty()
+            && f.parameters.posonlyargs.is_empty()
+            && f.parameters.vararg.is_none()
+            || owner.is_some()
+                && !marks.is_static
+                && f.parameters.iter_non_variadic_params().next().is_some_and(|p| {
+                    let n = p.parameter.name.as_str();
+                    !n.starts_with('_') && !["self", "cls", "mcs", "this", "klass", "mcls", "metacls", "meta"].contains(&n) && n.len() > 1
+                });
+        // `if sys.version_info >= (3, 12): def f(..)` and `else: def f(..)`.
+        let again = self.stub && !marks.setter && !have.is_empty();
+        if on_nothing || marks.loose || !marks.setter && !again && have.last().is_some_and(|x| self.f.funcs[*x as usize].has_body) {
             self.f.loose.insert(d);
         }
         if marks.autouse || n.starts_with("pytest_") && self.scopes.len() == 1 {
             self.f.autouse.push(d);
         }
-        if !marks.setter && (marks.overload || have.is_empty()) {
+        if !marks.setter && (marks.overload || again || have.is_empty()) {
             self.f.defs[d as usize].funcs.push(fx);
         }
 
@@ -1345,6 +1461,8 @@ impl<'t> P<'t> {
                 t = self.ty(Ty::Global(nm("Promise"), [t].into()));
             }
             self.f.funcs[fx as usize].ret = Some(t);
+        } else if self.stub {
+            self.f.funcs[fx as usize].ret = Some(UNKNOWN);
         }
         self.f.funcs[fx as usize].is_gen = yields;
         let class_has = owner.map_or(vec![], |c| self.f.defs[c as usize].tparams.clone());
@@ -1395,13 +1513,18 @@ impl<'t> P<'t> {
                         }
                     }
                 }
-                Some(("typing" | "typing_extensions", "final" | "runtime_checkable") | ("functools", "total_ordering")) => {}
-                _ => k.odd = true,
+                Some(("typing" | "typing_extensions" | "warnings", _) | ("functools", "total_ordering")) => {}
+                _ => {
+                    let deco = self.lower(&x.expression);
+                    let me = self.ex(Ex::Class(d));
+                    k.remade.push((deco, [me].into()));
+                }
             }
         }
         for a in c.arguments.iter().flat_map(|a| &a.keywords) {
             match a.arg.as_ref().map(|a| a.as_str()) {
-                Some("metaclass") => k.odd |= self.origin_of(&a.value).is_none_or(|(m, n)| (m.as_str(), n.as_str()) != ("abc", "ABCMeta")),
+                Some("metaclass") if self.origin_of(&a.value).is_some_and(|(m, n)| (m.as_str(), n.as_str()) == ("abc", "ABCMeta")) => {}
+                Some("metaclass") => k.meta = Some(self.lower(&a.value)),
                 None => k.odd = true,
                 _ => {}
             }
@@ -1497,12 +1620,18 @@ impl<'t> P<'t> {
             {
                 self.enums.insert(d);
             }
+            // `class Url(namedtuple("Url", "host port"))`
+            if head.is_call_expr() {
+                self.f.classes.entry(d).or_default().odd = true;
+            }
             if self.known(head).as_deref() == Some("NamedTuple") {
                 self.f.tuples.push(d);
                 self.f.classes.entry(d).or_default().from_fields = true;
             }
             let std = self.origin_of(head).and_then(|(m, n)| match (m.as_str(), n.as_str()) {
                 ("enum", "Enum" | "IntEnum" | "StrEnum" | "Flag" | "IntFlag") => Some(".enum"),
+                ("builtins", "type") | ("abc", "ABCMeta") => Some(".type"),
+                ("typing" | "typing_extensions", "NamedTuple") => Some(".namedtuple"),
                 ("builtins", n)
                     if n.ends_with("Error")
                         || n.ends_with("Warning")
@@ -1918,6 +2047,8 @@ impl<'t> P<'t> {
         match x {
             Expr::Name(n) => self.find(n.id.as_str()).filter(|(s, same)| *same && !self.selfs.contains_key(s)).map(|s| s.0),
             Expr::Attribute(_) | Expr::Subscript(_) => self.place(x),
+            // `isinstance(f := node.func, ..)`
+            Expr::Named(n) => self.narrowed(&n.target),
             _ => None,
         }
     }
@@ -1936,10 +2067,23 @@ impl<'t> P<'t> {
                         Expr::Tuple(t) => t.elts.iter().map(|e| self.lower_ty(e)).collect(),
                         e => vec![self.lower_ty(e)],
                     };
-                    let t = if ts.len() == 1 { ts[0] } else { self.ty(Ty::Union(ts.into())) };
+                    let t = if ts.len() == 1 { ts[0] } else { self.ty(Ty::Union(ts.clone().into())) };
                     let v = self.lower(x);
+                    // Text and bytes are not told apart, so one cannot be taken away.
+                    if ts.contains(&STR) && !matches!(self.known(ty).as_deref(), Some("str")) {
+                        return (vec![(s, t)], vec![]);
+                    }
                     let not = self.ty(Ty::Without(v, t));
                     return (vec![(s, t)], vec![(s, not)]);
+                }
+                // `is_call(x)`, which may promise a type.
+                if let Some(x) = c.arguments.args.first()
+                    && !matches!(&*c.func, Expr::Name(n) if self.find(n.id.as_str()).is_none())
+                    && let Some(s) = self.narrowed(x)
+                {
+                    let (callee, v) = (self.lower(&c.func), self.lower(x));
+                    let t = self.ty(Ty::Checked(callee, v));
+                    return (vec![(s, t)], vec![]);
                 }
                 (vec![], vec![])
             }
@@ -1948,12 +2092,31 @@ impl<'t> P<'t> {
                 (n, y)
             }
             Expr::BoolOp(b) => {
-                let mut out = (vec![], vec![]);
+                // All parts of `a and b` hold; of `a or b` one does, and only what
+                // each of them says something about is known.
+                let and = b.op == ast::BoolOp::And;
+                let (mut all, mut one) = (vec![], None::<Vec<(SymIx, TyId)>>);
+                let before = self.ver.clone();
                 for v in &b.values {
                     let (y, n) = self.narrowings(v);
-                    if b.op == ast::BoolOp::And { out.0.extend(y) } else { out.1.extend(n) }
+                    let (a, o) = if and { (y, n) } else { (n, y) };
+                    // The next part is read knowing this.
+                    self.narrow(a.clone());
+                    all.extend(a);
+                    one = Some(match one {
+                        None => o,
+                        Some(old) => old
+                            .into_iter()
+                            .filter_map(|(s, t)| {
+                                let (_, u) = o.iter().rev().find(|(x, _)| *x == s)?;
+                                Some((s, self.ty(Ty::Union([t, *u].into()))))
+                            })
+                            .collect(),
+                    });
                 }
-                out
+                self.ver = before;
+                let one = one.unwrap_or_default();
+                if and { (all, one) } else { (one, all) }
             }
             _ => (vec![], vec![]),
         }
@@ -1961,13 +2124,14 @@ impl<'t> P<'t> {
 
     fn narrow(&mut self, to: Vec<(SymIx, TyId)>) {
         for (s, t) in to {
-            if self.is_local(s) || self.path_syms.contains_key(&s) {
+            if self.can_narrow(s) || self.path_syms.contains_key(&s) {
                 self.new_version(s, SymSrc::Typed(t));
             }
         }
     }
 
     fn if_statement(&mut self, test: &Expr, body: &[Stmt], rest: &[ast::ElifElseClause]) {
+        let rest = if self.outside && self.known(test).as_deref() == Some("TYPE_CHECKING") { &[] } else { rest };
         self.condition(test);
         let (yes, no) = self.narrowings(test);
         let before = self.ver.clone();
@@ -2148,7 +2312,10 @@ impl<'t> P<'t> {
         match (f.id.as_str(), args.first()) {
             ("hasattr" | "getattr" | "setattr" | "delattr", Some(x)) => match args.get(1) {
                 Some(Expr::StringLiteral(s)) => self.f.stored.push(nm(s.value.to_str())),
-                _ if f.id.as_str() == "setattr" => self.open_up(x),
+                _ if f.id.as_str() == "setattr" => {
+                    self.f.dynamic = true;
+                    self.open_up(x)
+                }
                 _ => {}
             },
             ("vars", Some(x)) => self.open_up(x),
@@ -2227,6 +2394,7 @@ impl<'t> P<'t> {
         let top = self.scopes.pop().expect("module scope");
         let mut names: Vec<_> = top.names.into_iter().collect();
         names.sort_unstable_by_key(|n| n.1);
+        self.f.listed = self.listed.take().filter(|_| !self.unlisted);
         self.f.exports = names.into_iter().map(|(n, s)| (n, Export::Sym(s))).collect();
         self.f
     }
@@ -2237,10 +2405,29 @@ impl<'a> Visitor<'a> for P<'_> {
         match s {
             Stmt::FunctionDef(f) => self.function(f),
             Stmt::ClassDef(c) => self.class_def(c),
-            Stmt::Assign(a) => self.assignment(a),
-            Stmt::AnnAssign(a) => self.annotated(a),
+            Stmt::Assign(a) => {
+                // `sys.modules[__name__] = other`
+                self.f.open |= a.targets.iter().any(
+                    |t| matches!(t, Expr::Subscript(s) if self.origin_of(&s.value).is_some_and(|(m, n)| m == "sys" && n == "modules")),
+                );
+                if a.targets.iter().any(is_all) {
+                    self.list_names(&a.value);
+                }
+                self.assignment(a)
+            }
+            Stmt::AnnAssign(a) => {
+                if is_all(&a.target)
+                    && let Some(v) = &a.value
+                {
+                    self.list_names(v);
+                }
+                self.annotated(a)
+            }
             Stmt::AugAssign(a) => {
                 self.visit_expr(&a.value);
+                if is_all(&a.target) {
+                    self.list_names(&a.value);
+                }
                 match &*a.target {
                     Expr::Name(n) => {
                         // Reads what it changes; the kind of value stays.
@@ -2400,6 +2587,8 @@ impl<'a> Visitor<'a> for P<'_> {
                 }
             }
             Expr::Attribute(a) => {
+                // `__all__.extend(..)`
+                self.unlisted |= is_all(&a.value);
                 if a.attr.as_str() == "__dict__" && self.only_read != Some(a.range.start().to_u32()) {
                     self.open_up(&a.value);
                 }
@@ -2467,6 +2656,7 @@ impl<'a> Visitor<'a> for P<'_> {
                 x.visit_expr(e)
             }),
             Expr::BoolOp(_) => self.condition(e),
+
             Expr::If(i) => {
                 self.condition(&i.test);
                 let (yes, no) = self.narrowings(&i.test);
@@ -2522,7 +2712,29 @@ impl<'a> Visitor<'a> for P<'_> {
     }
 }
 
+fn is_all(e: &Expr) -> bool {
+    matches!(e, Expr::Name(n) if n.id.as_str() == "__all__")
+}
+
 impl P<'_> {
+    /// `__all__ = ["a", "b"]`
+    fn list_names(&mut self, v: &Expr) {
+        let es = match v {
+            Expr::List(l) => &l.elts,
+            Expr::Tuple(t) => &t.elts,
+            _ => {
+                self.unlisted = true;
+                return;
+            }
+        };
+        for e in es {
+            match e {
+                Expr::StringLiteral(s) => self.listed.get_or_insert_default().push(nm(s.value.to_str())),
+                _ => self.unlisted = true,
+            }
+        }
+    }
+
     fn generators(&mut self, gens: &[ast::Comprehension]) {
         for g in gens {
             self.visit_expr(&g.iter);
