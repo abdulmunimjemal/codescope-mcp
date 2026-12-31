@@ -1,7 +1,7 @@
 use codescope::change;
 use codescope::graph::Graph;
 use codescope::project::Project;
-use codescope::{answer, explore, facts, git, hook, install, link, project, routes, serve, survey};
+use codescope::{answer, explore, facts, git, hook, install, link, project, rename, routes, serve, survey};
 use std::path::{Path, PathBuf};
 
 #[global_allocator]
@@ -36,10 +36,11 @@ struct Args {
     all: bool,
     json: bool,
     exit_code: bool,
+    write: bool,
 }
 
 fn args() -> Result<Args, String> {
-    let mut a = Args { words: vec![], root: None, base: None, all: false, json: false, exit_code: false };
+    let mut a = Args { words: vec![], root: None, base: None, all: false, json: false, exit_code: false, write: false };
     let mut it = std::env::args().skip(1);
     while let Some(mut x) = it.next() {
         // `--base=main` and `--base main`
@@ -54,6 +55,7 @@ fn args() -> Result<Args, String> {
             "--base" => a.base = Some(value("--base")?),
             "--all" => a.all = true,
             "--json" => a.json = true,
+            "--write" => a.write = true,
             "--exit-code" => a.exit_code = true,
             "--help" | "-h" => a.words.insert(0, "help".into()),
             "--version" | "-V" => a.words.insert(0, "version".into()),
@@ -149,6 +151,10 @@ fn run() -> Result<(String, i32), String> {
         "callers" => need("callers").map(|_| explore::tree(&project::load(&root, None), &rest, false, a.all)),
         "calls" => need("calls").map(|_| explore::tree(&project::load(&root, None), &rest, true, a.all)),
         "family" => need("family").map(|_| explore::family(&project::load(&root, None), &rest, a.all)),
+        "rename" => {
+            let [_, what, new] = &a.words[..] else { return Err("rename what to what? `codescope rename NAME NEW`".into()) };
+            rename::rename(&root, &project::from_here(&root, &here, what), new, a.write, a.all, None)
+        }
         "history" => need("history").map(|_| explore::history(&project::load(&root, None), &rest, a.all)),
         "routes" => Ok(routes::routes(&project::load(&root, None), &rest, a.all)),
         "map" => Ok(survey::map(&project::load(&root, None), a.all)),

@@ -28,6 +28,7 @@ pub mod php;
 pub mod project;
 pub mod pyimport;
 pub mod python;
+pub mod rename;
 pub mod routes;
 pub mod runner;
 pub mod rust;

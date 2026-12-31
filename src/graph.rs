@@ -84,6 +84,10 @@ impl<'p> Graph<'p> {
         Graph { p, ranges, targets, possible, bases, derived }
     }
 
+    pub fn p(&self) -> &'p Project {
+        self.p
+    }
+
     pub fn facts(&self, f: u32) -> &'p FileFacts {
         &self.p.files[f as usize].facts
     }
