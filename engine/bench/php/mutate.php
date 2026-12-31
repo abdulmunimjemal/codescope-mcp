@@ -228,6 +228,8 @@ foreach ($pick as [$kind, $name, $file, $a, $b, $new]) {
     foreach (array_merge($said['problems'] ?? [], array_map(fn ($x) => $x + ['problem' => 'syntax'], $said['syntax_errors'] ?? [])) as $x) {
         // Uses that follow from a broken import count too: PHPStan speaks of them, and not of the import.
         if (!isset($x['line'])) continue;
+        // PHPStan finds a class wherever it is, and says nothing of this.
+        if ($x['problem'] === 'composer will not find it') { $skipped++; continue; }
         $got[] = $k = "$x[file]:$x[line]";
         $how[$k] = $x['problem'];
     }
@@ -263,7 +265,7 @@ foreach ($pick as [$kind, $name, $file, $a, $b, $new]) {
     foreach ($got as $k) if (!isset($all[$k])) $detail[] = "FALSE $what$k $how[$k] | " . trim(substr($lines($k), 0, 110));
 }
 sort($took);
-printf("%s  %d edits, %.0f ms per check, %d import lines not judged, %d s\n", basename($root), count($pick), $took[intdiv(count($took), 2)] ?? 0, $skipped, time() - $started);
+printf("%s  %d edits, %.0f ms per check, %d lines it says nothing of (imports, places) not judged, %d s\n", basename($root), count($pick), $took[intdiv(count($took), 2)] ?? 0, $skipped, time() - $started);
 $pc = fn (int $a, int $b) => $b ? sprintf('%5.1f', 100 * $a / $b) : '    -';
 $show = fn (string $k, array $v) => printf("%-30s edits %3d  noticed %s of %d  lines %4d found %s (+unsure %s)  reported %4d right %s  harmless %d, false alarms %d\n", $k, $v[0], $pc($v[2], $v[1]), $v[1], $v[3], $pc($v[4], $v[3]), $pc($v[5], $v[3]), $v[6], $pc($v[7], $v[6]), $v[8], $v[9]);
 foreach ($score as $k => $v) $show($k, $v);
