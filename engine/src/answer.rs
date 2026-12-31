@@ -636,7 +636,12 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
             },
             None => String::new(),
         };
-        lacks.add_line(format!("`{}` is required ({})", g.title(l.member), g.at(l.member)), l.at, what);
+        let why = match g.def(l.member).kind {
+            // Said of a function that stands for it.
+            Kind::Interface => format!("`{}` has more than one method to write ({})", g.title(l.member), g.at(l.member)),
+            _ => format!("`{}` is required ({})", g.title(l.member), g.at(l.member)),
+        };
+        lacks.add_line(why, l.at, what);
     }
     let [mut twice, mut counts, mut uneven, mut unused, mut stray, mut closed, mut early] = std::array::from_fn(|_| section());
     for f in &c.faults {

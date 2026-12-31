@@ -56,6 +56,8 @@ pub struct More {
     inner: FxHashSet<Id>,
     /// Types in parts of which one alone is here, or read from a file that was not understood.
     lone: FxHashSet<Id>,
+    /// Types with an `implicit operator`.
+    casts: FxHashSet<Id>,
     /// Functions called as members of a type that is there already, and the space they are in.
     added: FxHashMap<Name, Vec<(Id, u64)>>,
     /// The unit of each file.
@@ -65,6 +67,10 @@ pub struct More {
     own_ways: FxHashSet<u64>,
     /// What library types have besides what is written down.
     has: FxHashMap<Id, &'static FxHashSet<Name>>,
+    /// Of each file that stands for a type of an assembly, that assembly.
+    from: Vec<Option<Name>>,
+    /// The types whose whole names more than one assembly has, but for the last.
+    pub doubles: FxHashMap<u64, Vec<Id>>,
 }
 
 #[derive(Default)]
@@ -78,9 +84,24 @@ struct At {
     common: Vec<(u32, Import)>,
     /// The packages it and those it sees use, and the parts of their names.
     said: Vec<Str>,
+    /// All those it asks for by name.
+    named: Vec<Str>,
+    /// Of those, the ones of which it is not known what they have.
     packages: Vec<Vec<Name>>,
     old: bool,
+    also: bool,
     loose: bool,
+    /// What it is compiled with was read, and has all of .NET.
+    read: bool,
+    known: bool,
+    /// Nor is what some of those packages bring with them.
+    blind: bool,
+    /// Spaces of which another version was read, each with its first name.
+    vague: FxHashMap<u64, Name>,
+    /// The assemblies it sees, besides .NET itself.
+    libs: FxHashSet<Name>,
+    /// Packages that add something to it alone.
+    adds: Vec<Str>,
     /// Tools write some of its spaces.
     written: bool,
     sets: FxHashSet<Name>,
@@ -108,6 +129,27 @@ struct Can {
     level: usize,
 }
 
+/// Is `dir` a place like `src/**/Do*`?
+fn is_like(dir: &str, like: &str) -> bool {
+    fn word(w: &str, like: &str) -> bool {
+        match like.split_once('*') {
+            None => w == like,
+            Some((head, tail)) => w.strip_prefix(head).is_some_and(|w| (0..=w.len()).any(|i| w.is_char_boundary(i) && word(&w[i..], tail))),
+        }
+    }
+    fn all(dir: &[&str], like: &[&str]) -> bool {
+        match (like, dir) {
+            ([], _) => dir.is_empty(),
+            (["**", rest @ ..], _) => (0..=dir.len()).any(|i| all(&dir[i..], rest)),
+            ([l, rest @ ..], [d, more @ ..]) => word(d, l) && all(more, rest),
+            _ => false,
+        }
+    }
+    let of = |s: &str| s.split('/').filter(|p| !p.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    let (dir, like) = (of(dir), of(like));
+    all(&dir.iter().map(|s| &**s).collect::<Vec<_>>(), &like.iter().map(|s| &**s).collect::<Vec<_>>())
+}
+
 /// How often a type parameter of a function is in it.
 fn holes(v: &V) -> usize {
     match v {
@@ -133,6 +175,7 @@ struct Level {
 
 impl More {
     pub fn new(w: &World) -> More {
+        let cast = name("op_Implicit");
         let mut m = More::default();
         let noms = || w.files.iter().enumerate().filter_map(|(i, f)| Some((i as u32, nom(f)?))).filter(|(_, n)| n.lang == w.lang);
         // Two project files in one folder share its files.
@@ -147,9 +190,19 @@ impl More {
             });
             let to = &mut m.units[at];
             to.common.extend(n.common.iter().map(|c| (i, c.clone())));
-            to.said.extend(u.packages.iter().cloned());
+            let short: Vec<Str> = if u.read { u.lost.iter().chain(&u.adds).cloned().collect() } else { u.packages.clone() };
+            to.said.extend(if u.read { u.lost.iter().cloned() } else { u.packages.iter().cloned() });
             to.old |= u.old;
-            to.loose |= u.loose || u.packages.iter().any(|p| ADDING.iter().any(|a| p.starts_with(a)));
+            to.also |= u.also;
+            (to.read, to.known) = (u.read, u.known);
+            to.blind |= u.blind;
+            to.vague.extend(u.vague.iter().copied());
+            to.libs.extend(&u.libs);
+            to.adds.extend(u.adds.iter().cloned());
+            to.named.extend(u.packages.iter().cloned());
+            let adding =
+                |p: &Str| ADDING.iter().any(|a| p.len() >= a.len() && p.is_char_boundary(a.len()) && p[..a.len()].eq_ignore_ascii_case(a));
+            to.loose |= u.loose || short.iter().any(adding);
             to.sets.extend(u.sets.iter().copied());
             let web = |p: &Str| p.starts_with("Grpc.") || p.starts_with("Microsoft.AspNetCore.Components") || p.starts_with("Refit");
             to.written |= u.loose
@@ -171,11 +224,15 @@ impl More {
             match &u.sees {
                 None => m.units[me].sees = None,
                 Some(all) => {
-                    let guests: Vec<Str> = all.iter().filter(|d| unit(&m.units, d) == NONE).cloned().collect();
+                    let (like, all): (Vec<&Str>, Vec<&Str>) = all.iter().partition(|d| d.contains('*'));
+                    let like: Vec<u32> =
+                        (0..m.units.len() as u32).filter(|i| like.iter().any(|d| is_like(&m.units[*i as usize].dir, d))).collect();
+                    let guests: Vec<Str> = all.iter().filter(|d| unit(&m.units, d) == NONE).map(|d| (*d).clone()).collect();
                     m.units[me].guests.extend(guests);
                     let all: Vec<u32> = all.iter().map(|d| unit(&m.units, d)).filter(|u| *u != NONE).collect();
                     if let Some(s) = &mut m.units[me].sees {
                         s.extend(all);
+                        s.extend(like);
                         s.insert(me as u32);
                     }
                 }
@@ -184,7 +241,7 @@ impl More {
         // A package may be made of a unit of this very project.
         let made: FxHashMap<Str, u32> = m.units.iter().enumerate().map(|(i, u)| (u.name.clone(), i as u32)).collect();
         for u in &mut m.units {
-            let own = u.said.iter().filter_map(|p| made.get(p));
+            let own = u.named.iter().filter_map(|p| made.get(p));
             if let Some(s) = &mut u.sees {
                 s.extend(own);
             }
@@ -204,11 +261,29 @@ impl More {
                 break;
             }
         }
+        let named: FxHashMap<String, Str> =
+            m.units.iter().flat_map(|u| &u.named).map(|p| (p.trim_end_matches('@').to_ascii_lowercase(), p.clone())).collect();
         for i in 0..m.units.len() {
             let from: Vec<u32> = m.units[i].sees.iter().flatten().copied().chain([i as u32]).collect();
-            let all: FxHashSet<Str> =
-                from.iter().flat_map(|u| m.units[*u as usize].said.iter().filter(|p| !made.contains_key(*p)).cloned()).collect();
-            m.units[i].packages = all.iter().map(|p| parts(p.trim_end_matches('@'))).collect();
+            let all: FxHashSet<Str> = from
+                .iter()
+                .map(|u| &m.units[*u as usize])
+                .flat_map(|u| u.said.iter().filter(|p| u.read || !made.contains_key(*p)).cloned())
+                .collect();
+            let own = &m.units[i].adds;
+            // They are compared with spaces, however they are written.
+            let words = |p: &Str| -> Vec<Vec<Name>> {
+                let p = p.trim_end_matches('@');
+                let was = named.get(&p.to_ascii_lowercase()).map_or(p, |n| n.trim_end_matches('@'));
+                vec![parts(was)]
+            };
+            m.units[i].packages = all.iter().chain(own).flat_map(words).collect();
+            let libs: FxHashSet<Name> = from.iter().flat_map(|u| &m.units[*u as usize].libs).copied().collect();
+            m.units[i].libs = libs;
+            let vague = from.iter().flat_map(|u| m.units[*u as usize].vague.iter().map(|(k, n)| (*k, *n))).collect();
+            m.units[i].vague = vague;
+            m.units[i].blind = from.iter().any(|u| m.units[*u as usize].blind);
+            let all: FxHashSet<Str> = from.iter().flat_map(|u| m.units[*u as usize].named.iter().cloned()).collect();
             m.units[i].roots = all
                 .iter()
                 .flat_map(|p| p.trim_end_matches('@').split('.'))
@@ -217,6 +292,7 @@ impl More {
         }
         let of = |f: &File| if nom(f).is_some_and(|n| n.unit.is_none()) { unit(&m.units, &f.path) } else { NONE };
         m.unit_of = w.files.iter().enumerate().map(|(i, f)| if i < w.own { of(f) } else { NONE }).collect();
+        m.from = w.files.iter().map(|f| nom(f)?.made.map(|m| m.from)).collect();
 
         let mut groups: FxHashMap<(u32, u64), Vec<Id>> = FxHashMap::default();
         for (i, n) in noms() {
@@ -246,6 +322,9 @@ impl More {
             let misread = n.dim.iter().any(|d| !d.3 && m.units.get(to as usize).is_some_and(|u| u.sets.contains(&d.2)));
             for (t, ty) in n.types.iter().enumerate() {
                 let id = (i, t as Ix);
+                if ty.members.iter().any(|m| m.name == cast) {
+                    m.casts.insert(id);
+                }
                 if mine && (n.broken || misread) {
                     m.lone.insert(id);
                 }
@@ -274,6 +353,18 @@ impl More {
             m.parts.insert(all[0], all);
         }
         m
+    }
+
+    /// Is it of an assembly that not every unit sees?
+    pub fn is_from(&self, f: u32) -> bool {
+        matches!(self.from.get(f as usize), Some(Some(l)) if *l != 0)
+    }
+
+    /// The type that file `f` of an assembly means by a name: its own, if others have one too.
+    pub fn beside(&self, f: u32, key: u64, t: Id) -> Id {
+        let from = |f: u32| self.from.get(f as usize).copied().flatten();
+        let own = |t: &&Id| from(t.0).is_some() && from(t.0) == from(f);
+        self.doubles.get(&key).filter(|_| !own(&&t)).and_then(|all| all.iter().find(own)).copied().unwrap_or(t)
     }
 
     /// The part of a type that stands for all of it.
@@ -306,9 +397,12 @@ impl More {
             let there = self.unit_of.get(t.0 as usize).copied().unwrap_or(NONE);
             match self.units.get(me as usize) {
                 _ if there == me && me != NONE => Some(3),
+                Some(u) if u.read && matches!(self.from.get(t.0 as usize), Some(Some(l)) if *l != 0 && !u.libs.contains(l)) => None,
                 _ if there == NONE => Some(1),
                 Some(At { sees: Some(s), .. }) if self.inner.contains(t) => s.contains(&there).then_some(0),
                 Some(At { sees: Some(s), .. }) => s.contains(&there).then_some(2),
+                // One that sees this one is not seen by it.
+                Some(_) if self.units.get(there as usize).is_some_and(|u| u.sees.as_ref().is_some_and(|s| s.contains(&me))) => None,
                 _ => Some(2),
             }
         };
@@ -380,7 +474,9 @@ impl<'w, 'g> Eval<'w, 'g> {
             let hits: Vec<Hit> =
                 self.ways(f, e).0.into_iter().map(|((file, i), env)| Hit { file, what: What::Fun(i), env, private: false }).collect();
             let mut said = Links::default();
+            self.doubting = true;
             self.misfit(f, i, e, &Found { hits, ..Default::default() }, &mut said);
+            self.doubting = false;
             out.doubts.extend(said.misfits);
         }
     }
@@ -388,14 +484,20 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// May `t` itself have an `n` that is not written down?
     pub fn may_have(&self, t: Id, n: Name) -> bool {
         let more = &self.w.more;
-        let old = || more.unit_of.get(self.f as usize).and_then(|u| more.units.get(*u as usize)).is_some_and(|u| u.old);
+        let old =
+            || more.unit_of.get(self.f as usize).and_then(|u| more.units.get(*u as usize)).is_some_and(|u| u.old || u.read && !u.known);
+        // What it has now is not all it once had.
+        if more.from.get(t.0 as usize) == Some(&Some(0)) && old() {
+            return true;
+        }
         (self.typ(t).open || more.lone.contains(&t)) && more.has.get(&t).is_none_or(|all| all.contains(&n) || old())
     }
 
     /// Is function `i` of a type that may have others by its name?
     pub fn is_one_of_more(&self, i: Id) -> bool {
         let t = self.w.nom(i.0).scopes[self.fun(i).scope as usize].ty;
-        t.is_some_and(|t| self.w.more.lone.contains(&self.w.more.whole((i.0, t))))
+        let lone = |t| self.w.more.lone.contains(&self.w.more.whole((i.0, t)));
+        t.is_some_and(|t| lone(t) || self.w.nom(i.0).made.is_some() && self.may_have((i.0, t), self.fun(i).name))
     }
 
     /// Is all that is not known of what a class is based on interfaces, which add nothing to call it by?
@@ -430,6 +532,15 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     /// Is all known of what space `at`, going by `path`, holds?
     fn is_known(&self, u: Option<&At>, at: u64, path: &[Name]) -> bool {
+        // A package of which not all is known may have types in a space called like it, or like many.
+        if let Some(u) = u.filter(|u| u.known && self.w.spaces.contains_key(&at)) {
+            let clear = |p: &Vec<Name>| !p.iter().zip(path).all(|(a, b)| a == b);
+            // Where packages share a space, what is not known of one may be there.
+            let shared = path.first().is_some_and(|n| *n != name("System"));
+            let known = |p: &Vec<Name>| APART.contains(&key(p)) || p.first() != path.first();
+            let unseen = shared && u.blind && !self.w.more.own_ways.contains(&at);
+            return !unseen && !u.vague.contains_key(&at) && u.packages.iter().all(|p| clear(p) && (!shared || known(p)));
+        }
         if LISTED.contains_key(&at) {
             // Many packages put `services.AddThis()` where .NET has its own.
             let known = |p: &Vec<Name>| LEADING.contains(&key(p)) || APART.contains(&key(p));
@@ -444,7 +555,14 @@ impl<'w, 'g> Eval<'w, 'g> {
         if u.is_some_and(|u| u.packages.iter().any(of_package)) {
             return false;
         }
-        self.w.more.own_ways.contains(&at) || path.first().is_some_and(|n| self.w.more.own_ways.contains(&key(&[*n])))
+        // `MongoDB.Bson` may come with `MongoDB.Driver`, though something here is in `MongoDB` too.
+        let near = u.is_some_and(|u| u.blind && u.packages.iter().any(|p| p.first() == path.first()));
+        self.w.more.own_ways.contains(&at) || !near && path.first().is_some_and(|n| self.w.more.own_ways.contains(&key(&[*n])))
+    }
+
+    /// Was all of .NET read from what is installed, for the unit of `f`?
+    fn is_read(&self, f: u32) -> bool {
+        self.unit_for(f).map_or(self.w.more.units.iter().any(|u| u.known), |u| u.known)
     }
 
     /// The unit that compiles file `f`.
@@ -476,7 +594,9 @@ impl<'w, 'g> Eval<'w, 'g> {
                 let mut l = Level { path: path.clone(), ..Default::default() };
                 l.open = !path.is_empty()
                     && !LEADING.contains(&key(&path))
-                    && unit.is_some_and(|u| u.packages.iter().any(|p| p.iter().zip(&path).all(|(a, b)| a == b)));
+                    && unit.is_some_and(|u| {
+                        u.vague.contains_key(&key(&path)) || u.packages.iter().any(|p| p.iter().zip(&path).all(|(a, b)| a == b))
+                    });
                 // Who compiles a file of no unit is not known, nor what else it sees.
                 if path.is_empty() && (f as usize) < self.w.own && unit.map_or(!more.units.is_empty(), |u| u.loose) {
                     l.stars.push((0, false));
@@ -530,45 +650,63 @@ impl<'w, 'g> Eval<'w, 'g> {
             return false;
         }
         let v = self.view(f, space);
-        let listed = |k: u64| LISTED.get(&k).is_some_and(|l| l.contains(&n));
+        let whole = self.is_read(f);
+        // It may be in an assembly that is not known to be seen here.
+        let there = |k: u64| whole && self.w.spaces.get(&k).is_some_and(|s| s.types.contains_key(&n));
+        let listed = |k: u64| if whole { there(k) } else { LISTED.get(&k).is_some_and(|l| l.contains(&n)) };
         v.levels.iter().any(|l| l.open || listed(key(&l.path)) || l.stars.iter().any(|(k, known)| !known || listed(*k)))
     }
 
     /// Is there an `n` in a space of the library seen from there?
     fn is_listed(&mut self, f: u32, space: Ix, n: Name) -> bool {
+        if self.is_read(f) {
+            return false;
+        }
         let listed = |k: u64| LISTED.get(&k).is_some_and(|l| l.contains(&n));
         self.view(f, space).levels.iter().any(|l| listed(key(&l.path)) || l.stars.iter().any(|s| listed(s.0)))
     }
 
-    /// Is `t` in another unit, where it is not known which ones that of `f` sees?
+    /// Is `t` in another unit, and not known to be seen by that of `f`?
     fn is_far(&self, f: u32, t: Id) -> bool {
         let of = |f: u32| self.w.more.unit_of.get(f as usize).copied().filter(|u| *u != NONE);
-        of(t.0).is_some_and(|u| of(f).is_some_and(|me| me != u && self.w.more.units[me as usize].sees.is_none()))
+        of(t.0).is_some_and(|u| {
+            of(f).is_some_and(|me| me != u && self.w.more.units[me as usize].sees.as_ref().is_none_or(|s| !s.contains(&u)))
+        })
     }
 
     /// Type `n`, going by the spaces around and what they take in.
     pub fn find_around(&mut self, f: u32, space: Ix, n: Name) -> Option<Id> {
         let v = self.view(f, space);
+        // One of a unit that is maybe not seen counts where there is no other.
+        let mut far = None;
         for l in &v.levels {
             if let Some(t) = self.w.type_in(f, key(&l.path), n) {
-                // Of a unit that is maybe not seen, and .NET has one too.
-                return Some(t).filter(|t| !self.is_far(f, *t) || !self.is_listed(f, space, n));
+                if !self.is_far(f, t) {
+                    return Some(t);
+                }
+                far = far.or(Some(t));
             }
             if let Some(a) = l.alias.iter().find(|a| a.0 == n) {
                 return a.2;
             }
             // A space is nearer than any type further out.
             if self.w.more.own_ways.contains(&key(&[&l.path[..], &[n]].concat())) {
-                return None;
+                break;
             }
-            if let Some(t) = l.stars.iter().find_map(|s| self.w.type_in(f, s.0, n)) {
-                return Some(t);
+            for s in &l.stars {
+                if let Some(t) = self.w.type_in(f, s.0, n) {
+                    if !self.is_far(f, t) {
+                        return Some(t);
+                    }
+                    far = far.or(Some(t));
+                }
             }
             if let Some(t) = l.statics.iter().find_map(|s| self.inner(*s, n)) {
                 return Some(t);
             }
         }
-        None
+        // And .NET has none.
+        far.filter(|_| !self.is_listed(f, space, n))
     }
 
     /// `A.B.C`, where `A` is a space, or another name for one.
@@ -596,7 +734,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         let im = &n.spaces[s as usize].imports[i as usize];
         let path = parts(im.path.strip_prefix(ROOT).unwrap_or(&im.path));
         // The .NET libraries have more than is written down here.
-        if im.name.is_some() || im.members || path.is_empty() || LEADING.contains(&key(&path[..1])) {
+        if im.name.is_some() || im.members || path.is_empty() {
             return false;
         }
         let v = self.view(f, s);
@@ -604,10 +742,17 @@ impl<'w, 'g> Eval<'w, 'g> {
         let at = |k: usize| key(&[&l.path[..k], &path[..]].concat());
         let more = &self.w.more;
         let unit = more.unit_of.get(f as usize).and_then(|u| more.units.get(*u as usize));
+        // All that is compiled with was read.
+        let whole = unit.is_some_and(|u| u.known && !u.also && !u.blind && !u.loose && u.adds.is_empty());
+        if !whole && LEADING.contains(&key(&path[..1])) {
+            return false;
+        }
         !(0..=l.path.len()).any(|k| self.w.ways.contains(&at(k)))
             && !LISTED.contains_key(&key(&path))
-            && !unit.is_some_and(|u| u.packages.iter().any(|p| p.first() == path.first()))
-            && more.own_ways.contains(&key(&path[..1]))
+            && !unit.is_some_and(|u| {
+                u.packages.iter().any(|p| p.first() == path.first()) || path.first().is_some_and(|n| u.vague.values().any(|v| v == n))
+            })
+            && (whole || more.own_ways.contains(&key(&path[..1])))
             && unit.is_some_and(|u| !u.written)
     }
 
@@ -676,6 +821,11 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
         let want = self.typ(t).tparams.len();
         let mut a: Vec<V> = args.iter().take(want).map(|a| self.ty(f, *a)).collect();
+        // In an assembly a type has those of the one it is inside of as well, and before its own.
+        if a.len() < want && self.w.nom(t.0).made.is_some_and(|m| m.inside) {
+            let missing = want - a.len();
+            a.splice(0..0, std::iter::repeat_n(V::Unknown, missing));
+        }
         a.resize(want, V::Unknown);
         V::Inst(t, a.into())
     }
@@ -896,20 +1046,24 @@ impl<'w, 'g> Eval<'w, 'g> {
             return args.get(i).cloned().unwrap_or(V::Unknown);
         }
         let found = self.in_type(*t, args, name("Deconstruct"));
-        let by = found.hits.iter().find_map(|h| match h.what {
-            What::Fun(g) if self.fun((h.file, g)).params.len() > i => Some(((h.file, g), h.env.clone())),
-            _ => None,
-        });
+        let mut by: Vec<Way> = vec![];
+        by.extend(found.hits.iter().filter_map(|h| if let What::Fun(g) = h.what { Some(((h.file, g), h.env.clone())) } else { None }));
         // A record is taken apart into what it is made of.
-        let by = by.or_else(|| {
-            let of_type =
-                |s: &Self, w: &Way| s.fun(w.0).def.is_some_and(|d| s.w.files[w.0.0 as usize].facts.defs[d as usize].kind == Kind::Class);
-            self.constructors(*t, args).into_iter().find(|w| of_type(self, w) && self.fun(w.0).params.len() > i)
+        let of_type =
+            |s: &Self, w: &Way| s.fun(w.0).def.is_some_and(|d| s.w.files[w.0.0 as usize].facts.defs[d as usize].kind == Kind::Class);
+        by.extend(self.constructors(*t, args).into_iter().filter(|w| of_type(self, w)));
+        by.retain(|w| self.fun(w.0).params.len() > i);
+        let all = by.iter().map(|w| {
+            let p = self.param(w.0, i);
+            self.fill(&p, &w.1)
         });
-        let Some(w) = by else { return V::Unknown };
-        let p = self.param(w.0, i);
-        let p = self.fill(&p, &w.1);
-        if self.is_settled(&p) { p } else { V::Unknown }
+        // Into how many parts it is taken is not known here.
+        let mut all: Vec<V> = all.collect();
+        all.dedup();
+        match all.pop() {
+            Some(p) if all.is_empty() && self.is_settled(&p) => p,
+            _ => V::Unknown,
+        }
     }
 
     /// What member function `n` of `v`, called with nothing, gives.
@@ -986,6 +1140,22 @@ impl<'w, 'g> Eval<'w, 'g> {
         out.lacking.retain(|l| ok(l.line));
     }
 
+    /// Is this used where no function can be?
+    pub fn is_value(&mut self, f: u32, e: Ix) -> bool {
+        let n = self.w.nom(f);
+        // The names of the parts of a tuple may have been lost.
+        if let E::Member(o, _) = n.exs[e as usize]
+            && matches!(self.ex(f, o), V::Tuple(..) | V::Unknown | V::Out(_) | V::Any(_))
+        {
+            return false;
+        }
+        if n.values.binary_search(&e).is_ok() {
+            return true;
+        }
+        let Ok(at) = n.aims.binary_search_by_key(&e, |a| a.0) else { return false };
+        matches!(self.goal(f, n.aims[at].1), V::Prim(p) if p != P::Nil && p != P::Void)
+    }
+
     /// `User.Name` in a class based on something unknown: `User` may be a member it has from there.
     pub fn may_be_member(&mut self, f: u32, r: R) -> bool {
         let n = self.w.nom(f);
@@ -1021,9 +1191,13 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// Is a function that is in space `at` seen in file `f`?
     fn is_seen(&mut self, f: u32, id: Id, at: u64) -> bool {
         let spaces = self.w.nom(f).spaces.len() as u32;
+        // `using static Foo;` brings what `Foo` adds to others as well.
+        let of = self.w.nom(id.0).scopes[self.fun(id).scope as usize].ty.map(|t| self.w.more.whole((id.0, t)));
         let here = (0..spaces).any(|s| {
             let v = self.view(f, s);
-            v.levels.iter().any(|l| key(&l.path) == at || l.stars.iter().any(|s| s.0 == at))
+            v.levels.iter().any(|l| {
+                key(&l.path) == at || l.stars.iter().any(|s| s.0 == at) || l.statics.iter().any(|t| Some(self.w.more.whole(*t)) == of)
+            })
         });
         here && self.w.more.nearest(f, &[id]).is_some()
     }
@@ -1041,7 +1215,8 @@ impl<'w, 'g> Eval<'w, 'g> {
             V::Prim(_) | V::Array(_) | V::Tuple(..) => (false, true),
             _ => (false, false),
         };
-        let listed = |k: u64| LISTED.get(&k).is_some_and(|l| l.contains(&n));
+        let whole = self.is_read(f);
+        let listed = |k: u64| !whole && LISTED.get(&k).is_some_and(|l| l.contains(&n));
         // What packages put in a space of ours or of .NET is not for types they cannot know, or that are not of there.
         (0..self.w.nom(f).spaces.len() as u32).any(|s| {
             let v = self.view(f, s);
@@ -1071,14 +1246,17 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     /// The functions called `n` that are added to types such as that of `v`.
     fn added(&mut self, f: u32, n: Name, v: &V, called: bool) -> Vec<Way> {
-        if matches!(v, V::Unknown | V::Static(_) | V::Space(_) | V::Prim(P::Nil | P::Void)) {
+        if matches!(v, V::Unknown | V::Space(_) | V::Prim(P::Nil | P::Void)) {
             return vec![];
         }
+        // `extension(Foo) { static .. }` adds to the type itself.
+        let whole = if let V::Static(t) = v { Some(V::Inst(*t, self.typ(*t).tparams.iter().map(|_| V::Unknown).collect())) } else { None };
+        let (v, itself) = (whole.as_ref().unwrap_or(v), whole.is_some());
         let w = self.w;
         let mut out = vec![];
         for (id, at) in w.more.added.get(&n).into_iter().flatten() {
             let fun = self.fun(*id);
-            let Some(on) = fun.on.filter(|_| (fun.required != u32::MAX) == called) else { continue };
+            let Some(on) = fun.on.filter(|_| (fun.required != u32::MAX) == called && !(itself && fun.same.is_some())) else { continue };
             let main = (id.0, fun.same.unwrap_or(id.1));
             if self.is_private(main) && !self.is_inside(main) {
                 continue;
@@ -1088,7 +1266,9 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
             let on = self.ty(id.0, on);
             let was = std::mem::take(&mut self.unsure);
+            self.as_it_is = true;
             let fits = self.fit(&on, v).is_some();
+            self.as_it_is = false;
             let sure = !std::mem::replace(&mut self.unsure, was);
             if fits {
                 out.push((sure, on, (*id, self.none.clone())));
@@ -1210,6 +1390,14 @@ impl<'w, 'g> Eval<'w, 'g> {
             _ => vec![V::Unknown; count].into(),
         };
         self.in_type(*t, &args, n)
+    }
+
+    /// What a tuple has goes by its names, or by `Item1`; all have the rest.
+    pub fn in_tuple(&self, ns: &[Name], n: Name) -> Found {
+        const REST: [&str; 7] = ["Equals", "GetHashCode", "ToString", "GetType", "CompareTo", "Rest", "Deconstruct"];
+        let by_place = (1..=ns.len()).any(|i| name(&format!("Item{i}")) == n);
+        let has = by_place || ns.contains(&n) || REST.iter().any(|r| name(r) == n);
+        Found { absent: !has && self.w.lang.extends() && !ns.is_empty() && !ns.contains(&0), ..Default::default() }
     }
 
     /// Is it kept to the types based on its own, of which file `f` has none?
@@ -1366,7 +1554,8 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
         if all.len() < 2 && !open {
             // Of the library not every way to call something is written down.
-            let listed = || ways.iter().all(|w| w.0.0 as usize >= self.w.own);
+            let listed =
+                || ways.iter().all(|w| w.0.0 as usize >= self.w.own && (self.w.nom(w.0.0).made.is_none() || self.is_one_of_more(w.0)));
             return if !all.is_empty() || listed() { all } else { ways };
         }
         let mut given: Vec<V> = args.iter().map(|a| self.ex(f, *a)).collect();
@@ -1376,7 +1565,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             return if open { vec![] } else { all };
         }
         if can.len() > 1 {
-            let suits: Vec<bool> = can.iter().map(|c| self.suits(f, e, c.way.0, args)).collect();
+            let suits: Vec<bool> = can.iter().map(|c| self.suits(f, e, c, args)).collect();
             if suits.contains(&true) {
                 let mut suits = suits.into_iter();
                 can.retain(|_| suits.next() == Some(true));
@@ -1475,7 +1664,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                     if empty
                         || !fits
                         || self.is_values(&b) && matches!(&is, V::Inst(t, _) if !self.typ(*t).value || self.is_soft(&is))
-                        || matches!(&is, V::Prim(P::Str)) && self.is_values(&b)
+                        || matches!(&is, V::Prim(P::Str) | V::Array(_)) && self.is_values(&b)
                     {
                         return None;
                     }
@@ -1514,7 +1703,9 @@ impl<'w, 'g> Eval<'w, 'g> {
                 takes.push(self.fill(&t, &env));
             }
             let left = fun.params.len().saturating_sub(given.len() + fun.rest as usize);
-            let loose = (0..fun.params.len()).map(|i| self.param(w.0, i)).map(|p| holes(&p)).sum();
+            // Anything at all says less than some kind of anything.
+            let anything = |p: V| if let V::Param(..) = p { 100 } else { holes(&p) };
+            let loose = (0..fun.params.len()).map(|i| self.param(w.0, i)).map(anything).sum();
             let last = (!fun.tparams.is_empty(), *each, if *each { usize::MAX - fun.params.len() } else { 0 }, left > 0, loose);
             return Some(Can { way: w.clone(), takes, unsure, trivial, last, level: self.level(w.0) });
         }
@@ -1612,15 +1803,16 @@ impl<'w, 'g> Eval<'w, 'g> {
     }
 
     /// Has what function `w` gives to the lambdas passed to it the members they ask for?
-    fn suits(&mut self, f: u32, e: Ix, w: Id, args: &[Ix]) -> bool {
-        let n = self.w.nom(f);
+    fn suits(&mut self, f: u32, e: Ix, c: &Can, args: &[Ix]) -> bool {
+        let (n, w) = (self.w.nom(f), c.way.0);
         for (i, a) in args.iter().enumerate() {
             let E::Lambda(l) = n.exs[*a as usize] else { continue };
             let at = self.place(f, e, w, i);
             if at >= self.fun(w).params.len() {
                 continue;
             }
-            for (t, k) in self.lambda_of(w, at).iter().zip(&n.funs[l as usize].params) {
+            let given = c.takes.get(i).and_then(|t| self.taken(t)).map_or_else(|| self.lambda_of(w, at), |t| t.0);
+            for (t, k) in given.iter().zip(&n.funs[l as usize].params) {
                 if !matches!(t, V::Inst(..)) || n.vars[*k as usize].ty.is_some() {
                     continue;
                 }
@@ -1713,6 +1905,10 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
             (V::Inst(t, _), V::Prim(P::Nil)) if self.typ(*t).value => None,
             (V::Tuple(..), V::Prim(P::Nil)) => None,
+            // `$"..."`
+            (V::Inst(t, _), V::Prim(P::Str)) if t.0 >= own && self.is_handler(*t) => return self.maybe(true),
+            // Whatever can be called.
+            (V::Inst(t, _), V::Inst(d, _)) if self.typ(*d).delegate && self.name_is(*t, &["Delegate", "MulticastDelegate"]) => Some(SAME),
             (V::Tuple(a, _), V::Tuple(b, _)) => {
                 if a.len() != b.len() {
                     return None;
@@ -1769,9 +1965,18 @@ impl<'w, 'g> Eval<'w, 'g> {
         match r {
             Some(BOXED) => Some(SAME),
             None if matches!(p, V::Out(_)) || matches!(v, V::Out(_)) => self.maybe(true),
-            None if self.converts(p, v) => Some(SAME),
+            None if !self.as_it_is && self.converts(p, v) => Some(SAME),
             r => r,
         }
+    }
+
+    /// Does it take the parts of a text one by one?
+    fn is_handler(&self, t: Id) -> bool {
+        if self.name_is(t, &["FormattableString", "IFormattable"]) {
+            return true;
+        }
+        let d = self.typ(t).def.map(|d| &self.w.files[t.0 as usize].facts.defs[d as usize].name);
+        self.typ(t).value && d.is_some_and(|n| n.ends_with("InterpolatedStringHandler"))
     }
 
     /// Can a `p` be made of `[a, b]`?
@@ -1845,7 +2050,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
         let void = |v: &V| *v == V::Prim(P::Void);
         let gives = fun.ret.map_or(V::Unknown, |r| self.ty(id.0, r));
-        if gives != V::Unknown && *ret != V::Unknown && void(&gives) != void(ret) {
+        if gives != V::Unknown && void(&gives) != void(ret) && (void(&gives) || *ret != V::Unknown) {
             return false;
         }
         let was = std::mem::take(&mut self.unsure);
@@ -1875,7 +2080,7 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     /// Is there an `implicit operator`, of either of them, that makes a `p` of a `v`?
     fn converts(&mut self, p: &V, v: &V) -> bool {
-        let word = name("op_Implicit");
+        let (word, w) = (name("op_Implicit"), self.w);
         // One made for a `T` is there for a `T?` too.
         let inner = match v {
             V::Inst(_, a) if self.is_soft(v) => a.first().cloned(),
@@ -1886,7 +2091,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             let whole = if let V::Prim(P::Str) = of { self.w.text.map(|t| V::Inst(t, Rc::from([]))) } else { self.object(of) };
             let V::Inst(t, a) = whole.unwrap_or(of.clone()) else { continue };
             let env = self.env_of(t, &a);
-            for (s, a) in self.supers(t).0.iter() {
+            for (s, a) in self.supers(t).0.iter().filter(|s| w.more.casts.contains(&s.0)) {
                 let a: Rc<[V]> = a.iter().map(|x| self.fill(x, &env)).collect();
                 let env = self.env_of(*s, &a);
                 for m in self.typ(*s).members.iter().filter(|m| m.name == word) {
@@ -1944,11 +2149,20 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
         }
         let void = ret == V::Prim(P::Void);
+        // One with a name says what it gives, however it is written.
+        if let Some(r) = lam.ret {
+            let r = self.ty(l.0, r);
+            let was = std::mem::take(&mut self.unsure);
+            let fits = r == V::Unknown || if void || r == V::Prim(P::Void) { ret == r } else { self.fit(&ret, &r).is_some() };
+            self.unsure = was;
+            return fits;
+        }
         // Waited for, `Task` is nothing and `Task<T>` a `T`.
         let bare = matches!(&ret, V::Inst(t, a) if a.is_empty() && self.name_is(*t, &["Task", "ValueTask"]));
         if lam.has_body {
             if lam.gives.is_empty() || void || self.shy.is_some() {
-                return lam.throws || lam.gives.is_empty() == (void || lam.is_async && bare);
+                let open = matches!(&ret, V::Param(..) | V::Unknown);
+                return lam.throws || lam.is_async && open || lam.gives.is_empty() == (void || lam.is_async && bare);
             }
             let want = if lam.is_async { self.awaited(&ret) } else { ret };
             let was = std::mem::take(&mut self.unsure);
@@ -2083,6 +2297,10 @@ impl<'w, 'g> Eval<'w, 'g> {
             if abst.sort == Sort::Class || abst.delegate || abst.sort == Sort::Abstract && ty.sort == Sort::Abstract {
                 continue;
             }
+            // Read from another version than the one asked for, it may ask for other things.
+            if abst.open && up.0 >= own {
+                continue;
+            }
             for b in abst.members.iter().filter(|b| !b.is_static && b.of.is_none()) {
                 let need = match b.what {
                     What::Fun(j) => self.fun((up.0, j)).def.filter(|_| !self.fun((up.0, j)).has_body && !self.fun((up.0, j)).is_new),
@@ -2111,6 +2329,11 @@ impl<'w, 'g> Eval<'w, 'g> {
                             continue;
                         }
                         named |= parts.contains(s);
+                        // Of one from outside only that it does is known.
+                        if there.sort == Sort::Interface && s.0 >= own {
+                            done |= m.of.is_some_and(|o| matches!(self.ty(s.0, o), V::Inst(i, _) if i == *up));
+                            continue;
+                        }
                         // It has to be public, unless it says whose it is.
                         let hidden = m.private || matches!(m.what, What::Fun(i) if self.fun((s.0, i)).kept);
                         if face && hidden && m.of.is_none() {

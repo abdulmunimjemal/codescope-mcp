@@ -2041,6 +2041,45 @@ fn java_contracts() {
 }
 
 #[test]
+fn java_functions_for_an_interface_of_two() {
+    let r = Repo::with(JAVA);
+    let use_ = "package shop;\n\nclass Uses {\n  interface Rate {\n    int of(int n);\n  }\n\n  interface Half extends Rate {\n    default int of(int n) {\n      return n / 2;\n    }\n\n    int less();\n  }\n\n  static int twice(int n) {\n    return n * 2;\n  }\n\n  static int with(Rate r) {\n    return r.of(1);\n  }\n\n  int all(int a, int b) {\n    Rate one = n -> n;\n    Rate two = Uses::twice;\n    Half three = () -> 1;\n    int total = with(n -> 3);\n    return total + one.of(a) + two.of(3) +\n        three.less() + b;\n  }\n}\n";
+    r.write("core/src/main/java/shop/Uses.java", use_);
+    r.commit();
+    let mut after = |from: &str, to: &str| {
+        assert!(use_.contains(from));
+        r.write("core/src/main/java/shop/Uses.java", &use_.replace(from, to));
+        r.check()
+    };
+    let t = after("    int of(int n);\n", "    int of(int n);    int to(int n);\n");
+    let said = section(&t, "MISSING A MEMBER");
+    assert!([25, 26, 27, 28].iter().all(|l| said.contains(&format!("Uses.java:{l}:"))), "{t}");
+    // One with a body asks nothing of anybody, nor does one that every object has.
+    let t = after("    int of(int n);\n", "    int of(int n);    default int to(int n) { return n; }    String toString();\n");
+    assert!(!t.contains("MISSING") && !t.contains("FIT"), "{t}");
+    // What a local or a parameter was is missed where it was used.
+    let t = after("int total = with", "int sum = with");
+    assert!(section(&t, "UNDECLARED").contains("Uses.java:29:"), "{t}");
+    let t = after("int all(int a, int b)", "int all(int a)");
+    assert!(section(&t, "UNDECLARED").contains("Uses.java:30:"), "{t}");
+}
+
+/// A class that says nothing of what it is based on passes nothing to it.
+#[test]
+fn java_what_a_base_class_takes() {
+    let r = Repo::with(JAVA);
+    let text = "package shop;\n\nclass Base {\n  Base() {}\n\n  static class Low extends Base {}\n\n  static class Mid extends Base {\n    Mid(int a) {\n      a++;\n    }\n\n    Mid() {\n      this(1);\n    }\n\n    Mid(String s) {\n      var n = s.length();\n      super(n);\n    }\n  }\n\n  static class Lower extends Low {}\n}\n";
+    r.write("core/src/main/java/shop/Base.java", text);
+    r.commit();
+    r.write("core/src/main/java/shop/Base.java", &text.replace("  Base() {}", "  Base(int n) {}"));
+    let t = r.check();
+    let said = section(&t, "CALLS THAT DO NOT FIT");
+    assert!(["2 places", "Base.java:6:", "Base.java:9:", "`super()` is implied"].iter().all(|w| said.contains(w)), "{t}");
+    r.write("core/src/main/java/shop/Base.java", &text.replace("  Base() {}", "  Base() {}\n\n  Base(int n) {}"));
+    assert!(!r.check().contains("FIT"));
+}
+
+#[test]
 fn java_functions_that_never_end() {
     let text = "package shop;\n\nimport java.util.function.Supplier;\n\nclass Tries {\n  static int of(Supplier<Integer> s) {\n    return 1;\n  }\n\n  static int of(Runnable a, int b) {\n    return 2;\n  }\n\n  int run(int i) {\n    return of(() -> {\n      switch (i) {\n        case 0:\n          throw new IllegalStateException();\n        default:\n          throw new IllegalArgumentException();\n      }\n    });\n  }\n}\n";
     let r = Repo::with(JAVA);

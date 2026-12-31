@@ -486,6 +486,15 @@ impl<'s> Java<'s> {
             self.r.keep(t);
         }
         self.with(def, |j| j.function(n, f, body));
+        // Newer versions of Java let other things come before `super(..)`, which is not read as such.
+        let first = |b: Node| children(b).iter().any(|c| c.kind() == "explicit_constructor_invocation");
+        let later = |b: &Node| !first(*b) && ["super(", "this(", "super ("].iter().any(|w| self.r.say(*b).contains(w));
+        if body.filter(later).is_some()
+            && let Some(scope) = self.r.n.scopes.iter().rposition(|s| s.fun == Some(f))
+        {
+            let on = self.r.ex(E::Super(scope as u32));
+            self.r.ex(E::Call(on, [].into(), [].into()));
+        }
     }
 
     fn params(&mut self, ps: Node, f: Ix) {
@@ -1007,6 +1016,7 @@ impl<'s> Java<'s> {
             }
             "lambda_expression" => {
                 let f = self.r.fun(nm("(lambda)"), None);
+                self.r.n.funs[f as usize].line = n.start_position().row as u32 + 1;
                 let scope = Scope { fun: Some(f), ..self.r.at() };
                 self.inside(scope, |j| {
                     j.r_block(|j| {

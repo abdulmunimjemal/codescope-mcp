@@ -222,6 +222,24 @@ fn debug(a: &[String]) -> Result<String, String> {
             return Ok(change::audit(&p).iter().map(|l| format!("{l}\n")).collect());
         }
         (Some("--find"), Some(file)) => return find_debug(&p, file, &a[3..]),
+        (Some("--units"), _) => {
+            // What each C# unit is compiled with, and what is not known of that.
+            let all = p.files.iter().filter_map(|f| Some((&f.path, f.facts.nom.as_ref()?.unit.as_ref()?)));
+            let line = |(path, u): (&String, &codescope::nom::Unit)| {
+                format!(
+                    "{path} known={} old={} loose={} libs={} blind={} sees: {} lost: {} adds: {}\n",
+                    u.known,
+                    u.old,
+                    u.loose,
+                    u.libs.len(),
+                    u.blind,
+                    u.sees.as_ref().map_or("?".into(), |s| s.join(" ")),
+                    u.lost.join(" "),
+                    u.adds.join(" ")
+                )
+            };
+            return Ok(all.map(line).collect());
+        }
         (Some("--reach"), _) => return Ok(reach(&p)),
         (Some("--dump"), Some(file)) => std::fs::write(file, dump(&p)).map_err(|e| e.to_string())?,
         _ => {}
