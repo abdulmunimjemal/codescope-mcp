@@ -822,11 +822,12 @@ fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
         let _ = writeln!(out, "  {n} {how}: {}", some(&of, if all { usize::MAX } else { 3 }));
     }
     if tests.len() <= 12 && !tests.is_empty() {
-        let (go, rest): (Vec<_>, Vec<_>) = tests.iter().partition(|h| g.facts(h.file).go);
+        let (java, rest): (Vec<_>, Vec<_>) = tests.iter().partition(|h| g.path(h.file).ends_with(".java"));
+        let (go, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).go);
         let (py, js): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).py);
         let js: Vec<&str> = js.iter().map(|h| g.path(h.file)).collect();
         let cmds = [command(&g.p.root, &js), (!py.is_empty()).then(|| pytest(g, &py))];
-        cmds.into_iter().flatten().chain(go_test(g, &go)).for_each(|c| {
+        cmds.into_iter().flatten().chain(go_test(g, &go)).chain(java_test(g, &java)).for_each(|c| {
             let _ = writeln!(out, "  {c}");
         });
     }
@@ -894,20 +895,65 @@ fn pytest(g: &Graph, tests: &[&crate::change::TestHit]) -> String {
     out
 }
 
-/// One `go test` for each module, by test name when they are few.
-fn go_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
-    let mut by_module: std::collections::BTreeMap<String, Vec<&crate::change::TestHit>> = Default::default();
+type Modules<'a> = std::collections::BTreeMap<String, Vec<&'a crate::change::TestHit>>;
+
+/// The nearest folder above each test with one of these files in it.
+fn by_module<'a>(g: &Graph, tests: &[&'a crate::change::TestHit], marks: &[&str]) -> Modules<'a> {
+    let mut out = Modules::default();
     for h in tests {
         let mut dir = Path::new(g.path(h.file)).parent().unwrap_or(Path::new(""));
-        while !g.p.root.join(dir).join("go.mod").exists()
+        while !marks.iter().any(|m| g.p.root.join(dir).join(m).exists())
             && let Some(up) = dir.parent()
         {
             dir = up;
         }
-        by_module.entry(dir.to_string_lossy().into()).or_default().push(h);
+        out.entry(dir.to_string_lossy().replace('\\', "/")).or_default().push(h);
     }
+    out
+}
+
+/// One run of Maven or Gradle for each module, by test name when they are few.
+fn java_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
+    let has = |n: &str| g.p.root.join(n).exists();
+    let class = |h: &crate::change::TestHit| {
+        let p = g.path(h.file);
+        p.rsplit_once('/').map_or(p, |(_, n)| n).trim_end_matches(".java").to_string()
+    };
+    let few = |h: &crate::change::TestHit| !h.names.is_empty() && h.names.len() <= 4;
+    let gradle = ["build.gradle", "build.gradle.kts"];
+    if has("pom.xml") {
+        let run = if has("mvnw") { "./mvnw" } else { "mvn" };
+        let each = by_module(g, tests, &["pom.xml"]).into_iter();
+        let each = each.map(|(module, hs)| {
+            let of = |h: &&crate::change::TestHit| {
+                if few(h) { format!("{}#{}", class(h), h.names.join("+")) } else { class(h) }
+            };
+            let names = hs.iter().map(of).collect::<Vec<_>>().join(",");
+            // Those it needs are built too, and have no such test.
+            let only = format!(" -pl {module} -am -Dsurefire.failIfNoSpecifiedTests=false");
+            format!("{run} test{} -Dtest='{names}'", if module.is_empty() { "" } else { &only })
+        });
+        return each.collect();
+    }
+    if !gradle.iter().any(|n| has(n)) && !has("settings.gradle") && !has("settings.gradle.kts") {
+        return vec![];
+    }
+    let run = if has("gradlew") { "./gradlew" } else { "gradle" };
+    let each = by_module(g, tests, &gradle).into_iter().map(|(module, hs)| {
+        let of = |h: &&crate::change::TestHit| {
+            let c = class(h);
+            if few(h) { h.names.iter().map(|n| format!(" --tests '{c}.{n}'")).collect() } else { format!(" --tests '{c}'") }
+        };
+        let at = if module.is_empty() { "test".into() } else { format!(":{}:test", module.replace('/', ":")) };
+        format!("{run} {at}{}", hs.iter().map(of).collect::<String>())
+    });
+    each.collect()
+}
+
+/// One `go test` for each module, by test name when they are few.
+fn go_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
     let mut out = vec![];
-    for (module, hs) in by_module {
+    for (module, hs) in by_module(g, tests, &["go.mod"]) {
         let mut dirs: Vec<String> = hs
             .iter()
             .map(|h| {

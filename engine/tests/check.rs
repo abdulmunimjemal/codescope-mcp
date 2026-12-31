@@ -1688,3 +1688,53 @@ fn line_endings_are_not_a_change() {
     assert_eq!(c.changed.len(), 1, "one renamed");
     assert!(!c.broken.is_empty(), "its uses are found");
 }
+
+const JAVA: &[(&str, &str)] = &[
+    ("pom.xml", "<project/>"),
+    ("core/pom.xml", "<project/>"),
+    (
+        "core/src/main/java/shop/Store.java",
+        "package shop;\n\nimport java.util.List;\n\npublic interface Store<T> {\n  T find(String id);\n  List<T> all();\n}\n",
+    ),
+    (
+        "core/src/main/java/shop/Orders.java",
+        "package shop;\n\nimport java.util.ArrayList;\nimport java.util.List;\n\npublic class Orders implements Store<Order> {\n  private final List<Order> held = new ArrayList<>();\n\n  @Override\n  public Order find(String id) {\n    return held.stream().filter(o -> o.id().equals(id)).findFirst().orElse(null);\n  }\n\n  @Override\n  public List<Order> all() {\n    return held;\n  }\n\n  public void add(Order o) {\n    held.add(o);\n  }\n}\n",
+    ),
+    ("core/src/main/java/shop/Paid.java", "package shop;\n\npublic class Paid extends Orders {\n}\n"),
+    ("core/src/main/java/shop/Order.java", "package shop;\n\npublic record Order(String id, int cents) {\n}\n"),
+    (
+        "core/src/test/java/shop/OrdersTest.java",
+        "package shop;\n\nimport org.junit.jupiter.api.Test;\n\nclass OrdersTest {\n  @Test\n  void finds() {\n    Orders o = new Orders();\n    o.add(new Order(\"a\", 5));\n    var first = o.find(\"a\");\n    System.out.println(first.cents());\n  }\n}\n",
+    ),
+];
+
+#[test]
+fn java_is_followed_through_generics_and_lambdas() {
+    let r = Repo::with(JAVA);
+    assert!(!r.check().contains("BROKEN"), "{}", r.check());
+    r.write("core/src/main/java/shop/Order.java", &JAVA[5].1.replace("String id", "String key").replace("int cents", "int cents, int tax"));
+    let t = r.check();
+    assert!(section(&t, "BROKEN").contains("Orders.java:11"), "the parameter of a lambda: {t}");
+    assert!(section(&t, "CALLS THAT DO NOT FIT").contains("OrdersTest.java:9"), "a record is made as it is written: {t}");
+    let run = "mvn test -pl core -am -Dsurefire.failIfNoSpecifiedTests=false -Dtest='OrdersTest#finds'";
+    assert!(t.contains(run), "{t}");
+}
+
+#[test]
+fn java_contracts() {
+    let r = Repo::with(JAVA);
+    r.write("core/src/main/java/shop/Store.java", &JAVA[2].1.replace("List<T> all();", "List<T> every();"));
+    let t = r.check();
+    assert!(t.contains("core/src/main/java/shop/Orders.java:6"), "lacks what is asked now: {t}");
+    assert!(!t.contains("Paid.java"), "said once, where the compiler says it: {t}");
+    assert!(section(&t, "OVERRIDES NOTHING").contains("Orders.java:14"), "{t}");
+}
+
+#[test]
+fn java_functions_that_never_end() {
+    let text = "package shop;\n\nimport java.util.function.Supplier;\n\nclass Tries {\n  static int of(Supplier<Integer> s) {\n    return 1;\n  }\n\n  static int of(Runnable a, int b) {\n    return 2;\n  }\n\n  int run(int i) {\n    return of(() -> {\n      switch (i) {\n        case 0:\n          throw new IllegalStateException();\n        default:\n          throw new IllegalArgumentException();\n      }\n    });\n  }\n}\n";
+    let r = Repo::with(JAVA);
+    r.write("core/src/main/java/shop/Tries.java", text);
+    let t = r.check();
+    assert!(!t.contains("DO NOT FIT"), "{t}");
+}
