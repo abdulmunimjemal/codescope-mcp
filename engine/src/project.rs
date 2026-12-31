@@ -213,10 +213,29 @@ fn is_output(p: &Path) -> bool {
     }
 }
 
+/// Why a source file was not read with the rest.
+pub fn why_not(root: &Path, p: &str) -> &'static str {
+    let path = Path::new(p);
+    let is_dir_noise = |a: &Path| a.file_name().is_some_and(|n| is_noise(&n.to_string_lossy()));
+    match std::fs::metadata(root.join(p)) {
+        Ok(m) if !m.is_file() => "not a plain file",
+        Ok(_) if is_output(path) || path.ancestors().skip(1).any(is_dir_noise) => "in a folder for built or installed code",
+        Ok(m) if m.len() > MAX_BYTES => "over 2 MB",
+        Ok(_) if std::fs::symlink_metadata(root.join(p)).is_ok_and(|m| m.is_symlink()) => "a link",
+        _ => "unreadable",
+    }
+}
+
 fn is_typescript(p: &Path) -> bool {
     let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
     [".ts", ".tsx", ".mts", ".cts", ".vue", ".svelte", ".astro"].iter().any(|e| n.ends_with(e))
         && ![".d.ts", ".d.mts", ".d.cts"].iter().any(|e| n.ends_with(e))
+}
+
+/// If so, ignore rules from above the repository say nothing about it: a home folder
+/// kept in git often ignores everything. Without git every rule found counts.
+pub fn in_git(root: &Path) -> bool {
+    root.ancestors().any(|a| a.join(".git").exists())
 }
 
 fn walk(root: &Path) -> (Vec<PathBuf>, Left) {
@@ -227,7 +246,7 @@ fn walk(root: &Path) -> (Vec<PathBuf>, Left) {
     });
     ignore::WalkBuilder::new(root)
         .hidden(false)
-        .require_git(false)
+        .require_git(in_git(root))
         .filter_entry(|e| {
             !(e.file_type().is_some_and(|t| t.is_dir())
                 && e.depth() > 0
@@ -412,6 +431,33 @@ pub fn read(root: &Path, cache: Option<&Cache>, times: &mut Times) -> (Vec<Parse
 
 pub fn parse_text(path: &str, text: &str) -> Parsed {
     Parsed { path: path.to_string(), facts: roomy().install(|| Arc::new(extract(path, text).fit())) }
+}
+
+/// A file named the way a shell in `here` names it, as the project names it. The rest
+/// of a question (`:name`, `:12`) stays, and so does what is no file.
+pub fn from_here(root: &Path, here: &Path, what: &str) -> String {
+    let real = |p: &Path| crate::disk::canonical(p).ok().filter(|p| p.is_file());
+    let Some(top) = crate::disk::canonical(root).ok() else { return what.into() };
+    let one = |w: &str| {
+        let (file, rest) = match w.rsplit_once(':') {
+            Some((f, _)) if !f.is_empty() && !w[f.len() + 1..].contains(['/', '\\']) => (f, &w[f.len()..]),
+            _ => (w, ""),
+        };
+        let p = Path::new(file);
+        let dotted = file.starts_with("./") || file.starts_with("../");
+        // Answers name files from the top, so that comes first.
+        if !file.contains(['/', '\\', '.']) || !dotted && !p.is_absolute() && root.join(p).is_file() {
+            return w.to_string();
+        }
+        let found = real(&here.join(p)).and_then(|f| Some(rel(&top, f.strip_prefix(&top).ok()?)));
+        found.map_or(w.to_string(), |f| f + rest)
+    };
+    what.split_inclusive([',', ' '])
+        .map(|w| {
+            let bare = w.trim_end_matches([',', ' ']);
+            one(bare) + &w[bare.len()..]
+        })
+        .collect()
 }
 
 /// Is this a file the engine can read?

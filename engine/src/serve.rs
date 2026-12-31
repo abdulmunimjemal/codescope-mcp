@@ -51,14 +51,17 @@ pub fn ask(args: &Value, dir: &Path, cache: &Cache) -> Result<String, String> {
     if !dir.is_dir() {
         return Err(format!("no such directory: {}", dir.display()));
     }
-    let root = git::toplevel(&dir).unwrap_or(dir);
+    let root = git::toplevel(&dir).unwrap_or(dir.clone());
     let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
-    let what = || text("what").ok_or("`what` is needed: a name, Owner.name, file:name or file:line".to_string());
+    let what = || match text("what") {
+        Some(w) => Ok(crate::project::from_here(&root, &dir, w)),
+        None => Err("`what` is needed: a name, Owner.name, file:name or file:line".to_string()),
+    };
     match text("do") {
         Some("check") => Ok(answer::check(&change::check(&root, text("base"), Some(cache))?, all)),
-        Some("uses") => what().map(|w| answer::uses_of(&load(&root, Some(cache)), w, all)),
-        Some("show") => what().map(|w| answer::show(&load(&root, Some(cache)), w, all)),
-        Some("tests") => what().map(|w| answer::tests_of(&load(&root, Some(cache)), w, all)),
+        Some("uses") => what().map(|w| answer::uses_of(&load(&root, Some(cache)), &w, all)),
+        Some("show") => what().map(|w| answer::show(&load(&root, Some(cache)), &w, all)),
+        Some("tests") => what().map(|w| answer::tests_of(&load(&root, Some(cache)), &w, all)),
         Some(o) => Err(format!("`do` is check, uses, show or tests, not `{o}`")),
         None => Err("`do` is needed: check, uses, show or tests".into()),
     }
@@ -134,13 +137,23 @@ pub fn serve(dir: PathBuf) {
                 r
             }
             Ok(msg) => {
-                // No id: a notification, which gets no reply. No method: a reply to us.
-                let Some(id) = msg.get("id").filter(|_| msg.get("method").is_some()) else {
+                // A reply to something we never asked.
+                if msg.get("result").is_some() || msg.get("error").is_some() {
                     continue;
-                };
-                let mut r = answer_to(&msg, &dir, &cache);
-                r["id"] = id.clone();
-                r
+                }
+                let id = msg.get("id");
+                if !msg["method"].is_string() {
+                    let mut r = error(-32600, "Invalid Request: a message is an object with a `method`");
+                    r["id"] = id.filter(|i| i.is_string() || i.is_number()).cloned().unwrap_or_default();
+                    r
+                } else if let Some(id) = id {
+                    let mut r = answer_to(&msg, &dir, &cache);
+                    r["id"] = id.clone();
+                    r
+                } else {
+                    // A notification, which gets no reply.
+                    continue;
+                }
             }
         };
         let mut r = reply;

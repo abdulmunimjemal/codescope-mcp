@@ -141,6 +141,10 @@ pub struct Check {
     pub unsure: Vec<(Gid, Vec<(u32, u32)>)>,
     /// Changed files this engine cannot read.
     pub unread: Vec<String>,
+    /// Changed files it could read and did not, and why.
+    pub skipped: Vec<(String, &'static str)>,
+    /// Files staged with other contents than those on disk, which are what was read.
+    pub staged: Vec<String>,
     /// Changed files that do not parse: file, line, what is wrong. The project is
     /// linked with the version before.
     pub syntax: Vec<(String, u32, Str)>,
@@ -287,18 +291,40 @@ struct Pair<'a> {
     change: &'a FileChange,
 }
 
+/// Does this file, which is no source, decide what the sources mean?
+fn says(p: &str) -> bool {
+    let name = p.rsplit('/').next().unwrap_or(p);
+    [".json", ".csproj", ".props", ".targets"].iter().any(|e| p.ends_with(e))
+        || matches!(name, "go.mod" | "go.work")
+        || crate::nom::depends::says(name)
+}
+
+/// Can an answer change when this file does?
+pub fn matters(p: &str) -> bool {
+    supported(p) || says(p)
+}
+
 pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<Check, String> {
     let fresh = Cache::default();
     let cache = cache.unwrap_or(&fresh);
     let root = crate::disk::canonical(root).map_err(|e| e.to_string())?;
     if !git::has_head(&root) {
-        return Err("no git commit here to compare with".into());
+        return Err(match git::toplevel(&root) {
+            Some(_) => "There is no commit here yet, and `check` compares with one. Commit first (`git add -A`, `git commit`), then edit and check.\n\
+                        `uses`, `show` and `tests NAME` work without a commit."
+                .into(),
+            None => format!(
+                "{} is not in a git repository, and `check` compares with the last commit.\n`uses`, `show` and `tests NAME` work without git.",
+                root.display()
+            ),
+        });
     }
     let (mut label, mut commit) = match base {
         Some(b) => (b.to_string(), git::base(&root, b)?),
         None => ("the last commit".to_string(), "HEAD".to_string()),
     };
-    let (read_now, changes) = std::thread::scope(|s| {
+    let (read_now, changes, staged) = std::thread::scope(|s| {
+        let staged = s.spawn(|| if base.is_none() { git::staged(&root) } else { vec![] });
         let c = s.spawn(|| {
             let mut c = git::changes(&root, &commit)?;
             // A clean tree on a branch: the change is the branch.
@@ -314,7 +340,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         });
         let mut times = Times::default();
         let (files, left) = read(&root, Some(cache), &mut times);
-        (((files, left), times), c.join().expect("git thread"))
+        (((files, left), times), c.join().expect("git thread"), staged.join().expect("git thread"))
     });
     let mut changes = changes?;
     let ((mut files, left), times) = read_now;
@@ -322,12 +348,6 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
 
     // The project's folder as it was, for what is looked up there and not in the sources.
     let mut was: FxHashMap<std::path::PathBuf, Option<Vec<u8>>> = FxHashMap::default();
-    let says = |p: &str| {
-        let name = p.rsplit('/').next().unwrap_or(p);
-        [".json", ".csproj", ".props", ".targets"].iter().any(|e| p.ends_with(e))
-            || matches!(name, "go.mod" | "go.work")
-            || crate::nom::depends::says(name)
-    };
     let configs: Vec<&str> = changes.iter().filter_map(|c| c.old.as_deref()).filter(|p| says(p)).collect();
     let texts = git::show(&root, &commit, &configs)?;
     for c in &changes {
@@ -350,7 +370,12 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     });
     // A file the project scan leaves out (ignored, generated, too big) is left out here too.
     let known: FxHashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
-    changes.retain(|c| c.new.as_deref().is_none_or(|p| known.contains(p)));
+    let mut skipped: Vec<(String, &'static str)> = vec![];
+    changes.retain(|c| {
+        let Some(p) = c.new.as_deref().filter(|p| !known.contains(p)) else { return true };
+        skipped.push((p.to_string(), crate::project::why_not(&root, p)));
+        false
+    });
 
     let old_paths: Vec<&str> = changes.iter().filter_map(|c| c.old.as_deref()).collect();
     let old_texts: FxHashMap<&str, String> =
@@ -461,6 +486,8 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         loading_tests,
         unsure,
         unread,
+        skipped,
+        staged: staged.into_iter().filter(|p| supported(p)).collect(),
         syntax,
         files_changed,
         moved_files,

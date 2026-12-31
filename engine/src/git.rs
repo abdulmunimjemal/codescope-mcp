@@ -59,13 +59,115 @@ pub fn base(root: &Path, name: &str) -> Result<String, String> {
     if name.starts_with('-') {
         return Err(format!("not a commit: {name}"));
     }
-    line(root, &["merge-base", "HEAD", name])
-        .or_else(|| line(root, &["rev-parse", "--verify", "--quiet", &format!("{name}^{{commit}}")]))
-        .ok_or_else(|| format!("git does not know `{name}`"))
+    if let Some(c) = line(root, &["merge-base", "HEAD", name]) {
+        return Ok(c);
+    }
+    let shallow = line(root, &["rev-parse", "--is-shallow-repository"]).as_deref() == Some("true");
+    let tip = line(root, &["rev-parse", "--verify", "--quiet", &format!("{name}^{{commit}}")]);
+    // A merge says what it merged, even where the history is cut off below it.
+    let head = git(root, &["cat-file", "commit", "HEAD"]).unwrap_or_default();
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let parents: Vec<&str> = head.lines().take_while(|l| !l.is_empty()).filter_map(|l| l.strip_prefix("parent ")).collect();
+    match tip {
+        Some(t) if parents.len() > 1 && parents.contains(&t.as_str()) => return Ok(t),
+        // Not the tip: what others did there since would look as if undone here.
+        Some(t) if !shallow => return Ok(t),
+        _ => {}
+    }
+    // GitHub checks a pull request out as its merge into the branch it is for.
+    let short = name.strip_prefix("origin/").unwrap_or(name);
+    if tip.is_none()
+        && parents.len() == 2
+        && std::env::var("GITHUB_BASE_REF").is_ok_and(|b| b == short)
+        && let Some(c) = line(root, &["rev-parse", "--verify", "--quiet", "HEAD^1^{commit}"])
+    {
+        return Ok(c);
+    }
+    let what = match tip {
+        Some(_) => format!("cannot tell where this branch left `{name}`"),
+        None => format!("git does not know `{name}`"),
+    };
+    let known = line(root, &["remote"]).is_some_and(|r| r.lines().any(|r| name.starts_with(&format!("{r}/"))));
+    Err(match (shallow, known) {
+        (true, _) => format!(
+            "{what}: this is a shallow clone, without the older commits.\n\
+             In GitHub Actions give `actions/checkout` the setting `fetch-depth: 0`. Elsewhere run:\n  \
+             git fetch --unshallow origin +refs/heads/{short}:refs/remotes/origin/{short}"
+        ),
+        (_, true) => format!("{what}. Fetch it first:\n  git fetch origin +refs/heads/{short}:refs/remotes/origin/{short}"),
+        _ => what,
+    })
 }
 
 pub fn has_head(root: &Path) -> bool {
     line(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_some()
+}
+
+/// What git says of the working tree, told apart by one number.
+pub struct State {
+    pub mark: u64,
+    /// The last commit.
+    pub head: String,
+    /// No file that matters differs from the last commit.
+    pub clean: bool,
+}
+
+/// The files that differ from the last commit: a cheap look, which reads none of them.
+/// `None` without a commit.
+pub fn state(root: &Path, matters: impl Fn(&str) -> bool) -> Option<State> {
+    use std::hash::{Hash, Hasher};
+    let out = git(
+        root,
+        &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all", "--", "."],
+    );
+    let out = out.ok()?;
+    let mut h = std::hash::DefaultHasher::new();
+    let (mut clean, mut last) = (true, String::new());
+    for l in String::from_utf8_lossy(&out).split('\0') {
+        if let Some(head) = l.strip_prefix("# branch.oid ") {
+            if head == "(initial)" {
+                return None;
+            }
+            last = head.into();
+            last.hash(&mut h);
+        }
+        let path = match l.get(..2) {
+            Some("? ") => l.get(2..),
+            Some("1 ") => l.splitn(9, ' ').nth(8),
+            Some("u ") => l.splitn(11, ' ').nth(10),
+            _ => None,
+        };
+        let Some(path) = path.filter(|p| matters(p)) else { continue };
+        clean = false;
+        path.hash(&mut h);
+        if let Ok(m) = std::fs::metadata(root.join(path)) {
+            m.len().hash(&mut h);
+            m.modified().ok().hash(&mut h);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                (m.ino(), m.ctime(), m.ctime_nsec()).hash(&mut h);
+            }
+        }
+    }
+    Some(State { mark: h.finish(), head: last, clean })
+}
+
+/// Were commits made here all that happened to the branch since `from` was its last one?
+pub fn only_commits(root: &Path, from: &str) -> bool {
+    let Some(log) = line(root, &["reflog", "-n", "60", "--format=%H %gs", "HEAD"]) else { return false };
+    let mut steps = log.lines().take_while(|l| !l.starts_with(from));
+    let made = steps.all(|l| l.split_once(' ').is_some_and(|(_, s)| s.starts_with("commit") && !s.starts_with("commit (merge)")));
+    made && log.lines().any(|l| l.starts_with(from)) && line(root, &["merge-base", "HEAD", from]).as_deref() == Some(from)
+}
+
+/// Files of which something else is staged than is on disk now, so that a commit
+/// takes what nobody looked at.
+pub fn staged(root: &Path) -> Vec<String> {
+    let out = git(root, &["status", "--porcelain=v2", "-z", "--untracked-files=no", "--no-renames", "--ignore-submodules=all", "--", "."]);
+    let out = out.unwrap_or_default();
+    let both = |l: &&str| l.starts_with("1 ") && l.as_bytes().get(2..4).is_some_and(|b| !b.contains(&b'.'));
+    String::from_utf8_lossy(&out).split('\0').filter(both).filter_map(|l| l.splitn(9, ' ').nth(8)).map(str::to_string).collect()
 }
 
 /// Does an ignore rule cover this file, which is not there? Then a tool makes it.

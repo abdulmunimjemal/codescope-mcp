@@ -6,7 +6,7 @@ use crate::facts::*;
 use crate::graph::{Graph, Node};
 use crate::link::Gid;
 use crate::project::Project;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::path::Path;
@@ -66,7 +66,9 @@ struct Uses {
 
 /// Proven uses, without imports and re-exports, one per line of code.
 fn uses(g: &Graph, d: Gid) -> Uses {
-    let mut all: Vec<_> = g.uses(d).filter(|u| !matches!(g.rf(*u).kind, RefKind::Import | RefKind::Export)).collect();
+    // `res.send = function () {}` makes it, and is no use of it.
+    let itself = |u: &(u32, u32)| u.0 == d.file && g.rf(*u).pos == g.def(d).name_pos;
+    let mut all: Vec<_> = g.uses(d).filter(|u| !matches!(g.rf(*u).kind, RefKind::Import | RefKind::Export) && !itself(u)).collect();
     all.sort_by_key(|u| (g.is_test(u.0), u.0, g.rf(*u).pos));
     all.dedup_by_key(|u| (u.0, g.rf(*u).line));
     let mut files: Vec<u32> = all.iter().map(|u| u.0).collect();
@@ -85,7 +87,8 @@ fn list(out: &mut String, g: &Graph, t: &Texts, refs: &[(u32, u32)], limit: usiz
         }
         let rf = g.rf((f, r));
         let inside = match g.user((f, r)) {
-            Node::Def(d) if g.def(d).kind != Kind::Test => format!("  in {}", g.title(d)),
+            // A test that is a function has a name; the others have a sentence.
+            Node::Def(d) if g.def(d).kind != Kind::Test || !g.def(d).funcs.is_empty() || g.facts(f).py => format!("  in {}", g.title(d)),
             _ => String::new(),
         };
         let _ = writeln!(out, "    {}: {}{inside}", rf.line, t.line(f, rf.line, 110));
@@ -111,20 +114,20 @@ fn list(out: &mut String, g: &Graph, t: &Texts, refs: &[(u32, u32)], limit: usiz
 }
 
 /// What could make an answer incomplete, in one line, or nothing.
-fn blind_spots(p: &Project) -> String {
+fn blind_spots(p: &Project, told: &[(String, &str)]) -> String {
     let bad: Vec<&str> = p.own().iter().filter(|f| f.facts.panicked).map(|f| f.path.as_str()).collect();
     let mut s = String::new();
     if !bad.is_empty() {
         let _ = writeln!(s, "Not read, syntax errors: {}", some(&bad, 5));
     }
-    if !p.left.skipped.is_empty() {
-        let v: Vec<&str> = p.left.skipped.iter().map(|s| s.as_str()).collect();
+    let v: Vec<&str> = p.left.skipped.iter().map(|s| s.as_str()).filter(|s| !told.iter().any(|t| t.0 == **s)).collect();
+    if !v.is_empty() {
         let _ = writeln!(s, "Not read, too large or unreadable: {}", some(&v, 5));
     }
     s
 }
 
-/// `38 Rust and 4 Vue files`
+/// `38 Rust, 4 Ruby`
 fn foreign(p: &Project) -> String {
     let mut by: Vec<(usize, &str)> = vec![];
     for (_, l) in &p.left.foreign {
@@ -134,13 +137,7 @@ fn foreign(p: &Project) -> String {
         }
     }
     by.sort_unstable_by(|a, b| b.cmp(a));
-    let parts: Vec<String> = by.iter().map(|(n, l)| format!("{n} {l}")).collect();
-    let files = if p.left.foreign.len() == 1 { "file" } else { "files" };
-    match parts.split_last() {
-        Some((last, [])) => format!("{last} {files}"),
-        Some((last, rest)) => format!("{} and {last} {files}", rest.join(", ")),
-        None => String::new(),
-    }
+    by.iter().map(|(n, l)| format!("{n} {l}")).collect::<Vec<_>>().join(", ")
 }
 
 /// What files in other languages say about these names. They are searched, not understood.
@@ -166,12 +163,12 @@ fn unseen(p: &Project, names: &[&str], about: &str, limit: usize) -> String {
             out
         })
         .collect();
-    let mut s = format!("Not read: {}, ", foreign(p));
+    let mut s = format!("Files this tool cannot read ({}) were searched as plain text: ", foreign(p));
     if hits.is_empty() {
-        let _ = writeln!(s, "and {about} is not named in them.");
+        let _ = writeln!(s, "no mention of {about}.");
         return s;
     }
-    let _ = writeln!(s, "which name {about} here:");
+    let _ = writeln!(s, "mentions of {about}:");
     hits.iter().take(limit).for_each(|h| s += &format!("{h}\n"));
     if hits.len() > limit {
         let _ = writeln!(s, "  … {} more lines", hits.len() - limit);
@@ -187,9 +184,16 @@ fn some(v: &[&str], n: usize) -> String {
     s
 }
 
+const NOTHING: &str = "Nothing named `";
+
+/// Did this answer find nothing of a name it was asked for?
+pub fn is_missing(answer: &str) -> bool {
+    answer.lines().any(|l| l.starts_with(NOTHING))
+}
+
 fn not_found(g: &Graph, what: &str) -> String {
     let near = g.similar(what);
-    let mut s = format!("Nothing named `{what}` is defined in the {} read.", plural(g.p.own().len(), "file"));
+    let mut s = format!("{NOTHING}{what}` is defined in the {} read.", plural(g.p.own().len(), "file"));
     if !near.is_empty() {
         let _ = write!(s, " Close: {}.", near.join(", "));
     }
@@ -209,7 +213,7 @@ fn mentions(p: &Project, word: &str, skip: Option<(&str, u32)>) -> Vec<String> {
     let mut out = vec![];
     let walk = ignore::WalkBuilder::new(&p.root)
         .hidden(false)
-        .require_git(false)
+        .require_git(crate::project::in_git(&p.root))
         .filter_entry(|e| !crate::project::is_noise(&e.file_name().to_string_lossy()))
         .build();
     for e in walk.flatten() {
@@ -292,7 +296,7 @@ pub fn uses_of(p: &Project, what: &str, all: bool) -> String {
     }
     let names: Vec<&str> = found.iter().map(|d| &*g.def(*d).name).take(1).collect();
     out += &unseen(p, &names, &format!("`{}`", names[0]), if all { usize::MAX } else { 6 });
-    out + &blind_spots(p)
+    out + &blind_spots(p, &[])
 }
 
 /// "No uses" is three different answers. Say which.
@@ -469,10 +473,17 @@ impl Section<'_, '_> {
         self.groups.iter().map(|g| g.1.len()).sum()
     }
 
-    fn write(self, out: &mut String, title: &str) {
+    /// The program before its tests, and each line once under its heading.
+    fn write(mut self, out: &mut String, title: &str) {
         if self.groups.is_empty() {
             return;
         }
+        for (_, at) in &mut self.groups {
+            let mut seen = FxHashSet::default();
+            at.retain(|(at, note)| seen.insert((*at, note.clone())));
+            at.sort_by_key(|((f, _), _)| self.g.is_test(*f));
+        }
+        self.groups.sort_by_key(|(_, at)| at.iter().all(|((f, _), _)| self.g.is_test(*f)));
         let total = self.len();
         let _ = writeln!(out, "\n{title}: {}", plural(total, "place"));
         // Every group gets its share before any gets more.
@@ -596,10 +607,27 @@ pub fn check(c: &Check, all: bool) -> String {
     let (g, og) = (Graph::new(&c.now), Graph::new(&c.old));
     let (t, limit) = (Texts::new(&c.now), if all { usize::MAX } else { SHORT });
     let mut out = String::new();
-    if c.files_changed == 0 && c.unread.is_empty() {
-        return format!("Nothing changed since {}.\n", c.base);
+    let staged: Vec<&str> = c.staged.iter().map(String::as_str).collect();
+    if !staged.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nSTAGED IS NOT WHAT WAS CHECKED: {}. The files as they are now were read; a commit takes the staged version. `git add` them first.",
+            some(&staged, 8)
+        );
     }
-    let _ = writeln!(out, "Compared with {}: {} changed.", c.base, plural(c.files_changed, "source file"));
+    if c.files_changed == 0 && c.unread.is_empty() && c.skipped.is_empty() {
+        return format!("Nothing changed since {}.\n{out}", c.base);
+    }
+    let mut unread: Vec<String> = c.skipped.iter().take(8).map(|(p, why)| format!("{p} ({why})")).collect();
+    if c.skipped.len() > 8 {
+        unread.push(format!("{} more", c.skipped.len() - 8));
+    }
+    // It is said at the top, as nothing after it covers these files.
+    let unread = match unread.len() {
+        0 => String::new(),
+        _ => format!(" NOT READ, though changed: {}. What that breaks is not known.", unread.join(", ")),
+    };
+    out.insert_str(0, &format!("Compared with {}: {} changed.{unread}\n", c.base, plural(c.files_changed, "source file")));
     let more = |out: &mut String, n: usize| {
         if n > limit {
             let _ = writeln!(out, "  … {} more", n - limit);
@@ -615,6 +643,7 @@ pub fn check(c: &Check, all: bool) -> String {
     }
     let problems = problems(c, &g, &og, &t, limit);
     let count: usize = problems.iter().map(|p| p.1.len()).sum();
+    let told: FxHashSet<(u32, u32)> = problems.iter().flat_map(|p| &p.1.groups).flat_map(|g| g.1.iter().map(|x| x.0)).collect();
     for (title, s) in problems {
         s.write(&mut out, title);
     }
@@ -691,9 +720,15 @@ pub fn check(c: &Check, all: bool) -> String {
 
     out += &tests(c, &g, all);
 
-    if !c.unsure.is_empty() || !c.doubtful.is_empty() || c.broken.iter().any(|b| b.unsure) {
+    // What is broken for certain is not in doubt as well.
+    let open = |u: (u32, u32)| !told.contains(&(u.0, g.rf(u).line));
+    let doubtful: Vec<_> = c.doubtful.iter().filter(|d| open(d.0)).collect();
+    let v: Vec<_> = c.broken.iter().filter(|b| b.unsure && open(b.at)).collect();
+    let unsure = c.unsure.iter().map(|(d, at)| (d, at.iter().copied().filter(|u| open(*u)).collect::<Vec<_>>()));
+    let unsure: Vec<_> = unsure.filter(|(_, at)| !at.is_empty()).collect();
+    if !unsure.is_empty() || !doubtful.is_empty() || !v.is_empty() {
         let _ = writeln!(out, "\nCANNOT TELL");
-        for (u, n) in c.doubtful.iter().take(8) {
+        for (u, n) in doubtful.iter().take(8) {
             let line = g.rf(*u).line;
             let _ = writeln!(
                 out,
@@ -702,10 +737,9 @@ pub fn check(c: &Check, all: bool) -> String {
                 t.line(u.0, line, 80)
             );
         }
-        if c.doubtful.len() > 8 {
-            let _ = writeln!(out, "  … {} more like these", c.doubtful.len() - 8);
+        if doubtful.len() > 8 {
+            let _ = writeln!(out, "  … {} more like these", doubtful.len() - 8);
         }
-        let v: Vec<_> = c.broken.iter().filter(|b| b.unsure).collect();
         for b in v.iter().take(8) {
             let line = g.rf(b.at).line;
             let _ = writeln!(
@@ -724,22 +758,22 @@ pub fn check(c: &Check, all: bool) -> String {
         if v.len() > 8 {
             let _ = writeln!(out, "  … {} more like these", v.len() - 8);
         }
-        for (d, at) in c.unsure.iter().take(8) {
-            let gone = c.changed.iter().any(|x| x.what == What::Removed && x.def == *d);
+        for (d, at) in unsure.iter().take(8) {
+            let gone = c.changed.iter().any(|x| x.what == What::Removed && x.def == **d);
             let graph = if gone { &og } else { &g };
             let v: Vec<String> = at.iter().take(4).map(|u| format!("{}:{}", g.path(u.0), g.rf(*u).line)).collect();
             let _ = writeln!(
                 out,
                 "  {} of `.{}` on untyped values may be {}: {}{}",
                 plural(at.len(), "use"),
-                graph.def(*d).name,
-                graph.title(*d),
+                graph.def(**d).name,
+                graph.title(**d),
                 v.join(", "),
                 if at.len() > 4 { ", …" } else { "" }
             );
         }
-        if c.unsure.len() > 8 {
-            let _ = writeln!(out, "  … and the same for {} more", plural(c.unsure.len() - 8, "changed member"));
+        if unsure.len() > 8 {
+            let _ = writeln!(out, "  … and the same for {} more", plural(unsure.len() - 8, "changed member"));
         }
     }
     if !c.unread.is_empty() {
@@ -750,11 +784,11 @@ pub fn check(c: &Check, all: bool) -> String {
     let mut names: Vec<&str> = gone.map(|x| &*if x.what == What::Removed { &og } else { &g }.def(x.def).name).collect();
     names.sort_unstable();
     names.dedup();
-    let other = unseen(&c.now, &names, "something this changes or removes", if all { usize::MAX } else { 6 });
+    let other = unseen(&c.now, &names, "what changed", if all { usize::MAX } else { 6 });
     if !other.is_empty() {
         let _ = write!(out, "\n{other}");
     }
-    out + &blind_spots(&c.now)
+    out + &blind_spots(&c.now, &c.skipped)
 }
 
 /// The tests that can notice this change.
@@ -873,7 +907,7 @@ pub fn tests_of(p: &Project, what: &str, all: bool) -> String {
     if found.len() > 5 {
         let _ = writeln!(out, "… {} more definitions match `{what}`: use file:name", found.len() - 5);
     }
-    out + &blind_spots(p)
+    out + &blind_spots(p, &[])
 }
 
 /// The tests by name when they are few, else their files.
@@ -1160,6 +1194,8 @@ pub fn check_json(c: &Check) -> String {
         "loading_tests": c.loading_tests.iter().map(|f| g.path(*f)).collect::<Vec<_>>(),
         "syntax_errors": c.syntax.iter().map(|(f, l, w)| json!({ "file": f, "line": l, "message": **w })).collect::<Vec<_>>(),
         "not_analysed": c.unread,
+        "not_read": c.skipped.iter().map(|(p, why)| json!({ "file": p, "why": why })).collect::<Vec<_>>(),
+        "staged_differs": c.staged,
     })
     .to_string()
         + "\n"

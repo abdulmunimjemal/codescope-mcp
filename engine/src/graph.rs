@@ -206,6 +206,15 @@ impl<'p> Graph<'p> {
                 break;
             }
         }
+        // A class and its constructors are of one name, and the class is meant.
+        if best.len() > 1 && parts.len() == 1 {
+            let classes: FxHashSet<Gid> = best.iter().copied().filter(|g| self.def(*g).kind == Kind::Class).collect();
+            best.retain(|g| {
+                let d = self.def(*g);
+                let owner = d.owner.map(|def| Gid { file: g.file, def });
+                d.kind == Kind::Class || !owner.is_some_and(|o| classes.contains(&o) && self.def(o).name == d.name)
+            });
+        }
         // Module-level and exported things first, tests last.
         best.sort_by_key(|g| (self.is_test(g.file), !self.def(*g).exported, self.def(*g).parent.is_some(), *g));
         best
