@@ -6458,6 +6458,13 @@ impl<'g, 'a> Eval<'g, 'a> {
                     && let Some(t) = ts.iter().find(made)
                     && self.mentions(f, *t, tp, 0)
                 {
+                    // A list given for `T | AsyncIterable<T>` is most likely the `T`; what a
+                    // stream was made from is not kept, so another argument has to tell.
+                    let late = matches!(facts.tys[*t as usize], Ty::Global(G_ASYNC_ITERABLE | G_ASYNC_GENERATOR, _));
+                    if late && self.elem(v) != self.unknown && ts.iter().any(|t| bare(&t)) {
+                        self.vague = true;
+                        return None;
+                    }
                     return self.unify(f, *t, tp, v, d + 1);
                 }
                 // `(draft: T) => void | T`, given one that returns nothing, says nothing.

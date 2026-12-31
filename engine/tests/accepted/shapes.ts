@@ -76,3 +76,12 @@ use(boxed).label
 const own = { then(done: (n: number) => void) { done(1) } }
 declare const either: typeof own | Promise<number>
 either.then((n) => n, () => 0)
+
+type Row = { id: number }
+declare const answer: () => Row[]
+declare function derived<T extends object = {}>(
+  fn: (draft: T) => void | T | Promise<void | T> | AsyncIterable<void | T>,
+  seed: T,
+): T
+export const ids = derived(() => answer(), []).map((r) => r.id)
+export const more = derived(() => answer().map((r) => ({ id: r.id })), [] as Row[]).some((r) => r.id === 1)
