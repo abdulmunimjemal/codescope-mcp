@@ -460,7 +460,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         };
         let at = n.scopes[scope as usize].space;
         let space = &n.spaces[at as usize];
-        if space.imports.iter().any(|im| self.brings(im, path[0]))
+        if space.imports.iter().any(|im| self.brings(f, im, path[0]))
             || self.may_bring(f, at, path[0])
             || self.alias(f, scope, path[0]).is_some()
             || self.supplied(f, path[0])
@@ -491,14 +491,18 @@ impl<'w, 'g> Eval<'w, 'g> {
     }
 
     /// May this import bring along something called `n` that is not known?
-    fn brings(&self, im: &Import, n: Name) -> bool {
+    fn brings(&mut self, f: u32, im: &Import, n: Name) -> bool {
         match im.name {
             _ if self.w.lang.extends() => false,
             Some(m) => m == n && !im.members,
             None if im.members => false,
             None => {
-                let at = self.w.spaces.get(&key(&parts(&im.path)));
-                !at.is_some_and(|s| s.whole || s.types.values().flatten().all(|t| (t.0 as usize) < self.w.own))
+                let path = parts(&im.path);
+                match self.w.spaces.get(&key(&path)) {
+                    Some(s) => !s.whole && s.types.values().flatten().any(|t| (t.0 as usize) >= self.w.own),
+                    // `import a.Outer.*;` brings the types inside `Outer`.
+                    None => !self.at_path(f, &path).is_some_and(|o| self.w.is_full(o) && !self.typ(o).open && self.closed(o, n)),
+                }
             }
         }
     }
@@ -1054,7 +1058,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             return self.named_around(f, nom.scopes[scope as usize].space, n, called, open);
         }
         let space = &nom.spaces[nom.scopes[scope as usize].space as usize];
-        open |= space.imports.iter().any(|im| self.brings(im, n));
+        open |= space.imports.iter().any(|im| self.brings(f, im, n));
         let mut hits = vec![];
         for im in space.imports.iter().filter(|i| i.members && i.name.is_none_or(|m| m == n)) {
             let mut path = parts(&im.path);
