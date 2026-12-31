@@ -1,0 +1,3668 @@
+use core::prelude::rust_2024::*;
+pub use rcs::rc;
+mod macros {
+}
+mod raw_vec {
+use core::marker::{Destruct,PhantomData};
+use core::mem::{Alignment,ManuallyDrop,MaybeUninit,SizedTypeProperties,};
+use core::panic::UnwindSafe;
+use core::ptr::{self,NonNull};
+use core::{cmp,hint};
+use crate::alloc::handle_alloc_error;
+use crate::alloc::{Allocator,Global,Layout};
+use crate::boxed::Box;
+use crate::collections::TryReserveError;
+use crate::collections::TryReserveErrorKind::*;
+enum AllocInit{Uninitialized,Zeroed,}
+type Cap=core::num::niche_types::UsizeNoHighBit;
+struct RawVec<T,A:Allocator=Global>{}
+struct RawVecInner<A:Allocator=Global>{}
+}
+mod rcs {
+pub mod rc {
+use core::any::Any;
+use core::cell::{Cell,CloneFromCell};
+use core::clone::TrivialClone;
+use core::clone::{CloneToUninit,Share,UseCloned};
+use core::cmp::Ordering;
+use core::hash::{Hash,Hasher};
+use core::iter;
+use core::marker::{PhantomData,Unsize};
+use core::mem::{self,Alignment,ManuallyDrop};
+use core::num::NonZeroUsize;
+use core::ops::{CoerceUnsized,Deref,DerefMut,DerefPure,DispatchFromDyn,LegacyReceiver,};
+use core::ops::{Residual,Try};
+use core::panic::{RefUnwindSafe,UnwindSafe};
+use core::pin::Pin;
+use core::pin::PinSafePointer;
+use core::ptr::{self,NonNull,drop_in_place};
+use core::slice::from_raw_parts_mut;
+use core::{borrow,fmt,hint,intrinsics};
+use crate::alloc::handle_alloc_error;
+use crate::alloc::{AllocError,Allocator,AllocatorClone,AllocatorNightly,Global,Layout,StaticAllocator,};
+use crate::borrow::{Cow,ToOwned};
+use crate::boxed::Box;
+use crate::string::String;
+use crate::vec::Vec;
+struct RcInner<T: ?Sized>{}
+pub struct Rc<T: ?Sized,A:Allocator=Global>{}
+impl<T>Rc<T>{
+pub fn new(value:T)->Rc<T>;
+pub fn new_cyclic<F>(data_fn:F)->Rc<T>where F:FnOnce(&Weak<T>)->T;
+pub fn new_uninit()->Rc<mem::MaybeUninit<T>>;
+pub fn new_zeroed()->Rc<mem::MaybeUninit<T>>;
+pub fn try_new(value:T)->Result<Rc<T>,AllocError>;
+pub fn try_new_uninit()->Result<Rc<mem::MaybeUninit<T>>,AllocError>;
+pub fn try_new_zeroed()->Result<Rc<mem::MaybeUninit<T>>,AllocError>;
+pub fn pin(value:T)->Pin<Rc<T>>;
+}
+impl<T,A:Allocator>Rc<T,A>{
+pub fn new_in(value:T,alloc:A)->Rc<T,A>;
+pub fn new_uninit_in(alloc:A)->Rc<mem::MaybeUninit<T>,A>;
+pub fn new_zeroed_in(alloc:A)->Rc<mem::MaybeUninit<T>,A>;
+pub fn new_cyclic_in<F>(data_fn:F,alloc:A)->Rc<T,A>where F:FnOnce(&Weak<T,A>)->T;
+pub fn try_new_in(value:T,alloc:A)->Result<Self,AllocError>;
+pub fn try_new_uninit_in(alloc:A)->Result<Rc<mem::MaybeUninit<T>,A>,AllocError>;
+pub fn try_new_zeroed_in(alloc:A)->Result<Rc<mem::MaybeUninit<T>,A>,AllocError>;
+pub fn pin_in(value:T,alloc:A)->Pin<Self>where A:StaticAllocator;
+pub fn try_unwrap(this:Self)->Result<T,Self>;
+pub fn into_inner(this:Self)->Option<T>;
+pub fn map<U>(this:Self,f:impl FnOnce(&T)->U)->Rc<U,A>;
+pub fn try_map<R>(this:Self,f:impl FnOnce(&T)->R)-> <R::Residual as Residual<Rc<R::Output,A>>>::TryType where R:Try,R::Residual:Residual<Rc<R::Output,A>>;
+}
+impl<T>Rc<[T]>{
+pub fn new_uninit_slice(len:usize)->Rc<[mem::MaybeUninit<T>]>;
+pub fn new_zeroed_slice(len:usize)->Rc<[mem::MaybeUninit<T>]>;
+}
+impl<T,A:Allocator>Rc<[T],A>{
+pub fn new_uninit_slice_in(len:usize,alloc:A)->Rc<[mem::MaybeUninit<T>],A>;
+pub fn new_zeroed_slice_in(len:usize,alloc:A)->Rc<[mem::MaybeUninit<T>],A>;
+pub fn into_array<const N:usize>(self)->Result<Rc<[T;N],A>,Self>;
+}
+impl<T,A:Allocator>Rc<mem::MaybeUninit<T>,A>{
+pub fn assume_init(self)->Rc<T,A>;
+}
+impl<T: ?Sized+CloneToUninit>Rc<T>{
+pub fn clone_from_ref(value: &T)->Rc<T>;
+pub fn try_clone_from_ref(value: &T)->Result<Rc<T>,AllocError>;
+}
+impl<T: ?Sized+CloneToUninit,A:Allocator>Rc<T,A>{
+pub fn clone_from_ref_in(value: &T,alloc:A)->Rc<T,A>;
+pub fn try_clone_from_ref_in(value: &T,alloc:A)->Result<Rc<T,A>,AllocError>;
+}
+impl<T,A:Allocator>Rc<[mem::MaybeUninit<T>],A>{
+pub fn assume_init(self)->Rc<[T],A>;
+}
+impl<T: ?Sized>Rc<T>{
+pub fn from_raw(ptr: *const T)->Self;
+pub fn into_raw(this:Self)-> *const T;
+pub fn increment_strong_count(ptr: *const T);
+pub fn decrement_strong_count(ptr: *const T);
+pub fn strong_count_from_raw(ptr: *const T)->usize;
+}
+impl<T: ?Sized,A:Allocator>Rc<T,A>{
+pub fn allocator(this: &Self)-> &A;
+pub fn into_raw_with_allocator(this:Self)->(*const T,A);
+pub fn as_ptr(this: &Self)-> *const T;
+pub fn from_raw_in(ptr: *const T,alloc:A)->Self;
+pub fn downgrade(this: &Self)->Weak<T,A>where A:AllocatorClone;
+pub fn weak_count(this: &Self)->usize;
+pub fn strong_count(this: &Self)->usize;
+pub fn increment_strong_count_in(ptr: *const T,alloc:A)where A:AllocatorClone;
+pub fn decrement_strong_count_in(ptr: *const T,alloc:A);
+pub fn is_unique(this: &Self)->bool;
+pub fn get_mut(this: &mut Self)->Option<&mut T>;
+pub fn get_mut_unchecked(this: &mut Self)-> &mut T;
+pub fn ptr_eq(this: &Self,other: &Self)->bool;
+}
+impl<T: ?Sized+CloneToUninit,A:AllocatorClone>Rc<T,A>{
+pub fn make_mut(this: &mut Self)-> &mut T;
+}
+impl<T:Clone,A:Allocator>Rc<T,A>{
+pub fn unwrap_or_clone(this:Self)->T;
+}
+impl<A:Allocator>Rc<dyn Any,A>{
+pub fn downcast<T:Any>(self)->Result<Rc<T,A>,Self>;
+pub fn downcast_unchecked<T:Any>(self)->Rc<T,A>;
+}
+trait RcFromSlice<T>{
+fn from_slice(slice: &[T])->Self;
+}
+impl<T:Clone>RcFromSlice<T>for Rc<[T]>{}
+impl<T:TrivialClone>RcFromSlice<T>for Rc<[T]>{}
+impl<T: ?Sized,A:Allocator>Deref for Rc<T,A>{
+type Target=T;
+}
+impl<T: ?Sized,A:StaticAllocator>PinSafePointer for Rc<T,A>{}
+impl<T: ?Sized,A:StaticAllocator>PinSafePointer for UniqueRc<T,A>{}
+impl<T: ?Sized,A:AllocatorClone>Clone for Rc<T,A>{}
+impl<T: ?Sized,A:AllocatorClone>Share for Rc<T,A>{}
+impl<T:Default>Default for Rc<T>{}
+impl Default for Rc<str>{}
+impl<T>Default for Rc<[T]>{}
+impl<T>Default for Pin<Rc<T>>where T: ?Sized,Rc<T>:Default{}
+trait RcEqIdent<T: ?Sized+PartialEq,A:Allocator>{
+fn eq(&self,other: &Rc<T,A>)->bool;
+fn ne(&self,other: &Rc<T,A>)->bool;
+}
+impl<T: ?Sized+PartialEq,A:Allocator>RcEqIdent<T,A>for Rc<T,A>{}
+trait MarkerEq:PartialEq<Self>{
+}
+impl<T: ?Sized+Eq>MarkerEq for T{}
+impl<T: ?Sized+MarkerEq,A:Allocator>RcEqIdent<T,A>for Rc<T,A>{}
+impl<T: ?Sized+PartialEq,A:Allocator>PartialEq for Rc<T,A>{}
+impl<T: ?Sized+Eq,A:Allocator>Eq for Rc<T,A>{}
+impl<T: ?Sized+PartialOrd,A:Allocator>PartialOrd for Rc<T,A>{}
+impl<T: ?Sized+Ord,A:Allocator>Ord for Rc<T,A>{}
+impl<T: ?Sized+Hash,A:Allocator>Hash for Rc<T,A>{}
+impl<T: ?Sized+fmt::Display,A:Allocator>fmt::Display for Rc<T,A>{}
+impl<T: ?Sized+fmt::Debug,A:Allocator>fmt::Debug for Rc<T,A>{}
+impl<T: ?Sized,A:Allocator>fmt::Pointer for Rc<T,A>{}
+impl<T>From<T>for Rc<T>{}
+impl<T,const N:usize>From<[T;N]>for Rc<[T]>{}
+impl<T:Clone>From<&[T]>for Rc<[T]>{}
+impl<T:Clone>From<&mut[T]>for Rc<[T]>{}
+impl From<&str>for Rc<str>{}
+impl From<&mut str>for Rc<str>{}
+impl From<String>for Rc<str>{}
+impl<T: ?Sized,A:AllocatorNightly>From<Box<T,A>>for Rc<T,A>{}
+impl<T,A:AllocatorNightly>From<Vec<T,A>>for Rc<[T],A>{}
+impl<'a,B>From<Cow<'a,B>>for Rc<B>where B:ToOwned+ ?Sized,Rc<B>:From<&'a B> +From<B::Owned>{}
+impl From<Rc<str>>for Rc<[u8]>{}
+impl<T,A:Allocator,const N:usize>TryFrom<Rc<[T],A>>for Rc<[T;N],A>{
+type Error=Rc<[T],A>;
+}
+impl<T>FromIterator<T>for Rc<[T]>{}
+trait ToRcSlice<T>:Iterator<Item=T> +Sized{
+fn to_rc_slice(self)->Rc<[T]>;
+}
+impl<T,I:Iterator<Item=T>>ToRcSlice<T>for I{}
+impl<T,I:iter::TrustedLen<Item=T>>ToRcSlice<T>for I{}
+pub struct Weak<T: ?Sized,A:Allocator=Global>{}
+impl<T>Weak<T>{
+pub fn new()->Weak<T>;
+}
+impl<T,A:Allocator>Weak<T,A>{
+pub fn new_in(alloc:A)->Weak<T,A>;
+}
+struct WeakInner<'a>{}
+impl<T: ?Sized>Weak<T>{
+pub fn from_raw(ptr: *const T)->Self;
+pub fn into_raw(self)-> *const T;
+}
+impl<T: ?Sized,A:Allocator>Weak<T,A>{
+pub fn allocator(&self)-> &A;
+pub fn as_ptr(&self)-> *const T;
+pub fn into_raw_with_allocator(self)->(*const T,A);
+pub fn from_raw_in(ptr: *const T,alloc:A)->Self;
+pub fn upgrade(&self)->Option<Rc<T,A>>where A:AllocatorClone;
+pub fn strong_count(&self)->usize;
+pub fn weak_count(&self)->usize;
+pub fn ptr_eq(&self,other: &Self)->bool;
+}
+impl<T: ?Sized,A:AllocatorClone>Clone for Weak<T,A>{}
+impl<T: ?Sized,A:Allocator>fmt::Debug for Weak<T,A>{}
+impl<T>Default for Weak<T>{}
+trait RcInnerPtr{
+fn weak_ref(&self)-> &Cell<usize>;
+fn strong_ref(&self)-> &Cell<usize>;
+fn strong(&self)->usize{}
+fn inc_strong(&self){}
+fn dec_strong(&self){}
+fn weak(&self)->usize{}
+fn inc_weak(&self){}
+fn dec_weak(&self){}
+}
+impl<T: ?Sized>RcInnerPtr for RcInner<T>{}
+impl<'a>RcInnerPtr for WeakInner<'a>{}
+impl<T: ?Sized,A:Allocator>borrow::Borrow<T>for Rc<T,A>{}
+impl<T: ?Sized,A:Allocator>AsRef<T>for Rc<T,A>{}
+pub struct UniqueRc<T: ?Sized,A:Allocator=Global>{}
+impl<T: ?Sized+fmt::Display,A:Allocator>fmt::Display for UniqueRc<T,A>{}
+impl<T: ?Sized+fmt::Debug,A:Allocator>fmt::Debug for UniqueRc<T,A>{}
+impl<T: ?Sized,A:Allocator>fmt::Pointer for UniqueRc<T,A>{}
+impl<T: ?Sized,A:Allocator>borrow::Borrow<T>for UniqueRc<T,A>{}
+impl<T: ?Sized,A:Allocator>borrow::BorrowMut<T>for UniqueRc<T,A>{}
+impl<T: ?Sized,A:Allocator>AsRef<T>for UniqueRc<T,A>{}
+impl<T: ?Sized,A:Allocator>AsMut<T>for UniqueRc<T,A>{}
+impl<T>From<T>for UniqueRc<T>{}
+impl<T: ?Sized+PartialEq,A:Allocator>PartialEq for UniqueRc<T,A>{}
+impl<T: ?Sized+PartialOrd,A:Allocator>PartialOrd for UniqueRc<T,A>{}
+impl<T: ?Sized+Ord,A:Allocator>Ord for UniqueRc<T,A>{}
+impl<T: ?Sized+Eq,A:Allocator>Eq for UniqueRc<T,A>{}
+impl<T: ?Sized+Hash,A:Allocator>Hash for UniqueRc<T,A>{}
+impl<T>UniqueRc<T>{
+pub fn new(value:T)->Self;
+pub fn try_new(value:T)->Result<Self,AllocError>;
+}
+impl<T,A:Allocator>UniqueRc<T,A>{
+pub fn new_in(value:T,alloc:A)->Self;
+pub fn try_new_in(value:T,alloc:A)->Result<Self,AllocError>;
+pub fn unwrap_with_allocator(this:Self)->(T,A);
+pub fn unwrap(this:Self)->T;
+pub fn map<U>(this:Self,f:impl FnOnce(T)->U)->UniqueRc<U,A>;
+pub fn try_map<R>(this:Self,f:impl FnOnce(T)->R)-> <R::Residual as Residual<UniqueRc<R::Output,A>>>::TryType where R:Try,R::Residual:Residual<UniqueRc<R::Output,A>>;
+}
+impl<T: ?Sized,A:Allocator>UniqueRc<T,A>{
+pub fn into_rc(this:Self)->Rc<T,A>;
+}
+impl<T: ?Sized,A:AllocatorClone>UniqueRc<T,A>{
+pub fn downgrade(this: &Self)->Weak<T,A>;
+}
+impl<T,A:Allocator>UniqueRc<mem::MaybeUninit<T>,A>{
+pub fn write(mut this:Self,value:T)->UniqueRc<T,A>;
+pub fn assume_init(self)->UniqueRc<T,A>;
+}
+impl<T: ?Sized,A:Allocator>Deref for UniqueRc<T,A>{
+type Target=T;
+}
+impl<T: ?Sized,A:Allocator>DerefMut for UniqueRc<T,A>{}
+struct UniqueRcUninit<T: ?Sized,A:Allocator>{}
+impl<T: ?Sized+Allocator,A:Allocator>AllocatorNightly for Rc<T,A>{}
+impl<T:Allocator+ ?Sized,A:AllocatorClone>AllocatorClone for Rc<T,A>{}
+}
+mod arc {
+use core::any::Any;
+use core::cell::CloneFromCell;
+use core::clone::TrivialClone;
+use core::clone::{CloneToUninit,Share,UseCloned};
+use core::cmp::Ordering;
+use core::hash::{Hash,Hasher};
+use core::iter;
+use core::marker::{PhantomData,Unsize};
+use core::mem::{self,Alignment,ManuallyDrop};
+use core::num::NonZeroUsize;
+use core::ops::{CoerceUnsized,Deref,DerefMut,DerefPure,DispatchFromDyn,LegacyReceiver,};
+use core::ops::{Residual,Try};
+use core::panic::{RefUnwindSafe,UnwindSafe};
+use core::pin::{Pin,PinSafePointer};
+use core::ptr::{self,NonNull};
+use core::slice::from_raw_parts_mut;
+use core::sync::atomic::Ordering::{Acquire,Relaxed,Release};
+use core::sync::atomic::{self,Atomic};
+use core::{borrow,fmt,hint,intrinsics};
+use crate::alloc::handle_alloc_error;
+use crate::alloc::{AllocError,Allocator,AllocatorClone,AllocatorNightly,Global,Layout,StaticAllocator,};
+use crate::borrow::{Cow,ToOwned};
+use crate::boxed::Box;
+use crate::rc::is_dangling;
+use crate::string::String;
+use crate::vec::Vec;
+pub struct Arc<T: ?Sized,A:Allocator=Global>{}
+pub struct Weak<T: ?Sized,A:Allocator=Global>{}
+impl<T: ?Sized,A:Allocator>fmt::Debug for Weak<T,A>{}
+struct ArcInner<T: ?Sized>{}
+impl<T>Arc<T>{
+pub fn new(data:T)->Arc<T>;
+pub fn new_cyclic<F>(data_fn:F)->Arc<T>where F:FnOnce(&Weak<T>)->T;
+pub fn new_uninit()->Arc<mem::MaybeUninit<T>>;
+pub fn new_zeroed()->Arc<mem::MaybeUninit<T>>;
+pub fn pin(data:T)->Pin<Arc<T>>;
+pub fn try_pin(data:T)->Result<Pin<Arc<T>>,AllocError>;
+pub fn try_new(data:T)->Result<Arc<T>,AllocError>;
+pub fn try_new_uninit()->Result<Arc<mem::MaybeUninit<T>>,AllocError>;
+pub fn try_new_zeroed()->Result<Arc<mem::MaybeUninit<T>>,AllocError>;
+}
+impl<T,A:Allocator>Arc<T,A>{
+pub fn new_in(data:T,alloc:A)->Arc<T,A>;
+pub fn new_uninit_in(alloc:A)->Arc<mem::MaybeUninit<T>,A>;
+pub fn new_zeroed_in(alloc:A)->Arc<mem::MaybeUninit<T>,A>;
+pub fn new_cyclic_in<F>(data_fn:F,alloc:A)->Arc<T,A>where F:FnOnce(&Weak<T,A>)->T;
+pub fn pin_in(data:T,alloc:A)->Pin<Arc<T,A>>where A:StaticAllocator;
+pub fn try_pin_in(data:T,alloc:A)->Result<Pin<Arc<T,A>>,AllocError>where A:StaticAllocator;
+pub fn try_new_in(data:T,alloc:A)->Result<Arc<T,A>,AllocError>;
+pub fn try_new_uninit_in(alloc:A)->Result<Arc<mem::MaybeUninit<T>,A>,AllocError>;
+pub fn try_new_zeroed_in(alloc:A)->Result<Arc<mem::MaybeUninit<T>,A>,AllocError>;
+pub fn try_unwrap(this:Self)->Result<T,Self>;
+pub fn into_inner(this:Self)->Option<T>;
+pub fn map<U>(this:Self,f:impl FnOnce(&T)->U)->Arc<U,A>;
+pub fn try_map<R>(this:Self,f:impl FnOnce(&T)->R)-> <R::Residual as Residual<Arc<R::Output,A>>>::TryType where R:Try,R::Residual:Residual<Arc<R::Output,A>>;
+}
+impl<T>Arc<[T]>{
+pub fn new_uninit_slice(len:usize)->Arc<[mem::MaybeUninit<T>]>;
+pub fn new_zeroed_slice(len:usize)->Arc<[mem::MaybeUninit<T>]>;
+}
+impl<T,A:Allocator>Arc<[T],A>{
+pub fn new_uninit_slice_in(len:usize,alloc:A)->Arc<[mem::MaybeUninit<T>],A>;
+pub fn new_zeroed_slice_in(len:usize,alloc:A)->Arc<[mem::MaybeUninit<T>],A>;
+pub fn into_array<const N:usize>(self)->Result<Arc<[T;N],A>,Self>;
+}
+impl<T,A:Allocator>Arc<mem::MaybeUninit<T>,A>{
+pub fn assume_init(self)->Arc<T,A>;
+}
+impl<T: ?Sized+CloneToUninit>Arc<T>{
+pub fn clone_from_ref(value: &T)->Arc<T>;
+pub fn try_clone_from_ref(value: &T)->Result<Arc<T>,AllocError>;
+}
+impl<T: ?Sized+CloneToUninit,A:Allocator>Arc<T,A>{
+pub fn clone_from_ref_in(value: &T,alloc:A)->Arc<T,A>;
+pub fn try_clone_from_ref_in(value: &T,alloc:A)->Result<Arc<T,A>,AllocError>;
+}
+impl<T,A:Allocator>Arc<[mem::MaybeUninit<T>],A>{
+pub fn assume_init(self)->Arc<[T],A>;
+}
+impl<T: ?Sized>Arc<T>{
+pub fn from_raw(ptr: *const T)->Self;
+pub fn into_raw(this:Self)-> *const T;
+pub fn increment_strong_count(ptr: *const T);
+pub fn decrement_strong_count(ptr: *const T);
+pub fn strong_count_from_raw(ptr: *const T)->usize;
+}
+impl<T: ?Sized,A:Allocator>Arc<T,A>{
+pub fn allocator(this: &Self)-> &A;
+pub fn into_raw_with_allocator(this:Self)->(*const T,A);
+pub fn as_ptr(this: &Self)-> *const T;
+pub fn from_raw_in(ptr: *const T,alloc:A)->Self;
+pub fn downgrade(this: &Self)->Weak<T,A>where A:AllocatorClone;
+pub fn weak_count(this: &Self)->usize;
+pub fn strong_count(this: &Self)->usize;
+pub fn increment_strong_count_in(ptr: *const T,alloc:A)where A:AllocatorClone;
+pub fn decrement_strong_count_in(ptr: *const T,alloc:A);
+pub fn ptr_eq(this: &Self,other: &Self)->bool;
+}
+trait ArcFromSlice<T>{
+fn from_slice(slice: &[T])->Self;
+}
+impl<T:Clone>ArcFromSlice<T>for Arc<[T]>{}
+impl<T:TrivialClone>ArcFromSlice<T>for Arc<[T]>{}
+impl<T: ?Sized,A:AllocatorClone>Clone for Arc<T,A>{}
+impl<T: ?Sized,A:AllocatorClone>Share for Arc<T,A>{}
+impl<T: ?Sized,A:Allocator>Deref for Arc<T,A>{
+type Target=T;
+}
+impl<T: ?Sized,A:StaticAllocator>PinSafePointer for Arc<T,A>{}
+impl<T: ?Sized+CloneToUninit,A:AllocatorClone>Arc<T,A>{
+pub fn make_mut(this: &mut Self)-> &mut T;
+}
+impl<T:Clone,A:Allocator>Arc<T,A>{
+pub fn unwrap_or_clone(this:Self)->T;
+}
+impl<T: ?Sized,A:Allocator>Arc<T,A>{
+pub fn get_mut(this: &mut Self)->Option<&mut T>;
+pub fn get_mut_unchecked(this: &mut Self)-> &mut T;
+pub fn is_unique(this: &Self)->bool;
+}
+impl<A:Allocator>Arc<dyn Any+Send+Sync,A>{
+pub fn downcast<T>(self)->Result<Arc<T,A>,Self>where T:Any+Send+Sync;
+pub fn downcast_unchecked<T>(self)->Arc<T,A>where T:Any+Send+Sync;
+}
+impl<T>Weak<T>{
+pub fn new()->Weak<T>;
+}
+impl<T,A:Allocator>Weak<T,A>{
+pub fn new_in(alloc:A)->Weak<T,A>;
+}
+struct WeakInner<'a>{}
+impl<T: ?Sized>Weak<T>{
+pub fn from_raw(ptr: *const T)->Self;
+pub fn into_raw(self)-> *const T;
+}
+impl<T: ?Sized,A:Allocator>Weak<T,A>{
+pub fn allocator(&self)-> &A;
+pub fn as_ptr(&self)-> *const T;
+pub fn into_raw_with_allocator(self)->(*const T,A);
+pub fn from_raw_in(ptr: *const T,alloc:A)->Self;
+}
+impl<T: ?Sized,A:Allocator>Weak<T,A>{
+pub fn upgrade(&self)->Option<Arc<T,A>>where A:AllocatorClone;
+pub fn strong_count(&self)->usize;
+pub fn weak_count(&self)->usize;
+pub fn ptr_eq(&self,other: &Self)->bool;
+}
+impl<T: ?Sized,A:AllocatorClone>Clone for Weak<T,A>{}
+impl<T>Default for Weak<T>{}
+trait ArcEqIdent<T: ?Sized+PartialEq,A:Allocator>{
+fn eq(&self,other: &Arc<T,A>)->bool;
+fn ne(&self,other: &Arc<T,A>)->bool;
+}
+impl<T: ?Sized+PartialEq,A:Allocator>ArcEqIdent<T,A>for Arc<T,A>{}
+impl<T: ?Sized+crate::rc::MarkerEq,A:Allocator>ArcEqIdent<T,A>for Arc<T,A>{}
+impl<T: ?Sized+PartialEq,A:Allocator>PartialEq for Arc<T,A>{}
+impl<T: ?Sized+PartialOrd,A:Allocator>PartialOrd for Arc<T,A>{}
+impl<T: ?Sized+Ord,A:Allocator>Ord for Arc<T,A>{}
+impl<T: ?Sized+Eq,A:Allocator>Eq for Arc<T,A>{}
+impl<T: ?Sized+fmt::Display,A:Allocator>fmt::Display for Arc<T,A>{}
+impl<T: ?Sized+fmt::Debug,A:Allocator>fmt::Debug for Arc<T,A>{}
+impl<T: ?Sized,A:Allocator>fmt::Pointer for Arc<T,A>{}
+impl<T:Default>Default for Arc<T>{}
+struct SliceArcInnerForStatic{}
+impl Default for Arc<str>{}
+impl Default for Arc<core::ffi::CStr>{}
+impl<T>Default for Arc<[T]>{}
+impl<T>Default for Pin<Arc<T>>where T: ?Sized,Arc<T>:Default{}
+impl<T: ?Sized+Hash,A:Allocator>Hash for Arc<T,A>{}
+impl<T>From<T>for Arc<T>{}
+impl<T,const N:usize>From<[T;N]>for Arc<[T]>{}
+impl<T:Clone>From<&[T]>for Arc<[T]>{}
+impl<T:Clone>From<&mut[T]>for Arc<[T]>{}
+impl From<&str>for Arc<str>{}
+impl From<&mut str>for Arc<str>{}
+impl From<String>for Arc<str>{}
+impl<T: ?Sized,A:AllocatorNightly>From<Box<T,A>>for Arc<T,A>{}
+impl<T,A:AllocatorNightly>From<Vec<T,A>>for Arc<[T],A>{}
+impl<'a,B>From<Cow<'a,B>>for Arc<B>where B:ToOwned+ ?Sized,Arc<B>:From<&'a B> +From<B::Owned>{}
+impl From<Arc<str>>for Arc<[u8]>{}
+impl<T,A:Allocator,const N:usize>TryFrom<Arc<[T],A>>for Arc<[T;N],A>{
+type Error=Arc<[T],A>;
+}
+impl<T>FromIterator<T>for Arc<[T]>{}
+trait ToArcSlice<T>:Iterator<Item=T> +Sized{
+fn to_arc_slice(self)->Arc<[T]>;
+}
+impl<T,I:Iterator<Item=T>>ToArcSlice<T>for I{}
+impl<T,I:iter::TrustedLen<Item=T>>ToArcSlice<T>for I{}
+impl<T: ?Sized,A:Allocator>borrow::Borrow<T>for Arc<T,A>{}
+impl<T: ?Sized,A:Allocator>AsRef<T>for Arc<T,A>{}
+struct UniqueArcUninit<T: ?Sized,A:Allocator>{}
+impl<T:core::error::Error+ ?Sized>core::error::Error for Arc<T>{}
+pub struct UniqueArc<T: ?Sized,A:Allocator=Global>{}
+impl<T: ?Sized+fmt::Display,A:Allocator>fmt::Display for UniqueArc<T,A>{}
+impl<T: ?Sized+fmt::Debug,A:Allocator>fmt::Debug for UniqueArc<T,A>{}
+impl<T: ?Sized,A:Allocator>fmt::Pointer for UniqueArc<T,A>{}
+impl<T: ?Sized,A:Allocator>borrow::Borrow<T>for UniqueArc<T,A>{}
+impl<T: ?Sized,A:Allocator>borrow::BorrowMut<T>for UniqueArc<T,A>{}
+impl<T: ?Sized,A:Allocator>AsRef<T>for UniqueArc<T,A>{}
+impl<T: ?Sized,A:Allocator>AsMut<T>for UniqueArc<T,A>{}
+impl<T>From<T>for UniqueArc<T>{}
+impl<T: ?Sized+PartialEq,A:Allocator>PartialEq for UniqueArc<T,A>{}
+impl<T: ?Sized+PartialOrd,A:Allocator>PartialOrd for UniqueArc<T,A>{}
+impl<T: ?Sized+Ord,A:Allocator>Ord for UniqueArc<T,A>{}
+impl<T: ?Sized+Eq,A:Allocator>Eq for UniqueArc<T,A>{}
+impl<T: ?Sized+Hash,A:Allocator>Hash for UniqueArc<T,A>{}
+impl<T>UniqueArc<T,Global>{
+pub fn new(value:T)->Self;
+pub fn try_new(value:T)->Result<Self,AllocError>;
+}
+impl<T,A:Allocator>UniqueArc<T,A>{
+pub fn new_in(data:T,alloc:A)->Self;
+pub fn try_new_in(data:T,alloc:A)->Result<Self,AllocError>;
+pub fn unwrap_with_allocator(this:Self)->(T,A);
+pub fn unwrap(this:Self)->T;
+pub fn map<U>(this:Self,f:impl FnOnce(T)->U)->UniqueArc<U,A>;
+pub fn try_map<R>(this:Self,f:impl FnOnce(T)->R)-> <R::Residual as Residual<UniqueArc<R::Output,A>>>::TryType where R:Try,R::Residual:Residual<UniqueArc<R::Output,A>>;
+}
+impl<T: ?Sized,A:Allocator>UniqueArc<T,A>{
+pub fn into_arc(this:Self)->Arc<T,A>;
+}
+impl<T: ?Sized,A:AllocatorClone>UniqueArc<T,A>{
+pub fn downgrade(this: &Self)->Weak<T,A>;
+}
+impl<T,A:Allocator>UniqueArc<mem::MaybeUninit<T>,A>{
+pub fn write(mut this:Self,value:T)->UniqueArc<T,A>;
+pub fn assume_init(self)->UniqueArc<T,A>;
+}
+impl<T: ?Sized,A:Allocator>Deref for UniqueArc<T,A>{
+type Target=T;
+}
+impl<T: ?Sized,A:StaticAllocator>PinSafePointer for UniqueArc<T,A>{}
+impl<T: ?Sized,A:Allocator>DerefMut for UniqueArc<T,A>{}
+impl<T: ?Sized+Allocator,A:Allocator>AllocatorNightly for Arc<T,A>{}
+impl<T:Allocator+ ?Sized,A:AllocatorClone>AllocatorClone for Arc<T,A>{}
+}
+}
+pub mod alloc {
+pub use core::alloc::*;
+use core::mem::Alignment;
+use core::ptr::{self,NonNull};
+use core::{cmp,hint};
+pub struct Global;
+}
+pub mod borrow {
+pub use core::borrow::{Borrow,BorrowMut};
+use core::cmp::Ordering;
+use core::hash::{Hash,Hasher};
+use core::ops::{Add,AddAssign};
+use core::ops::{Deref,DerefPure};
+use Cow::*;
+use crate::fmt;
+use crate::string::String;
+pub trait ToOwned{
+type Owned:Borrow<Self>;
+fn to_owned(&self)->Self::Owned;
+fn clone_into(&self,target: &mut Self::Owned){}
+}
+impl<T>ToOwned for T where T:Clone{
+type Owned=T;
+}
+pub enum Cow<'a,B: ?Sized+'a>where B:ToOwned{Borrowed(&'a B),Owned(<B as ToOwned>::Owned),}
+impl<'a,B: ?Sized+ToOwned>Borrow<B>for Cow<'a,B>{}
+impl<B: ?Sized+ToOwned>Clone for Cow<'_,B>{}
+impl<B: ?Sized+ToOwned>Cow<'_,B>{
+pub fn is_borrowed(c: &Self)->bool;
+pub fn is_owned(c: &Self)->bool;
+pub fn to_mut(&mut self)-> &mut<B as ToOwned>::Owned;
+pub fn into_owned(self)-> <B as ToOwned>::Owned;
+}
+impl<B: ?Sized+ToOwned>Deref for Cow<'_,B>{
+type Target=B;
+}
+impl<B: ?Sized>Eq for Cow<'_,B>where B:Eq+ToOwned{}
+impl<B: ?Sized>Ord for Cow<'_,B>where B:Ord+ToOwned{}
+impl<'a,'b,B: ?Sized,C: ?Sized>PartialEq<Cow<'b,C>>for Cow<'a,B>where B:PartialEq<C> +ToOwned,C:ToOwned{}
+impl<'a,B: ?Sized>PartialOrd for Cow<'a,B>where B:PartialOrd+ToOwned{}
+impl<B: ?Sized>fmt::Debug for Cow<'_,B>where B:fmt::Debug+ToOwned<Owned:fmt::Debug>{}
+impl<B: ?Sized>fmt::Display for Cow<'_,B>where B:fmt::Display+ToOwned<Owned:fmt::Display>{}
+impl<B: ?Sized>Default for Cow<'_,B>where B:ToOwned<Owned:Default>{}
+impl<B: ?Sized>Hash for Cow<'_,B>where B:Hash+ToOwned{}
+impl<T: ?Sized+ToOwned>AsRef<T>for Cow<'_,T>{}
+impl<'a>Add<&'a str>for Cow<'a,str>{
+type Output=Cow<'a,str>;
+}
+impl<'a>Add<Cow<'a,str>>for Cow<'a,str>{
+type Output=Cow<'a,str>;
+}
+impl<'a>AddAssign<&'a str>for Cow<'a,str>{}
+impl<'a>AddAssign<Cow<'a,str>>for Cow<'a,str>{}
+}
+pub mod boxed {
+use core::borrow::{Borrow,BorrowMut};
+use core::clone::CloneToUninit;
+use core::cmp::Ordering;
+use core::error::{self,Error};
+use core::fmt;
+use core::future::Future;
+use core::hash::{Hash,Hasher};
+use core::marker::{PhantomData,Tuple,Unsize};
+use core::mem::MaybeUninit;
+use core::mem::{self,SizedTypeProperties};
+use core::ops::{AsyncFn,AsyncFnMut,AsyncFnOnce,CoerceUnsized,Coroutine,CoroutineState,Deref,DerefMut,DerefPure,DispatchFromDyn,LegacyReceiver,};
+use core::ops::{Residual,Try};
+use core::pin::{Pin,PinSafePointer};
+use core::ptr::{self,NonNull};
+use core::task::{Context,Poll};
+use crate::alloc::handle_alloc_error;
+use crate::alloc::{AllocError,Allocator,AllocatorNightly,Global,Layout,StaticAllocator,};
+use crate::raw_vec::RawVec;
+use crate::str::from_boxed_utf8_unchecked_in;
+mod convert {
+use core::any::Any;
+use core::error::Error;
+use core::fmt;
+use core::pin::Pin;
+use crate::alloc::{Allocator,StaticAllocator};
+use crate::borrow::Cow;
+use crate::boxed::Box;
+use crate::string::String;
+use crate::vec::Vec;
+impl<T>From<T>for Box<T>{}
+impl<T: ?Sized,A:Allocator>From<Box<T,A>>for Pin<Box<T,A>>where A:StaticAllocator{}
+impl<T:Clone>From<&[T]>for Box<[T]>{}
+impl<T:Clone>From<&mut[T]>for Box<[T]>{}
+impl<T:Clone>From<Cow<'_,[T]>>for Box<[T]>{}
+impl From<&str>for Box<str>{}
+impl From<&mut str>for Box<str>{}
+impl From<Cow<'_,str>>for Box<str>{}
+impl<A:Allocator>From<Box<str,A>>for Box<[u8],A>{}
+impl<T,const N:usize>From<[T;N]>for Box<[T]>{}
+impl<T,const N:usize,A:Allocator>TryFrom<Box<[T],A>>for Box<[T;N],A>{
+type Error=Box<[T],A>;
+}
+impl<T,const N:usize,A:Allocator>TryFrom<Vec<T,A>>for Box<[T;N],A>{
+type Error=Vec<T,A>;
+}
+impl<A:Allocator>Box<dyn Any,A>{
+pub fn downcast<T:Any>(self)->Result<Box<T,A>,Self>;
+pub fn downcast_unchecked<T:Any>(self)->Box<T,A>;
+}
+impl<A:Allocator>Box<dyn Any+Send,A>{
+pub fn downcast<T:Any>(self)->Result<Box<T,A>,Self>;
+pub fn downcast_unchecked<T:Any>(self)->Box<T,A>;
+}
+impl<A:Allocator>Box<dyn Any+Send+Sync,A>{
+pub fn downcast<T:Any>(self)->Result<Box<T,A>,Self>;
+pub fn downcast_unchecked<T:Any>(self)->Box<T,A>;
+}
+impl<'a,E:Error+'a>From<E>for Box<dyn Error+'a>{}
+impl<'a,E:Error+Send+Sync+'a>From<E>for Box<dyn Error+Send+Sync+'a>{}
+impl<'a>From<String>for Box<dyn Error+Send+Sync+'a>{}
+impl<'a>From<String>for Box<dyn Error+'a>{}
+impl<'a>From<&str>for Box<dyn Error+Send+Sync+'a>{}
+impl<'a>From<&str>for Box<dyn Error+'a>{}
+impl<'a,'b>From<Cow<'b,str>>for Box<dyn Error+Send+Sync+'a>{}
+impl<'a,'b>From<Cow<'b,str>>for Box<dyn Error+'a>{}
+impl dyn Error{
+pub fn downcast<T:Error+'static>(self:Box<Self>)->Result<Box<T>,Box<dyn Error>>;
+}
+impl dyn Error+Send{
+pub fn downcast<T:Error+'static>(self:Box<Self>)->Result<Box<T>,Box<dyn Error+Send>>;
+}
+impl dyn Error+Send+Sync{
+pub fn downcast<T:Error+'static>(self:Box<Self>)->Result<Box<T>,Box<Self>>;
+}
+}
+mod iter {
+use core::async_iter::AsyncIterator;
+use core::iter::{FusedIterator,TrustedLen};
+use core::num::NonZero;
+use core::pin::Pin;
+use core::slice;
+use core::task::{Context,Poll};
+use crate::alloc::{Allocator,Global};
+use crate::borrow::Cow;
+use crate::boxed::Box;
+use crate::string::String;
+use crate::vec::Vec;
+use crate::{fmt,vec};
+impl<I:Iterator+ ?Sized,A:Allocator>Iterator for Box<I,A>{
+type Item=I::Item;
+}
+trait BoxIter{
+type Item;
+fn last(self)->Option<Self::Item>;
+}
+impl<I:Iterator+ ?Sized,A:Allocator>BoxIter for Box<I,A>{
+type Item=I::Item;
+}
+impl<I:Iterator,A:Allocator>BoxIter for Box<I,A>{}
+impl<I:DoubleEndedIterator+ ?Sized,A:Allocator>DoubleEndedIterator for Box<I,A>{}
+impl<I:ExactSizeIterator+ ?Sized,A:Allocator>ExactSizeIterator for Box<I,A>{}
+impl<I:FusedIterator+ ?Sized,A:Allocator>FusedIterator for Box<I,A>{}
+impl<T,A:Allocator> !Iterator for Box<[T],A>{}
+impl<'a,T,A:Allocator> !Iterator for&'a Box<[T],A>{}
+impl<'a,T,A:Allocator> !Iterator for&'a mut Box<[T],A>{}
+impl<T,A:Allocator>IntoIterator for Box<[T],A>{
+type IntoIter=vec::IntoIter<T,A>;
+type Item=T;
+}
+impl<'a,T,A:Allocator>IntoIterator for&'a Box<[T],A>{
+type IntoIter=slice::Iter<'a,T>;
+type Item= &'a T;
+}
+impl<'a,T,A:Allocator>IntoIterator for&'a mut Box<[T],A>{
+type IntoIter=slice::IterMut<'a,T>;
+type Item= &'a mut T;
+}
+impl<T>FromIterator<T>for Box<[T]>{}
+impl FromIterator<char>for Box<str>{}
+impl<'a>FromIterator<&'a char>for Box<str>{}
+impl<'a>FromIterator<&'a str>for Box<str>{}
+impl FromIterator<String>for Box<str>{}
+impl<A:Allocator>FromIterator<Box<str,A>>for Box<str>{}
+impl<'a>FromIterator<Cow<'a,str>>for Box<str>{}
+impl<I,const N:usize,A:Allocator> !Iterator for Box<[I;N],A>{}
+impl<'a,const N:usize,I,A:Allocator> !Iterator for&'a Box<[I;N],A>{}
+impl<'a,const N:usize,I,A:Allocator> !Iterator for&'a mut Box<[I;N],A>{}
+impl<'a,T,const N:usize,A:Allocator>IntoIterator for&'a Box<[T;N],A>{
+type IntoIter=slice::Iter<'a,T>;
+type Item= &'a T;
+}
+impl<'a,T,const N:usize,A:Allocator>IntoIterator for&'a mut Box<[T;N],A>{
+type IntoIter=slice::IterMut<'a,T>;
+type Item= &'a mut T;
+}
+pub struct BoxedArrayIntoIter<T,const N:usize,A:Allocator=Global>{}
+impl<T,const N:usize,A:Allocator>BoxedArrayIntoIter<T,N,A>{
+pub fn as_slice(&self)-> &[T];
+pub fn as_mut_slice(&mut self)-> &mut[T];
+}
+impl<T,const N:usize,A:Allocator>Iterator for BoxedArrayIntoIter<T,N,A>{
+type Item=T;
+}
+impl<T,const N:usize,A:Allocator>DoubleEndedIterator for BoxedArrayIntoIter<T,N,A>{}
+impl<T,const N:usize,A:Allocator>ExactSizeIterator for BoxedArrayIntoIter<T,N,A>{}
+impl<T,const N:usize,A:Allocator>FusedIterator for BoxedArrayIntoIter<T,N,A>{}
+impl<T:Clone,const N:usize,A:Clone+Allocator>Clone for BoxedArrayIntoIter<T,N,A>{}
+impl<T:fmt::Debug,const N:usize,A:Allocator>fmt::Debug for BoxedArrayIntoIter<T,N,A>{}
+impl<T,const N:usize,A:Allocator>IntoIterator for Box<[T;N],A>{
+type IntoIter=BoxedArrayIntoIter<T,N,A>;
+type Item=T;
+}
+}
+mod thin {
+use core::error::Error;
+use core::fmt::{self,Debug,Display,Formatter};
+use core::intrinsics::{const_allocate,const_make_global};
+use core::marker::PhantomData;
+use core::marker::Unsize;
+use core::mem;
+use core::mem::SizedTypeProperties;
+use core::ops::{Deref,DerefMut};
+use core::ptr::{self,NonNull,Pointee};
+use crate::alloc::{self,Layout,LayoutError};
+pub struct ThinBox<T: ?Sized>{}
+impl<T>ThinBox<T>{
+pub fn new(value:T)->Self;
+pub fn try_new(value:T)->Result<Self,core::alloc::AllocError>;
+}
+impl<Dyn: ?Sized>ThinBox<Dyn>{
+pub fn new_unsize<T>(value:T)->Self where T:Unsize<Dyn>;
+}
+impl<T: ?Sized+Debug>Debug for ThinBox<T>{}
+impl<T: ?Sized+Display>Display for ThinBox<T>{}
+impl<T: ?Sized>Deref for ThinBox<T>{
+type Target=T;
+}
+impl<T: ?Sized>DerefMut for ThinBox<T>{}
+struct WithHeader<H>(NonNull<u8>,PhantomData<H>);
+struct WithOpaqueHeader(NonNull<u8>);
+impl<T: ?Sized+Error>Error for ThinBox<T>{}
+impl<T>From<T>for ThinBox<T>{}
+}
+pub use iter::BoxedArrayIntoIter;
+pub use thin::ThinBox;
+struct BoxRaw<T: ?Sized>{}
+impl<T: ?Sized>Clone for BoxRaw<T>{}
+impl<T: ?Sized>Copy for BoxRaw<T>{}
+impl<T: ?Sized>From<BoxRaw<T>>for NonNull<T>{}
+pub struct Box<T: ?Sized,A:Allocator=Global>(BoxRaw<T>,A);
+pub fn box_assume_init_into_vec_unsafe<T,const N:usize>(b:Box<MaybeUninit<[T;N]>>)->crate::vec::Vec<T>;
+impl<T>Box<T>{
+pub fn new(x:T)->Self;
+pub fn new_uninit()->Box<mem::MaybeUninit<T>>;
+pub fn new_zeroed()->Box<mem::MaybeUninit<T>>;
+pub fn pin(x:T)->Pin<Box<T>>;
+pub fn try_new(x:T)->Result<Self,AllocError>;
+pub fn try_new_uninit()->Result<Box<mem::MaybeUninit<T>>,AllocError>;
+pub fn try_new_zeroed()->Result<Box<mem::MaybeUninit<T>>,AllocError>;
+}
+impl<T,A:Allocator>Box<T,A>{
+pub fn new_in(x:T,alloc:A)->Self;
+pub fn try_new_in(x:T,alloc:A)->Result<Self,AllocError>;
+pub fn new_uninit_in(alloc:A)->Box<mem::MaybeUninit<T>,A>;
+pub fn try_new_uninit_in(alloc:A)->Result<Box<mem::MaybeUninit<T>,A>,AllocError>;
+pub fn new_zeroed_in(alloc:A)->Box<mem::MaybeUninit<T>,A>;
+pub fn try_new_zeroed_in(alloc:A)->Result<Box<mem::MaybeUninit<T>,A>,AllocError>;
+pub fn pin_in(x:T,alloc:A)->Pin<Self>where A:StaticAllocator;
+pub fn into_boxed_slice(boxed:Self)->Box<[T],A>;
+pub fn into_inner(boxed:Self)->T;
+pub fn take(boxed:Self)->(T,Box<mem::MaybeUninit<T>,A>);
+pub fn map<U>(this:Self,f:impl FnOnce(T)->U)->Box<U,A>;
+pub fn try_map<R>(this:Self,f:impl FnOnce(T)->R)-> <R::Residual as Residual<Box<R::Output,A>>>::TryType where R:Try,R::Residual:Residual<Box<R::Output,A>>;
+}
+impl<T: ?Sized+CloneToUninit>Box<T>{
+pub fn clone_from_ref(src: &T)->Box<T>;
+pub fn try_clone_from_ref(src: &T)->Result<Box<T>,AllocError>;
+}
+impl<T: ?Sized+CloneToUninit,A:Allocator>Box<T,A>{
+pub fn clone_from_ref_in(src: &T,alloc:A)->Box<T,A>;
+pub fn try_clone_from_ref_in(src: &T,alloc:A)->Result<Box<T,A>,AllocError>;
+}
+impl<T>Box<[T]>{
+pub fn new_uninit_slice(len:usize)->Box<[mem::MaybeUninit<T>]>;
+pub fn new_zeroed_slice(len:usize)->Box<[mem::MaybeUninit<T>]>;
+pub fn try_new_uninit_slice(len:usize)->Result<Box<[mem::MaybeUninit<T>]>,AllocError>;
+pub fn try_new_zeroed_slice(len:usize)->Result<Box<[mem::MaybeUninit<T>]>,AllocError>;
+}
+impl<T,A:Allocator>Box<[T],A>{
+pub fn new_uninit_slice_in(len:usize,alloc:A)->Box<[mem::MaybeUninit<T>],A>;
+pub fn new_zeroed_slice_in(len:usize,alloc:A)->Box<[mem::MaybeUninit<T>],A>;
+pub fn try_new_uninit_slice_in(len:usize,alloc:A)->Result<Box<[mem::MaybeUninit<T>],A>,AllocError>;
+pub fn try_new_zeroed_slice_in(len:usize,alloc:A)->Result<Box<[mem::MaybeUninit<T>],A>,AllocError>;
+pub fn into_array<const N:usize>(self)->Result<Box<[T;N],A>,Self>;
+}
+impl<T,A:Allocator>Box<mem::MaybeUninit<T>,A>{
+pub fn assume_init(self)->Box<T,A>;
+pub fn write(mut boxed:Self,value:T)->Box<T,A>;
+}
+impl<T,A:Allocator>Box<[mem::MaybeUninit<T>],A>{
+pub fn assume_init(self)->Box<[T],A>;
+}
+impl<T: ?Sized>Box<T>{
+pub fn from_raw(raw: *mut T)->Self;
+pub fn from_non_null(ptr:NonNull<T>)->Self;
+pub fn into_raw(b:Self)-> *mut T;
+pub fn into_non_null(b:Self)->NonNull<T>;
+}
+impl<T: ?Sized,A:Allocator>Box<T,A>{
+pub fn from_raw_in(raw: *mut T,alloc:A)->Self;
+pub fn from_non_null_in(raw:NonNull<T>,alloc:A)->Self;
+pub fn into_raw_with_allocator(b:Self)->(*mut T,A);
+pub fn into_non_null_with_allocator(b:Self)->(NonNull<T>,A);
+pub fn as_mut_ptr(b: &mut Self)-> *mut T;
+pub fn as_ptr(b: &Self)-> *const T;
+pub fn as_non_null(b: &mut Self)->NonNull<T>;
+pub fn allocator(b: &Self)-> &A;
+pub fn leak<'a>(b:Self)-> &'a mut T where A:'a;
+pub fn into_pin(boxed:Self)->Pin<Self>where A:StaticAllocator;
+}
+impl<T:Default>Default for Box<T>{}
+impl<T>Default for Box<[T]>{}
+impl Default for Box<str>{}
+impl<T>Default for Pin<Box<T>>where T: ?Sized,Box<T>:Default{}
+impl<T:Clone,A:Allocator+Clone>Clone for Box<T,A>{}
+impl<T:Clone,A:Allocator+Clone>Clone for Box<[T],A>{}
+impl<A:Allocator+Clone>Clone for Box<str,A>{}
+impl<T: ?Sized+PartialEq,A:Allocator>PartialEq for Box<T,A>{}
+impl<T: ?Sized+PartialOrd,A:Allocator>PartialOrd for Box<T,A>{}
+impl<T: ?Sized+Ord,A:Allocator>Ord for Box<T,A>{}
+impl<T: ?Sized+Eq,A:Allocator>Eq for Box<T,A>{}
+impl<T: ?Sized+Hash,A:Allocator>Hash for Box<T,A>{}
+impl<T: ?Sized+Hasher,A:Allocator>Hasher for Box<T,A>{}
+impl<T:fmt::Display+ ?Sized,A:Allocator>fmt::Display for Box<T,A>{}
+impl<T:fmt::Debug+ ?Sized,A:Allocator>fmt::Debug for Box<T,A>{}
+impl<T: ?Sized,A:Allocator>fmt::Pointer for Box<T,A>{}
+impl<T: ?Sized,A:Allocator>Deref for Box<T,A>{
+type Target=T;
+}
+impl<T: ?Sized,A:Allocator>DerefMut for Box<T,A>{}
+impl<Args:Tuple,F:FnOnce<Args> + ?Sized,A:Allocator>FnOnce<Args>for Box<F,A>{
+type Output= <F as FnOnce<Args>>::Output;
+}
+impl<Args:Tuple,F:FnMut<Args> + ?Sized,A:Allocator>FnMut<Args>for Box<F,A>{}
+impl<Args:Tuple,F:Fn<Args> + ?Sized,A:Allocator>Fn<Args>for Box<F,A>{}
+impl<Args:Tuple,F:AsyncFnOnce<Args> + ?Sized,A:Allocator>AsyncFnOnce<Args>for Box<F,A>{
+type Output=F::Output;
+type CallOnceFuture=F::CallOnceFuture;
+}
+impl<Args:Tuple,F:AsyncFnMut<Args> + ?Sized,A:Allocator>AsyncFnMut<Args>for Box<F,A>{
+type CallRefFuture<'a> =F::CallRefFuture<'a>where Self:'a;
+}
+impl<Args:Tuple,F:AsyncFn<Args> + ?Sized,A:Allocator>AsyncFn<Args>for Box<F,A>{}
+impl<T: ?Sized,A:StaticAllocator>PinSafePointer for Box<T,A>{}
+impl<T: ?Sized,A:Allocator>Borrow<T>for Box<T,A>{}
+impl<T: ?Sized,A:Allocator>BorrowMut<T>for Box<T,A>{}
+impl<T: ?Sized,A:Allocator>AsRef<T>for Box<T,A>{}
+impl<T: ?Sized,A:Allocator>AsMut<T>for Box<T,A>{}
+impl<G: ?Sized+Coroutine<R> +Unpin,R,A:Allocator>Coroutine<R>for Box<G,A>{
+type Yield=G::Yield;
+type Return=G::Return;
+}
+impl<G: ?Sized+Coroutine<R>,R,A:Allocator>Coroutine<R>for Pin<Box<G,A>>where A:StaticAllocator{
+type Yield=G::Yield;
+type Return=G::Return;
+}
+impl<F: ?Sized+Future+Unpin,A:Allocator>Future for Box<F,A>{
+type Output=F::Output;
+}
+impl<E:Error,A:Allocator>Error for Box<E,A>{}
+impl<T: ?Sized+Allocator,A:Allocator>AllocatorNightly for Box<T,A>{}
+impl<R:core::random::Rng+ ?Sized,A:Allocator>core::random::Rng for Box<R,A>{}
+}
+pub mod byte_str {
+use core::borrow::{Borrow,BorrowMut};
+pub use core::byte_str::ByteStr;
+use core::byte_str::{impl_partial_eq,impl_partial_eq_n,impl_partial_eq_ord,};
+use core::cmp::Ordering;
+use core::ops::{Deref,DerefMut,DerefPure,Index,IndexMut,Range,RangeFrom,RangeFull,RangeInclusive,RangeTo,RangeToInclusive,};
+use core::str::{FromStr,Utf8Error};
+use core::{fmt,hash};
+use crate::alloc::Allocator;
+use crate::borrow::{Cow,ToOwned};
+use crate::boxed::Box;
+use crate::rc::Rc;
+use crate::string::String;
+use crate::sync::Arc;
+use crate::vec::Vec;
+pub struct ByteString(pub Vec<u8>);
+impl::core::clone::Clone for ByteString{}
+impl::core::default::Default for ByteString{}
+impl ByteString{
+pub fn to_string(&self)->Result<String,Utf8Error>;
+}
+impl Deref for ByteString{
+type Target=Vec<u8>;
+}
+impl DerefMut for ByteString{}
+impl fmt::Debug for ByteString{}
+impl fmt::Display for ByteString{}
+impl AsRef<[u8]>for ByteString{}
+impl AsRef<ByteStr>for ByteString{}
+impl AsMut<[u8]>for ByteString{}
+impl AsMut<ByteStr>for ByteString{}
+impl Borrow<[u8]>for ByteString{}
+impl Borrow<ByteStr>for ByteString{}
+impl BorrowMut<[u8]>for ByteString{}
+impl BorrowMut<ByteStr>for ByteString{}
+impl From<ByteString>for Vec<u8>{}
+impl<'a>From<&'a ByteStr>for ByteString{}
+impl<'a>From<ByteString>for Cow<'a,ByteStr>{}
+impl<'a>From<&'a ByteString>for Cow<'a,ByteStr>{}
+impl FromIterator<char>for ByteString{}
+impl FromIterator<u8>for ByteString{}
+impl<'a>FromIterator<&'a str>for ByteString{}
+impl<'a>FromIterator<&'a[u8]>for ByteString{}
+impl<'a>FromIterator<&'a ByteStr>for ByteString{}
+impl FromIterator<ByteString>for ByteString{}
+impl FromStr for ByteString{
+type Err= !;
+}
+impl Index<usize>for ByteString{
+type Output=u8;
+}
+impl Index<RangeFull>for ByteString{
+type Output=ByteStr;
+}
+impl Index<Range<usize>>for ByteString{
+type Output=ByteStr;
+}
+impl Index<RangeInclusive<usize>>for ByteString{
+type Output=ByteStr;
+}
+impl Index<RangeFrom<usize>>for ByteString{
+type Output=ByteStr;
+}
+impl Index<RangeTo<usize>>for ByteString{
+type Output=ByteStr;
+}
+impl Index<RangeToInclusive<usize>>for ByteString{
+type Output=ByteStr;
+}
+impl IndexMut<usize>for ByteString{}
+impl IndexMut<RangeFull>for ByteString{}
+impl IndexMut<Range<usize>>for ByteString{}
+impl IndexMut<RangeInclusive<usize>>for ByteString{}
+impl IndexMut<RangeFrom<usize>>for ByteString{}
+impl IndexMut<RangeTo<usize>>for ByteString{}
+impl IndexMut<RangeToInclusive<usize>>for ByteString{}
+impl hash::Hash for ByteString{}
+impl Eq for ByteString{}
+impl PartialEq for ByteString{}
+impl PartialEq<Vec<u8>>for ByteString{}
+impl PartialEq<ByteString>for Vec<u8>{}
+impl PartialEq<[u8]>for ByteString{}
+impl PartialEq<ByteString>for[u8]{}
+impl PartialEq<&[u8]>for ByteString{}
+impl PartialEq<ByteString>for&[u8]{}
+impl PartialEq<String>for ByteString{}
+impl PartialEq<ByteString>for String{}
+impl PartialEq<str>for ByteString{}
+impl PartialEq<ByteString>for str{}
+impl PartialEq<&str>for ByteString{}
+impl PartialEq<ByteString>for&str{}
+impl PartialEq<ByteStr>for ByteString{}
+impl PartialEq<ByteString>for ByteStr{}
+impl PartialOrd<ByteStr>for ByteString{}
+impl PartialOrd<ByteString>for ByteStr{}
+impl PartialEq<&ByteStr>for ByteString{}
+impl PartialEq<ByteString>for&ByteStr{}
+impl PartialOrd<&ByteStr>for ByteString{}
+impl PartialOrd<ByteString>for&ByteStr{}
+impl<const N:usize>PartialEq<[u8;N]>for ByteString{}
+impl<const N:usize>PartialEq<ByteString>for[u8;N]{}
+impl<const N:usize>PartialEq<&[u8;N]>for ByteString{}
+impl<const N:usize>PartialEq<ByteString>for&[u8;N]{}
+impl PartialEq<Cow<'_,ByteStr>>for ByteString{}
+impl PartialEq<ByteString>for Cow<'_,ByteStr>{}
+impl PartialOrd<Cow<'_,ByteStr>>for ByteString{}
+impl PartialOrd<ByteString>for Cow<'_,ByteStr>{}
+impl PartialEq<Cow<'_,str>>for ByteString{}
+impl PartialEq<ByteString>for Cow<'_,str>{}
+impl PartialOrd<Cow<'_,str>>for ByteString{}
+impl PartialOrd<ByteString>for Cow<'_,str>{}
+impl PartialEq<Cow<'_,[u8]>>for ByteString{}
+impl PartialEq<ByteString>for Cow<'_,[u8]>{}
+impl PartialOrd<Cow<'_,[u8]>>for ByteString{}
+impl PartialOrd<ByteString>for Cow<'_,[u8]>{}
+impl Ord for ByteString{}
+impl PartialOrd for ByteString{}
+impl ToOwned for ByteStr{
+type Owned=ByteString;
+}
+impl TryFrom<ByteString>for String{
+type Error=crate::string::FromUtf8Error;
+}
+impl<'a>TryFrom<&'a ByteString>for&'a str{
+type Error=crate::str::Utf8Error;
+}
+impl<A:Allocator+Clone>Clone for Box<ByteStr,A>{}
+impl<'a>From<&'a ByteStr>for Cow<'a,ByteStr>{}
+impl From<Box<[u8]>>for Box<ByteStr>{}
+impl From<Box<ByteStr>>for Box<[u8]>{}
+impl From<Rc<[u8]>>for Rc<ByteStr>{}
+impl From<Rc<ByteStr>>for Rc<[u8]>{}
+impl From<Arc<[u8]>>for Arc<ByteStr>{}
+impl From<Arc<ByteStr>>for Arc<[u8]>{}
+impl PartialEq<Vec<u8>>for ByteStr{}
+impl PartialEq<ByteStr>for Vec<u8>{}
+impl PartialEq<String>for ByteStr{}
+impl PartialEq<ByteStr>for String{}
+impl PartialEq<Cow<'_,ByteStr>>for&ByteStr{}
+impl PartialEq<&ByteStr>for Cow<'_,ByteStr>{}
+impl PartialOrd<Cow<'_,ByteStr>>for&ByteStr{}
+impl PartialOrd<&ByteStr>for Cow<'_,ByteStr>{}
+impl PartialEq<Cow<'_,str>>for&ByteStr{}
+impl PartialEq<&ByteStr>for Cow<'_,str>{}
+impl PartialOrd<Cow<'_,str>>for&ByteStr{}
+impl PartialOrd<&ByteStr>for Cow<'_,str>{}
+impl PartialEq<Cow<'_,[u8]>>for&ByteStr{}
+impl PartialEq<&ByteStr>for Cow<'_,[u8]>{}
+impl PartialOrd<Cow<'_,[u8]>>for&ByteStr{}
+impl PartialOrd<&ByteStr>for Cow<'_,[u8]>{}
+impl<'a>TryFrom<&'a ByteStr>for String{
+type Error=core::str::Utf8Error;
+}
+impl ByteStr{
+pub fn to_string(&self)->Result<String,Utf8Error>;
+}
+}
+pub mod collections {
+pub mod binary_heap {
+use core::alloc::Allocator;
+use core::iter::{FusedIterator,InPlaceIterable,SourceIter,TrustedFused,TrustedLen,};
+use core::mem::{self,ManuallyDrop,swap};
+use core::num::NonZero;
+use core::ops::{Deref,DerefMut};
+use core::{fmt,ptr};
+use crate::alloc::{AllocatorNightly,Global};
+use crate::collections::TryReserveError;
+use crate::slice;
+use crate::vec::AsVecIntoIter;
+use crate::vec::{self,Vec};
+pub struct BinaryHeap<T,A:Allocator=Global>{}
+pub struct PeekMut<'a,T:'a+Ord,A:Allocator=Global>{}
+impl<T:Ord+fmt::Debug,A:Allocator>fmt::Debug for PeekMut<'_,T,A>{}
+impl<T:Ord,A:Allocator>Deref for PeekMut<'_,T,A>{
+type Target=T;
+}
+impl<T:Ord,A:Allocator>DerefMut for PeekMut<'_,T,A>{}
+impl<'a,T:Ord,A:Allocator>PeekMut<'a,T,A>{
+pub fn refresh(&mut self)->bool;
+pub fn pop(mut this:PeekMut<'a,T,A>)->T;
+}
+impl<T:Clone,A:Allocator+Clone>Clone for BinaryHeap<T,A>{}
+impl<T>Default for BinaryHeap<T>{}
+impl<T:fmt::Debug,A:Allocator>fmt::Debug for BinaryHeap<T,A>{}
+struct RebuildOnDrop<'a,T:Ord,A:Allocator=Global>{}
+impl<T>BinaryHeap<T>{
+pub fn new()->BinaryHeap<T>;
+pub fn with_capacity(capacity:usize)->BinaryHeap<T>;
+}
+impl<T,A:Allocator>BinaryHeap<T,A>{
+pub fn new_in(alloc:A)->BinaryHeap<T,A>;
+pub fn with_capacity_in(capacity:usize,alloc:A)->BinaryHeap<T,A>;
+pub fn from_raw_vec(vec:Vec<T,A>)->BinaryHeap<T,A>;
+}
+impl<T:Ord,A:Allocator>BinaryHeap<T,A>{
+pub fn peek_mut(&mut self)->Option<PeekMut<'_,T,A>>;
+pub fn pop(&mut self)->Option<T>;
+pub fn pop_if(&mut self,predicate:impl FnOnce(&T)->bool)->Option<T>;
+pub fn push(&mut self,item:T);
+pub fn into_sorted_vec(mut self)->Vec<T,A>;
+pub fn append(&mut self,other: &mut Self);
+pub fn drain_sorted(&mut self)->DrainSorted<'_,T,A>;
+pub fn retain<F>(&mut self,mut f:F)where F:FnMut(&T)->bool;
+}
+impl<T,A:Allocator>BinaryHeap<T,A>{
+pub fn iter(&self)->Iter<'_,T>;
+pub fn into_iter_sorted(self)->IntoIterSorted<T,A>;
+pub fn peek(&self)->Option<&T>;
+pub fn capacity(&self)->usize;
+pub fn reserve_exact(&mut self,additional:usize);
+pub fn reserve(&mut self,additional:usize);
+pub fn try_reserve_exact(&mut self,additional:usize)->Result<(),TryReserveError>;
+pub fn try_reserve(&mut self,additional:usize)->Result<(),TryReserveError>;
+pub fn shrink_to_fit(&mut self);
+pub fn shrink_to(&mut self,min_capacity:usize);
+pub fn as_slice(&self)-> &[T];
+pub fn as_mut_slice(&mut self)-> &mut[T];
+pub fn into_vec(self)->Vec<T,A>;
+pub fn allocator(&self)-> &A;
+pub fn len(&self)->usize;
+pub fn is_empty(&self)->bool;
+pub fn drain(&mut self)->Drain<'_,T,A>where A:AllocatorNightly;
+pub fn clear(&mut self)where A:AllocatorNightly;
+}
+struct Hole<'a,T:'a>{}
+pub struct Iter<'a,T:'a>{}
+impl<T>Default for Iter<'_,T>{}
+impl<T:fmt::Debug>fmt::Debug for Iter<'_,T>{}
+impl<T>Clone for Iter<'_,T>{}
+impl<'a,T>Iterator for Iter<'a,T>{
+type Item= &'a T;
+}
+impl<'a,T>DoubleEndedIterator for Iter<'a,T>{}
+impl<T>ExactSizeIterator for Iter<'_,T>{}
+impl<T>FusedIterator for Iter<'_,T>{}
+pub struct IntoIter<T,A:Allocator=Global>{}
+impl<T: ::core::clone::Clone,A: ::core::clone::Clone+Allocator> ::core::clone::Clone for IntoIter<T,A>{}
+impl<T,A:Allocator>IntoIter<T,A>{
+pub fn allocator(&self)-> &A;
+}
+impl<T:fmt::Debug,A:Allocator>fmt::Debug for IntoIter<T,A>{}
+impl<T,A:Allocator>Iterator for IntoIter<T,A>{
+type Item=T;
+}
+impl<T,A:Allocator>DoubleEndedIterator for IntoIter<T,A>{}
+impl<T,A:Allocator>ExactSizeIterator for IntoIter<T,A>{}
+impl<T,A:Allocator>FusedIterator for IntoIter<T,A>{}
+impl<T>Default for IntoIter<T>{}
+impl<I>AsVecIntoIter for IntoIter<I>{
+type Item=I;
+}
+pub struct IntoIterSorted<T,A:Allocator=Global>{}
+impl<T: ::core::clone::Clone,A: ::core::clone::Clone+Allocator> ::core::clone::Clone for IntoIterSorted<T,A>{}
+impl<T: ::core::fmt::Debug,A: ::core::fmt::Debug+Allocator> ::core::fmt::Debug for IntoIterSorted<T,A>{}
+impl<T,A:Allocator>IntoIterSorted<T,A>{
+pub fn allocator(&self)-> &A;
+}
+impl<T:Ord,A:Allocator>Iterator for IntoIterSorted<T,A>{
+type Item=T;
+}
+impl<T:Ord,A:Allocator>ExactSizeIterator for IntoIterSorted<T,A>{}
+impl<T:Ord,A:Allocator>FusedIterator for IntoIterSorted<T,A>{}
+pub struct Drain<'a,T:'a,A:Allocator=Global>{}
+impl<'a,T: ::core::fmt::Debug+'a,A: ::core::fmt::Debug+Allocator> ::core::fmt::Debug for Drain<'a,T,A>{}
+impl<T,A:Allocator>Drain<'_,T,A>{
+pub fn allocator(&self)-> &A;
+}
+impl<T,A:Allocator>Iterator for Drain<'_,T,A>{
+type Item=T;
+}
+impl<T,A:Allocator>DoubleEndedIterator for Drain<'_,T,A>{}
+impl<T,A:Allocator>ExactSizeIterator for Drain<'_,T,A>{}
+impl<T,A:Allocator>FusedIterator for Drain<'_,T,A>{}
+pub struct DrainSorted<'a,T:Ord,A:Allocator=Global>{}
+impl<'a,T: ::core::fmt::Debug+Ord,A: ::core::fmt::Debug+Allocator> ::core::fmt::Debug for DrainSorted<'a,T,A>{}
+impl<'a,T:Ord,A:Allocator>DrainSorted<'a,T,A>{
+pub fn allocator(&self)-> &A;
+}
+impl<T:Ord,A:Allocator>Iterator for DrainSorted<'_,T,A>{
+type Item=T;
+}
+impl<T:Ord,A:Allocator>ExactSizeIterator for DrainSorted<'_,T,A>{}
+impl<T:Ord,A:Allocator>FusedIterator for DrainSorted<'_,T,A>{}
+impl<T:Ord,A:AllocatorNightly>From<Vec<T,A>>for BinaryHeap<T,A>{}
+impl<T:Ord,const N:usize>From<[T;N]>for BinaryHeap<T>{}
+impl<T,A:Allocator>From<BinaryHeap<T,A>>for Vec<T,A>{}
+impl<T:Ord>FromIterator<T>for BinaryHeap<T>{}
+impl<T,A:Allocator>IntoIterator for BinaryHeap<T,A>{
+type Item=T;
+type IntoIter=IntoIter<T,A>;
+}
+impl<'a,T,A:Allocator>IntoIterator for&'a BinaryHeap<T,A>{
+type Item= &'a T;
+type IntoIter=Iter<'a,T>;
+}
+impl<T:Ord,A:Allocator>Extend<T>for BinaryHeap<T,A>{}
+impl<'a,T:'a+Ord+Copy,A:Allocator>Extend<&'a T>for BinaryHeap<T,A>{}
+}
+mod btree {
+mod append {
+use core::alloc::AllocatorClone;
+use super::node::{self,Root};
+}
+mod borrow {
+use core::marker::PhantomData;
+use core::ptr::NonNull;
+struct DormantMutRef<'a,T>{}
+}
+mod dedup_sorted_iter {
+use core::iter::Peekable;
+struct DedupSortedIter<K,V,I>where I:Iterator<Item=(K,V)>{}
+impl<K,V,I>Iterator for DedupSortedIter<K,V,I>where K:Eq,I:Iterator<Item=(K,V)>{
+type Item=(K,V);
+}
+}
+mod fix {
+use core::alloc::AllocatorClone;
+use super::map::MIN_LEN;
+use super::node::ForceResult::*;
+use super::node::LeftOrRight::*;
+use super::node::{Handle,NodeRef,Root,marker};
+}
+mod map {
+use core::borrow::Borrow;
+use core::cmp::Ordering;
+use core::error::Error;
+use core::fmt::{self,Debug};
+use core::hash::{Hash,Hasher};
+use core::iter::{FusedIterator,TrustedLen};
+use core::marker::PhantomData;
+use core::mem::{self,ManuallyDrop};
+use core::ops::{Bound,Index,RangeBounds};
+use core::ptr;
+use super::borrow::DormantMutRef;
+use super::dedup_sorted_iter::DedupSortedIter;
+use super::navigate::{LazyLeafRange,LeafRange};
+use super::node::ForceResult::*;
+use super::node::{self,Handle,NodeRef,Root,marker};
+use super::search::SearchBound;
+use super::search::SearchResult::*;
+use super::set_val::SetValZST;
+use crate::alloc::{AllocatorClone,Global};
+use crate::vec::Vec;
+mod entry {
+use core::fmt::{self,Debug};
+use core::marker::PhantomData;
+use core::mem;
+use Entry::*;
+use super::super::borrow::DormantMutRef;
+use super::super::node::{Handle,NodeRef,marker};
+use super::BTreeMap;
+use crate::alloc::{AllocatorClone,Global};
+pub enum Entry<'a,K:'a,V:'a,A:AllocatorClone=Global>{Vacant(VacantEntry<'a,K,V,A>),Occupied(OccupiedEntry<'a,K,V,A>),}
+impl<K:Debug+Ord,V:Debug,A:AllocatorClone>Debug for Entry<'_,K,V,A>{}
+pub struct VacantEntry<'a,K,V,A:AllocatorClone=Global>{}
+impl<K:Debug+Ord,V,A:AllocatorClone>Debug for VacantEntry<'_,K,V,A>{}
+pub struct OccupiedEntry<'a,K,V,A:AllocatorClone=Global>{}
+impl<K:Debug+Ord,V:Debug,A:AllocatorClone>Debug for OccupiedEntry<'_,K,V,A>{}
+pub struct OccupiedError<'a,K:'a,V:'a,A:AllocatorClone=Global>{pub entry:OccupiedEntry<'a,K,V,A>,pub key:K,pub value:V,}
+impl<K:Debug+Ord,V:Debug,A:AllocatorClone>Debug for OccupiedError<'_,K,V,A>{}
+impl<'a,K:Ord,V,A:AllocatorClone>Entry<'a,K,V,A>{
+pub fn or_insert(self,default:V)-> &'a mut V;
+pub fn or_insert_with<F:FnOnce()->V>(self,default:F)-> &'a mut V;
+pub fn or_try_insert_with<F:FnOnce()->Result<V,E>,E>(self,default:F)->Result<&'a mut V,E>;
+pub fn or_insert_with_key<F:FnOnce(&K)->V>(self,default:F)-> &'a mut V;
+pub fn or_try_insert_with_key<F:FnOnce(&K)->Result<V,E>,E>(self,default:F)->Result<&'a mut V,E>;
+pub fn key(&self)-> &K;
+pub fn and_modify<F>(self,f:F)->Self where F:FnOnce(&mut V);
+pub fn insert_entry(self,value:V)->OccupiedEntry<'a,K,V,A>;
+}
+impl<'a,K:Ord,V:Default,A:AllocatorClone>Entry<'a,K,V,A>{
+pub fn or_default(self)-> &'a mut V;
+}
+impl<'a,K:Ord,V,A:AllocatorClone>VacantEntry<'a,K,V,A>{
+pub fn key(&self)-> &K;
+pub fn into_key(self)->K;
+pub fn insert(self,value:V)-> &'a mut V;
+pub fn insert_entry(mut self,value:V)->OccupiedEntry<'a,K,V,A>;
+}
+impl<'a,K:Ord,V,A:AllocatorClone>OccupiedEntry<'a,K,V,A>{
+pub fn key(&self)-> &K;
+pub fn remove_entry(self)->(K,V);
+pub fn get(&self)-> &V;
+pub fn get_mut(&mut self)-> &mut V;
+pub fn into_mut(self)-> &'a mut V;
+pub fn insert(&mut self,value:V)->V;
+pub fn remove(self)->V;
+}
+}
+use Entry::*;
+pub use entry::{Entry,OccupiedEntry,OccupiedError,VacantEntry};
+pub struct BTreeMap<K,V,A:AllocatorClone=Global>{}
+impl<K:Clone,V:Clone,A:AllocatorClone>Clone for BTreeMap<K,V,A>{}
+pub struct Iter<'a,K:'a,V:'a>{}
+impl<K:fmt::Debug,V:fmt::Debug>fmt::Debug for Iter<'_,K,V>{}
+impl<'a,K:'a,V:'a>Default for Iter<'a,K,V>{}
+pub struct IterMut<'a,K:'a,V:'a>{}
+impl<K:fmt::Debug,V:fmt::Debug>fmt::Debug for IterMut<'_,K,V>{}
+impl<'a,K:'a,V:'a>Default for IterMut<'a,K,V>{}
+pub struct IntoIter<K,V,A:AllocatorClone=Global>{}
+impl<K:Debug,V:Debug,A:AllocatorClone>Debug for IntoIter<K,V,A>{}
+impl<K,V,A>Default for IntoIter<K,V,A>where A:AllocatorClone+Default{}
+pub struct Keys<'a,K,V>{}
+impl<K:fmt::Debug,V>fmt::Debug for Keys<'_,K,V>{}
+pub struct Values<'a,K,V>{}
+impl<K,V:fmt::Debug>fmt::Debug for Values<'_,K,V>{}
+pub struct ValuesMut<'a,K,V>{}
+impl<K,V:fmt::Debug>fmt::Debug for ValuesMut<'_,K,V>{}
+pub struct IntoKeys<K,V,A:AllocatorClone=Global>{}
+impl<K:fmt::Debug,V,A:AllocatorClone>fmt::Debug for IntoKeys<K,V,A>{}
+pub struct IntoValues<K,V,A:AllocatorClone=Global>{}
+impl<K,V:fmt::Debug,A:AllocatorClone>fmt::Debug for IntoValues<K,V,A>{}
+pub struct Range<'a,K:'a,V:'a>{}
+impl<K:fmt::Debug,V:fmt::Debug>fmt::Debug for Range<'_,K,V>{}
+pub struct RangeMut<'a,K:'a,V:'a>{}
+impl<K:fmt::Debug,V:fmt::Debug>fmt::Debug for RangeMut<'_,K,V>{}
+impl<K,V>BTreeMap<K,V>{
+pub fn new()->BTreeMap<K,V>;
+}
+impl<K,V,A:AllocatorClone>BTreeMap<K,V,A>{
+pub fn clear(&mut self);
+pub fn new_in(alloc:A)->BTreeMap<K,V,A>;
+pub fn allocator(&self)-> &A;
+}
+impl<K,V,A:AllocatorClone>BTreeMap<K,V,A>{
+pub fn get<Q: ?Sized>(&self,key: &Q)->Option<&V>where K:Borrow<Q> +Ord,Q:Ord;
+pub fn get_key_value<Q: ?Sized>(&self,k: &Q)->Option<(&K,&V)>where K:Borrow<Q> +Ord,Q:Ord;
+pub fn first_key_value(&self)->Option<(&K,&V)>where K:Ord;
+pub fn first_entry(&mut self)->Option<OccupiedEntry<'_,K,V,A>>where K:Ord;
+pub fn pop_first(&mut self)->Option<(K,V)>where K:Ord;
+pub fn last_key_value(&self)->Option<(&K,&V)>where K:Ord;
+pub fn last_entry(&mut self)->Option<OccupiedEntry<'_,K,V,A>>where K:Ord;
+pub fn pop_last(&mut self)->Option<(K,V)>where K:Ord;
+pub fn contains_key<Q: ?Sized>(&self,key: &Q)->bool where K:Borrow<Q> +Ord,Q:Ord;
+pub fn get_mut<Q: ?Sized>(&mut self,key: &Q)->Option<&mut V>where K:Borrow<Q> +Ord,Q:Ord;
+pub fn insert(&mut self,key:K,value:V)->Option<V>where K:Ord;
+pub fn try_insert(&mut self,key:K,value:V)->Result<&mut V,OccupiedError<'_,K,V,A>>where K:Ord;
+pub fn remove<Q: ?Sized>(&mut self,key: &Q)->Option<V>where K:Borrow<Q> +Ord,Q:Ord;
+pub fn remove_entry<Q: ?Sized>(&mut self,key: &Q)->Option<(K,V)>where K:Borrow<Q> +Ord,Q:Ord;
+pub fn retain<F>(&mut self,mut f:F)where K:Ord,F:FnMut(&K,&mut V)->bool;
+pub fn append(&mut self,other: &mut Self)where K:Ord,A:Clone;
+pub fn merge(&mut self,mut other:Self,mut conflict:impl FnMut(&K,V,V)->V)where K:Ord,A:Clone;
+pub fn range<T: ?Sized,R>(&self,range:R)->Range<'_,K,V>where T:Ord,K:Borrow<T> +Ord,R:RangeBounds<T>;
+pub fn range_mut<T: ?Sized,R>(&mut self,range:R)->RangeMut<'_,K,V>where T:Ord,K:Borrow<T> +Ord,R:RangeBounds<T>;
+pub fn entry(&mut self,key:K)->Entry<'_,K,V,A>where K:Ord;
+pub fn split_off<Q: ?Sized+Ord>(&mut self,key: &Q)->Self where K:Borrow<Q> +Ord,A:Clone;
+pub fn extract_if<F,R>(&mut self,range:R,pred:F)->ExtractIf<'_,K,V,R,F,A>where K:Ord,R:RangeBounds<K>,F:FnMut(&K,&mut V)->bool;
+pub fn into_keys(self)->IntoKeys<K,V,A>;
+pub fn into_values(self)->IntoValues<K,V,A>;
+}
+impl<'a,K,V,A:AllocatorClone>IntoIterator for&'a BTreeMap<K,V,A>{
+type Item=(&'a K,&'a V);
+type IntoIter=Iter<'a,K,V>;
+}
+impl<'a,K:'a,V:'a>Iterator for Iter<'a,K,V>{
+type Item=(&'a K,&'a V);
+}
+impl<K,V>FusedIterator for Iter<'_,K,V>{}
+impl<'a,K:'a,V:'a>DoubleEndedIterator for Iter<'a,K,V>{}
+impl<K,V>ExactSizeIterator for Iter<'_,K,V>{}
+impl<K,V>Clone for Iter<'_,K,V>{}
+impl<'a,K,V,A:AllocatorClone>IntoIterator for&'a mut BTreeMap<K,V,A>{
+type Item=(&'a K,&'a mut V);
+type IntoIter=IterMut<'a,K,V>;
+}
+impl<'a,K,V>Iterator for IterMut<'a,K,V>{
+type Item=(&'a K,&'a mut V);
+}
+impl<'a,K,V>DoubleEndedIterator for IterMut<'a,K,V>{}
+impl<K,V>ExactSizeIterator for IterMut<'_,K,V>{}
+impl<K,V>FusedIterator for IterMut<'_,K,V>{}
+impl<K,V,A:AllocatorClone>IntoIterator for BTreeMap<K,V,A>{
+type Item=(K,V);
+type IntoIter=IntoIter<K,V,A>;
+}
+impl<K,V,A:AllocatorClone>Iterator for IntoIter<K,V,A>{
+type Item=(K,V);
+}
+impl<K,V,A:AllocatorClone>DoubleEndedIterator for IntoIter<K,V,A>{}
+impl<K,V,A:AllocatorClone>ExactSizeIterator for IntoIter<K,V,A>{}
+impl<K,V,A:AllocatorClone>FusedIterator for IntoIter<K,V,A>{}
+impl<'a,K,V>Iterator for Keys<'a,K,V>{
+type Item= &'a K;
+}
+impl<'a,K,V>DoubleEndedIterator for Keys<'a,K,V>{}
+impl<K,V>ExactSizeIterator for Keys<'_,K,V>{}
+impl<K,V>FusedIterator for Keys<'_,K,V>{}
+impl<K,V>Clone for Keys<'_,K,V>{}
+impl<K,V>Default for Keys<'_,K,V>{}
+impl<'a,K,V>Iterator for Values<'a,K,V>{
+type Item= &'a V;
+}
+impl<'a,K,V>DoubleEndedIterator for Values<'a,K,V>{}
+impl<K,V>ExactSizeIterator for Values<'_,K,V>{}
+impl<K,V>FusedIterator for Values<'_,K,V>{}
+impl<K,V>Clone for Values<'_,K,V>{}
+impl<K,V>Default for Values<'_,K,V>{}
+pub struct ExtractIf<'a,K,V,R,F,A:AllocatorClone=Global>{}
+struct ExtractIfInner<'a,K,V,R>{}
+impl<K,V,R,F,A>fmt::Debug for ExtractIf<'_,K,V,R,F,A>where K:fmt::Debug,V:fmt::Debug,A:AllocatorClone{}
+impl<K,V,R,F,A:AllocatorClone>Iterator for ExtractIf<'_,K,V,R,F,A>where K:PartialOrd,R:RangeBounds<K>,F:FnMut(&K,&mut V)->bool{
+type Item=(K,V);
+}
+impl<K,V,R,F>FusedIterator for ExtractIf<'_,K,V,R,F>where K:PartialOrd,R:RangeBounds<K>,F:FnMut(&K,&mut V)->bool{}
+impl<'a,K,V>Iterator for Range<'a,K,V>{
+type Item=(&'a K,&'a V);
+}
+impl<K,V>Default for Range<'_,K,V>{}
+impl<K,V>Default for RangeMut<'_,K,V>{}
+impl<'a,K,V>Iterator for ValuesMut<'a,K,V>{
+type Item= &'a mut V;
+}
+impl<'a,K,V>DoubleEndedIterator for ValuesMut<'a,K,V>{}
+impl<K,V>ExactSizeIterator for ValuesMut<'_,K,V>{}
+impl<K,V>FusedIterator for ValuesMut<'_,K,V>{}
+impl<K,V>Default for ValuesMut<'_,K,V>{}
+impl<K,V,A:AllocatorClone>Iterator for IntoKeys<K,V,A>{
+type Item=K;
+}
+impl<K,V,A:AllocatorClone>DoubleEndedIterator for IntoKeys<K,V,A>{}
+impl<K,V,A:AllocatorClone>ExactSizeIterator for IntoKeys<K,V,A>{}
+impl<K,V,A:AllocatorClone>FusedIterator for IntoKeys<K,V,A>{}
+impl<K,V,A>Default for IntoKeys<K,V,A>where A:AllocatorClone+Default{}
+impl<K,V,A:AllocatorClone>Iterator for IntoValues<K,V,A>{
+type Item=V;
+}
+impl<K,V,A:AllocatorClone>DoubleEndedIterator for IntoValues<K,V,A>{}
+impl<K,V,A:AllocatorClone>ExactSizeIterator for IntoValues<K,V,A>{}
+impl<K,V,A:AllocatorClone>FusedIterator for IntoValues<K,V,A>{}
+impl<K,V,A>Default for IntoValues<K,V,A>where A:AllocatorClone+Default{}
+impl<'a,K,V>DoubleEndedIterator for Range<'a,K,V>{}
+impl<K,V>FusedIterator for Range<'_,K,V>{}
+impl<K,V>Clone for Range<'_,K,V>{}
+impl<'a,K,V>Iterator for RangeMut<'a,K,V>{
+type Item=(&'a K,&'a mut V);
+}
+impl<'a,K,V>DoubleEndedIterator for RangeMut<'a,K,V>{}
+impl<K,V>FusedIterator for RangeMut<'_,K,V>{}
+impl<K:Ord,V>FromIterator<(K,V)>for BTreeMap<K,V>{}
+impl<K:Ord,V,A:AllocatorClone>Extend<(K,V)>for BTreeMap<K,V,A>{}
+impl<'a,K:Ord+Copy,V:Copy,A:AllocatorClone>Extend<(&'a K,&'a V)>for BTreeMap<K,V,A>{}
+impl<K:Hash,V:Hash,A:AllocatorClone>Hash for BTreeMap<K,V,A>{}
+impl<K,V>Default for BTreeMap<K,V>{}
+impl<K:PartialEq,V:PartialEq,A:AllocatorClone>PartialEq for BTreeMap<K,V,A>{}
+impl<K:Eq,V:Eq,A:AllocatorClone>Eq for BTreeMap<K,V,A>{}
+impl<K:PartialOrd,V:PartialOrd,A:AllocatorClone>PartialOrd for BTreeMap<K,V,A>{}
+impl<K:Ord,V:Ord,A:AllocatorClone>Ord for BTreeMap<K,V,A>{}
+impl<K:Debug,V:Debug,A:AllocatorClone>Debug for BTreeMap<K,V,A>{}
+impl<K,Q: ?Sized,V,A:AllocatorClone>Index<&Q>for BTreeMap<K,V,A>where K:Borrow<Q> +Ord,Q:Ord{
+type Output=V;
+}
+impl<K:Ord,V,const N:usize>From<[(K,V);N]>for BTreeMap<K,V>{}
+impl<K,V,A:AllocatorClone>BTreeMap<K,V,A>{
+pub fn iter(&self)->Iter<'_,K,V>;
+pub fn iter_mut(&mut self)->IterMut<'_,K,V>;
+pub fn keys(&self)->Keys<'_,K,V>;
+pub fn values(&self)->Values<'_,K,V>;
+pub fn values_mut(&mut self)->ValuesMut<'_,K,V>;
+pub fn len(&self)->usize;
+pub fn is_empty(&self)->bool;
+pub fn lower_bound<Q: ?Sized>(&self,bound:Bound<&Q>)->Cursor<'_,K,V>where K:Borrow<Q> +Ord,Q:Ord;
+pub fn lower_bound_mut<Q: ?Sized>(&mut self,bound:Bound<&Q>)->CursorMut<'_,K,V,A>where K:Borrow<Q> +Ord,Q:Ord;
+pub fn upper_bound<Q: ?Sized>(&self,bound:Bound<&Q>)->Cursor<'_,K,V>where K:Borrow<Q> +Ord,Q:Ord;
+pub fn upper_bound_mut<Q: ?Sized>(&mut self,bound:Bound<&Q>)->CursorMut<'_,K,V,A>where K:Borrow<Q> +Ord,Q:Ord;
+}
+pub struct Cursor<'a,K:'a,V:'a>{}
+impl<K,V>Clone for Cursor<'_,K,V>{}
+impl<K:Debug,V:Debug>Debug for Cursor<'_,K,V>{}
+pub struct CursorMut<'a,K:'a,V:'a,A=Global>{}
+impl<K:Debug,V:Debug,A>Debug for CursorMut<'_,K,V,A>{}
+pub struct CursorMutKey<'a,K:'a,V:'a,A=Global>{}
+impl<K:Debug,V:Debug,A>Debug for CursorMutKey<'_,K,V,A>{}
+impl<'a,K,V>Cursor<'a,K,V>{
+pub fn next(&mut self)->Option<(&'a K,&'a V)>;
+pub fn prev(&mut self)->Option<(&'a K,&'a V)>;
+pub fn peek_next(&self)->Option<(&'a K,&'a V)>;
+pub fn peek_prev(&self)->Option<(&'a K,&'a V)>;
+}
+impl<'a,K,V,A>CursorMut<'a,K,V,A>{
+pub fn next(&mut self)->Option<(&K,&mut V)>;
+pub fn prev(&mut self)->Option<(&K,&mut V)>;
+pub fn peek_next(&mut self)->Option<(&K,&mut V)>;
+pub fn peek_prev(&mut self)->Option<(&K,&mut V)>;
+pub fn as_cursor(&self)->Cursor<'_,K,V>;
+pub fn with_mutable_key(self)->CursorMutKey<'a,K,V,A>;
+}
+impl<'a,K,V,A>CursorMutKey<'a,K,V,A>{
+pub fn next(&mut self)->Option<(&mut K,&mut V)>;
+pub fn prev(&mut self)->Option<(&mut K,&mut V)>;
+pub fn peek_next(&mut self)->Option<(&mut K,&mut V)>;
+pub fn peek_prev(&mut self)->Option<(&mut K,&mut V)>;
+pub fn as_cursor(&self)->Cursor<'_,K,V>;
+}
+impl<'a,K:Ord,V,A:AllocatorClone>CursorMutKey<'a,K,V,A>{
+pub fn insert_after_unchecked(&mut self,key:K,value:V);
+pub fn insert_before_unchecked(&mut self,key:K,value:V);
+pub fn insert_after(&mut self,key:K,value:V)->Result<(),UnorderedKeyError>;
+pub fn insert_before(&mut self,key:K,value:V)->Result<(),UnorderedKeyError>;
+pub fn remove_next(&mut self)->Option<(K,V)>;
+pub fn remove_prev(&mut self)->Option<(K,V)>;
+}
+impl<'a,K:Ord,V,A:AllocatorClone>CursorMut<'a,K,V,A>{
+pub fn insert_after_unchecked(&mut self,key:K,value:V);
+pub fn insert_before_unchecked(&mut self,key:K,value:V);
+pub fn insert_after(&mut self,key:K,value:V)->Result<(),UnorderedKeyError>;
+pub fn insert_before(&mut self,key:K,value:V)->Result<(),UnorderedKeyError>;
+pub fn remove_next(&mut self)->Option<(K,V)>;
+pub fn remove_prev(&mut self)->Option<(K,V)>;
+}
+pub struct UnorderedKeyError{}
+impl::core::clone::Clone for UnorderedKeyError{}
+impl::core::cmp::PartialEq for UnorderedKeyError{}
+impl::core::cmp::Eq for UnorderedKeyError{}
+impl::core::fmt::Debug for UnorderedKeyError{}
+impl fmt::Display for UnorderedKeyError{}
+impl Error for UnorderedKeyError{}
+}
+mod mem {
+use core::{intrinsics,mem,ptr};
+}
+mod merge_iter {
+use core::cmp::Ordering;
+use core::fmt::{self,Debug};
+use core::iter::FusedIterator;
+struct MergeIterInner<I:Iterator>{}
+enum Peeked<I:Iterator>{A(I::Item),B(I::Item),}
+impl<I: ::core::clone::Clone+Iterator> ::core::clone::Clone for Peeked<I>where I::Item: ::core::clone::Clone,I::Item: ::core::clone::Clone{}
+impl<I: ::core::fmt::Debug+Iterator> ::core::fmt::Debug for Peeked<I>where I::Item: ::core::fmt::Debug,I::Item: ::core::fmt::Debug{}
+impl<I:Iterator>Clone for MergeIterInner<I>where I:Clone,I::Item:Clone{}
+impl<I:Iterator>Debug for MergeIterInner<I>where I:Debug,I::Item:Debug{}
+}
+mod navigate {
+use core::borrow::Borrow;
+use core::ops::RangeBounds;
+use core::{hint,ptr};
+use super::node::ForceResult::*;
+use super::node::{Handle,NodeRef,marker};
+use super::search::SearchBound;
+use crate::alloc::AllocatorClone;
+struct LeafRange<BorrowType,K,V>{}
+impl<'a,K:'a,V:'a>Clone for LeafRange<marker::Immut<'a>,K,V>{}
+impl<B,K,V>Default for LeafRange<B,K,V>{}
+enum LazyLeafHandle<BorrowType,K,V>{Root(NodeRef<BorrowType,K,V,marker::LeafOrInternal>),Edge(Handle<NodeRef<BorrowType,K,V,marker::Leaf>,marker::Edge>),}
+impl<'a,K:'a,V:'a>Clone for LazyLeafHandle<marker::Immut<'a>,K,V>{}
+struct LazyLeafRange<BorrowType,K,V>{}
+impl<B,K,V>Default for LazyLeafRange<B,K,V>{}
+impl<'a,K:'a,V:'a>Clone for LazyLeafRange<marker::Immut<'a>,K,V>{}
+enum Position<BorrowType,K,V>{Leaf(NodeRef<BorrowType,K,V,marker::Leaf>),Internal(NodeRef<BorrowType,K,V,marker::Internal>),InternalKV,}
+}
+mod node {
+use core::marker::PhantomData;
+use core::mem::{self,MaybeUninit};
+use core::num::NonZero;
+use core::ptr::{self,NonNull};
+use core::slice::SliceIndex;
+use crate::alloc::{Allocator,AllocatorClone,Layout};
+use crate::boxed::Box;
+struct LeafNode<K,V>{}
+struct InternalNode<K,V>{}
+type BoxedNode<K,V> =NonNull<LeafNode<K,V>>;
+struct NodeRef<BorrowType,K,V,Type>{}
+type Root<K,V> =NodeRef<marker::Owned,K,V,marker::LeafOrInternal>;
+impl<'a,K:'a,V:'a,Type>Copy for NodeRef<marker::Immut<'a>,K,V,Type>{}
+impl<'a,K:'a,V:'a,Type>Clone for NodeRef<marker::Immut<'a>,K,V,Type>{}
+struct Handle<Node,Type>{}
+impl<Node:Copy,Type>Copy for Handle<Node,Type>{}
+impl<Node:Copy,Type>Clone for Handle<Node,Type>{}
+impl<BorrowType,K,V,NodeType,HandleType>PartialEq for Handle<NodeRef<BorrowType,K,V,NodeType>,HandleType>{}
+enum LeftOrRight<T>{Left(T),Right(T),}
+struct BalancingContext<'a,K,V>{}
+enum ForceResult<Leaf,Internal>{Leaf(Leaf),Internal(Internal),}
+struct SplitResult<'a,K,V,NodeType>{pub left:NodeRef<marker::Mut<'a>,K,V,NodeType>,pub kv:(K,V),pub right:NodeRef<marker::Owned,K,V,NodeType>,}
+mod marker {
+use core::marker::PhantomData;
+enum Leaf{}
+enum Internal{}
+enum LeafOrInternal{}
+enum Owned{}
+enum Dying{}
+enum DormantMut{}
+struct Immut<'a>(PhantomData<&'a()>);
+struct Mut<'a>(PhantomData<&'a mut()>);
+struct ValMut<'a>(PhantomData<&'a mut()>);
+trait BorrowType{
+const TRAVERSAL_PERMIT:bool=0;
+}
+impl BorrowType for Owned{
+const TRAVERSAL_PERMIT:bool;
+}
+impl BorrowType for Dying{}
+impl<'a>BorrowType for Immut<'a>{}
+impl<'a>BorrowType for Mut<'a>{}
+impl<'a>BorrowType for ValMut<'a>{}
+impl BorrowType for DormantMut{}
+enum KV{}
+enum Edge{}
+}
+}
+mod remove {
+use core::alloc::AllocatorClone;
+use super::map::MIN_LEN;
+use super::node::ForceResult::*;
+use super::node::LeftOrRight::*;
+use super::node::{Handle,NodeRef,marker};
+}
+mod search {
+use core::borrow::Borrow;
+use core::cmp::Ordering;
+use core::ops::{Bound,RangeBounds};
+use SearchBound::*;
+use SearchResult::*;
+use super::node::ForceResult::*;
+use super::node::{Handle,NodeRef,marker};
+enum SearchBound<T>{Included(T),Excluded(T),AllIncluded,AllExcluded,}
+enum SearchResult<BorrowType,K,V,FoundType,GoDownType>{Found(Handle<NodeRef<BorrowType,K,V,FoundType>,marker::KV>),GoDown(Handle<NodeRef<BorrowType,K,V,GoDownType>,marker::Edge>),}
+enum IndexResult{KV(usize),Edge(usize),}
+}
+mod set {
+use core::borrow::Borrow;
+use core::cmp::Ordering::{self,Equal,Greater,Less};
+use core::cmp::{max,min};
+use core::fmt::{self,Debug};
+use core::hash::{Hash,Hasher};
+use core::iter::{FusedIterator,Peekable,TrustedLen};
+use core::mem::ManuallyDrop;
+use core::ops::{BitAnd,BitOr,BitXor,Bound,RangeBounds,Sub};
+use super::map::{self,BTreeMap,Keys};
+use super::merge_iter::MergeIterInner;
+use super::set_val::SetValZST;
+use crate::alloc::{AllocatorClone,Global};
+use crate::vec::Vec;
+mod entry {
+use core::fmt::{self,Debug};
+use Entry::*;
+use super::{SetValZST,map};
+use crate::alloc::{AllocatorClone,Global};
+pub enum Entry<'a,T,A:AllocatorClone=Global>{Occupied(OccupiedEntry<'a,T,A>),Vacant(VacantEntry<'a,T,A>),}
+impl<T:Debug+Ord,A:AllocatorClone>Debug for Entry<'_,T,A>{}
+pub struct OccupiedEntry<'a,T,A:AllocatorClone=Global>{}
+impl<T:Debug+Ord,A:AllocatorClone>Debug for OccupiedEntry<'_,T,A>{}
+pub struct VacantEntry<'a,T,A:AllocatorClone=Global>{}
+impl<T:Debug+Ord,A:AllocatorClone>Debug for VacantEntry<'_,T,A>{}
+impl<'a,T:Ord,A:AllocatorClone>Entry<'a,T,A>{
+pub fn insert(self)->OccupiedEntry<'a,T,A>;
+pub fn or_insert(self);
+pub fn get(&self)-> &T;
+}
+impl<'a,T:Ord,A:AllocatorClone>OccupiedEntry<'a,T,A>{
+pub fn get(&self)-> &T;
+pub fn remove(self)->T;
+}
+impl<'a,T:Ord,A:AllocatorClone>VacantEntry<'a,T,A>{
+pub fn get(&self)-> &T;
+pub fn into_value(self)->T;
+pub fn insert(self);
+}
+}
+pub use self::entry::{Entry,OccupiedEntry,VacantEntry};
+pub struct BTreeSet<T,A:AllocatorClone=Global>{}
+impl<T:Hash,A:AllocatorClone>Hash for BTreeSet<T,A>{}
+impl<T:PartialEq,A:AllocatorClone>PartialEq for BTreeSet<T,A>{}
+impl<T:Eq,A:AllocatorClone>Eq for BTreeSet<T,A>{}
+impl<T:PartialOrd,A:AllocatorClone>PartialOrd for BTreeSet<T,A>{}
+impl<T:Ord,A:AllocatorClone>Ord for BTreeSet<T,A>{}
+impl<T:Clone,A:AllocatorClone>Clone for BTreeSet<T,A>{}
+pub struct Iter<'a,T:'a>{}
+impl<T:fmt::Debug>fmt::Debug for Iter<'_,T>{}
+pub struct IntoIter<T,A:AllocatorClone=Global>{}
+impl<T: ::core::fmt::Debug,A: ::core::fmt::Debug+AllocatorClone> ::core::fmt::Debug for IntoIter<T,A>{}
+pub struct Range<'a,T:'a>{}
+impl<'a,T: ::core::fmt::Debug+'a> ::core::fmt::Debug for Range<'a,T>{}
+pub struct Difference<'a,T:'a,A:AllocatorClone=Global>{}
+enum DifferenceInner<'a,T:'a,A:AllocatorClone>{Stitch{self_iter:Iter<'a,T>,other_iter:Peekable<Iter<'a,T>>,},Search{self_iter:Iter<'a,T>,other_set: &'a BTreeSet<T,A>,},Iterate(Iter<'a,T>),}
+impl<T:Debug,A:AllocatorClone>Debug for DifferenceInner<'_,T,A>{}
+impl<T:fmt::Debug,A:AllocatorClone>fmt::Debug for Difference<'_,T,A>{}
+pub struct SymmetricDifference<'a,T:'a>(MergeIterInner<Iter<'a,T>>);
+impl<T:fmt::Debug>fmt::Debug for SymmetricDifference<'_,T>{}
+pub struct Intersection<'a,T:'a,A:AllocatorClone=Global>{}
+enum IntersectionInner<'a,T:'a,A:AllocatorClone>{Stitch{a:Iter<'a,T>,b:Iter<'a,T>,},Search{small_iter:Iter<'a,T>,large_set: &'a BTreeSet<T,A>,},Answer(Option<&'a T>),}
+impl<T:Debug,A:AllocatorClone>Debug for IntersectionInner<'_,T,A>{}
+impl<T:Debug,A:AllocatorClone>Debug for Intersection<'_,T,A>{}
+pub struct Union<'a,T:'a>(MergeIterInner<Iter<'a,T>>);
+impl<T:fmt::Debug>fmt::Debug for Union<'_,T>{}
+impl<T>BTreeSet<T>{
+pub fn new()->BTreeSet<T>;
+}
+impl<T,A:AllocatorClone>BTreeSet<T,A>{
+pub fn new_in(alloc:A)->BTreeSet<T,A>;
+pub fn allocator(&self)-> &A;
+pub fn range<K: ?Sized,R>(&self,range:R)->Range<'_,T>where K:Ord,T:Borrow<K> +Ord,R:RangeBounds<K>;
+pub fn difference<'a>(&'a self,other: &'a BTreeSet<T,A>)->Difference<'a,T,A>where T:Ord;
+pub fn symmetric_difference<'a>(&'a self,other: &'a BTreeSet<T,A>)->SymmetricDifference<'a,T>where T:Ord;
+pub fn intersection<'a>(&'a self,other: &'a BTreeSet<T,A>)->Intersection<'a,T,A>where T:Ord;
+pub fn union<'a>(&'a self,other: &'a BTreeSet<T,A>)->Union<'a,T>where T:Ord;
+pub fn clear(&mut self)where A:Clone;
+pub fn contains<Q: ?Sized>(&self,value: &Q)->bool where T:Borrow<Q> +Ord,Q:Ord;
+pub fn get<Q: ?Sized>(&self,value: &Q)->Option<&T>where T:Borrow<Q> +Ord,Q:Ord;
+pub fn is_disjoint(&self,other: &BTreeSet<T,A>)->bool where T:Ord;
+pub fn is_subset(&self,other: &BTreeSet<T,A>)->bool where T:Ord;
+pub fn is_superset(&self,other: &BTreeSet<T,A>)->bool where T:Ord;
+pub fn first(&self)->Option<&T>where T:Ord;
+pub fn last(&self)->Option<&T>where T:Ord;
+pub fn pop_first(&mut self)->Option<T>where T:Ord;
+pub fn pop_last(&mut self)->Option<T>where T:Ord;
+pub fn insert(&mut self,value:T)->bool where T:Ord;
+pub fn replace(&mut self,value:T)->Option<T>where T:Ord;
+pub fn get_or_insert(&mut self,value:T)-> &T where T:Ord;
+pub fn get_or_insert_with<Q: ?Sized,F>(&mut self,value: &Q,f:F)-> &T where T:Borrow<Q> +Ord,Q:Ord,F:FnOnce(&Q)->T;
+pub fn entry(&mut self,value:T)->Entry<'_,T,A>where T:Ord;
+pub fn remove<Q: ?Sized>(&mut self,value: &Q)->bool where T:Borrow<Q> +Ord,Q:Ord;
+pub fn take<Q: ?Sized>(&mut self,value: &Q)->Option<T>where T:Borrow<Q> +Ord,Q:Ord;
+pub fn retain<F>(&mut self,mut f:F)where T:Ord,F:FnMut(&T)->bool;
+pub fn append(&mut self,other: &mut Self)where T:Ord,A:Clone;
+pub fn split_off<Q: ?Sized+Ord>(&mut self,value: &Q)->Self where T:Borrow<Q> +Ord,A:Clone;
+pub fn extract_if<F,R>(&mut self,range:R,pred:F)->ExtractIf<'_,T,R,F,A>where T:Ord,R:RangeBounds<T>,F:FnMut(&T)->bool;
+pub fn iter(&self)->Iter<'_,T>;
+pub fn len(&self)->usize;
+pub fn is_empty(&self)->bool;
+pub fn lower_bound<Q: ?Sized>(&self,bound:Bound<&Q>)->Cursor<'_,T>where T:Borrow<Q> +Ord,Q:Ord;
+pub fn lower_bound_mut<Q: ?Sized>(&mut self,bound:Bound<&Q>)->CursorMut<'_,T,A>where T:Borrow<Q> +Ord,Q:Ord;
+pub fn upper_bound<Q: ?Sized>(&self,bound:Bound<&Q>)->Cursor<'_,T>where T:Borrow<Q> +Ord,Q:Ord;
+pub fn upper_bound_mut<Q: ?Sized>(&mut self,bound:Bound<&Q>)->CursorMut<'_,T,A>where T:Borrow<Q> +Ord,Q:Ord;
+}
+impl<T:Ord>FromIterator<T>for BTreeSet<T>{}
+impl<T:Ord,const N:usize>From<[T;N]>for BTreeSet<T>{}
+impl<T,A:AllocatorClone>IntoIterator for BTreeSet<T,A>{
+type Item=T;
+type IntoIter=IntoIter<T,A>;
+}
+impl<'a,T,A:AllocatorClone>IntoIterator for&'a BTreeSet<T,A>{
+type Item= &'a T;
+type IntoIter=Iter<'a,T>;
+}
+pub struct ExtractIf<'a,T,R,F,A:AllocatorClone=Global>{}
+impl<T,R,F,A>fmt::Debug for ExtractIf<'_,T,R,F,A>where T:fmt::Debug,A:AllocatorClone{}
+impl<T,R,F,A:AllocatorClone>Iterator for ExtractIf<'_,T,R,F,A>where T:PartialOrd,R:RangeBounds<T>,F:FnMut(&T)->bool{
+type Item=T;
+}
+impl<T,R,F,A:AllocatorClone>FusedIterator for ExtractIf<'_,T,R,F,A>where T:PartialOrd,R:RangeBounds<T>,F:FnMut(&T)->bool{}
+impl<T:Ord,A:AllocatorClone>Extend<T>for BTreeSet<T,A>{}
+impl<'a,T:'a+Ord+Copy,A:AllocatorClone>Extend<&'a T>for BTreeSet<T,A>{}
+impl<T>Default for BTreeSet<T>{}
+impl<T:Ord+Clone,A:AllocatorClone>Sub<&BTreeSet<T,A>>for&BTreeSet<T,A>{
+type Output=BTreeSet<T,A>;
+}
+impl<T:Ord+Clone,A:AllocatorClone>BitXor<&BTreeSet<T,A>>for&BTreeSet<T,A>{
+type Output=BTreeSet<T,A>;
+}
+impl<T:Ord+Clone,A:AllocatorClone>BitAnd<&BTreeSet<T,A>>for&BTreeSet<T,A>{
+type Output=BTreeSet<T,A>;
+}
+impl<T:Ord+Clone,A:AllocatorClone>BitOr<&BTreeSet<T,A>>for&BTreeSet<T,A>{
+type Output=BTreeSet<T,A>;
+}
+impl<T:Debug,A:AllocatorClone>Debug for BTreeSet<T,A>{}
+impl<T>Clone for Iter<'_,T>{}
+impl<'a,T>Iterator for Iter<'a,T>{
+type Item= &'a T;
+}
+impl<'a,T>DoubleEndedIterator for Iter<'a,T>{}
+impl<T>ExactSizeIterator for Iter<'_,T>{}
+impl<T>FusedIterator for Iter<'_,T>{}
+impl<T,A:AllocatorClone>Iterator for IntoIter<T,A>{
+type Item=T;
+}
+impl<T>Default for Iter<'_,T>{}
+impl<T,A:AllocatorClone>DoubleEndedIterator for IntoIter<T,A>{}
+impl<T,A:AllocatorClone>ExactSizeIterator for IntoIter<T,A>{}
+impl<T,A:AllocatorClone>FusedIterator for IntoIter<T,A>{}
+impl<T,A>Default for IntoIter<T,A>where A:AllocatorClone+Default{}
+impl<T>Clone for Range<'_,T>{}
+impl<'a,T>Iterator for Range<'a,T>{
+type Item= &'a T;
+}
+impl<'a,T>DoubleEndedIterator for Range<'a,T>{}
+impl<T>FusedIterator for Range<'_,T>{}
+impl<T>Default for Range<'_,T>{}
+impl<T,A:AllocatorClone>Clone for Difference<'_,T,A>{}
+impl<'a,T:Ord,A:AllocatorClone>Iterator for Difference<'a,T,A>{
+type Item= &'a T;
+}
+impl<T:Ord,A:AllocatorClone>FusedIterator for Difference<'_,T,A>{}
+impl<T>Clone for SymmetricDifference<'_,T>{}
+impl<'a,T:Ord>Iterator for SymmetricDifference<'a,T>{
+type Item= &'a T;
+}
+impl<T:Ord>FusedIterator for SymmetricDifference<'_,T>{}
+impl<T,A:AllocatorClone>Clone for Intersection<'_,T,A>{}
+impl<'a,T:Ord,A:AllocatorClone>Iterator for Intersection<'a,T,A>{
+type Item= &'a T;
+}
+impl<T:Ord,A:AllocatorClone>FusedIterator for Intersection<'_,T,A>{}
+impl<T>Clone for Union<'_,T>{}
+impl<'a,T:Ord>Iterator for Union<'a,T>{
+type Item= &'a T;
+}
+impl<T:Ord>FusedIterator for Union<'_,T>{}
+pub struct Cursor<'a,K:'a>{}
+impl<'a,K: ::core::clone::Clone+'a> ::core::clone::Clone for Cursor<'a,K>{}
+impl<K:Debug>Debug for Cursor<'_,K>{}
+pub struct CursorMut<'a,K:'a,A=Global>{}
+impl<K:Debug,A>Debug for CursorMut<'_,K,A>{}
+pub struct CursorMutKey<'a,K:'a,A=Global>{}
+impl<K:Debug,A>Debug for CursorMutKey<'_,K,A>{}
+impl<'a,K>Cursor<'a,K>{
+pub fn next(&mut self)->Option<&'a K>;
+pub fn prev(&mut self)->Option<&'a K>;
+pub fn peek_next(&self)->Option<&'a K>;
+pub fn peek_prev(&self)->Option<&'a K>;
+}
+impl<'a,T,A>CursorMut<'a,T,A>{
+pub fn next(&mut self)->Option<&T>;
+pub fn prev(&mut self)->Option<&T>;
+pub fn peek_next(&mut self)->Option<&T>;
+pub fn peek_prev(&mut self)->Option<&T>;
+pub fn as_cursor(&self)->Cursor<'_,T>;
+pub fn with_mutable_key(self)->CursorMutKey<'a,T,A>;
+}
+impl<'a,T,A>CursorMutKey<'a,T,A>{
+pub fn next(&mut self)->Option<&mut T>;
+pub fn prev(&mut self)->Option<&mut T>;
+pub fn peek_next(&mut self)->Option<&mut T>;
+pub fn peek_prev(&mut self)->Option<&mut T>;
+pub fn as_cursor(&self)->Cursor<'_,T>;
+}
+impl<'a,T:Ord,A:AllocatorClone>CursorMut<'a,T,A>{
+pub fn insert_after_unchecked(&mut self,value:T);
+pub fn insert_before_unchecked(&mut self,value:T);
+pub fn insert_after(&mut self,value:T)->Result<(),UnorderedKeyError>;
+pub fn insert_before(&mut self,value:T)->Result<(),UnorderedKeyError>;
+pub fn remove_next(&mut self)->Option<T>;
+pub fn remove_prev(&mut self)->Option<T>;
+}
+impl<'a,T:Ord,A:AllocatorClone>CursorMutKey<'a,T,A>{
+pub fn insert_after_unchecked(&mut self,value:T);
+pub fn insert_before_unchecked(&mut self,value:T);
+pub fn insert_after(&mut self,value:T)->Result<(),UnorderedKeyError>;
+pub fn insert_before(&mut self,value:T)->Result<(),UnorderedKeyError>;
+pub fn remove_next(&mut self)->Option<T>;
+pub fn remove_prev(&mut self)->Option<T>;
+}
+pub use super::map::UnorderedKeyError;
+}
+mod set_val {
+struct SetValZST;
+impl::core::fmt::Debug for SetValZST{}
+impl::core::cmp::Eq for SetValZST{}
+impl::core::cmp::PartialEq for SetValZST{}
+impl::core::cmp::Ord for SetValZST{}
+impl::core::cmp::PartialOrd for SetValZST{}
+impl::core::hash::Hash for SetValZST{}
+impl::core::clone::Clone for SetValZST{}
+impl::core::default::Default for SetValZST{}
+trait IsSetVal{
+fn is_set_val()->bool;
+}
+impl<V>IsSetVal for V{}
+impl IsSetVal for SetValZST{}
+}
+mod split {
+use core::alloc::AllocatorClone;
+use core::borrow::Borrow;
+use core::{intrinsics,mem};
+use super::node::ForceResult::*;
+use super::node::Root;
+use super::search::SearchResult::*;
+}
+}
+pub mod linked_list {
+use core::alloc::AllocatorClone;
+use core::cmp::Ordering;
+use core::hash::{Hash,Hasher};
+use core::iter::{FusedIterator,TrustedLen};
+use core::marker::PhantomData;
+use core::ptr::NonNull;
+use core::{fmt,mem};
+use super::SpecExtend;
+use crate::alloc::{Allocator,Global};
+use crate::boxed::Box;
+pub struct LinkedList<T,A:Allocator=Global>{}
+struct Node<T>{}
+pub struct Iter<'a,T:'a>{}
+impl<T:fmt::Debug>fmt::Debug for Iter<'_,T>{}
+impl<T>Clone for Iter<'_,T>{}
+pub struct IterMut<'a,T:'a>{}
+impl<T:fmt::Debug>fmt::Debug for IterMut<'_,T>{}
+pub struct IntoIter<T,A:Allocator=Global>{}
+impl<T: ::core::clone::Clone,A: ::core::clone::Clone+Allocator> ::core::clone::Clone for IntoIter<T,A>{}
+impl<T:fmt::Debug,A:Allocator>fmt::Debug for IntoIter<T,A>{}
+impl<T>Default for LinkedList<T>{}
+impl<T>LinkedList<T>{
+pub fn new()->Self;
+pub fn append(&mut self,other: &mut Self);
+}
+impl<T,A:Allocator>LinkedList<T,A>{
+pub fn new_in(alloc:A)->Self;
+pub fn iter(&self)->Iter<'_,T>;
+pub fn iter_mut(&mut self)->IterMut<'_,T>;
+pub fn cursor_front(&self)->Cursor<'_,T,A>;
+pub fn cursor_front_mut(&mut self)->CursorMut<'_,T,A>;
+pub fn cursor_back(&self)->Cursor<'_,T,A>;
+pub fn cursor_back_mut(&mut self)->CursorMut<'_,T,A>;
+pub fn is_empty(&self)->bool;
+pub fn len(&self)->usize;
+pub fn clear(&mut self);
+pub fn contains(&self,x: &T)->bool where T:PartialEq<T>;
+pub fn front(&self)->Option<&T>;
+pub fn front_mut(&mut self)->Option<&mut T>;
+pub fn back(&self)->Option<&T>;
+pub fn back_mut(&mut self)->Option<&mut T>;
+pub fn push_front(&mut self,elt:T);
+pub fn push_front_mut(&mut self,elt:T)-> &mut T;
+pub fn pop_front(&mut self)->Option<T>;
+pub fn push_back(&mut self,elt:T);
+pub fn push_back_mut(&mut self,elt:T)-> &mut T;
+pub fn pop_back(&mut self)->Option<T>;
+pub fn split_off(&mut self,at:usize)->LinkedList<T,A>where A:AllocatorClone;
+pub fn remove(&mut self,at:usize)->T;
+pub fn retain<F>(&mut self,mut f:F)where F:FnMut(&mut T)->bool;
+pub fn extract_if<F>(&mut self,filter:F)->ExtractIf<'_,T,F,A>where F:FnMut(&mut T)->bool;
+}
+impl<'a,T>Iterator for Iter<'a,T>{
+type Item= &'a T;
+}
+impl<'a,T>DoubleEndedIterator for Iter<'a,T>{}
+impl<T>ExactSizeIterator for Iter<'_,T>{}
+impl<T>FusedIterator for Iter<'_,T>{}
+impl<T>Default for Iter<'_,T>{}
+impl<'a,T>Iterator for IterMut<'a,T>{
+type Item= &'a mut T;
+}
+impl<'a,T>DoubleEndedIterator for IterMut<'a,T>{}
+impl<T>ExactSizeIterator for IterMut<'_,T>{}
+impl<T>FusedIterator for IterMut<'_,T>{}
+impl<T>Default for IterMut<'_,T>{}
+pub struct Cursor<'a,T:'a,A:Allocator=Global>{}
+impl<T,A:Allocator>Clone for Cursor<'_,T,A>{}
+impl<T:fmt::Debug,A:Allocator>fmt::Debug for Cursor<'_,T,A>{}
+pub struct CursorMut<'a,T:'a,A:Allocator=Global>{}
+impl<T:fmt::Debug,A:Allocator>fmt::Debug for CursorMut<'_,T,A>{}
+impl<'a,T,A:Allocator>Cursor<'a,T,A>{
+pub fn index(&self)->Option<usize>;
+pub fn move_next(&mut self);
+pub fn move_prev(&mut self);
+pub fn current(&self)->Option<&'a T>;
+pub fn peek_next(&self)->Option<&'a T>;
+pub fn peek_prev(&self)->Option<&'a T>;
+pub fn front(&self)->Option<&'a T>;
+pub fn back(&self)->Option<&'a T>;
+pub fn as_list(&self)-> &'a LinkedList<T,A>;
+}
+impl<'a,T,A:Allocator>CursorMut<'a,T,A>{
+pub fn index(&self)->Option<usize>;
+pub fn move_next(&mut self);
+pub fn move_prev(&mut self);
+pub fn current(&mut self)->Option<&mut T>;
+pub fn peek_next(&mut self)->Option<&mut T>;
+pub fn peek_prev(&mut self)->Option<&mut T>;
+pub fn as_cursor(&self)->Cursor<'_,T,A>;
+pub fn as_list(&self)-> &LinkedList<T,A>;
+}
+impl<'a,T>CursorMut<'a,T>{
+pub fn splice_after(&mut self,list:LinkedList<T>);
+pub fn splice_before(&mut self,list:LinkedList<T>);
+}
+impl<'a,T,A:Allocator>CursorMut<'a,T,A>{
+pub fn insert_after(&mut self,item:T);
+pub fn insert_before(&mut self,item:T);
+pub fn remove_current(&mut self)->Option<T>;
+pub fn remove_current_as_list(&mut self)->Option<LinkedList<T,A>>where A:AllocatorClone;
+pub fn split_after(&mut self)->LinkedList<T,A>where A:AllocatorClone;
+pub fn split_before(&mut self)->LinkedList<T,A>where A:AllocatorClone;
+pub fn push_front(&mut self,elt:T);
+pub fn push_back(&mut self,elt:T);
+pub fn pop_front(&mut self)->Option<T>;
+pub fn pop_back(&mut self)->Option<T>;
+pub fn front(&self)->Option<&T>;
+pub fn front_mut(&mut self)->Option<&mut T>;
+pub fn back(&self)->Option<&T>;
+pub fn back_mut(&mut self)->Option<&mut T>;
+}
+pub struct ExtractIf<'a,T:'a,F:'a,A:Allocator=Global>{}
+impl<T,F,A:Allocator>Iterator for ExtractIf<'_,T,F,A>where F:FnMut(&mut T)->bool{
+type Item=T;
+}
+impl<T,F,A>fmt::Debug for ExtractIf<'_,T,F,A>where T:fmt::Debug,A:Allocator{}
+impl<T,A:Allocator>Iterator for IntoIter<T,A>{
+type Item=T;
+}
+impl<T,A:Allocator>DoubleEndedIterator for IntoIter<T,A>{}
+impl<T,A:Allocator>ExactSizeIterator for IntoIter<T,A>{}
+impl<T,A:Allocator>FusedIterator for IntoIter<T,A>{}
+impl<T>Default for IntoIter<T>{}
+impl<T>FromIterator<T>for LinkedList<T>{}
+impl<T,A:Allocator>IntoIterator for LinkedList<T,A>{
+type Item=T;
+type IntoIter=IntoIter<T,A>;
+}
+impl<'a,T,A:Allocator>IntoIterator for&'a LinkedList<T,A>{
+type Item= &'a T;
+type IntoIter=Iter<'a,T>;
+}
+impl<'a,T,A:Allocator>IntoIterator for&'a mut LinkedList<T,A>{
+type Item= &'a mut T;
+type IntoIter=IterMut<'a,T>;
+}
+impl<T,A:Allocator>Extend<T>for LinkedList<T,A>{}
+impl<'a,T:'a+Copy,A:Allocator>Extend<&'a T>for LinkedList<T,A>{}
+impl<T:PartialEq,A:Allocator>PartialEq for LinkedList<T,A>{}
+impl<T:Eq,A:Allocator>Eq for LinkedList<T,A>{}
+impl<T:PartialOrd,A:Allocator>PartialOrd for LinkedList<T,A>{}
+impl<T:Ord,A:Allocator>Ord for LinkedList<T,A>{}
+impl<T:Clone,A:Allocator+Clone>Clone for LinkedList<T,A>{}
+impl<T:fmt::Debug,A:Allocator>fmt::Debug for LinkedList<T,A>{}
+impl<T:Hash,A:Allocator>Hash for LinkedList<T,A>{}
+impl<T,const N:usize>From<[T;N]>for LinkedList<T>{}
+}
+pub mod vec_deque {
+use core::clone::TrivialClone;
+use core::cmp::{self,Ordering};
+use core::hash::{Hash,Hasher};
+use core::iter::{ByRefSized,repeat_n,repeat_with};
+use core::mem;
+use core::mem::{ManuallyDrop,SizedTypeProperties};
+use core::ops::{Index,IndexMut,Range,RangeBounds};
+use core::{fmt,ptr,slice};
+use crate::alloc::{Allocator,AllocatorNightly,Global};
+use crate::collections::{TryReserveError,TryReserveErrorKind};
+use crate::raw_vec::RawVec;
+use crate::vec::Vec;
+mod macros {
+}
+pub use self::drain::Drain;
+mod drain {
+use core::iter::FusedIterator;
+use core::marker::PhantomData;
+use core::mem::{self,SizedTypeProperties};
+use core::ptr::NonNull;
+use core::{fmt,ptr};
+use super::VecDeque;
+use super::index::WrappedIndex;
+use crate::alloc::{Allocator,Global};
+pub struct Drain<'a,T:'a,A:Allocator=Global>{}
+impl<T:fmt::Debug,A:Allocator>fmt::Debug for Drain<'_,T,A>{}
+impl<T,A:Allocator>Iterator for Drain<'_,T,A>{
+type Item=T;
+}
+impl<T,A:Allocator>DoubleEndedIterator for Drain<'_,T,A>{}
+impl<T,A:Allocator>ExactSizeIterator for Drain<'_,T,A>{}
+impl<T,A:Allocator>FusedIterator for Drain<'_,T,A>{}
+}
+pub use self::extract_if::ExtractIf;
+mod extract_if {
+use core::ops::{Range,RangeBounds};
+use core::{fmt,ptr,slice};
+use super::VecDeque;
+use crate::alloc::{Allocator,Global};
+pub struct ExtractIf<'a,T,F,A:Allocator=Global>{}
+impl<'a,T,F,A:Allocator>ExtractIf<'a,T,F,A>{
+pub fn allocator(&self)-> &A;
+}
+impl<T,F,A:Allocator>Iterator for ExtractIf<'_,T,F,A>where F:FnMut(&mut T)->bool{
+type Item=T;
+}
+impl<T,F,A>fmt::Debug for ExtractIf<'_,T,F,A>where T:fmt::Debug,A:Allocator{}
+}
+pub use self::iter_mut::IterMut;
+mod iter_mut {
+use core::iter::{FusedIterator,TrustedLen,TrustedRandomAccess,TrustedRandomAccessNoCoerce,};
+use core::num::NonZero;
+use core::ops::Try;
+use core::{fmt,mem,slice};
+pub struct IterMut<'a,T:'a>{}
+impl<'a,T>IterMut<'a,T>{
+pub fn into_slices(self)->(&'a mut[T],&'a mut[T]);
+pub fn as_slices(&self)->(&[T],&[T]);
+pub fn as_mut_slices(&mut self)->(&mut[T],&mut[T]);
+}
+impl<T:fmt::Debug>fmt::Debug for IterMut<'_,T>{}
+impl<T>Default for IterMut<'_,T>{}
+impl<'a,T>Iterator for IterMut<'a,T>{
+type Item= &'a mut T;
+}
+impl<'a,T>DoubleEndedIterator for IterMut<'a,T>{}
+impl<T>ExactSizeIterator for IterMut<'_,T>{}
+impl<T>FusedIterator for IterMut<'_,T>{}
+}
+pub use self::into_iter::IntoIter;
+mod into_iter {
+use core::iter::{FusedIterator,TrustedLen};
+use core::mem::MaybeUninit;
+use core::num::NonZero;
+use core::ops::Try;
+use core::{array,fmt,ptr};
+use super::VecDeque;
+use super::index::WrappedIndex;
+use crate::alloc::{Allocator,Global};
+pub struct IntoIter<T,A:Allocator=Global>{}
+impl<T: ::core::clone::Clone,A: ::core::clone::Clone+Allocator> ::core::clone::Clone for IntoIter<T,A>{}
+impl<T:fmt::Debug,A:Allocator>fmt::Debug for IntoIter<T,A>{}
+impl<T,A:Allocator>Iterator for IntoIter<T,A>{
+type Item=T;
+}
+impl<T,A:Allocator>DoubleEndedIterator for IntoIter<T,A>{}
+impl<T,A:Allocator>ExactSizeIterator for IntoIter<T,A>{}
+impl<T,A:Allocator>FusedIterator for IntoIter<T,A>{}
+}
+pub use self::iter::Iter;
+mod iter {
+use core::iter::{FusedIterator,TrustedLen,TrustedRandomAccess,TrustedRandomAccessNoCoerce,};
+use core::num::NonZero;
+use core::ops::Try;
+use core::{fmt,mem,slice};
+pub struct Iter<'a,T:'a>{}
+impl<'a,T>Iter<'a,T>{
+pub fn as_slices(&self)->(&'a[T],&'a[T]);
+}
+impl<T:fmt::Debug>fmt::Debug for Iter<'_,T>{}
+impl<T>Default for Iter<'_,T>{}
+impl<T>Clone for Iter<'_,T>{}
+impl<'a,T>Iterator for Iter<'a,T>{
+type Item= &'a T;
+}
+impl<'a,T>DoubleEndedIterator for Iter<'a,T>{}
+impl<T>ExactSizeIterator for Iter<'_,T>{}
+impl<T>FusedIterator for Iter<'_,T>{}
+}
+use self::spec_extend::{SpecExtend,SpecExtendFront};
+mod spec_extend {
+use core::iter::{Copied,Rev,TrustedLen};
+use core::slice;
+use super::{Drain,VecDeque};
+use crate::alloc::Allocator;
+use crate::vec;
+trait SpecExtend<T,I>{
+fn spec_extend(&mut self,iter:I);
+}
+trait SpecExtendFront<T,I>{
+fn spec_extend_front(&mut self,iter:I);
+}
+}
+use self::spec_from_iter::SpecFromIter;
+mod spec_from_iter {
+use super::{IntoIter,VecDeque};
+trait SpecFromIter<T,I>{
+fn spec_from_iter(iter:I)->Self;
+}
+}
+pub use self::splice::Splice;
+mod splice {
+use core::alloc::Allocator;
+use crate::alloc::Global;
+use crate::collections::vec_deque::Drain;
+use crate::vec::Vec;
+pub struct Splice<'a,I:Iterator+'a,A:Allocator+'a=Global>{}
+impl<'a,I: ::core::fmt::Debug+Iterator+'a,A: ::core::fmt::Debug+Allocator+'a> ::core::fmt::Debug for Splice<'a,I,A>where I::Item: ::core::fmt::Debug{}
+impl<I:Iterator,A:Allocator>Iterator for Splice<'_,I,A>{
+type Item=I::Item;
+}
+impl<I:Iterator,A:Allocator>DoubleEndedIterator for Splice<'_,I,A>{}
+impl<I:Iterator,A:Allocator>ExactSizeIterator for Splice<'_,I,A>{}
+}
+pub struct VecDeque<T,A:Allocator=Global>{}
+impl<T:Clone,A:Allocator+Clone>Clone for VecDeque<T,A>{}
+struct Dropper<'a,T>(&'a mut[T]);
+impl<T>Default for VecDeque<T>{}
+impl<T,A:Allocator>VecDeque<T,A>{
+pub fn extract_if<F,R>(&mut self,range:R,filter:F)->ExtractIf<'_,T,F,A>where F:FnMut(&mut T)->bool,R:RangeBounds<usize>;
+}
+impl<T>VecDeque<T>{
+pub fn new()->VecDeque<T>;
+pub fn with_capacity(capacity:usize)->VecDeque<T>;
+pub fn try_with_capacity(capacity:usize)->Result<VecDeque<T>,TryReserveError>;
+}
+impl<T,A:Allocator>VecDeque<T,A>{
+pub fn new_in(alloc:A)->VecDeque<T,A>;
+pub fn with_capacity_in(capacity:usize,alloc:A)->VecDeque<T,A>;
+pub fn get(&self,index:usize)->Option<&T>;
+pub fn get_mut(&mut self,index:usize)->Option<&mut T>;
+pub fn swap(&mut self,i:usize,j:usize);
+pub fn capacity(&self)->usize;
+pub fn reserve_exact(&mut self,additional:usize);
+pub fn reserve(&mut self,additional:usize);
+pub fn try_reserve_exact(&mut self,additional:usize)->Result<(),TryReserveError>;
+pub fn try_reserve(&mut self,additional:usize)->Result<(),TryReserveError>;
+pub fn shrink_to_fit(&mut self);
+pub fn shrink_to(&mut self,min_capacity:usize);
+pub fn truncate(&mut self,len:usize);
+pub fn retain_back(&mut self,len:usize);
+pub fn truncate_to_range<R>(&mut self,range:R)where R:RangeBounds<usize>;
+pub fn allocator(&self)-> &A;
+pub fn iter(&self)->Iter<'_,T>;
+pub fn iter_mut(&mut self)->IterMut<'_,T>;
+pub fn as_slices(&self)->(&[T],&[T]);
+pub fn as_mut_slices(&mut self)->(&mut[T],&mut[T]);
+pub fn len(&self)->usize;
+pub fn is_empty(&self)->bool;
+pub fn range<R>(&self,range:R)->Iter<'_,T>where R:RangeBounds<usize>;
+pub fn range_mut<R>(&mut self,range:R)->IterMut<'_,T>where R:RangeBounds<usize>;
+pub fn drain<R>(&mut self,range:R)->Drain<'_,T,A>where R:RangeBounds<usize>;
+pub fn splice<R,I>(&mut self,range:R,replace_with:I)->Splice<'_,I::IntoIter,A>where R:RangeBounds<usize>,I:IntoIterator<Item=T>;
+pub fn clear(&mut self);
+pub fn contains(&self,x: &T)->bool where T:PartialEq<T>;
+pub fn front(&self)->Option<&T>;
+pub fn front_mut(&mut self)->Option<&mut T>;
+pub fn back(&self)->Option<&T>;
+pub fn back_mut(&mut self)->Option<&mut T>;
+pub fn pop_front(&mut self)->Option<T>;
+pub fn pop_back(&mut self)->Option<T>;
+pub fn pop_front_if(&mut self,predicate:impl FnOnce(&mut T)->bool)->Option<T>;
+pub fn pop_back_if(&mut self,predicate:impl FnOnce(&mut T)->bool)->Option<T>;
+pub fn push_front(&mut self,value:T);
+pub fn push_front_mut(&mut self,value:T)-> &mut T;
+pub fn push_back(&mut self,value:T);
+pub fn push_back_mut(&mut self,value:T)-> &mut T;
+pub fn prepend<I:IntoIterator<Item=T,IntoIter:DoubleEndedIterator>>(&mut self,other:I);
+pub fn extend_front<I:IntoIterator<Item=T>>(&mut self,iter:I);
+pub fn swap_remove_front(&mut self,index:usize)->Option<T>;
+pub fn swap_remove_back(&mut self,index:usize)->Option<T>;
+pub fn insert(&mut self,index:usize,value:T);
+pub fn insert_mut(&mut self,index:usize,value:T)-> &mut T;
+pub fn remove(&mut self,index:usize)->Option<T>;
+pub fn split_off(&mut self,at:usize)->Self where A:Clone;
+pub fn append(&mut self,other: &mut Self);
+pub fn retain<F>(&mut self,mut f:F)where F:FnMut(&T)->bool;
+pub fn retain_mut<F>(&mut self,mut f:F)where F:FnMut(&mut T)->bool;
+pub fn resize_with(&mut self,new_len:usize,generator:impl FnMut()->T);
+pub fn make_contiguous(&mut self)-> &mut[T];
+pub fn rotate_left(&mut self,n:usize);
+pub fn rotate_right(&mut self,n:usize);
+pub fn binary_search(&self,x: &T)->Result<usize,usize>where T:Ord;
+pub fn binary_search_by<'a,F>(&'a self,mut f:F)->Result<usize,usize>where F:FnMut(&'a T)->Ordering;
+pub fn binary_search_by_key<'a,B,F>(&'a self,b: &B,mut f:F)->Result<usize,usize>where F:FnMut(&'a T)->B,B:Ord;
+pub fn partition_point<P>(&self,mut pred:P)->usize where P:FnMut(&T)->bool;
+}
+impl<T:Clone,A:Allocator>VecDeque<T,A>{
+pub fn resize(&mut self,new_len:usize,value:T);
+pub fn extend_from_within<R>(&mut self,src:R)where R:RangeBounds<usize>;
+pub fn prepend_from_within<R>(&mut self,src:R)where R:RangeBounds<usize>;
+}
+trait SpecExtendFromWithin{
+fn spec_extend_from_within(&mut self,src:Range<usize>);
+fn spec_prepend_from_within(&mut self,src:Range<usize>);
+}
+use index::{WrappedIndex,wrap_index};
+mod index {
+use core::cmp::Ordering;
+struct WrappedIndex(usize);
+impl::core::marker::Copy for WrappedIndex{}
+impl::core::clone::Clone for WrappedIndex{}
+impl::core::fmt::Debug for WrappedIndex{}
+impl::core::cmp::PartialOrd for WrappedIndex{}
+impl::core::cmp::Ord for WrappedIndex{}
+impl::core::cmp::PartialEq for WrappedIndex{}
+impl::core::cmp::Eq for WrappedIndex{}
+impl core::ops::Add<usize>for WrappedIndex{
+type Output=usize;
+}
+impl core::fmt::Display for WrappedIndex{}
+impl core::cmp::PartialEq<usize>for WrappedIndex{}
+impl core::cmp::PartialOrd<usize>for WrappedIndex{}
+}
+impl<T:PartialEq,A:Allocator>PartialEq for VecDeque<T,A>{}
+impl<T:Eq,A:Allocator>Eq for VecDeque<T,A>{}
+impl<T,U,A:Allocator>PartialEq<Vec<U,A>>for VecDeque<T,A>where T:PartialEq<U>{}
+impl<T,U,A:Allocator>PartialEq<&[U]>for VecDeque<T,A>where T:PartialEq<U>{}
+impl<T,U,A:Allocator>PartialEq<&mut[U]>for VecDeque<T,A>where T:PartialEq<U>{}
+impl<T,U,A:Allocator,const N:usize>PartialEq<[U;N]>for VecDeque<T,A>where T:PartialEq<U>{}
+impl<T,U,A:Allocator,const N:usize>PartialEq<&[U;N]>for VecDeque<T,A>where T:PartialEq<U>{}
+impl<T,U,A:Allocator,const N:usize>PartialEq<&mut[U;N]>for VecDeque<T,A>where T:PartialEq<U>{}
+impl<T:PartialOrd,A:Allocator>PartialOrd for VecDeque<T,A>{}
+impl<T:Ord,A:Allocator>Ord for VecDeque<T,A>{}
+impl<T:Hash,A:Allocator>Hash for VecDeque<T,A>{}
+impl<T,A:Allocator>Index<usize>for VecDeque<T,A>{
+type Output=T;
+}
+impl<T,A:Allocator>IndexMut<usize>for VecDeque<T,A>{}
+impl<T>FromIterator<T>for VecDeque<T>{}
+impl<T,A:Allocator>IntoIterator for VecDeque<T,A>{
+type Item=T;
+type IntoIter=IntoIter<T,A>;
+}
+impl<'a,T,A:Allocator>IntoIterator for&'a VecDeque<T,A>{
+type Item= &'a T;
+type IntoIter=Iter<'a,T>;
+}
+impl<'a,T,A:Allocator>IntoIterator for&'a mut VecDeque<T,A>{
+type Item= &'a mut T;
+type IntoIter=IterMut<'a,T>;
+}
+impl<T,A:Allocator>Extend<T>for VecDeque<T,A>{}
+impl<'a,T:'a+Copy,A:Allocator>Extend<&'a T>for VecDeque<T,A>{}
+impl<T:fmt::Debug,A:Allocator>fmt::Debug for VecDeque<T,A>{}
+impl<T,A:AllocatorNightly>From<Vec<T,A>>for VecDeque<T,A>{}
+impl<T,A:Allocator>From<VecDeque<T,A>>for Vec<T,A>{}
+impl<T,const N:usize>From<[T;N]>for VecDeque<T>{}
+}
+pub mod btree_map {
+pub use super::btree::map::*;
+}
+pub mod btree_set {
+pub use super::btree::set::*;
+}
+use core::fmt::Display;
+pub use binary_heap::BinaryHeap;
+pub use btree_map::BTreeMap;
+pub use btree_set::BTreeSet;
+pub use linked_list::LinkedList;
+pub use vec_deque::VecDeque;
+use crate::alloc::{Layout,LayoutError};
+pub struct TryReserveError{}
+impl::core::clone::Clone for TryReserveError{}
+impl::core::cmp::PartialEq for TryReserveError{}
+impl::core::cmp::Eq for TryReserveError{}
+impl::core::fmt::Debug for TryReserveError{}
+impl TryReserveError{
+pub fn kind(&self)->TryReserveErrorKind;
+}
+pub enum TryReserveErrorKind{CapacityOverflow,AllocError{layout:Layout,non_exhaustive:(),},}
+impl::core::cmp::PartialEq for TryReserveErrorKind{}
+impl::core::cmp::Eq for TryReserveErrorKind{}
+impl::core::fmt::Debug for TryReserveErrorKind{}
+impl Clone for TryReserveErrorKind{}
+impl From<TryReserveErrorKind>for TryReserveError{}
+impl From<LayoutError>for TryReserveErrorKind{}
+impl Display for TryReserveError{}
+trait SpecExtend<I:IntoIterator>{
+fn spec_extend(&mut self,iter:I);
+}
+impl core::error::Error for TryReserveError{}
+}
+pub mod ffi {
+pub use self::c_str::CString;
+pub use self::c_str::{FromVecWithNulError,IntoStringError,NulError};
+pub mod c_str {
+use core::borrow::Borrow;
+use core::ffi::{CStr,c_char};
+use core::num::NonZero;
+use core::slice::memchr;
+use core::str::{self,FromStr,Utf8Error};
+use core::{fmt,mem,ops,ptr,slice};
+use crate::alloc::Allocator;
+use crate::borrow::{Cow,ToOwned};
+use crate::boxed::Box;
+use crate::rc::Rc;
+use crate::string::String;
+use crate::sync::Arc;
+use crate::vec::Vec;
+pub struct CString{}
+impl::core::cmp::PartialEq for CString{}
+impl::core::cmp::PartialOrd for CString{}
+impl::core::cmp::Eq for CString{}
+impl::core::cmp::Ord for CString{}
+impl::core::hash::Hash for CString{}
+impl::core::clone::Clone for CString{}
+pub struct NulError(usize,Vec<u8>);
+impl::core::clone::Clone for NulError{}
+impl::core::cmp::PartialEq for NulError{}
+impl::core::cmp::Eq for NulError{}
+impl::core::fmt::Debug for NulError{}
+enum FromBytesWithNulErrorKind{InteriorNul(usize),NotNulTerminated,}
+impl::core::clone::Clone for FromBytesWithNulErrorKind{}
+impl::core::cmp::PartialEq for FromBytesWithNulErrorKind{}
+impl::core::cmp::Eq for FromBytesWithNulErrorKind{}
+impl::core::fmt::Debug for FromBytesWithNulErrorKind{}
+pub struct FromVecWithNulError{}
+impl::core::clone::Clone for FromVecWithNulError{}
+impl::core::cmp::PartialEq for FromVecWithNulError{}
+impl::core::cmp::Eq for FromVecWithNulError{}
+impl::core::fmt::Debug for FromVecWithNulError{}
+impl FromVecWithNulError{
+pub fn as_bytes(&self)-> &[u8];
+pub fn into_bytes(self)->Vec<u8>;
+}
+pub struct IntoStringError{}
+impl::core::clone::Clone for IntoStringError{}
+impl::core::cmp::PartialEq for IntoStringError{}
+impl::core::cmp::Eq for IntoStringError{}
+impl::core::fmt::Debug for IntoStringError{}
+impl CString{
+pub fn new<T:Into<Vec<u8>>>(t:T)->Result<CString,NulError>;
+pub fn from_vec_unchecked(v:Vec<u8>)->Self;
+pub fn from_raw(ptr: *mut c_char)->CString;
+pub fn into_raw(self)-> *mut c_char;
+pub fn into_string(self)->Result<String,IntoStringError>;
+pub fn into_bytes(self)->Vec<u8>;
+pub fn into_bytes_with_nul(self)->Vec<u8>;
+pub fn as_bytes(&self)-> &[u8];
+pub fn as_bytes_with_nul(&self)-> &[u8];
+pub fn as_c_str(&self)-> &CStr;
+pub fn into_boxed_c_str(self)->Box<CStr>;
+pub fn from_vec_with_nul_unchecked(v:Vec<u8>)->Self;
+pub fn from_vec_with_nul(v:Vec<u8>)->Result<Self,FromVecWithNulError>;
+}
+impl ops::Deref for CString{
+type Target=CStr;
+}
+impl fmt::Debug for CString{}
+impl From<CString>for Vec<u8>{}
+impl Default for CString{}
+impl Borrow<CStr>for CString{}
+impl<'a>From<Cow<'a,CStr>>for CString{}
+impl From<&CStr>for Box<CStr>{}
+impl From<&mut CStr>for Box<CStr>{}
+impl From<Cow<'_,CStr>>for Box<CStr>{}
+impl From<Box<CStr>>for CString{}
+impl From<Vec<NonZero<u8>>>for CString{}
+impl FromStr for CString{
+type Err=NulError;
+}
+impl TryFrom<CString>for String{
+type Error=IntoStringError;
+}
+impl<A:Allocator+Clone>Clone for Box<CStr,A>{}
+impl From<CString>for Box<CStr>{}
+impl<'a>From<CString>for Cow<'a,CStr>{}
+impl<'a>From<&'a CStr>for Cow<'a,CStr>{}
+impl<'a>From<&'a CString>for Cow<'a,CStr>{}
+impl From<CString>for Arc<CStr>{}
+impl From<&CStr>for Arc<CStr>{}
+impl From<&mut CStr>for Arc<CStr>{}
+impl From<CString>for Rc<CStr>{}
+impl From<&CStr>for Rc<CStr>{}
+impl From<&mut CStr>for Rc<CStr>{}
+impl Default for Rc<CStr>{}
+impl Default for Box<CStr>{}
+impl NulError{
+pub fn nul_position(&self)->usize;
+pub fn into_vec(self)->Vec<u8>;
+}
+impl fmt::Display for NulError{}
+impl fmt::Display for FromVecWithNulError{}
+impl IntoStringError{
+pub fn into_cstring(self)->CString;
+pub fn utf8_error(&self)->Utf8Error;
+}
+impl fmt::Display for IntoStringError{}
+impl ToOwned for CStr{
+type Owned=CString;
+}
+impl From<&CStr>for CString{}
+impl PartialEq<CStr>for CString{}
+impl PartialEq<&CStr>for CString{}
+impl PartialEq<Cow<'_,CStr>>for CString{}
+impl ops::Index<ops::RangeFull>for CString{
+type Output=CStr;
+}
+impl AsRef<CStr>for CString{}
+impl CStr{
+pub fn to_string_lossy(&self)->Cow<'_,str>;
+pub fn into_c_string(self:Box<Self>)->CString;
+}
+impl PartialEq<CString>for CStr{}
+impl PartialEq<Cow<'_,Self>>for CStr{}
+impl PartialEq<CStr>for Cow<'_,CStr>{}
+impl PartialEq<&CStr>for Cow<'_,CStr>{}
+impl PartialEq<CString>for Cow<'_,CStr>{}
+impl core::error::Error for NulError{}
+impl core::error::Error for FromVecWithNulError{}
+impl core::error::Error for IntoStringError{}
+}
+}
+pub mod fmt {
+pub use core::fmt::Alignment;
+pub use core::fmt::Error;
+pub use core::fmt::NumBuffer;
+pub use core::fmt::{Arguments,write};
+pub use core::fmt::{Binary,Octal};
+pub use core::fmt::{Debug,Display};
+pub use core::fmt::{DebugAsHex,FormattingOptions,Sign};
+pub use core::fmt::{DebugList,DebugMap,DebugSet,DebugStruct,DebugTuple,};
+pub use core::fmt::{Formatter,Result,Write};
+pub use core::fmt::{FromFn,from_fn};
+pub use core::fmt::{LowerExp,UpperExp};
+pub use core::fmt::{LowerHex,Pointer,UpperHex};
+use crate::string;
+pub fn format(args:Arguments<'_>)->string::String;
+}
+pub mod io {
+mod buf_read {
+use core::slice::memchr;
+use crate::io::{ErrorKind,Lines,Read,Result,Split,append_to_string,lines,split,};
+use crate::string::String;
+use crate::vec::Vec;
+pub trait BufRead:Read{
+fn fill_buf(&mut self)->Result<&[u8]>;
+fn consume(&mut self,amount:usize);
+fn has_data_left(&mut self)->Result<bool>{}
+fn read_until(&mut self,byte:u8,buf: &mut Vec<u8>)->Result<usize>{}
+fn skip_until(&mut self,byte:u8)->Result<usize>{}
+fn read_line(&mut self,buf: &mut String)->Result<usize>{}
+fn split(self,byte:u8)->Split<Self>where Self:Sized{}
+fn lines(self)->Lines<Self>where Self:Sized{}
+}
+}
+mod buffered {
+mod bufreader {
+mod buffer {
+use core::cmp;
+use core::mem::MaybeUninit;
+use crate::boxed::Box;
+use crate::io::{self,BorrowedBuf,ErrorKind,Read};
+struct Buffer{}
+}
+use buffer::Buffer;
+use crate::fmt;
+use crate::io::{self,BorrowedCursor,BufRead,DEFAULT_BUF_SIZE,IoSliceMut,Read,Seek,SeekFrom,SizeHint,SpecReadByte,uninlined_slow_read_byte,};
+use crate::string::String;
+use crate::vec::Vec;
+pub struct BufReader<R: ?Sized>{}
+impl<R:Read>BufReader<R>{
+pub fn new(inner:R)->BufReader<R>;
+pub fn try_new_with(f:impl FnOnce()->io::Result<R>)->io::Result<Self>;
+pub fn with_capacity(capacity:usize,inner:R)->BufReader<R>;
+}
+impl<R:Read+ ?Sized>BufReader<R>{
+pub fn peek(&mut self,n:usize)->io::Result<&[u8]>;
+}
+impl<R: ?Sized>BufReader<R>{
+pub fn get_ref(&self)-> &R;
+pub fn get_mut(&mut self)-> &mut R;
+pub fn buffer(&self)-> &[u8];
+pub fn capacity(&self)->usize;
+pub fn into_inner(self)->R where R:Sized;
+pub fn discard_buffer(&mut self);
+}
+impl<R: ?Sized>BufReader<R>{
+pub fn initialized(&self)->bool;
+}
+impl<R: ?Sized+Seek>BufReader<R>{
+pub fn seek_relative(&mut self,offset:i64)->io::Result<()>;
+}
+impl<R: ?Sized+Read>Read for BufReader<R>{}
+impl<R: ?Sized+Read>BufRead for BufReader<R>{}
+impl<R>fmt::Debug for BufReader<R>where R: ?Sized+fmt::Debug{}
+impl<R: ?Sized+Seek>Seek for BufReader<R>{}
+impl<T: ?Sized>SizeHint for BufReader<T>{}
+}
+mod bufwriter {
+use core::mem::{self,ManuallyDrop};
+use core::{error,fmt,ptr};
+use crate::io::{self,DEFAULT_BUF_SIZE,ErrorKind,IntoInnerError,IoSlice,Seek,SeekFrom,Write,};
+use crate::vec::Vec;
+pub struct BufWriter<W: ?Sized+Write>{}
+impl<W:Write>BufWriter<W>{
+pub fn new(inner:W)->BufWriter<W>;
+pub fn try_new_with(f:impl FnOnce()->io::Result<W>)->io::Result<Self>;
+pub fn with_capacity(capacity:usize,inner:W)->BufWriter<W>;
+pub fn into_inner(mut self)->Result<W,IntoInnerError<BufWriter<W>>>;
+pub fn into_parts(self)->(W,Result<Vec<u8>,WriterPanicked>);
+}
+impl<W: ?Sized+Write>BufWriter<W>{
+pub fn flush_buf(&mut self)->io::Result<()>;
+pub fn get_ref(&self)-> &W;
+pub fn get_mut(&mut self)-> &mut W;
+pub fn buffer(&self)-> &[u8];
+pub fn buffer_mut(&mut self)-> &mut Vec<u8>;
+pub fn capacity(&self)->usize;
+}
+pub struct WriterPanicked{}
+impl WriterPanicked{
+pub fn into_inner(self)->Vec<u8>;
+}
+impl error::Error for WriterPanicked{}
+impl fmt::Display for WriterPanicked{}
+impl fmt::Debug for WriterPanicked{}
+impl<W: ?Sized+Write>Write for BufWriter<W>{}
+impl<W: ?Sized+Write>fmt::Debug for BufWriter<W>where W:fmt::Debug{}
+impl<W: ?Sized+Write+Seek>Seek for BufWriter<W>{}
+}
+mod linewriter {
+use crate::fmt;
+use crate::io::buffered::LineWriterShim;
+use crate::io::{self,BufWriter,IntoInnerError,IoSlice,Write};
+pub struct LineWriter<W: ?Sized+Write>{}
+impl<W:Write>LineWriter<W>{
+pub fn new(inner:W)->LineWriter<W>;
+pub fn with_capacity(capacity:usize,inner:W)->LineWriter<W>;
+pub fn get_mut(&mut self)-> &mut W;
+pub fn into_inner(self)->Result<W,IntoInnerError<LineWriter<W>>>;
+}
+impl<W: ?Sized+Write>LineWriter<W>{
+pub fn get_ref(&self)-> &W;
+}
+impl<W: ?Sized+Write>Write for LineWriter<W>{}
+impl<W: ?Sized+Write>fmt::Debug for LineWriter<W>where W:fmt::Debug{}
+}
+mod linewritershim {
+use core::slice::memchr;
+use crate::io::{self,BufWriter,IoSlice,Write};
+struct LineWriterShim<'a,W: ?Sized+Write>{}
+impl<'a,W: ::core::fmt::Debug+ ?Sized+Write> ::core::fmt::Debug for LineWriterShim<'a,W>{}
+impl<'a,W: ?Sized+Write>Write for LineWriterShim<'a,W>{}
+}
+use core::{error,fmt};
+pub use self::bufwriter::WriterPanicked;
+use self::linewritershim::LineWriterShim;
+pub use self::{bufreader::BufReader,bufwriter::BufWriter,linewriter::LineWriter,};
+use crate::io::Error;
+pub struct IntoInnerError<W>(W,Error);
+impl<W: ::core::fmt::Debug> ::core::fmt::Debug for IntoInnerError<W>{}
+impl<W>IntoInnerError<W>{
+pub fn error(&self)-> &Error;
+pub fn into_inner(self)->W;
+pub fn into_error(self)->Error;
+pub fn into_parts(self)->(Error,W);
+}
+impl<W>From<IntoInnerError<W>>for Error{}
+impl<W:Send+fmt::Debug>error::Error for IntoInnerError<W>{}
+impl<W>fmt::Display for IntoInnerError<W>{}
+}
+mod copy {
+mod generic {
+use core::mem::MaybeUninit;
+use crate::collections::VecDeque;
+use crate::io::{BorrowedBuf,BufReader,BufWriter,DEFAULT_BUF_SIZE,Read,Result,Write,};
+use crate::vec::Vec;
+use crate::{alloc::Allocator,io::IoSlice};
+type BufferPriority=usize;
+trait BufferedReaderSpec{
+fn buffer_priority(&self)->BufferPriority;
+fn copy_to(&mut self,to: &mut(impl Write+ ?Sized))->Result<u64>;
+}
+impl<T>BufferedReaderSpec for T where Self:Read,T: ?Sized{}
+impl BufferedReaderSpec for&[u8]{}
+impl<A:Allocator>BufferedReaderSpec for VecDeque<u8,A>{}
+impl<I>BufferedReaderSpec for BufReader<I>where Self:Read,I: ?Sized{}
+trait BufferedWriterSpec:Write{
+fn buffer_priority(&self)->BufferPriority;
+fn copy_from<R:Read+ ?Sized>(&mut self,reader: &mut R)->Result<u64>;
+}
+impl<W:Write+ ?Sized>BufferedWriterSpec for W{}
+impl<I:Write+ ?Sized>BufferedWriterSpec for BufWriter<I>{}
+impl BufferedWriterSpec for Vec<u8>{}
+}
+mod specialization {
+use super::CopyState;
+use crate::io::{BufReader,Read,Result,Take,Write};
+trait SpecCopyInner{
+fn copy<W:Write+ ?Sized>(&mut self,writer: &mut W)->Result<CopyState>;
+}
+pub trait SpecCopy:Read{
+fn copy<R:Read+ ?Sized,W:Write+ ?Sized>(_reader: &mut R,_writer: &mut W)->Result<CopyState>;
+}
+}
+use self::generic::generic_copy;
+pub use self::specialization::SpecCopy;
+use self::specialization::SpecCopyInner;
+use crate::io::{Read,Result,Write};
+pub enum CopyState{Ended(u64),Fallback(u64),}
+impl::core::fmt::Debug for CopyState{}
+pub fn copy<R: ?Sized,W: ?Sized>(reader: &mut R,writer: &mut W)->Result<u64>where R:Read,W:Write;
+}
+mod cursor {
+use crate::alloc::Allocator;
+use crate::boxed::Box;
+use crate::io::{self,BorrowedCursor,BufRead,Cursor,ErrorKind,IoSlice,IoSliceMut,Read,WriteThroughCursor,slice_write,slice_write_all,slice_write_all_vectored,slice_write_vectored,};
+use crate::string::String;
+use crate::vec::Vec;
+impl<T>Read for Cursor<T>where T:AsRef<[u8]>{}
+impl<T>BufRead for Cursor<T>where T:AsRef<[u8]>{}
+impl<A>WriteThroughCursor for&mut Vec<u8,A>where A:Allocator{}
+impl<A>WriteThroughCursor for Vec<u8,A>where A:Allocator{}
+impl<A>WriteThroughCursor for Box<[u8],A>where A:Allocator{}
+}
+mod error {
+use core::io::Custom;
+use core::io::CustomOwner;
+use core::{error,result};
+use crate::boxed::Box;
+use crate::io::const_error;
+use crate::io::{Error,ErrorKind};
+impl Error{
+pub fn new<E>(kind:ErrorKind,error:E)->Error where E:Into<Box<dyn error::Error+Send+Sync>>;
+pub fn other<E>(error:E)->Error where E:Into<Box<dyn error::Error+Send+Sync>>;
+pub fn into_inner(self)->Option<Box<dyn error::Error+Send+Sync>>;
+pub fn downcast<E>(self)->result::Result<E,Self>where E:error::Error+Send+Sync+'static;
+}
+impl From<crate::ffi::NulError>for Error{}
+impl From<crate::collections::TryReserveError>for Error{}
+}
+mod impls {
+use core::cmp;
+use crate::alloc::Allocator;
+use crate::boxed::Box;
+use crate::collections::VecDeque;
+use crate::fmt;
+use crate::io::{self,BorrowedCursor,BufRead,IoSlice,IoSliceMut,Read,Seek,SeekFrom,SizeHint,Write,};
+use crate::string::String;
+use crate::sync::Arc;
+use crate::vec::Vec;
+impl<R:Read+ ?Sized>Read for&mut R{}
+impl<B:BufRead+ ?Sized>BufRead for&mut B{}
+impl<R:Read+ ?Sized,A:Allocator>Read for Box<R,A>{}
+impl<T>SizeHint for Box<T>{}
+impl<W:Write+ ?Sized,A:Allocator>Write for Box<W,A>{}
+impl<S:Seek+ ?Sized,A:Allocator>Seek for Box<S,A>{}
+impl<B:BufRead+ ?Sized,A:Allocator>BufRead for Box<B,A>{}
+impl Read for&[u8]{}
+impl BufRead for&[u8]{}
+impl<A:Allocator>Write for Vec<u8,A>{}
+impl<A:Allocator>Read for VecDeque<u8,A>{}
+impl<A:Allocator>BufRead for VecDeque<u8,A>{}
+impl<A:Allocator>Write for VecDeque<u8,A>{}
+impl<R:Read+ ?Sized>Read for Arc<R>where for<'a> &'a R:Read,R:crate::io::IoHandle{}
+impl<W:Write+ ?Sized>Write for Arc<W>where for<'a> &'a W:Write,W:crate::io::IoHandle{}
+impl<S:Seek+ ?Sized>Seek for Arc<S>where for<'a> &'a S:Seek,S:crate::io::IoHandle{}
+}
+pub mod prelude {
+pub use crate::io::{BufRead,Read,Seek,Write};
+}
+mod read {
+use core::mem::{DropGuard,MaybeUninit};
+use crate::io::{BorrowedBuf,BorrowedCursor,Bytes,Chain,Error,IoSliceMut,Result,Take,bytes,chain,take,};
+use crate::string::String;
+use crate::vec::Vec;
+pub trait Read{
+fn read(&mut self,buf: &mut[u8])->Result<usize>{}
+fn read_vectored(&mut self,bufs: &mut[IoSliceMut<'_>])->Result<usize>{}
+fn is_read_vectored(&self)->bool{}
+fn read_to_end(&mut self,buf: &mut Vec<u8>)->Result<usize>{}
+fn read_to_string(&mut self,buf: &mut String)->Result<usize>{}
+fn read_exact(&mut self,buf: &mut[u8])->Result<()>{}
+fn read_buf(&mut self,buf:BorrowedCursor<'_,u8>)->Result<()>{}
+fn read_buf_exact(&mut self,cursor:BorrowedCursor<'_,u8>)->Result<()>{}
+fn by_ref(&mut self)-> &mut Self where Self:Sized{}
+fn bytes(self)->Bytes<Self>where Self:Sized{}
+fn chain<R:Read>(self,next:R)->Chain<Self,R>where Self:Sized{}
+fn take(self,limit:u64)->Take<Self>where Self:Sized{}
+fn read_array<const N:usize>(&mut self)->Result<[u8;N]>where Self:Sized{}
+fn read_le<T:FromEndianBytes>(&mut self)->Result<T>where Self:Sized{}
+fn read_be<T:FromEndianBytes>(&mut self)->Result<T>where Self:Sized{}
+}
+pub fn read_to_string<R:Read>(mut reader:R)->Result<String>;
+pub const DEFAULT_BUF_SIZE:usize;
+pub fn default_read_to_end<R:Read+ ?Sized>(r: &mut R,buf: &mut Vec<u8>,size_hint:Option<usize>)->Result<usize>;
+pub fn default_read_to_string<R:Read+ ?Sized>(r: &mut R,buf: &mut String,size_hint:Option<usize>)->Result<usize>;
+pub fn default_read_vectored<F>(read:F,bufs: &mut[IoSliceMut<'_>])->Result<usize>where F:FnOnce(&mut[u8])->Result<usize>;
+pub fn default_read_buf<F>(read:F,mut cursor:BorrowedCursor<'_,u8>)->Result<()>where F:FnOnce(&mut[u8])->Result<usize>;
+pub trait FromEndianBytes:Sized{
+fn read_le_from(r: &mut impl Read)->Result<Self>;
+fn read_be_from(r: &mut impl Read)->Result<Self>;
+}
+impl FromEndianBytes for u8{}
+impl FromEndianBytes for u16{}
+impl FromEndianBytes for u32{}
+impl FromEndianBytes for u64{}
+impl FromEndianBytes for u128{}
+impl FromEndianBytes for usize{}
+impl FromEndianBytes for i8{}
+impl FromEndianBytes for i16{}
+impl FromEndianBytes for i32{}
+impl FromEndianBytes for i64{}
+impl FromEndianBytes for i128{}
+impl FromEndianBytes for isize{}
+impl FromEndianBytes for f16{}
+impl FromEndianBytes for f32{}
+impl FromEndianBytes for f64{}
+impl FromEndianBytes for f128{}
+}
+mod util {
+use core::cmp;
+use crate::io::{self,BorrowedBuf,BorrowedCursor,BufRead,Chain,Empty,IoSliceMut,Read,Repeat,Result,SizeHint,Take,};
+use crate::slice;
+use crate::string::String;
+use crate::vec::Vec;
+impl Read for Empty{}
+impl BufRead for Empty{}
+impl Read for Repeat{}
+impl<T:Read,U:Read>Read for Chain<T,U>{}
+impl<T:BufRead,U:BufRead>BufRead for Chain<T,U>{}
+impl<T:Read>Read for Take<T>{}
+impl<T:BufRead>BufRead for Take<T>{}
+pub struct Bytes<R>{}
+impl<R: ::core::fmt::Debug> ::core::fmt::Debug for Bytes<R>{}
+impl<R:Read>Iterator for Bytes<R>{
+type Item=Result<u8>;
+}
+pub trait SpecReadByte{
+fn spec_read_byte(&mut self)->Option<Result<u8>>;
+}
+pub struct Split<B>{}
+impl<B: ::core::fmt::Debug> ::core::fmt::Debug for Split<B>{}
+impl<B:BufRead>Iterator for Split<B>{
+type Item=Result<Vec<u8>>;
+}
+pub struct Lines<B>{}
+impl<B: ::core::fmt::Debug> ::core::fmt::Debug for Lines<B>{}
+impl<B:BufRead>Iterator for Lines<B>{
+type Item=Result<String>;
+}
+}
+pub use core::io::RawOsError;
+pub use core::io::SimpleMessage;
+pub use core::io::const_error;
+pub use core::io::{BorrowedBuf,BorrowedCursor};
+pub use core::io::{Chain,Cursor,Empty,Error,ErrorKind,IoSlice,IoSliceMut,Repeat,Result,Seek,SeekFrom,Sink,Take,Write,empty,repeat,sink,};
+pub use core::io::{IoHandle,OsFunctions,default_write_vectored,stream_len_default,};
+use core::io::{SizeHint,WriteThroughCursor,chain,slice_write,slice_write_all,slice_write_all_vectored,slice_write_vectored,take,};
+use self::read::{append_to_string,default_read_buf_exact,default_read_exact,};
+use self::util::{bytes,lines,split,uninlined_slow_read_byte};
+pub use self::{buf_read::BufRead,buffered::{BufReader,BufWriter,IntoInnerError,LineWriter,WriterPanicked,},copy::copy,read::{Read,read_to_string},util::{Bytes,Lines,Split},};
+pub use self::{copy::{CopyState,SpecCopy},read::{DEFAULT_BUF_SIZE,default_read_buf,default_read_to_end,default_read_to_string,default_read_vectored,},util::SpecReadByte,};
+}
+pub mod panicking {
+use core::any::Any;
+use core::fmt::Display;
+use crate::boxed::Box;
+pub trait PanicPayload:Display{
+fn take_box(&mut self)->Box<dyn Any+Send>;
+fn get(&mut self)-> &(dyn Any+Send);
+fn as_str(&mut self)->Option<&str>{}
+}
+}
+pub mod slice {
+use core::borrow::{Borrow,BorrowMut};
+use core::clone::TrivialClone;
+use core::cmp::Ordering::{self,Less};
+use core::mem::MaybeUninit;
+use core::ptr;
+pub use core::slice::ArrayWindows;
+pub use core::slice::EscapeAscii;
+pub use core::slice::GetDisjointMutError;
+pub use core::slice::SliceIndex;
+use core::slice::sort;
+pub use core::slice::{ChunkBy,ChunkByMut};
+pub use core::slice::{Chunks,Windows};
+pub use core::slice::{ChunksExact,ChunksExactMut};
+pub use core::slice::{ChunksMut,Split,SplitMut};
+pub use core::slice::{Iter,IterMut};
+pub use core::slice::{RChunks,RChunksExact,RChunksExactMut,RChunksMut};
+pub use core::slice::{RSplit,RSplitMut};
+pub use core::slice::{RSplitN,RSplitNMut,SplitN,SplitNMut};
+pub use core::slice::{SplitInclusive,SplitInclusiveMut};
+pub use core::slice::{from_mut,from_ref};
+pub use core::slice::{from_mut_ptr_range,from_ptr_range};
+pub use core::slice::{from_raw_parts,from_raw_parts_mut};
+pub use core::slice::{range,try_range};
+use crate::alloc::Allocator;
+use crate::alloc::Global;
+use crate::borrow::ToOwned;
+use crate::boxed::Box;
+use crate::vec::Vec;
+impl<T>[T]{
+pub fn sort(&mut self)where T:Ord;
+pub fn sort_by<F>(&mut self,mut compare:F)where F:FnMut(&T,&T)->Ordering;
+pub fn sort_by_key<K,F>(&mut self,mut f:F)where F:FnMut(&T)->K,K:Ord;
+pub fn sort_by_cached_key<K,F>(&mut self,f:F)where F:FnMut(&T)->K,K:Ord;
+pub fn to_vec(&self)->Vec<T>where T:Clone;
+pub fn to_vec_in<A:Allocator>(&self,alloc:A)->Vec<T,A>where T:Clone;
+pub fn into_vec<A:Allocator>(self:Box<Self,A>)->Vec<T,A>;
+pub fn repeat(&self,n:usize)->Vec<T>where T:Copy;
+pub fn concat<Item: ?Sized>(&self)-> <Self as Concat<Item>>::Output where Self:Concat<Item>;
+pub fn join<Separator>(&self,sep:Separator)-> <Self as Join<Separator>>::Output where Self:Join<Separator>;
+pub fn connect<Separator>(&self,sep:Separator)-> <Self as Join<Separator>>::Output where Self:Join<Separator>;
+}
+impl[u8]{
+pub fn to_ascii_uppercase(&self)->Vec<u8>;
+pub fn to_ascii_lowercase(&self)->Vec<u8>;
+}
+pub trait Concat<Item: ?Sized>{
+type Output;
+fn concat(slice: &Self)->Self::Output;
+}
+pub trait Join<Separator>{
+type Output;
+fn join(slice: &Self,sep:Separator)->Self::Output;
+}
+impl<T:Clone,V:Borrow<[T]>>Concat<T>for[V]{
+type Output=Vec<T>;
+}
+impl<T:Clone,V:Borrow<[T]>>Join<&T>for[V]{
+type Output=Vec<T>;
+}
+impl<T:Clone,V:Borrow<[T]>>Join<&[T]>for[V]{
+type Output=Vec<T>;
+}
+impl<T,A:Allocator>Borrow<[T]>for Vec<T,A>{}
+impl<T,A:Allocator>BorrowMut<[T]>for Vec<T,A>{}
+trait SpecCloneIntoVec<T,A:Allocator>{
+fn clone_into(&self,target: &mut Vec<T,A>);
+}
+impl<T:Clone>ToOwned for[T]{
+type Owned=Vec<T>;
+}
+impl<T>sort::stable::BufGuard<T>for Vec<T>{}
+}
+pub mod str {
+use core::borrow::{Borrow,BorrowMut};
+use core::iter::FusedIterator;
+use core::mem::MaybeUninit;
+pub use core::str::EncodeUtf16;
+pub use core::str::SplitAsciiWhitespace;
+pub use core::str::SplitInclusive;
+pub use core::str::SplitWhitespace;
+pub use core::str::pattern;
+use core::str::pattern::{DoubleEndedSearcher,Pattern,ReverseSearcher,Searcher,Utf8Pattern,};
+pub use core::str::{Bytes,CharIndices,Chars,from_utf8,from_utf8_mut};
+pub use core::str::{EscapeDebug,EscapeDefault,EscapeUnicode};
+pub use core::str::{FromStr,Utf8Error};
+pub use core::str::{Lines,LinesAny};
+pub use core::str::{MatchIndices,RMatchIndices};
+pub use core::str::{Matches,RMatches};
+pub use core::str::{ParseBoolError,from_utf8_unchecked,from_utf8_unchecked_mut,};
+pub use core::str::{RSplit,Split};
+pub use core::str::{RSplitN,SplitN};
+pub use core::str::{RSplitTerminator,SplitTerminator};
+pub use core::str::{Utf8Chunk,Utf8Chunks};
+pub use core::str::{from_raw_parts,from_raw_parts_mut};
+use core::unicode::conversions;
+use core::{mem,ptr};
+use crate::borrow::ToOwned;
+use crate::boxed::Box;
+use crate::slice::{Concat,Join,SliceIndex};
+use crate::string::String;
+use crate::vec::Vec;
+impl<S:Borrow<str>>Concat<str>for[S]{
+type Output=String;
+}
+impl<S:Borrow<str>>Join<&str>for[S]{
+type Output=String;
+}
+impl Borrow<str>for String{}
+impl BorrowMut<str>for String{}
+impl ToOwned for str{
+type Owned=String;
+}
+impl str{
+pub fn into_boxed_bytes(self:Box<Self>)->Box<[u8]>;
+pub fn replace<P:Pattern>(&self,from:P,to: &str)->String;
+pub fn replacen<P:Pattern>(&self,pat:P,to: &str,count:usize)->String;
+pub fn to_lowercase(&self)->String;
+pub fn word_to_titlecase(&self)->String;
+pub fn to_uppercase(&self)->String;
+pub fn to_casefold_unnormalized(&self)->String;
+pub fn into_string(self:Box<Self>)->String;
+pub fn repeat(&self,n:usize)->String;
+pub fn to_ascii_uppercase(&self)->String;
+pub fn to_ascii_lowercase(&self)->String;
+}
+pub fn from_boxed_utf8_unchecked(v:Box<[u8]>)->Box<str>;
+pub fn convert_while_ascii(s: &str,convert:fn(&u8)->u8)->(String,&str);
+}
+pub mod string {
+use core::ascii;
+use core::error::Error;
+use core::iter::FusedIterator;
+use core::iter::from_fn;
+use core::mem::MaybeUninit;
+use core::num::Saturating;
+use core::ops::Add;
+use core::ops::AddAssign;
+use core::ops::{self,Range,RangeBounds};
+use core::str::pattern::{Pattern,Utf8Pattern};
+use core::{fmt,hash,ptr,slice};
+use crate::alloc::Allocator;
+use crate::borrow::{Cow,ToOwned};
+use crate::boxed::Box;
+use crate::collections::TryReserveError;
+use crate::str::{self,CharIndices,Chars,Utf8Error,from_utf8_unchecked_mut,};
+use crate::str::{FromStr,from_boxed_utf8_unchecked};
+use crate::vec::{self,Vec};
+pub struct String{}
+impl::core::cmp::PartialEq for String{}
+impl::core::cmp::PartialOrd for String{}
+impl::core::cmp::Eq for String{}
+impl::core::cmp::Ord for String{}
+pub struct FromUtf8Error{}
+impl::core::fmt::Debug for FromUtf8Error{}
+impl::core::cmp::PartialEq for FromUtf8Error{}
+impl::core::cmp::Eq for FromUtf8Error{}
+impl::core::clone::Clone for FromUtf8Error{}
+pub struct FromUtf16Error{}
+impl::core::fmt::Debug for FromUtf16Error{}
+enum FromUtf16ErrorKind{LoneSurrogate,OddBytes,}
+impl::core::clone::Clone for FromUtf16ErrorKind{}
+impl::core::cmp::PartialEq for FromUtf16ErrorKind{}
+impl::core::cmp::Eq for FromUtf16ErrorKind{}
+impl::core::fmt::Debug for FromUtf16ErrorKind{}
+impl String{
+pub fn new()->String;
+pub fn with_capacity(capacity:usize)->String;
+pub fn try_with_capacity(capacity:usize)->Result<String,TryReserveError>;
+pub fn from_utf8(vec:Vec<u8>)->Result<String,FromUtf8Error>;
+pub fn from_utf8_lossy(v: &[u8])->Cow<'_,str>;
+pub fn from_utf8_lossy_owned(v:Vec<u8>)->String;
+pub fn from_utf16(v: &[u16])->Result<String,FromUtf16Error>;
+pub fn from_utf16_lossy(v: &[u16])->String;
+pub fn from_utf16le(v: &[u8])->Result<String,FromUtf16Error>;
+pub fn from_utf16le_lossy(v: &[u8])->String;
+pub fn from_utf16be(v: &[u8])->Result<String,FromUtf16Error>;
+pub fn from_utf16be_lossy(v: &[u8])->String;
+pub fn into_raw_parts(self)->(*mut u8,usize,usize);
+pub fn from_raw_parts(buf: *mut u8,length:usize,capacity:usize)->String;
+pub fn from_utf8_unchecked(bytes:Vec<u8>)->String;
+pub fn into_bytes(self)->Vec<u8>;
+pub fn as_str(&self)-> &str;
+pub fn as_mut_str(&mut self)-> &mut str;
+pub fn push_str(&mut self,string: &str);
+pub fn extend_from_within<R>(&mut self,src:R)where R:RangeBounds<usize>;
+pub fn capacity(&self)->usize;
+pub fn reserve(&mut self,additional:usize);
+pub fn reserve_exact(&mut self,additional:usize);
+pub fn try_reserve(&mut self,additional:usize)->Result<(),TryReserveError>;
+pub fn try_reserve_exact(&mut self,additional:usize)->Result<(),TryReserveError>;
+pub fn shrink_to_fit(&mut self);
+pub fn shrink_to(&mut self,min_capacity:usize);
+pub fn push(&mut self,ch:char);
+pub fn as_bytes(&self)-> &[u8];
+pub fn truncate(&mut self,new_len:usize);
+pub fn pop(&mut self)->Option<char>;
+pub fn remove(&mut self,idx:usize)->char;
+pub fn remove_matches<P:Pattern>(&mut self,pat:P);
+pub fn retain<F>(&mut self,mut f:F)where F:FnMut(char)->bool;
+pub fn insert(&mut self,idx:usize,ch:char);
+pub fn insert_str(&mut self,idx:usize,string: &str);
+pub fn as_mut_vec(&mut self)-> &mut Vec<u8>;
+pub fn len(&self)->usize;
+pub fn is_empty(&self)->bool;
+pub fn split_off(&mut self,at:usize)->String;
+pub fn clear(&mut self);
+pub fn drain<R>(&mut self,range:R)->Drain<'_>where R:RangeBounds<usize>;
+pub fn into_chars(self)->IntoChars;
+pub fn replace_range<R>(&mut self,range:R,replace_with: &str)where R:RangeBounds<usize>;
+pub fn replace_first<P:Pattern>(&mut self,from:P,to: &str);
+pub fn replace_last<P:Pattern>(&mut self,from:P,to: &str)where for<'a>P::Searcher<'a>:core::str::pattern::ReverseSearcher<'a>;
+pub fn into_boxed_str(self)->Box<str>;
+pub fn leak<'a>(self)-> &'a mut str;
+}
+impl FromUtf8Error{
+pub fn as_bytes(&self)-> &[u8];
+pub fn into_utf8_lossy(self)->String;
+pub fn into_bytes(self)->Vec<u8>;
+pub fn utf8_error(&self)->Utf8Error;
+}
+impl fmt::Display for FromUtf8Error{}
+impl fmt::Display for FromUtf16Error{}
+impl Error for FromUtf8Error{}
+impl Error for FromUtf16Error{}
+impl Clone for String{}
+impl FromIterator<char>for String{}
+trait FromCharIterSpec:Iterator<Item=char>{
+fn to_string_spec(self)->String;
+}
+impl<T>FromCharIterSpec for T where T:Iterator<Item=char>{}
+impl FromCharIterSpec for core::str::EscapeDefault<'_>{}
+impl<'a>FromIterator<&'a char>for String{}
+impl<'a>FromIterator<&'a str>for String{}
+impl FromIterator<String>for String{}
+impl<A:Allocator>FromIterator<Box<str,A>>for String{}
+impl<'a>FromIterator<Cow<'a,str>>for String{}
+impl FromIterator<core::ascii::Char>for String{}
+impl<'a>FromIterator<&'a core::ascii::Char>for String{}
+impl Extend<char>for String{}
+trait SpecExtendChars{
+fn spec_extend_into(self,s: &mut String);
+}
+impl<'a>Extend<&'a char>for String{}
+impl<'a>Extend<&'a str>for String{}
+trait SpecExtendStr{
+fn spec_extend_into(self,s: &mut String);
+}
+impl<A:Allocator>Extend<Box<str,A>>for String{}
+impl Extend<String>for String{}
+impl<'a>Extend<Cow<'a,str>>for String{}
+impl Extend<core::ascii::Char>for String{}
+impl<'a>Extend<&'a core::ascii::Char>for String{}
+impl<'b>Pattern for&'b String{
+type Searcher<'a> = <&'b str as Pattern>::Searcher<'a>;
+}
+impl PartialEq<str>for String{}
+impl PartialEq<String>for str{}
+impl PartialEq<&str>for String{}
+impl PartialEq<String>for&str{}
+impl PartialEq<str>for Cow<'_,str>{}
+impl PartialEq<Cow<'_,str>>for str{}
+impl PartialEq<&'_ str>for Cow<'_,str>{}
+impl PartialEq<Cow<'_,str>>for&'_ str{}
+impl PartialEq<String>for Cow<'_,str>{}
+impl PartialEq<Cow<'_,str>>for String{}
+impl Default for String{}
+impl fmt::Display for String{}
+impl fmt::Debug for String{}
+impl hash::Hash for String{}
+impl Add<&str>for String{
+type Output=String;
+}
+impl AddAssign<&str>for String{}
+impl<I>ops::Index<I>for String where I:slice::SliceIndex<str>{
+type Output=I::Output;
+}
+impl<I>ops::IndexMut<I>for String where I:slice::SliceIndex<str>{}
+impl ops::Deref for String{
+type Target=str;
+}
+impl ops::DerefMut for String{}
+pub type ParseError= !;
+impl FromStr for String{
+type Err= !;
+}
+pub trait ToString{
+fn to_string(&self)->String;
+}
+impl<T:fmt::Display+ ?Sized>ToString for T{}
+trait SpecToString{
+fn spec_to_string(&self)->String;
+}
+impl AsRef<str>for String{}
+impl AsMut<str>for String{}
+impl AsRef<[u8]>for String{}
+impl From<&str>for String{}
+impl From<&mut str>for String{}
+impl From<&String>for String{}
+impl From<Box<str>>for String{}
+impl From<String>for Box<str>{}
+impl<'a>From<Cow<'a,str>>for String{}
+impl<'a>From<&'a str>for Cow<'a,str>{}
+impl<'a>From<String>for Cow<'a,str>{}
+impl<'a>From<&'a String>for Cow<'a,str>{}
+impl<'a>FromIterator<char>for Cow<'a,str>{}
+impl<'a,'b>FromIterator<&'b str>for Cow<'a,str>{}
+impl<'a>FromIterator<String>for Cow<'a,str>{}
+impl<'a>FromIterator<core::ascii::Char>for Cow<'a,str>{}
+impl From<String>for Vec<u8>{}
+impl TryFrom<Vec<u8>>for String{
+type Error=FromUtf8Error;
+}
+impl fmt::Write for String{}
+pub struct IntoChars{}
+impl::core::clone::Clone for IntoChars{}
+impl fmt::Debug for IntoChars{}
+impl IntoChars{
+pub fn as_str(&self)-> &str;
+pub fn into_string(self)->String;
+}
+impl Iterator for IntoChars{
+type Item=char;
+}
+impl DoubleEndedIterator for IntoChars{}
+impl FusedIterator for IntoChars{}
+pub struct Drain<'a>{}
+impl fmt::Debug for Drain<'_>{}
+impl<'a>Drain<'a>{
+pub fn as_str(&self)-> &str;
+}
+impl<'a>AsRef<str>for Drain<'a>{}
+impl<'a>AsRef<[u8]>for Drain<'a>{}
+impl Iterator for Drain<'_>{
+type Item=char;
+}
+impl DoubleEndedIterator for Drain<'_>{}
+impl FusedIterator for Drain<'_>{}
+impl From<char>for String{}
+}
+pub mod sync {
+pub use crate::rcs::arc::UniqueArc;
+pub use crate::rcs::arc::{Arc,Weak};
+}
+pub mod task {
+use core::mem::ManuallyDrop;
+use core::task::Waker;
+use core::task::{LocalWaker,RawWaker,RawWakerVTable};
+use crate::rc::Rc;
+use crate::sync::Arc;
+pub trait Wake{
+fn wake(self:Arc<Self>);
+fn wake_by_ref(self: &Arc<Self>){}
+}
+impl<W:Wake+Send+Sync+'static>From<Arc<W>>for Waker{}
+impl<W:Wake+Send+Sync+'static>From<Arc<W>>for RawWaker{}
+pub fn waker_fn<F:Fn()+Send+Sync+'static>(f:F)->Waker;
+pub trait LocalWake{
+fn wake(self:Rc<Self>);
+fn wake_by_ref(self: &Rc<Self>){}
+}
+impl<W:LocalWake+'static>From<Rc<W>>for LocalWaker{}
+impl<W:LocalWake+'static>From<Rc<W>>for RawWaker{}
+pub fn local_waker_fn<F:Fn()+Send+Sync+'static>(f:F)->LocalWaker;
+}
+pub mod vec {
+use core::clone::TrivialClone;
+use core::cmp::Ordering;
+use core::hash::{Hash,Hasher};
+use core::iter;
+use core::marker::{Destruct,Freeze,PhantomData};
+use core::mem::{self,Assume,ManuallyDrop,MaybeUninit,SizedTypeProperties,TransmuteFrom,};
+use core::ops::{self,Index,IndexMut,Range,RangeBounds};
+use core::ptr::{self,NonNull};
+use core::slice::{self,SliceIndex};
+use core::{cmp,fmt,hint,intrinsics,ub_checks};
+pub use self::extract_if::ExtractIf;
+use crate::alloc::{Allocator,AllocatorNightly,Global};
+use crate::borrow::{Cow,ToOwned};
+use crate::boxed::Box;
+use crate::collections::TryReserveError;
+use crate::raw_vec::RawVec;
+mod extract_if {
+use core::ops::{Range,RangeBounds};
+use core::{fmt,ptr,slice};
+use super::Vec;
+use crate::alloc::{Allocator,Global};
+pub struct ExtractIf<'a,T,F,A:Allocator=Global>{}
+impl<'a,T,F,A:Allocator>ExtractIf<'a,T,F,A>{
+pub fn allocator(&self)-> &A;
+}
+impl<T,F,A:Allocator>Iterator for ExtractIf<'_,T,F,A>where F:FnMut(&mut T)->bool{
+type Item=T;
+}
+impl<T,F,A>fmt::Debug for ExtractIf<'_,T,F,A>where T:fmt::Debug,A:Allocator{}
+}
+pub use self::splice::Splice;
+mod splice {
+use core::ptr;
+use super::{Drain,Vec};
+use crate::alloc::{Allocator,Global};
+pub struct Splice<'a,I:Iterator+'a,A:Allocator+'a=Global>{}
+impl<'a,I: ::core::fmt::Debug+Iterator+'a,A: ::core::fmt::Debug+Allocator+'a> ::core::fmt::Debug for Splice<'a,I,A>where I::Item: ::core::fmt::Debug{}
+impl<I:Iterator,A:Allocator>Iterator for Splice<'_,I,A>{
+type Item=I::Item;
+}
+impl<I:Iterator,A:Allocator>DoubleEndedIterator for Splice<'_,I,A>{}
+impl<I:Iterator,A:Allocator>ExactSizeIterator for Splice<'_,I,A>{}
+}
+pub use self::drain::Drain;
+mod drain {
+use core::iter::{FusedIterator,TrustedLen};
+use core::mem::{self,ManuallyDrop,SizedTypeProperties};
+use core::ptr::{self,NonNull};
+use core::{fmt,slice};
+use super::Vec;
+use crate::alloc::{Allocator,Global};
+pub struct Drain<'a,T:'a,A:Allocator+'a=Global>{}
+impl<T:fmt::Debug,A:Allocator>fmt::Debug for Drain<'_,T,A>{}
+impl<'a,T,A:Allocator>Drain<'a,T,A>{
+pub fn as_slice(&self)-> &[T];
+pub fn allocator(&self)-> &A;
+pub fn keep_rest(self);
+}
+impl<'a,T,A:Allocator>AsRef<[T]>for Drain<'a,T,A>{}
+impl<T,A:Allocator>Iterator for Drain<'_,T,A>{
+type Item=T;
+}
+impl<T,A:Allocator>DoubleEndedIterator for Drain<'_,T,A>{}
+impl<T,A:Allocator>ExactSizeIterator for Drain<'_,T,A>{}
+impl<T,A:Allocator>FusedIterator for Drain<'_,T,A>{}
+}
+mod cow {
+use super::Vec;
+use crate::borrow::Cow;
+impl<'a,T:Clone>From<&'a[T]>for Cow<'a,[T]>{}
+impl<'a,T:Clone,const N:usize>From<&'a[T;N]>for Cow<'a,[T]>{}
+impl<'a,T:Clone>From<Vec<T>>for Cow<'a,[T]>{}
+impl<'a,T:Clone>From<&'a Vec<T>>for Cow<'a,[T]>{}
+impl<'a,T>FromIterator<T>for Cow<'a,[T]>where T:Clone{}
+}
+use self::in_place_collect::AsVecIntoIter;
+pub use self::into_iter::IntoIter;
+mod into_iter {
+use core::iter::{FusedIterator,InPlaceIterable,SourceIter,TrustedFused,TrustedLen,TrustedRandomAccessNoCoerce,};
+use core::marker::PhantomData;
+use core::mem::{ManuallyDrop,MaybeUninit,SizedTypeProperties};
+use core::num::NonZero;
+use core::ops::Deref;
+use core::panic::UnwindSafe;
+use core::ptr::{self,NonNull};
+use core::{array,fmt,slice};
+use super::AsVecIntoIter;
+use crate::alloc::{Allocator,Global};
+use crate::collections::VecDeque;
+use crate::raw_vec::RawVec;
+pub struct IntoIter<T,A:Allocator=Global>{}
+impl<T:fmt::Debug,A:Allocator>fmt::Debug for IntoIter<T,A>{}
+impl<T,A:Allocator>IntoIter<T,A>{
+pub fn as_slice(&self)-> &[T];
+pub fn as_mut_slice(&mut self)-> &mut[T];
+pub fn allocator(&self)-> &A;
+}
+impl<T,A:Allocator>AsRef<[T]>for IntoIter<T,A>{}
+impl<T,A:Allocator>Iterator for IntoIter<T,A>{
+type Item=T;
+}
+impl<T,A:Allocator>DoubleEndedIterator for IntoIter<T,A>{}
+impl<T,A:Allocator>ExactSizeIterator for IntoIter<T,A>{}
+impl<T,A:Allocator>FusedIterator for IntoIter<T,A>{}
+impl<T,A>Default for IntoIter<T,A>where A:Allocator+Default{}
+trait NonDrop{
+}
+impl<T:Clone,A:Allocator+Clone>Clone for IntoIter<T,A>{}
+impl<T>AsVecIntoIter for IntoIter<T>{
+type Item=T;
+}
+}
+use self::is_zero::IsZero;
+mod is_zero {
+use core::mem::SizedTypeProperties;
+use core::num::{NonZero,Saturating,Wrapping};
+use crate::boxed::Box;
+trait IsZero{
+fn is_zero(&self)->bool;
+}
+impl IsZero for(){}
+impl IsZero for i8{}
+impl IsZero for i16{}
+impl IsZero for i32{}
+impl IsZero for i64{}
+impl IsZero for i128{}
+impl IsZero for isize{}
+impl IsZero for u8{}
+impl IsZero for u16{}
+impl IsZero for u32{}
+impl IsZero for u64{}
+impl IsZero for u128{}
+impl IsZero for usize{}
+impl IsZero for bool{}
+impl IsZero for char{}
+impl IsZero for f32{}
+impl IsZero for f64{}
+impl<T,const N:usize>IsZero for[T;N]{}
+impl<T:IsZero,const N:usize>IsZero for[T;N]{}
+impl<A:IsZero,B:IsZero,C:IsZero,D:IsZero,E:IsZero,F:IsZero,G:IsZero,H:IsZero>IsZero for(A,B,C,D,E,F,G,H){}
+impl<B:IsZero,C:IsZero,D:IsZero,E:IsZero,F:IsZero,G:IsZero,H:IsZero>IsZero for(B,C,D,E,F,G,H){}
+impl<C:IsZero,D:IsZero,E:IsZero,F:IsZero,G:IsZero,H:IsZero>IsZero for(C,D,E,F,G,H){}
+impl<D:IsZero,E:IsZero,F:IsZero,G:IsZero,H:IsZero>IsZero for(D,E,F,G,H){}
+impl<E:IsZero,F:IsZero,G:IsZero,H:IsZero>IsZero for(E,F,G,H){}
+impl<F:IsZero,G:IsZero,H:IsZero>IsZero for(F,G,H){}
+impl<G:IsZero,H:IsZero>IsZero for(G,H){}
+impl<H:IsZero>IsZero for(H,){}
+impl<T: ?Sized>IsZero for Option<&T>{}
+impl<T: ?Sized>IsZero for Option<Box<T>>{}
+impl IsZero for Option<NonZero<u8>>{}
+impl IsZero for Option<NonZero<u16>>{}
+impl IsZero for Option<NonZero<u32>>{}
+impl IsZero for Option<NonZero<u64>>{}
+impl IsZero for Option<NonZero<u128>>{}
+impl IsZero for Option<NonZero<usize>>{}
+impl IsZero for Option<NonZero<i8>>{}
+impl IsZero for Option<NonZero<i16>>{}
+impl IsZero for Option<NonZero<i32>>{}
+impl IsZero for Option<NonZero<i64>>{}
+impl IsZero for Option<NonZero<i128>>{}
+impl IsZero for Option<NonZero<isize>>{}
+impl IsZero for Option<u8>{}
+impl IsZero for Option<u16>{}
+impl IsZero for Option<u32>{}
+impl IsZero for Option<u64>{}
+impl IsZero for Option<u128>{}
+impl IsZero for Option<i8>{}
+impl IsZero for Option<i16>{}
+impl IsZero for Option<i32>{}
+impl IsZero for Option<i64>{}
+impl IsZero for Option<i128>{}
+impl IsZero for Option<usize>{}
+impl IsZero for Option<isize>{}
+impl<T:IsZero>IsZero for Wrapping<T>{}
+impl<T:IsZero>IsZero for Saturating<T>{}
+impl IsZero for Option<bool>{}
+impl IsZero for Option<Option<bool>>{}
+impl IsZero for Option<Option<Option<bool>>>{}
+}
+mod in_place_collect {
+use core::alloc::{Allocator,Layout};
+use core::iter::{InPlaceIterable,SourceIter,TrustedRandomAccessNoCoerce,};
+use core::marker::PhantomData;
+use core::mem::{self,ManuallyDrop,SizedTypeProperties};
+use core::num::NonZero;
+use core::ptr;
+use super::{InPlaceDrop,InPlaceDstDataSrcBufDrop,SpecFromIter,SpecFromIterNested,Vec,};
+use crate::alloc::{Global,handle_alloc_error};
+trait InPlaceCollect:SourceIter<Source:AsVecIntoIter> +InPlaceIterable{
+type Src;
+}
+impl<T>InPlaceCollect for T where T:SourceIter<Source:AsVecIntoIter> +InPlaceIterable{
+type Src= <<T as SourceIter>::Source as AsVecIntoIter>::Item;
+}
+trait SpecInPlaceCollect<T,I>:Iterator<Item=T>{
+fn collect_in_place(&mut self,dst: *mut T,end: *const T)->usize;
+}
+trait AsVecIntoIter{
+type Item;
+fn as_into_iter(&mut self)-> &mut super::IntoIter<Self::Item>;
+}
+}
+mod partial_eq {
+use super::Vec;
+use crate::alloc::Allocator;
+use crate::borrow::Cow;
+impl<T,U,A1:Allocator,A2:Allocator>PartialEq<Vec<U,A2>>for Vec<T,A1>where T:PartialEq<U>{}
+impl<T,U,A:Allocator>PartialEq<&[U]>for Vec<T,A>where T:PartialEq<U>{}
+impl<T,U,A:Allocator>PartialEq<&mut[U]>for Vec<T,A>where T:PartialEq<U>{}
+impl<T,U,A:Allocator>PartialEq<Vec<U,A>>for&[T]where T:PartialEq<U>{}
+impl<T,U,A:Allocator>PartialEq<Vec<U,A>>for&mut[T]where T:PartialEq<U>{}
+impl<T,U,A:Allocator>PartialEq<[U]>for Vec<T,A>where T:PartialEq<U>{}
+impl<T,U,A:Allocator>PartialEq<Vec<U,A>>for[T]where T:PartialEq<U>{}
+impl<T,U,A:Allocator>PartialEq<Vec<U,A>>for Cow<'_,[T]>where T:PartialEq<U>,T:Clone{}
+impl<T,U>PartialEq<&[U]>for Cow<'_,[T]>where T:PartialEq<U>,T:Clone{}
+impl<T,U>PartialEq<&mut[U]>for Cow<'_,[T]>where T:PartialEq<U>,T:Clone{}
+impl<T,U,A:Allocator>PartialEq<Cow<'_,[U]>>for Vec<T,A>where T:PartialEq<U>,U:Clone{}
+impl<T,U>PartialEq<Cow<'_,[U]>>for&[T]where T:PartialEq<U>,U:Clone{}
+impl<T,U>PartialEq<Cow<'_,[U]>>for&mut[T]where T:PartialEq<U>,U:Clone{}
+impl<T,U,A:Allocator,const N:usize>PartialEq<[U;N]>for Vec<T,A>where T:PartialEq<U>{}
+impl<T,U,A:Allocator,const N:usize>PartialEq<&[U;N]>for Vec<T,A>where T:PartialEq<U>{}
+}
+pub use self::peek_mut::PeekMut;
+mod peek_mut {
+use core::ops::{Deref,DerefMut};
+use super::Vec;
+use crate::alloc::{Allocator,Global};
+use crate::fmt;
+pub struct PeekMut<'a,T,A:Allocator=Global>{}
+impl<T:fmt::Debug,A:Allocator>fmt::Debug for PeekMut<'_,T,A>{}
+impl<'a,T,A:Allocator>PeekMut<'a,T,A>{
+pub fn pop(this:Self)->T;
+}
+impl<'a,T,A:Allocator>Deref for PeekMut<'a,T,A>{
+type Target=T;
+}
+impl<'a,T,A:Allocator>DerefMut for PeekMut<'a,T,A>{}
+}
+use self::spec_from_elem::SpecFromElem;
+mod spec_from_elem {
+use core::ptr;
+use super::{IsZero,Vec};
+use crate::alloc::Allocator;
+use crate::raw_vec::RawVec;
+trait SpecFromElem:Sized{
+fn from_elem<A:Allocator>(elem:Self,n:usize,alloc:A)->Vec<Self,A>;
+}
+}
+use self::set_len_on_drop::SetLenOnDrop;
+mod set_len_on_drop {
+struct SetLenOnDrop<'a>{}
+}
+use self::in_place_drop::{InPlaceDrop,InPlaceDstDataSrcBufDrop};
+mod in_place_drop {
+use core::marker::PhantomData;
+use core::ptr::NonNull;
+use crate::alloc::Global;
+use crate::raw_vec::RawVec;
+struct InPlaceDrop<T>{}
+struct InPlaceDstDataSrcBufDrop<Src,Dest>{}
+}
+use self::spec_from_iter_nested::SpecFromIterNested;
+mod spec_from_iter_nested {
+use core::iter::TrustedLen;
+use core::{cmp,ptr};
+use super::{SpecExtend,Vec};
+use crate::raw_vec::RawVec;
+trait SpecFromIterNested<T,I>{
+fn from_iter(iter:I)->Self;
+}
+}
+use self::spec_from_iter::SpecFromIter;
+mod spec_from_iter {
+use core::mem::ManuallyDrop;
+use core::ptr;
+use super::{IntoIter,SpecExtend,SpecFromIterNested,Vec};
+trait SpecFromIter<T,I>{
+fn from_iter(iter:I)->Self;
+}
+}
+use self::spec_extend::SpecExtend;
+mod spec_extend {
+use core::clone::TrivialClone;
+use core::iter::TrustedLen;
+use core::slice;
+use super::{IntoIter,Vec};
+use crate::alloc::Allocator;
+trait SpecExtend<T,I>{
+fn spec_extend(&mut self,iter:I);
+}
+}
+use self::spec_extend_with::SpecExtendWith;
+mod spec_extend_with {
+use core::clone::TrivialClone;
+use core::{mem,ptr};
+use crate::alloc::Allocator;
+use crate::vec::{SetLenOnDrop,Vec};
+trait SpecExtendWith<T>{
+fn spec_extend_with(&mut self,n:usize,value:T);
+}
+}
+pub struct Vec<T,A:Allocator=Global>{}
+impl<T>Vec<T>{
+pub fn new()->Self;
+pub fn with_capacity(capacity:usize)->Self;
+pub fn try_with_capacity(capacity:usize)->Result<Self,TryReserveError>;
+pub fn from_raw_parts(ptr: *mut T,length:usize,capacity:usize)->Self;
+pub fn from_parts(ptr:NonNull<T>,length:usize,capacity:usize)->Self;
+pub fn from_fn<F>(length:usize,f:F)->Self where F:FnMut(usize)->T;
+pub fn into_raw_parts(self)->(*mut T,usize,usize);
+pub fn into_parts(self)->(NonNull<T>,usize,usize);
+pub fn const_make_global(mut self)-> &'static[T]where T:Freeze;
+}
+impl<T,A:Allocator+Destruct>Vec<T,A>{
+pub fn with_capacity_in(capacity:usize,alloc:A)->Self;
+pub fn push(&mut self,value:T);
+pub fn push_mut(&mut self,value:T)-> &mut T;
+}
+impl<T,A:Allocator>Vec<T,A>{
+pub fn new_in(alloc:A)->Self;
+pub fn try_with_capacity_in(capacity:usize,alloc:A)->Result<Self,TryReserveError>;
+pub fn from_raw_parts_in(ptr: *mut T,length:usize,capacity:usize,alloc:A)->Self;
+pub fn from_parts_in(ptr:NonNull<T>,length:usize,capacity:usize,alloc:A)->Self;
+pub fn into_raw_parts_with_allocator(self)->(*mut T,usize,usize,A);
+pub fn into_parts_with_allocator(self)->(NonNull<T>,usize,usize,A);
+pub fn capacity(&self)->usize;
+pub fn reserve(&mut self,additional:usize);
+pub fn reserve_exact(&mut self,additional:usize);
+pub fn try_reserve(&mut self,additional:usize)->Result<(),TryReserveError>;
+pub fn try_reserve_exact(&mut self,additional:usize)->Result<(),TryReserveError>;
+pub fn shrink_to_fit(&mut self);
+pub fn shrink_to(&mut self,min_capacity:usize);
+pub fn try_shrink_to_fit(&mut self)->Result<(),TryReserveError>;
+pub fn try_shrink_to(&mut self,min_capacity:usize)->Result<(),TryReserveError>;
+pub fn into_boxed_slice(mut self)->Box<[T],A>;
+pub fn into_array<const N:usize>(self)->Result<Box<[T;N],A>,Self>;
+pub fn truncate(&mut self,len:usize);
+pub fn as_slice(&self)-> &[T];
+pub fn as_mut_slice(&mut self)-> &mut[T];
+pub fn as_ptr(&self)-> *const T;
+pub fn as_mut_ptr(&mut self)-> *mut T;
+pub fn as_non_null(&mut self)->NonNull<T>;
+pub fn allocator(&self)-> &A;
+pub fn set_len(&mut self,new_len:usize);
+pub fn swap_remove(&mut self,index:usize)->T;
+pub fn insert(&mut self,index:usize,element:T);
+pub fn insert_mut(&mut self,index:usize,element:T)-> &mut T;
+pub fn remove(&mut self,index:usize)->T;
+pub fn try_remove(&mut self,index:usize)->Option<T>;
+pub fn retain<F>(&mut self,mut f:F)where F:FnMut(&T)->bool;
+pub fn retain_mut<F>(&mut self,mut f:F)where F:FnMut(&mut T)->bool;
+pub fn retain_unstable<F>(&mut self,mut f:F)where F:FnMut(&mut T)->bool;
+pub fn dedup_by_key<F,K>(&mut self,mut key:F)where F:FnMut(&mut T)->K,K:PartialEq;
+pub fn dedup_by<F>(&mut self,mut same_bucket:F)where F:FnMut(&mut T,&mut T)->bool;
+pub fn push_within_capacity(&mut self,value:T)->Result<&mut T,T>;
+pub fn pop(&mut self)->Option<T>;
+pub fn pop_if(&mut self,predicate:impl FnOnce(&mut T)->bool)->Option<T>;
+pub fn peek_mut(&mut self)->Option<PeekMut<'_,T,A>>where A:AllocatorNightly;
+pub fn append(&mut self,other: &mut Self);
+pub fn drain<R>(&mut self,range:R)->Drain<'_,T,A>where A:AllocatorNightly,R:RangeBounds<usize>;
+pub fn clear(&mut self);
+pub fn len(&self)->usize;
+pub fn is_empty(&self)->bool;
+pub fn split_off(&mut self,at:usize)->Self where A:Clone;
+pub fn resize_with<F>(&mut self,new_len:usize,f:F)where F:FnMut()->T;
+pub fn leak<'a>(self)-> &'a mut[T]where A:'a;
+pub fn spare_capacity_mut(&mut self)-> &mut[MaybeUninit<T>];
+pub fn split_at_spare_mut(&mut self)->(&mut[T],&mut[MaybeUninit<T>]);
+pub fn into_chunks<const N:usize>(mut self)->Vec<[T;N],A>;
+pub fn recycle<U>(mut self)->Vec<U,A>where U:Recyclable<T>;
+}
+trait Recyclable<From:Sized>:Sized{
+}
+impl<From,To>Recyclable<From>for To where for<'a> &'a MaybeUninit<To>:TransmuteFrom<&'a MaybeUninit<From>,{Assume::SAFETY}>,for<'a> &'a MaybeUninit<From>:TransmuteFrom<&'a MaybeUninit<To>,{Assume::SAFETY}>{}
+impl<T:Clone,A:Allocator>Vec<T,A>{
+pub fn resize(&mut self,new_len:usize,value:T);
+pub fn extend_from_slice(&mut self,other: &[T]);
+pub fn extend_from_within<R>(&mut self,src:R)where R:RangeBounds<usize>;
+}
+impl<T,A:Allocator,const N:usize>Vec<[T;N],A>{
+pub fn into_flattened(self)->Vec<T,A>;
+}
+impl<T:PartialEq,A:Allocator>Vec<T,A>{
+pub fn dedup(&mut self);
+}
+pub fn from_elem<T:Clone>(elem:T,n:usize)->Vec<T>;
+pub fn from_elem_global<T:Clone>(elem:T,n:usize)->Vec<T>;
+pub fn from_elem_in<T:Clone,A:Allocator>(elem:T,n:usize,alloc:A)->Vec<T,A>;
+trait ExtendFromWithinSpec{
+fn spec_extend_from_within(&mut self,src:Range<usize>);
+}
+impl<T:Clone,A:Allocator>ExtendFromWithinSpec for Vec<T,A>{}
+impl<T:TrivialClone,A:Allocator>ExtendFromWithinSpec for Vec<T,A>{}
+impl<T,A:Allocator>ops::Deref for Vec<T,A>{
+type Target=[T];
+}
+impl<T,A:Allocator>ops::DerefMut for Vec<T,A>{}
+impl<T:Clone,A:Allocator+Clone>Clone for Vec<T,A>{}
+impl<T:Hash,A:Allocator>Hash for Vec<T,A>{}
+impl<T,I:SliceIndex<[T]>,A:Allocator>Index<I>for Vec<T,A>{
+type Output=I::Output;
+}
+impl<T,I:SliceIndex<[T]>,A:Allocator>IndexMut<I>for Vec<T,A>{}
+impl<T>FromIterator<T>for Vec<T>{}
+impl<T,A:Allocator>IntoIterator for Vec<T,A>{
+type Item=T;
+type IntoIter=IntoIter<T,A>;
+}
+impl<'a,T,A:Allocator>IntoIterator for&'a Vec<T,A>{
+type Item= &'a T;
+type IntoIter=slice::Iter<'a,T>;
+}
+impl<'a,T,A:Allocator>IntoIterator for&'a mut Vec<T,A>{
+type Item= &'a mut T;
+type IntoIter=slice::IterMut<'a,T>;
+}
+impl<T,A:Allocator>Extend<T>for Vec<T,A>{}
+impl<T,A:Allocator>Vec<T,A>{
+pub fn splice<R,I>(&mut self,range:R,replace_with:I)->Splice<'_,I::IntoIter,A>where A:AllocatorNightly,R:RangeBounds<usize>,I:IntoIterator<Item=T>;
+pub fn extract_if<F,R>(&mut self,range:R,filter:F)->ExtractIf<'_,T,F,A>where A:AllocatorNightly,F:FnMut(&mut T)->bool,R:RangeBounds<usize>;
+}
+impl<'a,T:Copy+'a,A:Allocator>Extend<&'a T>for Vec<T,A>{}
+impl<T,A1,A2>PartialOrd<Vec<T,A2>>for Vec<T,A1>where T:PartialOrd,A1:Allocator,A2:Allocator{}
+impl<T:Eq,A:Allocator>Eq for Vec<T,A>{}
+impl<T:Ord,A:Allocator>Ord for Vec<T,A>{}
+impl<T>Default for Vec<T>{}
+impl<T:fmt::Debug,A:Allocator>fmt::Debug for Vec<T,A>{}
+impl<T,A:Allocator>AsRef<Vec<T,A>>for Vec<T,A>{}
+impl<T,A:Allocator>AsMut<Vec<T,A>>for Vec<T,A>{}
+impl<T,A:Allocator>AsRef<[T]>for Vec<T,A>{}
+impl<T,A:Allocator>AsMut<[T]>for Vec<T,A>{}
+impl<T:Clone>From<&[T]>for Vec<T>{}
+impl<T:Clone>From<&mut[T]>for Vec<T>{}
+impl<T:Clone,const N:usize>From<&[T;N]>for Vec<T>{}
+impl<T:Clone,const N:usize>From<&mut[T;N]>for Vec<T>{}
+impl<T,const N:usize>From<[T;N]>for Vec<T>{}
+impl<'a,T>From<Cow<'a,[T]>>for Vec<T>where[T]:ToOwned<Owned=Vec<T>>{}
+impl<T,A:Allocator>From<Box<[T],A>>for Vec<T,A>{}
+impl<T,A:Allocator>From<Vec<T,A>>for Box<[T],A>{}
+impl From<&str>for Vec<u8>{}
+impl<T:Destruct,A:Allocator+Destruct,const N:usize>TryFrom<Vec<T,A>>for[T;N]{
+type Error=Vec<T,A>;
+}
+}
+pub mod wtf8 {
+use core::char::encode_utf8_raw;
+use core::hash::{Hash,Hasher};
+pub use core::wtf8::{CodePoint,Wtf8};
+pub use core::wtf8::{EncodeWide,Wtf8CodePoints};
+use core::{fmt,mem,ops,str};
+use crate::borrow::{Cow,ToOwned};
+use crate::boxed::Box;
+use crate::collections::TryReserveError;
+use crate::rc::Rc;
+use crate::string::String;
+use crate::sync::Arc;
+use crate::vec::Vec;
+pub struct Wtf8Buf{}
+impl::core::cmp::Eq for Wtf8Buf{}
+impl::core::cmp::PartialEq for Wtf8Buf{}
+impl::core::cmp::Ord for Wtf8Buf{}
+impl::core::cmp::PartialOrd for Wtf8Buf{}
+impl::core::clone::Clone for Wtf8Buf{}
+impl ops::Deref for Wtf8Buf{
+type Target=Wtf8;
+}
+impl ops::DerefMut for Wtf8Buf{}
+impl fmt::Debug for Wtf8Buf{}
+impl fmt::Display for Wtf8Buf{}
+impl Wtf8Buf{
+pub fn new()->Wtf8Buf;
+pub fn with_capacity(capacity:usize)->Wtf8Buf;
+pub fn from_bytes_unchecked(value:Vec<u8>)->Wtf8Buf;
+pub fn from_string(string:String)->Wtf8Buf;
+pub fn from_str(s: &str)->Wtf8Buf;
+pub fn clear(&mut self);
+pub fn from_wide(v: &[u16])->Wtf8Buf;
+pub fn as_slice(&self)-> &Wtf8;
+pub fn as_mut_slice(&mut self)-> &mut Wtf8;
+pub fn reserve(&mut self,additional:usize);
+pub fn try_reserve(&mut self,additional:usize)->Result<(),TryReserveError>;
+pub fn reserve_exact(&mut self,additional:usize);
+pub fn try_reserve_exact(&mut self,additional:usize)->Result<(),TryReserveError>;
+pub fn shrink_to_fit(&mut self);
+pub fn shrink_to(&mut self,min_capacity:usize);
+pub fn leak<'a>(self)-> &'a mut Wtf8;
+pub fn capacity(&self)->usize;
+pub fn push_str(&mut self,other: &str);
+pub fn push_wtf8(&mut self,other: &Wtf8);
+pub fn push_char(&mut self,c:char);
+pub fn push(&mut self,code_point:CodePoint);
+pub fn truncate(&mut self,new_len:usize);
+pub fn into_bytes(self)->Vec<u8>;
+pub fn into_string(self)->Result<String,Wtf8Buf>;
+pub fn into_string_lossy(mut self)->String;
+pub fn into_box(self)->Box<Wtf8>;
+pub fn from_box(boxed:Box<Wtf8>)->Wtf8Buf;
+pub fn extend_from_slice_unchecked(&mut self,other: &[u8]);
+}
+impl FromIterator<CodePoint>for Wtf8Buf{}
+impl Extend<CodePoint>for Wtf8Buf{}
+impl Wtf8{
+pub fn to_owned(&self)->Wtf8Buf;
+pub fn clone_into(&self,buf: &mut Wtf8Buf);
+pub fn to_string_lossy(&self)->Cow<'_,str>;
+pub fn into_box(&self)->Box<Wtf8>;
+pub fn empty_box()->Box<Wtf8>;
+pub fn into_arc(&self)->Arc<Wtf8>;
+pub fn into_rc(&self)->Rc<Wtf8>;
+pub fn to_ascii_lowercase(&self)->Wtf8Buf;
+pub fn to_ascii_uppercase(&self)->Wtf8Buf;
+}
+impl Hash for Wtf8Buf{}
+}
+pub mod __export {
+pub use core::format_args;
+pub use core::hint::must_use;
+}

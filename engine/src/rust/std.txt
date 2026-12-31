@@ -1,0 +1,3436 @@
+pub mod prelude {
+pub mod v1 {
+pub use crate::marker::{Send,Sized,Sync,Unpin};
+pub use crate::ops::{Drop,Fn,FnMut,FnOnce};
+pub use crate::ops::{AsyncFn,AsyncFnMut,AsyncFnOnce};
+pub use crate::mem::drop;
+pub use crate::mem::{align_of,align_of_val,size_of,size_of_val};
+pub use crate::convert::{AsMut,AsRef,From,Into};
+pub use crate::iter::{DoubleEndedIterator,ExactSizeIterator};
+pub use crate::iter::{Extend,IntoIterator,Iterator};
+pub use crate::option::Option::{self,None,Some};
+pub use crate::result::Result::{self,Err,Ok};
+pub use core::prelude::v1::{assert,assert_eq,assert_ne,cfg,column,compile_error,concat,debug_assert,debug_assert_eq,debug_assert_ne,env,file,format_args,include,include_bytes,include_str,line,matches,module_path,option_env,stringify,todo,r#try,unimplemented,unreachable,write,writeln,Clone,Copy,Debug,Default,Eq,Hash,Ord,PartialEq,PartialOrd,};
+pub use crate::{dbg,eprint,eprintln,format,is_x86_feature_detected,print,println,thread_local};
+mod ambiguous_macros_only {
+mod vec {
+}
+mod panic {
+}
+pub use crate::*;
+}
+pub use self::ambiguous_macros_only::{vec,panic};
+pub use core::prelude::v1::cfg_select;
+pub use core::prelude::v1::concat_bytes;
+pub use core::prelude::v1::const_format_args;
+pub use core::prelude::v1::log_syntax;
+pub use core::prelude::v1::trace_macros;
+pub use core::prelude::v1::{alloc_error_handler,bench,global_allocator,test,test_case,};
+pub use core::prelude::v1::derive;
+pub use core::prelude::v1::derive_const;
+pub use core::prelude::v1::cfg_accessible;
+pub use core::prelude::v1::cfg_eval;
+pub use core::prelude::v1::type_ascribe;
+pub use core::prelude::v1::deref;
+pub use core::prelude::v1::define_opaque;
+pub use core::prelude::v1::{eii,unsafe_eii};
+pub use core::prelude::v1::eii_declaration;
+pub use crate::borrow::ToOwned;
+pub use crate::boxed::Box;
+pub use crate::string::{String,ToString};
+pub use crate::vec::Vec;
+}
+pub mod rust_2015 {
+pub use super::v1::*;
+}
+pub mod rust_2018 {
+pub use super::v1::*;
+}
+pub mod rust_2021 {
+pub use super::v1::*;
+pub use core::prelude::rust_2021::*;
+pub use super::v1::panic;
+}
+pub mod rust_2024 {
+pub use super::v1::*;
+pub use core::prelude::rust_2024::*;
+pub use super::v1::panic;
+}
+pub mod rust_future {
+pub use super::v1::*;
+pub use core::prelude::rust_future::*;
+pub use super::v1::panic;
+}
+}
+use prelude::rust_2024::*;
+mod macros {
+}
+pub use core::any;
+pub use core::array;
+pub use core::async_iter;
+pub use core::cell;
+pub use core::char;
+pub use core::clone;
+pub use core::cmp;
+pub use core::convert;
+pub use core::default;
+pub use core::field;
+pub use core::future;
+pub use core::hint;
+pub use core::i8;
+pub use core::i16;
+pub use core::i32;
+pub use core::i64;
+pub use core::i128;
+pub use core::intrinsics;
+pub use core::isize;
+pub use core::iter;
+pub use core::marker;
+pub use core::mem;
+pub use core::ops;
+pub use core::option;
+pub use core::pin;
+pub use core::ptr;
+pub use core::range;
+pub use core::result;
+pub use core::u8;
+pub use core::u16;
+pub use core::u32;
+pub use core::u64;
+pub use core::u128;
+pub use core::unsafe_binder;
+pub use core::usize;
+pub use alloc_crate::borrow;
+pub use alloc_crate::boxed;
+pub use alloc_crate::fmt;
+pub use alloc_crate::format;
+pub use alloc_crate::rc;
+pub use alloc_crate::slice;
+pub use alloc_crate::str;
+pub use alloc_crate::string;
+pub use alloc_crate::vec;
+pub mod f128 {
+pub use core::f128::consts;
+use crate::intrinsics;
+use crate::sys::cmath;
+impl f128{
+pub fn powf(self,n:f128)->f128;
+pub fn exp(self)->f128;
+pub fn exp2(self)->f128;
+pub fn ln(self)->f128;
+pub fn log(self,base:f128)->f128;
+pub fn log2(self)->f128;
+pub fn log10(self)->f128;
+pub fn cbrt(self)->f128;
+pub fn hypot(self,other:f128)->f128;
+pub fn sin(self)->f128;
+pub fn cos(self)->f128;
+pub fn tan(self)->f128;
+pub fn asin(self)->f128;
+pub fn acos(self)->f128;
+pub fn atan(self)->f128;
+pub fn atan2(self,other:f128)->f128;
+pub fn sin_cos(self)->(f128,f128);
+pub fn exp_m1(self)->f128;
+pub fn ln_1p(self)->f128;
+pub fn sinh(self)->f128;
+pub fn cosh(self)->f128;
+pub fn tanh(self)->f128;
+pub fn asinh(self)->f128;
+pub fn acosh(self)->f128;
+pub fn atanh(self)->f128;
+pub fn gamma(self)->f128;
+pub fn ln_gamma(self)->(f128,i32);
+pub fn erf(self)->f128;
+pub fn erfc(self)->f128;
+}
+}
+pub mod f16 {
+pub use core::f16::consts;
+use crate::intrinsics;
+use crate::sys::cmath;
+impl f16{
+pub fn powf(self,n:f16)->f16;
+pub fn exp(self)->f16;
+pub fn exp2(self)->f16;
+pub fn ln(self)->f16;
+pub fn log(self,base:f16)->f16;
+pub fn log2(self)->f16;
+pub fn log10(self)->f16;
+pub fn hypot(self,other:f16)->f16;
+pub fn sin(self)->f16;
+pub fn cos(self)->f16;
+pub fn tan(self)->f16;
+pub fn asin(self)->f16;
+pub fn acos(self)->f16;
+pub fn atan(self)->f16;
+pub fn atan2(self,other:f16)->f16;
+pub fn sin_cos(self)->(f16,f16);
+pub fn exp_m1(self)->f16;
+pub fn ln_1p(self)->f16;
+pub fn sinh(self)->f16;
+pub fn cosh(self)->f16;
+pub fn tanh(self)->f16;
+pub fn asinh(self)->f16;
+pub fn acosh(self)->f16;
+pub fn atanh(self)->f16;
+pub fn gamma(self)->f16;
+pub fn ln_gamma(self)->(f16,i32);
+pub fn erf(self)->f16;
+pub fn erfc(self)->f16;
+}
+}
+pub mod f32 {
+pub use core::f32::{DIGITS,EPSILON,INFINITY,MANTISSA_DIGITS,MAX,MAX_10_EXP,MAX_EXP,MIN,MIN_10_EXP,MIN_EXP,MIN_POSITIVE,NAN,NEG_INFINITY,RADIX,consts,};
+use crate::intrinsics;
+use crate::sys::cmath;
+impl f32{
+pub fn floor(self)->f32;
+pub fn ceil(self)->f32;
+pub fn round(self)->f32;
+pub fn round_ties_even(self)->f32;
+pub fn trunc(self)->f32;
+pub fn fract(self)->f32;
+pub fn mul_add(self,a:f32,b:f32)->f32;
+pub fn div_euclid(self,rhs:f32)->f32;
+pub fn rem_euclid(self,rhs:f32)->f32;
+pub fn powi(self,n:i32)->f32;
+pub fn powf(self,n:f32)->f32;
+pub fn sqrt(self)->f32;
+pub fn exp(self)->f32;
+pub fn exp2(self)->f32;
+pub fn ln(self)->f32;
+pub fn log(self,base:f32)->f32;
+pub fn log2(self)->f32;
+pub fn log10(self)->f32;
+pub fn abs_sub(self,other:f32)->f32;
+pub fn cbrt(self)->f32;
+pub fn hypot(self,other:f32)->f32;
+pub fn sin(self)->f32;
+pub fn cos(self)->f32;
+pub fn tan(self)->f32;
+pub fn asin(self)->f32;
+pub fn acos(self)->f32;
+pub fn atan(self)->f32;
+pub fn atan2(self,other:f32)->f32;
+pub fn sin_cos(self)->(f32,f32);
+pub fn exp_m1(self)->f32;
+pub fn ln_1p(self)->f32;
+pub fn sinh(self)->f32;
+pub fn cosh(self)->f32;
+pub fn tanh(self)->f32;
+pub fn asinh(self)->f32;
+pub fn acosh(self)->f32;
+pub fn atanh(self)->f32;
+pub fn gamma(self)->f32;
+pub fn ln_gamma(self)->(f32,i32);
+pub fn erf(self)->f32;
+pub fn erfc(self)->f32;
+}
+}
+pub mod f64 {
+pub use core::f64::{DIGITS,EPSILON,INFINITY,MANTISSA_DIGITS,MAX,MAX_10_EXP,MAX_EXP,MIN,MIN_10_EXP,MIN_EXP,MIN_POSITIVE,NAN,NEG_INFINITY,RADIX,consts,};
+use crate::intrinsics;
+use crate::sys::cmath;
+impl f64{
+pub fn floor(self)->f64;
+pub fn ceil(self)->f64;
+pub fn round(self)->f64;
+pub fn round_ties_even(self)->f64;
+pub fn trunc(self)->f64;
+pub fn fract(self)->f64;
+pub fn mul_add(self,a:f64,b:f64)->f64;
+pub fn div_euclid(self,rhs:f64)->f64;
+pub fn rem_euclid(self,rhs:f64)->f64;
+pub fn powi(self,n:i32)->f64;
+pub fn powf(self,n:f64)->f64;
+pub fn sqrt(self)->f64;
+pub fn exp(self)->f64;
+pub fn exp2(self)->f64;
+pub fn ln(self)->f64;
+pub fn log(self,base:f64)->f64;
+pub fn log2(self)->f64;
+pub fn log10(self)->f64;
+pub fn abs_sub(self,other:f64)->f64;
+pub fn cbrt(self)->f64;
+pub fn hypot(self,other:f64)->f64;
+pub fn sin(self)->f64;
+pub fn cos(self)->f64;
+pub fn tan(self)->f64;
+pub fn asin(self)->f64;
+pub fn acos(self)->f64;
+pub fn atan(self)->f64;
+pub fn atan2(self,other:f64)->f64;
+pub fn sin_cos(self)->(f64,f64);
+pub fn exp_m1(self)->f64;
+pub fn ln_1p(self)->f64;
+pub fn sinh(self)->f64;
+pub fn cosh(self)->f64;
+pub fn tanh(self)->f64;
+pub fn asinh(self)->f64;
+pub fn acosh(self)->f64;
+pub fn atanh(self)->f64;
+pub fn gamma(self)->f64;
+pub fn ln_gamma(self)->(f64,i32);
+pub fn erf(self)->f64;
+pub fn erfc(self)->f64;
+}
+}
+pub mod thread {
+use crate::any::Any;
+mod local {
+use crate::cell::{Cell,RefCell};
+use crate::error::Error;
+use crate::fmt;
+pub struct LocalKey<T:'static>{}
+impl<T:'static>fmt::Debug for LocalKey<T>{}
+pub struct AccessError;
+impl fmt::Debug for AccessError{}
+impl fmt::Display for AccessError{}
+impl Error for AccessError{}
+impl<T:'static>LocalKey<T>{
+pub fn new(inner:fn(Option<&mut Option<T>>)-> *const T)->LocalKey<T>;
+pub fn with<F,R>(&'static self,f:F)->R where F:FnOnce(&T)->R,;
+pub fn try_with<F,R>(&'static self,f:F)->Result<R,AccessError>where F:FnOnce(&T)->R,;
+}
+impl<T:'static>LocalKey<Cell<T>>{
+pub fn set(&'static self,value:T);
+pub fn get(&'static self)->T where T:Copy,;
+pub fn take(&'static self)->T where T:Default,;
+pub fn replace(&'static self,value:T)->T;
+pub fn update(&'static self,f:impl FnOnce(T)->T)where T:Copy,;
+}
+impl<T:'static>LocalKey<RefCell<T>>{
+pub fn with_borrow<F,R>(&'static self,f:F)->R where F:FnOnce(&T)->R,;
+pub fn with_borrow_mut<F,R>(&'static self,f:F)->R where F:FnOnce(&mut T)->R,;
+pub fn set(&'static self,value:T);
+pub fn take(&'static self)->T where T:Default,;
+pub fn replace(&'static self,value:T)->T;
+}
+}
+mod builder {
+use super::join_handle::JoinHandle;
+use super::lifecycle::spawn_unchecked;
+use crate::io;
+pub struct Builder{}
+impl Builder{
+pub fn new()->Builder;
+pub fn name(mut self,name:String)->Builder;
+pub fn stack_size(mut self,size:usize)->Builder;
+pub fn no_hooks(mut self)->Builder;
+pub fn spawn<F,T>(self,f:F)->io::Result<JoinHandle<T>>where F:FnOnce()->T,F:Send+'static,T:Send+'static,;
+pub fn spawn_unchecked<F,T>(self,f:F)->io::Result<JoinHandle<T>>where F:FnOnce()->T,F:Send,T:Send,;
+}
+}
+mod current {
+use super::id::ThreadId;
+use super::main_thread;
+use super::thread::Thread;
+use crate::mem::ManuallyDrop;
+use crate::ptr;
+use crate::sys::thread as imp;
+use crate::sys::thread_local::local_pointer;
+mod id {
+use super::*;
+}
+pub fn current_id()->ThreadId;
+pub fn current()->Thread;
+}
+mod functions {
+use super::builder::Builder;
+use super::current::current;
+use super::join_handle::JoinHandle;
+use crate::mem::forget;
+use crate::num::NonZero;
+use crate::sys::thread as imp;
+use crate::time::{Duration,Instant};
+use crate::{io,panicking};
+pub fn spawn<F,T>(f:F)->JoinHandle<T>where F:FnOnce()->T,F:Send+'static,T:Send+'static,;
+pub fn yield_now();
+pub fn panicking()->bool;
+pub fn sleep_ms(ms:u32);
+pub fn sleep(dur:Duration);
+pub fn sleep_until(deadline:Instant);
+struct PanicGuard;
+pub fn park();
+pub fn park_timeout_ms(ms:u32);
+pub fn park_timeout(dur:Duration);
+pub fn available_parallelism()->io::Result<NonZero<usize>>;
+}
+mod id {
+use crate::num::NonZero;
+use crate::sync::atomic::{Atomic,Ordering};
+pub struct ThreadId(NonZero<u64>);
+impl ThreadId{
+pub fn as_u64(&self)->NonZero<u64>;
+}
+}
+mod join_handle {
+use super::Result;
+use super::lifecycle::JoinInner;
+use super::thread::Thread;
+use crate::fmt;
+use crate::sys::{AsInner,IntoInner,thread as imp};
+pub struct JoinHandle<T>(pub(super)JoinInner<'static,T>);
+impl<T>JoinHandle<T>{
+pub fn thread(&self)-> &Thread;
+pub fn join(self)->Result<T>;
+pub fn is_finished(&self)->bool;
+}
+impl<T>AsInner<imp::Thread>for JoinHandle<T>{}
+impl<T>IntoInner<imp::Thread>for JoinHandle<T>{}
+impl<T>fmt::Debug for JoinHandle<T>{}
+}
+mod lifecycle {
+use super::current::set_current;
+use super::id::ThreadId;
+use super::scoped::ScopeData;
+use super::thread::Thread;
+use super::{Result,spawnhook};
+use crate::cell::UnsafeCell;
+use crate::marker::PhantomData;
+use crate::mem::MaybeDangling;
+use crate::sync::Arc;
+use crate::sync::atomic::{Atomic,AtomicUsize,Ordering};
+use crate::sys::{AsInner,IntoInner,thread as imp};
+use crate::{env,io,panic};
+struct ThreadInit{pub handle:Thread,pub rust_start:Box<dyn FnOnce()+Send>,}
+struct Packet<'scope,T>{}
+struct JoinInner<'scope,T>{}
+impl<T>AsInner<imp::Thread>for JoinInner<'static,T>{}
+impl<T>IntoInner<imp::Thread>for JoinInner<'static,T>{}
+}
+mod scoped {
+use super::Result;
+use super::builder::Builder;
+use super::current::current_or_unnamed;
+use super::lifecycle::{JoinInner,spawn_unchecked};
+use super::thread::Thread;
+use crate::marker::PhantomData;
+use crate::panic::{AssertUnwindSafe,catch_unwind,resume_unwind};
+use crate::sync::Arc;
+use crate::sync::atomic::{Atomic,AtomicBool,AtomicUsize,Ordering};
+use crate::{fmt,io};
+pub struct Scope<'scope,'env:'scope>{}
+pub struct ScopedJoinHandle<'scope,T>(JoinInner<'scope,T>);
+struct ScopeData{}
+pub fn scope<'env,F,T>(f:F)->T where F:for<'scope>FnOnce(&'scope Scope<'scope,'env>)->T,;
+impl<'scope,'env>Scope<'scope,'env>{
+pub fn spawn<F,T>(&'scope self,f:F)->ScopedJoinHandle<'scope,T>where F:FnOnce()->T+Send+'scope,T:Send+'scope,;
+}
+impl Builder{
+pub fn spawn_scoped<'scope,'env,F,T>(self,scope: &'scope Scope<'scope,'env>,f:F,)->io::Result<ScopedJoinHandle<'scope,T>>where F:FnOnce()->T+Send+'scope,T:Send+'scope,;
+}
+impl<'scope,T>ScopedJoinHandle<'scope,T>{
+pub fn thread(&self)-> &Thread;
+pub fn join(self)->Result<T>;
+pub fn is_finished(&self)->bool;
+}
+impl fmt::Debug for Scope<'_,'_>{}
+impl<'scope,T>fmt::Debug for ScopedJoinHandle<'scope,T>{}
+}
+mod spawnhook {
+use super::thread::Thread;
+use crate::cell::Cell;
+use crate::iter;
+use crate::sync::{Arc,UniqueArc};
+struct SpawnHooks{}
+struct SpawnHook{}
+pub fn add_spawn_hook<F,G>(hook:F)where F:'static+Send+Sync+Fn(&Thread)->G,G:'static+Send+FnOnce(),;
+struct ChildSpawnHooks{}
+}
+mod thread {
+use super::id::ThreadId;
+use super::main_thread;
+use crate::alloc::System;
+use crate::ffi::CStr;
+use crate::fmt;
+use crate::pin::Pin;
+use crate::sync::{Arc,OnceLock};
+use crate::sys::sync::Parker;
+use crate::sys::thread as imp;
+use crate::time::Duration;
+mod thread_name_string {
+use crate::ffi::{CStr,CString};
+use crate::str;
+struct ThreadNameString{}
+impl From<String>for ThreadNameString{}
+}
+use thread_name_string::ThreadNameString;
+struct Inner{}
+pub struct Thread{}
+impl Thread{
+pub fn unpark(&self);
+pub fn id(&self)->ThreadId;
+pub fn os_id(&self)->Option<u64>;
+pub fn name(&self)->Option<&str>;
+pub fn into_raw(self)-> *const();
+pub fn from_raw(ptr: *const())->Thread;
+}
+impl fmt::Debug for Thread{}
+}
+mod main_thread {
+}
+pub use builder::Builder;
+pub use current::current;
+pub use current::current_id;
+use current::{current_or_unnamed,current_os_id,drop_current,with_current_name};
+pub use functions::available_parallelism;
+pub use functions::park_timeout;
+pub use functions::sleep;
+pub use functions::sleep_until;
+pub use functions::{panicking,park,park_timeout_ms,sleep_ms,spawn,yield_now};
+pub use id::ThreadId;
+pub use join_handle::JoinHandle;
+use lifecycle::ThreadInit;
+pub use local::{AccessError,LocalKey};
+pub use scoped::{Scope,ScopedJoinHandle,scope};
+pub use spawnhook::add_spawn_hook;
+pub use thread::Thread;
+pub mod local_impl {
+pub use super::local::thread_local_process_attrs;
+pub use crate::sys::thread_local::*;
+}
+pub type Result<T> =crate::result::Result<T,Box<dyn Any+Send+'static>>;
+}
+pub mod ascii {
+pub use core::ascii::Char;
+pub use core::ascii::{EscapeDefault,escape_default};
+pub trait AsciiExt{
+type Owned;
+fn is_ascii(&self)->bool;
+fn to_ascii_uppercase(&self)->Self::Owned;
+fn to_ascii_lowercase(&self)->Self::Owned;
+fn eq_ignore_ascii_case(&self,other: &Self)->bool;
+fn make_ascii_uppercase(&mut self);
+fn make_ascii_lowercase(&mut self);
+}
+impl AsciiExt for u8{
+type Owned=u8;
+}
+impl AsciiExt for char{
+type Owned=char;
+}
+impl AsciiExt for[u8]{
+type Owned=Vec<u8>;
+}
+impl AsciiExt for str{
+type Owned=String;
+}
+}
+pub mod backtrace {
+use crate::backtrace_rs::{self,BytesOrWideString};
+use crate::ffi::c_void;
+use crate::panic::UnwindSafe;
+use crate::sync::LazyLock;
+use crate::sync::atomic::Ordering::Relaxed;
+use crate::sync::atomic::{Atomic,AtomicU8};
+use crate::sys::backtrace::{lock,output_filename,set_image_base};
+use crate::{env,fmt};
+pub struct Backtrace{}
+pub enum BacktraceStatus{Unsupported,Disabled,Captured,}
+enum Inner{Unsupported,Disabled,Captured(LazyLock<Capture,LazyResolve>),}
+struct Capture{}
+pub struct BacktraceFrame{}
+enum RawFrame{Actual(backtrace_rs::Frame),Fake,}
+struct BacktraceSymbol{}
+enum BytesOrWide{Bytes(Vec<u8>),Wide(Vec<u16>),}
+impl fmt::Debug for Backtrace{}
+impl fmt::Debug for BacktraceFrame{}
+impl fmt::Debug for BacktraceSymbol{}
+impl fmt::Debug for BytesOrWide{}
+impl Backtrace{
+pub fn capture()->Backtrace;
+pub fn force_capture()->Backtrace;
+pub fn disabled()->Backtrace;
+pub fn status(&self)->BacktraceStatus;
+}
+impl<'a>Backtrace{
+pub fn frames(&'a self)-> &'a[BacktraceFrame];
+}
+impl fmt::Display for Backtrace{}
+mod helper {
+use super::*;
+type LazyResolve=impl(FnOnce()->Capture)+Send+Sync+UnwindSafe;
+}
+use helper::*;
+}
+pub mod byte_str {
+pub use alloc::byte_str::{ByteStr,ByteString};
+}
+pub mod collections {
+pub use alloc_crate::collections::TryReserveError;
+pub use alloc_crate::collections::TryReserveErrorKind;
+pub use alloc_crate::collections::{BTreeMap,BTreeSet,BinaryHeap};
+pub use alloc_crate::collections::{LinkedList,VecDeque};
+pub use alloc_crate::collections::{binary_heap,btree_map,btree_set};
+pub use alloc_crate::collections::{linked_list,vec_deque};
+pub use self::hash_map::HashMap;
+pub use self::hash_set::HashSet;
+pub use crate::ops::Bound;
+mod hash {
+mod map {
+use hashbrown::hash_map::{self as base,RustcOccupiedError};
+use self::Entry::*;
+use crate::alloc::{Allocator,Global};
+use crate::borrow::Borrow;
+use crate::collections::{TryReserveError,TryReserveErrorKind};
+use crate::fmt::{self,Debug};
+use crate::hash::{BuildHasher,Hash,RandomState};
+use crate::iter::FusedIterator;
+use crate::ops::Index;
+pub struct HashMap<K,V,S=RandomState,A:Allocator=Global,>{}
+impl<K,V>HashMap<K,V,RandomState>{
+pub fn new()->HashMap<K,V,RandomState>;
+pub fn with_capacity(capacity:usize)->HashMap<K,V,RandomState>;
+}
+impl<K,V,A:Allocator>HashMap<K,V,RandomState,A>{
+pub fn new_in(alloc:A)->Self;
+pub fn with_capacity_in(capacity:usize,alloc:A)->Self;
+}
+impl<K,V,S>HashMap<K,V,S>{
+pub fn with_hasher(hash_builder:S)->HashMap<K,V,S>;
+pub fn with_capacity_and_hasher(capacity:usize,hasher:S)->HashMap<K,V,S>;
+}
+impl<K,V,S,A:Allocator>HashMap<K,V,S,A>{
+pub fn with_hasher_in(hash_builder:S,alloc:A)->Self;
+pub fn with_capacity_and_hasher_in(capacity:usize,hash_builder:S,alloc:A)->Self;
+pub fn capacity(&self)->usize;
+pub fn keys(&self)->Keys<'_,K,V>;
+pub fn into_keys(self)->IntoKeys<K,V,A>;
+pub fn values(&self)->Values<'_,K,V>;
+pub fn values_mut(&mut self)->ValuesMut<'_,K,V>;
+pub fn into_values(self)->IntoValues<K,V,A>;
+pub fn iter(&self)->Iter<'_,K,V>;
+pub fn iter_mut(&mut self)->IterMut<'_,K,V>;
+pub fn len(&self)->usize;
+pub fn is_empty(&self)->bool;
+pub fn drain(&mut self)->Drain<'_,K,V,A>;
+pub fn extract_if<F>(&mut self,pred:F)->ExtractIf<'_,K,V,F,A>where F:FnMut(&K,&mut V)->bool,;
+pub fn retain<F>(&mut self,f:F)where F:FnMut(&K,&mut V)->bool,;
+pub fn clear(&mut self);
+pub fn hasher(&self)-> &S;
+}
+impl<K,V,S,A>HashMap<K,V,S,A>where K:Eq+Hash,S:BuildHasher,A:Allocator,{
+pub fn reserve(&mut self,additional:usize);
+pub fn try_reserve(&mut self,additional:usize)->Result<(),TryReserveError>;
+pub fn shrink_to_fit(&mut self);
+pub fn shrink_to(&mut self,min_capacity:usize);
+pub fn entry(&mut self,key:K)->Entry<'_,K,V,A>;
+pub fn get<Q: ?Sized>(&self,k: &Q)->Option<&V>where K:Borrow<Q>,Q:Hash+Eq,;
+pub fn get_key_value<Q: ?Sized>(&self,k: &Q)->Option<(&K,&V)>where K:Borrow<Q>,Q:Hash+Eq,;
+pub fn get_disjoint_mut<Q: ?Sized,const N:usize>(&mut self,ks:[&Q;N],)->[Option<&'_ mut V>;N]where K:Borrow<Q>,Q:Hash+Eq,;
+pub fn get_disjoint_unchecked_mut<Q: ?Sized,const N:usize>(&mut self,ks:[&Q;N],)->[Option<&'_ mut V>;N]where K:Borrow<Q>,Q:Hash+Eq,;
+pub fn contains_key<Q: ?Sized>(&self,k: &Q)->bool where K:Borrow<Q>,Q:Hash+Eq,;
+pub fn get_mut<Q: ?Sized>(&mut self,k: &Q)->Option<&mut V>where K:Borrow<Q>,Q:Hash+Eq,;
+pub fn insert(&mut self,k:K,v:V)->Option<V>;
+pub fn try_insert(&mut self,key:K,value:V)->Result<&mut V,OccupiedError<'_,K,V,A>>;
+pub fn remove<Q: ?Sized>(&mut self,k: &Q)->Option<V>where K:Borrow<Q>,Q:Hash+Eq,;
+pub fn remove_entry<Q: ?Sized>(&mut self,k: &Q)->Option<(K,V)>where K:Borrow<Q>,Q:Hash+Eq,;
+}
+impl<K,V,S,A>Clone for HashMap<K,V,S,A>where K:Clone,V:Clone,S:Clone,A:Allocator+Clone,{}
+impl<K,V,S,A>PartialEq for HashMap<K,V,S,A>where K:Eq+Hash,V:PartialEq,S:BuildHasher,A:Allocator,{}
+impl<K,V,S,A>Eq for HashMap<K,V,S,A>where K:Eq+Hash,V:Eq,S:BuildHasher,A:Allocator,{}
+impl<K,V,S,A>Debug for HashMap<K,V,S,A>where K:Debug,V:Debug,A:Allocator,{}
+impl<K,V,S>Default for HashMap<K,V,S>where S:Default,{}
+impl<K,Q: ?Sized,V,S,A>Index<&Q>for HashMap<K,V,S,A>where K:Eq+Hash+Borrow<Q>,Q:Eq+Hash,S:BuildHasher,A:Allocator,{
+type Output=V;
+}
+impl<K,V,const N:usize>From<[(K,V);N]>for HashMap<K,V,RandomState>where K:Eq+Hash,{}
+pub struct Iter<'a,K:'a,V:'a>{}
+impl<K,V>Clone for Iter<'_,K,V>{}
+impl<K,V>Default for Iter<'_,K,V>{}
+impl<K:Debug,V:Debug>fmt::Debug for Iter<'_,K,V>{}
+pub struct IterMut<'a,K:'a,V:'a>{}
+impl<K,V>Default for IterMut<'_,K,V>{}
+pub struct IntoIter<K,V,A:Allocator=Global,>{}
+impl<K,V>Default for IntoIter<K,V>{}
+pub struct Keys<'a,K:'a,V:'a>{}
+impl<K,V>Clone for Keys<'_,K,V>{}
+impl<K,V>Default for Keys<'_,K,V>{}
+impl<K:Debug,V>fmt::Debug for Keys<'_,K,V>{}
+pub struct Values<'a,K:'a,V:'a>{}
+impl<K,V>Clone for Values<'_,K,V>{}
+impl<K,V>Default for Values<'_,K,V>{}
+impl<K,V:Debug>fmt::Debug for Values<'_,K,V>{}
+pub struct Drain<'a,K:'a,V:'a,A:Allocator=Global,>{}
+pub struct ExtractIf<'a,K,V,F,A:Allocator=Global,>{}
+pub struct ValuesMut<'a,K:'a,V:'a>{}
+impl<K,V>Default for ValuesMut<'_,K,V>{}
+pub struct IntoKeys<K,V,A:Allocator=Global,>{}
+impl<K,V>Default for IntoKeys<K,V>{}
+pub struct IntoValues<K,V,A:Allocator=Global,>{}
+impl<K,V>Default for IntoValues<K,V>{}
+pub enum Entry<'a,K:'a,V:'a,A:Allocator=Global,>{Occupied(OccupiedEntry<'a,K,V,A>),Vacant(VacantEntry<'a,K,V,A>),}
+impl<K:Debug,V:Debug>Debug for Entry<'_,K,V>{}
+pub struct OccupiedEntry<'a,K:'a,V:'a,A:Allocator=Global,>{}
+impl<K:Debug,V:Debug,A:Allocator>Debug for OccupiedEntry<'_,K,V,A>{}
+pub struct VacantEntry<'a,K:'a,V:'a,A:Allocator=Global,>{}
+impl<K:Debug,V,A:Allocator>Debug for VacantEntry<'_,K,V,A>{}
+pub struct OccupiedError<'a,K:'a,V:'a,A:Allocator=Global,>{pub entry:OccupiedEntry<'a,K,V,A>,pub key:K,pub value:V,}
+impl<K:Debug,V:Debug,A:Allocator>Debug for OccupiedError<'_,K,V,A>{}
+impl<'a,K,V,S,A:Allocator>IntoIterator for&'a HashMap<K,V,S,A>{
+type Item=(&'a K,&'a V);
+type IntoIter=Iter<'a,K,V>;
+}
+impl<'a,K,V,S,A:Allocator>IntoIterator for&'a mut HashMap<K,V,S,A>{
+type Item=(&'a K,&'a mut V);
+type IntoIter=IterMut<'a,K,V>;
+}
+impl<K,V,S,A:Allocator>IntoIterator for HashMap<K,V,S,A>{
+type Item=(K,V);
+type IntoIter=IntoIter<K,V,A>;
+}
+impl<'a,K,V>Iterator for Iter<'a,K,V>{
+type Item=(&'a K,&'a V);
+}
+impl<K,V>ExactSizeIterator for Iter<'_,K,V>{}
+impl<K,V>FusedIterator for Iter<'_,K,V>{}
+impl<'a,K,V>Iterator for IterMut<'a,K,V>{
+type Item=(&'a K,&'a mut V);
+}
+impl<K,V>ExactSizeIterator for IterMut<'_,K,V>{}
+impl<K,V>FusedIterator for IterMut<'_,K,V>{}
+impl<K,V>fmt::Debug for IterMut<'_,K,V>where K:fmt::Debug,V:fmt::Debug,{}
+impl<K,V,A:Allocator>Iterator for IntoIter<K,V,A>{
+type Item=(K,V);
+}
+impl<K,V,A:Allocator>ExactSizeIterator for IntoIter<K,V,A>{}
+impl<K,V,A:Allocator>FusedIterator for IntoIter<K,V,A>{}
+impl<K:Debug,V:Debug,A:Allocator>fmt::Debug for IntoIter<K,V,A>{}
+impl<'a,K,V>Iterator for Keys<'a,K,V>{
+type Item= &'a K;
+}
+impl<K,V>ExactSizeIterator for Keys<'_,K,V>{}
+impl<K,V>FusedIterator for Keys<'_,K,V>{}
+impl<'a,K,V>Iterator for Values<'a,K,V>{
+type Item= &'a V;
+}
+impl<K,V>ExactSizeIterator for Values<'_,K,V>{}
+impl<K,V>FusedIterator for Values<'_,K,V>{}
+impl<'a,K,V>Iterator for ValuesMut<'a,K,V>{
+type Item= &'a mut V;
+}
+impl<K,V>ExactSizeIterator for ValuesMut<'_,K,V>{}
+impl<K,V>FusedIterator for ValuesMut<'_,K,V>{}
+impl<K,V:fmt::Debug>fmt::Debug for ValuesMut<'_,K,V>{}
+impl<K,V,A:Allocator>Iterator for IntoKeys<K,V,A>{
+type Item=K;
+}
+impl<K,V,A:Allocator>ExactSizeIterator for IntoKeys<K,V,A>{}
+impl<K,V,A:Allocator>FusedIterator for IntoKeys<K,V,A>{}
+impl<K:Debug,V,A:Allocator>fmt::Debug for IntoKeys<K,V,A>{}
+impl<K,V,A:Allocator>Iterator for IntoValues<K,V,A>{
+type Item=V;
+}
+impl<K,V,A:Allocator>ExactSizeIterator for IntoValues<K,V,A>{}
+impl<K,V,A:Allocator>FusedIterator for IntoValues<K,V,A>{}
+impl<K,V:Debug,A:Allocator>fmt::Debug for IntoValues<K,V,A>{}
+impl<'a,K,V,A:Allocator>Iterator for Drain<'a,K,V,A>{
+type Item=(K,V);
+}
+impl<K,V,A:Allocator>ExactSizeIterator for Drain<'_,K,V,A>{}
+impl<K,V,A:Allocator>FusedIterator for Drain<'_,K,V,A>{}
+impl<K,V,A:Allocator>fmt::Debug for Drain<'_,K,V,A>where K:fmt::Debug,V:fmt::Debug,{}
+impl<K,V,F,A:Allocator>Iterator for ExtractIf<'_,K,V,F,A>where F:FnMut(&K,&mut V)->bool,{
+type Item=(K,V);
+}
+impl<K,V,F,A:Allocator>FusedIterator for ExtractIf<'_,K,V,F,A>where F:FnMut(&K,&mut V)->bool{}
+impl<K,V,F,A:Allocator>fmt::Debug for ExtractIf<'_,K,V,F,A>where K:fmt::Debug,V:fmt::Debug,{}
+impl<'a,K,V,A:Allocator>Entry<'a,K,V,A>{
+pub fn or_insert(self,default:V)-> &'a mut V;
+pub fn or_insert_with<F:FnOnce()->V>(self,default:F)-> &'a mut V;
+pub fn or_try_insert_with<F:FnOnce()->Result<V,E>,E>(self,default:F,)->Result<&'a mut V,E>;
+pub fn or_insert_with_key<F:FnOnce(&K)->V>(self,default:F)-> &'a mut V;
+pub fn or_try_insert_with_key<F:FnOnce(&K)->Result<V,E>,E>(self,default:F,)->Result<&'a mut V,E>;
+pub fn key(&self)-> &K;
+pub fn and_modify<F>(self,f:F)->Self where F:FnOnce(&mut V),;
+pub fn insert_entry(self,value:V)->OccupiedEntry<'a,K,V,A>;
+}
+impl<'a,K,V:Default>Entry<'a,K,V>{
+pub fn or_default(self)-> &'a mut V;
+}
+impl<'a,K,V,A:Allocator>OccupiedEntry<'a,K,V,A>{
+pub fn key(&self)-> &K;
+pub fn remove_entry(self)->(K,V);
+pub fn get(&self)-> &V;
+pub fn get_mut(&mut self)-> &mut V;
+pub fn into_mut(self)-> &'a mut V;
+pub fn insert(&mut self,value:V)->V;
+pub fn remove(self)->V;
+}
+impl<'a,K:'a,V:'a,A:Allocator>VacantEntry<'a,K,V,A>{
+pub fn key(&self)-> &K;
+pub fn into_key(self)->K;
+pub fn insert(self,value:V)-> &'a mut V;
+pub fn insert_entry(self,value:V)->OccupiedEntry<'a,K,V,A>;
+}
+impl<K,V,S>FromIterator<(K,V)>for HashMap<K,V,S>where K:Eq+Hash,S:BuildHasher+Default,{}
+impl<K,V,S,A>Extend<(K,V)>for HashMap<K,V,S,A>where K:Eq+Hash,S:BuildHasher,A:Allocator,{}
+impl<'a,K,V,S,A>Extend<(&'a K,&'a V)>for HashMap<K,V,S,A>where K:Eq+Hash+Copy,V:Copy,S:BuildHasher,A:Allocator,{}
+}
+mod set {
+use hashbrown::hash_set as base;
+use super::map::map_try_reserve_error;
+use crate::alloc::{Allocator,Global};
+use crate::borrow::Borrow;
+use crate::collections::TryReserveError;
+use crate::fmt;
+use crate::hash::{BuildHasher,Hash,RandomState};
+use crate::iter::{Chain,FusedIterator};
+use crate::ops::{BitAnd,BitOr,BitXor,Sub};
+pub struct HashSet<T,S=RandomState,A:Allocator=Global,>{}
+impl<T>HashSet<T,RandomState>{
+pub fn new()->HashSet<T,RandomState>;
+pub fn with_capacity(capacity:usize)->HashSet<T,RandomState>;
+}
+impl<T,A:Allocator>HashSet<T,RandomState,A>{
+pub fn new_in(alloc:A)->HashSet<T,RandomState,A>;
+pub fn with_capacity_in(capacity:usize,alloc:A)->HashSet<T,RandomState,A>;
+}
+impl<T,S>HashSet<T,S>{
+pub fn with_hasher(hasher:S)->HashSet<T,S>;
+pub fn with_capacity_and_hasher(capacity:usize,hasher:S)->HashSet<T,S>;
+}
+impl<T,S,A:Allocator>HashSet<T,S,A>{
+pub fn with_hasher_in(hasher:S,alloc:A)->HashSet<T,S,A>;
+pub fn with_capacity_and_hasher_in(capacity:usize,hasher:S,alloc:A)->HashSet<T,S,A>;
+pub fn capacity(&self)->usize;
+pub fn iter(&self)->Iter<'_,T>;
+pub fn len(&self)->usize;
+pub fn is_empty(&self)->bool;
+pub fn drain(&mut self)->Drain<'_,T,A>;
+pub fn extract_if<F>(&mut self,pred:F)->ExtractIf<'_,T,F,A>where F:FnMut(&T)->bool,;
+pub fn retain<F>(&mut self,f:F)where F:FnMut(&T)->bool,;
+pub fn clear(&mut self);
+pub fn hasher(&self)-> &S;
+}
+impl<T,S,A>HashSet<T,S,A>where T:Eq+Hash,S:BuildHasher,A:Allocator,{
+pub fn reserve(&mut self,additional:usize);
+pub fn try_reserve(&mut self,additional:usize)->Result<(),TryReserveError>;
+pub fn shrink_to_fit(&mut self);
+pub fn shrink_to(&mut self,min_capacity:usize);
+pub fn difference<'a>(&'a self,other: &'a HashSet<T,S,A>)->Difference<'a,T,S,A>;
+pub fn symmetric_difference<'a>(&'a self,other: &'a HashSet<T,S,A>,)->SymmetricDifference<'a,T,S,A>;
+pub fn intersection<'a>(&'a self,other: &'a HashSet<T,S,A>)->Intersection<'a,T,S,A>;
+pub fn union<'a>(&'a self,other: &'a HashSet<T,S,A>)->Union<'a,T,S,A>;
+pub fn contains<Q: ?Sized>(&self,value: &Q)->bool where T:Borrow<Q>,Q:Hash+Eq,;
+pub fn get<Q: ?Sized>(&self,value: &Q)->Option<&T>where T:Borrow<Q>,Q:Hash+Eq,;
+pub fn get_or_insert(&mut self,value:T)-> &T;
+pub fn get_or_insert_with<Q: ?Sized,F>(&mut self,value: &Q,f:F)-> &T where T:Borrow<Q>,Q:Hash+Eq,F:FnOnce(&Q)->T,;
+pub fn entry(&mut self,value:T)->Entry<'_,T,S,A>;
+pub fn is_disjoint(&self,other: &HashSet<T,S,A>)->bool;
+pub fn is_subset(&self,other: &HashSet<T,S,A>)->bool;
+pub fn is_superset(&self,other: &HashSet<T,S,A>)->bool;
+pub fn insert(&mut self,value:T)->bool;
+pub fn replace(&mut self,value:T)->Option<T>;
+pub fn remove<Q: ?Sized>(&mut self,value: &Q)->bool where T:Borrow<Q>,Q:Hash+Eq,;
+pub fn take<Q: ?Sized>(&mut self,value: &Q)->Option<T>where T:Borrow<Q>,Q:Hash+Eq,;
+}
+impl<T,S,A>Clone for HashSet<T,S,A>where T:Clone,S:Clone,A:Allocator+Clone,{}
+impl<T,S,A>PartialEq for HashSet<T,S,A>where T:Eq+Hash,S:BuildHasher,A:Allocator,{}
+impl<T,S,A>Eq for HashSet<T,S,A>where T:Eq+Hash,S:BuildHasher,A:Allocator,{}
+impl<T,S,A>fmt::Debug for HashSet<T,S,A>where T:fmt::Debug,A:Allocator,{}
+impl<T,S>FromIterator<T>for HashSet<T,S>where T:Eq+Hash,S:BuildHasher+Default,{}
+impl<T,const N:usize>From<[T;N]>for HashSet<T,RandomState>where T:Eq+Hash,{}
+impl<T,S,A>Extend<T>for HashSet<T,S,A>where T:Eq+Hash,S:BuildHasher,A:Allocator,{}
+impl<'a,T,S,A>Extend<&'a T>for HashSet<T,S,A>where T:'a+Eq+Hash+Copy,S:BuildHasher,A:Allocator,{}
+impl<T,S>Default for HashSet<T,S>where S:Default,{}
+impl<T,S>BitOr<&HashSet<T,S>>for&HashSet<T,S>where T:Eq+Hash+Clone,S:BuildHasher+Default,{
+type Output=HashSet<T,S>;
+}
+impl<T,S>BitAnd<&HashSet<T,S>>for&HashSet<T,S>where T:Eq+Hash+Clone,S:BuildHasher+Default,{
+type Output=HashSet<T,S>;
+}
+impl<T,S>BitXor<&HashSet<T,S>>for&HashSet<T,S>where T:Eq+Hash+Clone,S:BuildHasher+Default,{
+type Output=HashSet<T,S>;
+}
+impl<T,S>Sub<&HashSet<T,S>>for&HashSet<T,S>where T:Eq+Hash+Clone,S:BuildHasher+Default,{
+type Output=HashSet<T,S>;
+}
+pub struct Iter<'a,K:'a>{}
+impl<K>Default for Iter<'_,K>{}
+pub struct IntoIter<K,A:Allocator=Global,>{}
+impl<K>Default for IntoIter<K>{}
+pub struct Drain<'a,K:'a,A:Allocator=Global,>{}
+pub struct ExtractIf<'a,K,F,A:Allocator=Global,>{}
+pub struct Intersection<'a,T:'a,S:'a,A:Allocator=Global,>{}
+pub struct Difference<'a,T:'a,S:'a,A:Allocator=Global,>{}
+pub struct SymmetricDifference<'a,T:'a,S:'a,A:Allocator=Global,>{}
+pub struct Union<'a,T:'a,S:'a,A:Allocator=Global,>{}
+impl<'a,T,S,A:Allocator>IntoIterator for&'a HashSet<T,S,A>{
+type Item= &'a T;
+type IntoIter=Iter<'a,T>;
+}
+impl<T,S,A:Allocator>IntoIterator for HashSet<T,S,A>{
+type Item=T;
+type IntoIter=IntoIter<T,A>;
+}
+impl<K>Clone for Iter<'_,K>{}
+impl<'a,K>Iterator for Iter<'a,K>{
+type Item= &'a K;
+}
+impl<K>ExactSizeIterator for Iter<'_,K>{}
+impl<K>FusedIterator for Iter<'_,K>{}
+impl<K:fmt::Debug>fmt::Debug for Iter<'_,K>{}
+impl<K,A:Allocator>Iterator for IntoIter<K,A>{
+type Item=K;
+}
+impl<K,A:Allocator>ExactSizeIterator for IntoIter<K,A>{}
+impl<K,A:Allocator>FusedIterator for IntoIter<K,A>{}
+impl<K:fmt::Debug,A:Allocator>fmt::Debug for IntoIter<K,A>{}
+impl<'a,K,A:Allocator>Iterator for Drain<'a,K,A>{
+type Item=K;
+}
+impl<K,A:Allocator>ExactSizeIterator for Drain<'_,K,A>{}
+impl<K,A:Allocator>FusedIterator for Drain<'_,K,A>{}
+impl<K:fmt::Debug,A:Allocator>fmt::Debug for Drain<'_,K,A>{}
+impl<K,F,A:Allocator>Iterator for ExtractIf<'_,K,F,A>where F:FnMut(&K)->bool,{
+type Item=K;
+}
+impl<K,F,A:Allocator>FusedIterator for ExtractIf<'_,K,F,A>where F:FnMut(&K)->bool{}
+impl<K,F,A:Allocator>fmt::Debug for ExtractIf<'_,K,F,A>where K:fmt::Debug,{}
+impl<T,S,A:Allocator>Clone for Intersection<'_,T,S,A>{}
+impl<'a,T,S,A>Iterator for Intersection<'a,T,S,A>where T:Eq+Hash,S:BuildHasher,A:Allocator,{
+type Item= &'a T;
+}
+impl<T,S,A>fmt::Debug for Intersection<'_,T,S,A>where T:fmt::Debug+Eq+Hash,S:BuildHasher,A:Allocator,{}
+impl<T,S,A>FusedIterator for Intersection<'_,T,S,A>where T:Eq+Hash,S:BuildHasher,A:Allocator,{}
+impl<T,S,A:Allocator>Clone for Difference<'_,T,S,A>{}
+impl<'a,T,S,A>Iterator for Difference<'a,T,S,A>where T:Eq+Hash,S:BuildHasher,A:Allocator,{
+type Item= &'a T;
+}
+impl<T,S,A>FusedIterator for Difference<'_,T,S,A>where T:Eq+Hash,S:BuildHasher,A:Allocator,{}
+impl<T,S,A>fmt::Debug for Difference<'_,T,S,A>where T:fmt::Debug+Eq+Hash,S:BuildHasher,A:Allocator,{}
+impl<T,S,A:Allocator>Clone for SymmetricDifference<'_,T,S,A>{}
+impl<'a,T,S,A>Iterator for SymmetricDifference<'a,T,S,A>where T:Eq+Hash,S:BuildHasher,A:Allocator,{
+type Item= &'a T;
+}
+impl<T,S,A>FusedIterator for SymmetricDifference<'_,T,S,A>where T:Eq+Hash,S:BuildHasher,A:Allocator,{}
+impl<T,S,A>fmt::Debug for SymmetricDifference<'_,T,S,A>where T:fmt::Debug+Eq+Hash,S:BuildHasher,A:Allocator,{}
+impl<T,S,A:Allocator>Clone for Union<'_,T,S,A>{}
+impl<T,S,A:Allocator>FusedIterator for Union<'_,T,S,A>where T:Eq+Hash,S:BuildHasher,{}
+impl<T,S,A:Allocator>fmt::Debug for Union<'_,T,S,A>where T:fmt::Debug+Eq+Hash,S:BuildHasher,A:Allocator,{}
+impl<'a,T,S,A>Iterator for Union<'a,T,S,A>where T:Eq+Hash,S:BuildHasher,A:Allocator,{
+type Item= &'a T;
+}
+pub enum Entry<'a,T,S,A:Allocator=Global,>{Occupied(OccupiedEntry<'a,T,S,A>),Vacant(VacantEntry<'a,T,S,A>),}
+impl<T:fmt::Debug,S,A:Allocator>fmt::Debug for Entry<'_,T,S,A>{}
+pub struct OccupiedEntry<'a,T,S,A:Allocator=Global,>{}
+impl<T:fmt::Debug,S,A:Allocator>fmt::Debug for OccupiedEntry<'_,T,S,A>{}
+pub struct VacantEntry<'a,T,S,A:Allocator=Global,>{}
+impl<T:fmt::Debug,S,A:Allocator>fmt::Debug for VacantEntry<'_,T,S,A>{}
+impl<'a,T,S,A:Allocator>Entry<'a,T,S,A>{
+pub fn insert(self)->OccupiedEntry<'a,T,S,A>where T:Hash,S:BuildHasher,;
+pub fn or_insert(self)where T:Hash,S:BuildHasher,;
+pub fn get(&self)-> &T;
+}
+impl<T,S,A:Allocator>OccupiedEntry<'_,T,S,A>{
+pub fn get(&self)-> &T;
+pub fn remove(self)->T;
+}
+impl<'a,T,S,A:Allocator>VacantEntry<'a,T,S,A>{
+pub fn get(&self)-> &T;
+pub fn into_value(self)->T;
+pub fn insert(self)where T:Hash,S:BuildHasher,;
+}
+}
+}
+pub mod hash_map {
+pub use super::hash::map::*;
+pub use crate::hash::random::DefaultHasher;
+pub use crate::hash::random::RandomState;
+}
+pub mod hash_set {
+pub use super::hash::set::*;
+}
+}
+pub mod env {
+use crate::error::Error;
+use crate::ffi::{OsStr,OsString};
+use crate::num::NonZero;
+use crate::ops::Try;
+use crate::path::{Path,PathBuf};
+use crate::sys::{env as env_imp,paths as paths_imp};
+use crate::{array,fmt,io,sys};
+pub fn current_dir()->io::Result<PathBuf>;
+pub fn set_current_dir<P:AsRef<Path>>(path:P)->io::Result<()>;
+pub struct Vars{}
+pub struct VarsOs{}
+pub fn vars()->Vars;
+pub fn vars_os()->VarsOs;
+impl Iterator for Vars{
+type Item=(String,String);
+}
+impl fmt::Debug for Vars{}
+impl Iterator for VarsOs{
+type Item=(OsString,OsString);
+}
+impl fmt::Debug for VarsOs{}
+pub fn var<K:AsRef<OsStr>>(key:K)->Result<String,VarError>;
+pub fn var_os<K:AsRef<OsStr>>(key:K)->Option<OsString>;
+pub enum VarError{NotPresent,NotUnicode(OsString),}
+impl fmt::Display for VarError{}
+impl Error for VarError{}
+pub fn set_var<K:AsRef<OsStr>,V:AsRef<OsStr>>(key:K,value:V);
+pub fn remove_var<K:AsRef<OsStr>>(key:K);
+pub struct SplitPaths<'a>{}
+pub fn split_paths<T:AsRef<OsStr> + ?Sized>(unparsed: &T)->SplitPaths<'_>;
+impl<'a>Iterator for SplitPaths<'a>{
+type Item=PathBuf;
+}
+impl fmt::Debug for SplitPaths<'_>{}
+pub struct SplitPathsRef<'a>{}
+pub fn split_paths_ref<T:AsRef<OsStr> + ?Sized>(unparsed: &T)->Option<SplitPathsRef<'_>>;
+impl<'a>Iterator for SplitPathsRef<'a>{
+type Item= &'a Path;
+}
+impl fmt::Debug for SplitPathsRef<'_>{}
+pub struct JoinPathsError{}
+pub fn join_paths<I,T>(paths:I)->Result<OsString,JoinPathsError>where I:IntoIterator<Item=T>,T:AsRef<OsStr>,;
+impl fmt::Display for JoinPathsError{}
+impl Error for JoinPathsError{}
+pub fn home_dir()->Option<PathBuf>;
+pub fn temp_dir()->PathBuf;
+pub fn current_exe()->io::Result<PathBuf>;
+pub struct Args{}
+pub struct ArgsOs{}
+pub fn args()->Args;
+pub fn args_os()->ArgsOs;
+impl Iterator for Args{
+type Item=String;
+}
+impl ExactSizeIterator for Args{}
+impl DoubleEndedIterator for Args{}
+impl fmt::Debug for Args{}
+impl Iterator for ArgsOs{
+type Item=OsString;
+}
+impl ExactSizeIterator for ArgsOs{}
+impl DoubleEndedIterator for ArgsOs{}
+impl fmt::Debug for ArgsOs{}
+pub mod consts {
+use crate::sys::env_consts::os;
+pub const ARCH: &str;
+pub const FAMILY: &str;
+pub const OS: &str;
+pub const DLL_PREFIX: &str;
+pub const DLL_SUFFIX: &str;
+pub const DLL_EXTENSION: &str;
+pub const EXE_SUFFIX: &str;
+pub const EXE_EXTENSION: &str;
+}
+}
+pub mod error {
+pub use core::error::Error;
+pub use core::error::{Request,request_ref,request_value};
+use crate::backtrace::Backtrace;
+use crate::fmt::{self,Write};
+pub struct Report<E=Box<dyn Error>>{}
+impl<E>Report<E>where Report<E>:From<E>,{
+pub fn new(error:E)->Report<E>;
+}
+impl<E>Report<E>{
+pub fn pretty(mut self,pretty:bool)->Self;
+pub fn show_backtrace(mut self,show_backtrace:bool)->Self;
+}
+impl<E>From<E>for Report<E>where E:Error,{}
+impl<E>fmt::Display for Report<E>where E:Error,{}
+impl<E>fmt::Debug for Report<E>where Report<E>:fmt::Display,{}
+struct Indented<'a,D>{}
+impl<T>Write for Indented<'_,T>where T:Write,{}
+}
+pub mod ffi {
+pub mod c_str {
+pub use alloc::ffi::c_str::FromVecWithNulError;
+pub use alloc::ffi::c_str::IntoStringError;
+pub use alloc::ffi::c_str::{CString,NulError};
+pub use core::ffi::c_str::CStr;
+pub use core::ffi::c_str::Display;
+pub use core::ffi::c_str::FromBytesUntilNulError;
+pub use core::ffi::c_str::FromBytesWithNulError;
+}
+pub use core::ffi::VaArgSafe;
+pub use core::ffi::VaList;
+pub use core::ffi::c_void;
+pub use core::ffi::{c_char,c_double,c_float,c_int,c_long,c_longlong,c_schar,c_short,c_uchar,c_uint,c_ulong,c_ulonglong,c_ushort,};
+pub use core::ffi::{c_ptrdiff_t,c_size_t,c_ssize_t};
+pub use self::c_str::FromBytesUntilNulError;
+pub use self::c_str::FromBytesWithNulError;
+pub use self::c_str::FromVecWithNulError;
+pub use self::c_str::IntoStringError;
+pub use self::c_str::NulError;
+pub use self::c_str::{CStr,CString};
+pub use self::os_str::{OsStr,OsString};
+pub mod os_str {
+use core::clone::CloneToUninit;
+use crate::alloc::Allocator;
+use crate::borrow::{Borrow,Cow};
+use crate::collections::TryReserveError;
+use crate::hash::{Hash,Hasher};
+use crate::ops::{self,Range};
+use crate::rc::Rc;
+use crate::str::FromStr;
+use crate::sync::Arc;
+use crate::sys::os_str::{Buf,Slice};
+use crate::sys::{AsInner,FromInner,IntoInner};
+use crate::{cmp,fmt,slice};
+pub struct OsString{}
+pub struct OsStr{}
+impl OsString{
+pub fn new()->OsString;
+pub fn from_encoded_bytes_unchecked(bytes:Vec<u8>)->Self;
+pub fn as_os_str(&self)-> &OsStr;
+pub fn into_encoded_bytes(self)->Vec<u8>;
+pub fn into_string(self)->Result<String,OsString>;
+pub fn push<T:AsRef<OsStr>>(&mut self,s:T);
+pub fn with_capacity(capacity:usize)->OsString;
+pub fn clear(&mut self);
+pub fn capacity(&self)->usize;
+pub fn reserve(&mut self,additional:usize);
+pub fn try_reserve(&mut self,additional:usize)->Result<(),TryReserveError>;
+pub fn reserve_exact(&mut self,additional:usize);
+pub fn try_reserve_exact(&mut self,additional:usize)->Result<(),TryReserveError>;
+pub fn shrink_to_fit(&mut self);
+pub fn shrink_to(&mut self,min_capacity:usize);
+pub fn into_boxed_os_str(self)->Box<OsStr>;
+pub fn leak<'a>(self)-> &'a mut OsStr;
+pub fn truncate(&mut self,len:usize);
+}
+impl From<String>for OsString{}
+impl<T: ?Sized+AsRef<OsStr>>From<&T>for OsString{}
+impl ops::Index<ops::RangeFull>for OsString{
+type Output=OsStr;
+}
+impl ops::IndexMut<ops::RangeFull>for OsString{}
+impl ops::Deref for OsString{
+type Target=OsStr;
+}
+impl ops::DerefMut for OsString{}
+impl Default for OsString{}
+impl Clone for OsString{}
+impl fmt::Debug for OsString{}
+impl PartialEq for OsString{}
+impl PartialEq<str>for OsString{}
+impl PartialEq<OsString>for str{}
+impl PartialEq<&str>for OsString{}
+impl<'a>PartialEq<OsString>for&'a str{}
+impl Eq for OsString{}
+impl PartialOrd for OsString{}
+impl PartialOrd<str>for OsString{}
+impl Ord for OsString{}
+impl Hash for OsString{}
+impl fmt::Write for OsString{}
+impl OsStr{
+pub fn new<S:AsRef<OsStr> + ?Sized>(s: &S)-> &OsStr;
+pub fn from_encoded_bytes_unchecked(bytes: &[u8])-> &Self;
+pub fn to_str(&self)->Option<&str>;
+pub fn to_string_lossy(&self)->Cow<'_,str>;
+pub fn to_os_string(&self)->OsString;
+pub fn is_empty(&self)->bool;
+pub fn len(&self)->usize;
+pub fn into_os_string(self:Box<Self>)->OsString;
+pub fn split_at(&self,mid:usize)->(&OsStr,&OsStr);
+pub fn split_at_checked(&self,mid:usize)->Option<(&OsStr,&OsStr)>;
+pub fn as_encoded_bytes(&self)-> &[u8];
+pub fn slice_encoded_bytes<R:ops::RangeBounds<usize>>(&self,range:R)-> &Self;
+pub fn make_ascii_lowercase(&mut self);
+pub fn make_ascii_uppercase(&mut self);
+pub fn to_ascii_lowercase(&self)->OsString;
+pub fn to_ascii_uppercase(&self)->OsString;
+pub fn is_ascii(&self)->bool;
+pub fn eq_ignore_ascii_case<S:AsRef<OsStr>>(&self,other:S)->bool;
+pub fn display(&self)->Display<'_>;
+pub fn as_os_str(&self)-> &OsStr;
+}
+impl From<&OsStr>for Box<OsStr>{}
+impl From<&mut OsStr>for Box<OsStr>{}
+impl From<Cow<'_,OsStr>>for Box<OsStr>{}
+impl From<Box<OsStr>>for OsString{}
+impl From<OsString>for Box<OsStr>{}
+impl<A:Allocator+Clone>Clone for Box<OsStr,A>{}
+impl From<OsString>for Arc<OsStr>{}
+impl From<&OsStr>for Arc<OsStr>{}
+impl From<&mut OsStr>for Arc<OsStr>{}
+impl From<OsString>for Rc<OsStr>{}
+impl From<&OsStr>for Rc<OsStr>{}
+impl From<&mut OsStr>for Rc<OsStr>{}
+impl<'a>From<OsString>for Cow<'a,OsStr>{}
+impl<'a>From<&'a OsStr>for Cow<'a,OsStr>{}
+impl<'a>From<&'a OsString>for Cow<'a,OsStr>{}
+impl<'a>From<Cow<'a,OsStr>>for OsString{}
+impl<'a>TryFrom<&'a OsStr>for&'a str{
+type Error=crate::str::Utf8Error;
+}
+impl Default for Box<OsStr>{}
+impl Default for&OsStr{}
+impl PartialEq for OsStr{}
+impl PartialEq<str>for OsStr{}
+impl PartialEq<OsStr>for str{}
+impl Eq for OsStr{}
+impl PartialOrd for OsStr{}
+impl PartialOrd<str>for OsStr{}
+impl Ord for OsStr{}
+impl Hash for OsStr{}
+impl fmt::Debug for OsStr{}
+pub struct Display<'a>{}
+impl fmt::Debug for Display<'_>{}
+impl fmt::Display for Display<'_>{}
+impl<S:Borrow<OsStr>>alloc::slice::Join<&OsStr>for[S]{
+type Output=OsString;
+}
+impl Borrow<OsStr>for OsString{}
+impl ToOwned for OsStr{
+type Owned=OsString;
+}
+impl AsRef<OsStr>for OsStr{}
+impl AsRef<OsStr>for OsString{}
+impl AsRef<OsStr>for str{}
+impl AsRef<OsStr>for String{}
+impl FromInner<Buf>for OsString{}
+impl IntoInner<Buf>for OsString{}
+impl AsInner<Slice>for OsStr{}
+impl FromStr for OsString{
+type Err= !;
+}
+impl Extend<OsString>for OsString{}
+impl<'a>Extend<&'a OsStr>for OsString{}
+impl<'a>Extend<Cow<'a,OsStr>>for OsString{}
+impl FromIterator<OsString>for OsString{}
+impl<'a>FromIterator<&'a OsStr>for OsString{}
+impl<'a>FromIterator<Cow<'a,OsStr>>for OsString{}
+}
+}
+pub mod fs {
+use crate::ffi::OsString;
+use crate::io::{self,BorrowedCursor,IoSlice,IoSliceMut,Read,Seek,SeekFrom,Write};
+use crate::path::{Path,PathBuf};
+use crate::sys::{AsInner,AsInnerMut,FromInner,IntoInner,fs as fs_imp};
+use crate::time::SystemTime;
+use crate::{error,fmt};
+mod dirs {
+use crate::path::{Path,PathBuf};
+use crate::sys::fs::{ExtraHomeDirs,ExtraMediaDirs};
+pub struct HomeDirs{}
+pub struct MediaDirs{}
+impl HomeDirs{
+pub fn empty()->Self;
+pub fn cache_home(&self)->Option<&Path>;
+pub fn config_home(&self)->Option<&Path>;
+pub fn data_home(&self)->Option<&Path>;
+pub fn state_home(&self)->Option<&Path>;
+}
+impl MediaDirs{
+pub fn empty()->Self;
+pub fn desktop(&self)->Option<&Path>;
+pub fn documents(&self)->Option<&Path>;
+pub fn downloads(&self)->Option<&Path>;
+pub fn music(&self)->Option<&Path>;
+pub fn pictures(&self)->Option<&Path>;
+pub fn videos(&self)->Option<&Path>;
+}
+impl HomeDirs{
+pub fn set_cache_home(&mut self,path:PathBuf)-> &mut Self;
+pub fn set_config_home(&mut self,path:PathBuf)-> &mut Self;
+pub fn set_data_home(&mut self,path:PathBuf)-> &mut Self;
+pub fn set_state_home(&mut self,path:PathBuf)-> &mut Self;
+}
+impl MediaDirs{
+pub fn set_desktop(&mut self,path:PathBuf)-> &mut Self;
+pub fn set_documents(&mut self,path:PathBuf)-> &mut Self;
+pub fn set_downloads(&mut self,path:PathBuf)-> &mut Self;
+pub fn set_music(&mut self,path:PathBuf)-> &mut Self;
+pub fn set_pictures(&mut self,path:PathBuf)-> &mut Self;
+pub fn set_videos(&mut self,path:PathBuf)-> &mut Self;
+}
+}
+pub use self::dirs::HomeDirs;
+pub use self::dirs::MediaDirs;
+pub struct File{}
+pub enum TryLockError{Error(io::Error),WouldBlock,}
+pub struct Dir{}
+pub struct Metadata(fs_imp::FileAttr);
+pub struct ReadDir(fs_imp::ReadDir);
+pub struct DirEntry(fs_imp::DirEntry);
+pub struct OpenOptions(fs_imp::OpenOptions);
+pub struct FileTimes(fs_imp::FileTimes);
+pub struct Permissions(fs_imp::FilePermissions);
+pub struct FileType(fs_imp::FileType);
+pub struct DirBuilder{}
+pub fn read<P:AsRef<Path>>(path:P)->io::Result<Vec<u8>>;
+pub fn read_to_string<P:AsRef<Path>>(path:P)->io::Result<String>;
+pub fn write<P:AsRef<Path>,C:AsRef<[u8]>>(path:P,contents:C)->io::Result<()>;
+pub fn set_times<P:AsRef<Path>>(path:P,times:FileTimes)->io::Result<()>;
+pub fn set_times_nofollow<P:AsRef<Path>>(path:P,times:FileTimes)->io::Result<()>;
+impl error::Error for TryLockError{}
+impl fmt::Debug for TryLockError{}
+impl fmt::Display for TryLockError{}
+impl From<TryLockError>for io::Error{}
+impl File{
+pub fn open<P:AsRef<Path>>(path:P)->io::Result<File>;
+pub fn open_buffered<P:AsRef<Path>>(path:P)->io::Result<io::BufReader<File>>;
+pub fn create<P:AsRef<Path>>(path:P)->io::Result<File>;
+pub fn create_buffered<P:AsRef<Path>>(path:P)->io::Result<io::BufWriter<File>>;
+pub fn create_new<P:AsRef<Path>>(path:P)->io::Result<File>;
+pub fn options()->OpenOptions;
+pub fn sync_all(&self)->io::Result<()>;
+pub fn sync_data(&self)->io::Result<()>;
+pub fn lock(&self)->io::Result<()>;
+pub fn lock_shared(&self)->io::Result<()>;
+pub fn try_lock(&self)->Result<(),TryLockError>;
+pub fn try_lock_shared(&self)->Result<(),TryLockError>;
+pub fn unlock(&self)->io::Result<()>;
+pub fn set_len(&self,size:u64)->io::Result<()>;
+pub fn metadata(&self)->io::Result<Metadata>;
+pub fn try_clone(&self)->io::Result<File>;
+pub fn set_permissions(&self,perm:Permissions)->io::Result<()>;
+pub fn set_times(&self,times:FileTimes)->io::Result<()>;
+pub fn set_modified(&self,time:SystemTime)->io::Result<()>;
+}
+impl AsInner<fs_imp::File>for File{}
+impl FromInner<fs_imp::File>for File{}
+impl IntoInner<fs_imp::File>for File{}
+impl fmt::Debug for File{}
+impl Read for&File{}
+impl Write for&File{}
+impl Seek for&File{}
+impl Read for File{}
+impl Write for File{}
+impl Seek for File{}
+impl crate::io::IoHandle for File{}
+impl Dir{
+pub fn open<P:AsRef<Path>>(path:P)->io::Result<Self>;
+pub fn open_with<P:AsRef<Path>>(path:P,opts: &OpenOptions)->io::Result<Self>;
+pub fn open_for_traversal<P:AsRef<Path>>(path:P)->io::Result<Self>;
+pub fn self_metadata(&self)->io::Result<Metadata>;
+pub fn open_file<P:AsRef<Path>>(&self,path:P)->io::Result<File>;
+pub fn open_file_with<P:AsRef<Path>>(&self,path:P,opts: &OpenOptions)->io::Result<File>;
+pub fn remove_file<P:AsRef<Path>>(&self,path:P)->io::Result<()>;
+pub fn rename<P:AsRef<Path>,Q:AsRef<Path>>(&self,from:P,to_dir: &Self,to:Q,)->io::Result<()>;
+pub fn create_dir<P:AsRef<Path>>(&self,path:P)->io::Result<()>;
+pub fn open_dir<P:AsRef<Path>>(&self,path:P)->io::Result<Self>;
+pub fn open_dir_with<P:AsRef<Path>>(&self,path:P,opts: &OpenOptions)->io::Result<Self>;
+pub fn remove_dir<P:AsRef<Path>>(&self,path:P)->io::Result<()>;
+pub fn try_clone(&self)->io::Result<Self>;
+pub fn metadata<P:AsRef<Path>>(&self,path:P)->io::Result<Metadata>;
+pub fn symlink_metadata<P:AsRef<Path>>(&self,path:P)->io::Result<Metadata>;
+}
+impl AsInner<fs_imp::Dir>for Dir{}
+impl FromInner<fs_imp::Dir>for Dir{}
+impl IntoInner<fs_imp::Dir>for Dir{}
+impl fmt::Debug for Dir{}
+impl OpenOptions{
+pub fn new()->Self;
+pub fn read(&mut self,read:bool)-> &mut Self;
+pub fn write(&mut self,write:bool)-> &mut Self;
+pub fn append(&mut self,append:bool)-> &mut Self;
+pub fn truncate(&mut self,truncate:bool)-> &mut Self;
+pub fn create(&mut self,create:bool)-> &mut Self;
+pub fn create_new(&mut self,create_new:bool)-> &mut Self;
+pub fn open<P:AsRef<Path>>(&self,path:P)->io::Result<File>;
+}
+impl AsInner<fs_imp::OpenOptions>for OpenOptions{}
+impl AsInnerMut<fs_imp::OpenOptions>for OpenOptions{}
+impl Metadata{
+pub fn file_type(&self)->FileType;
+pub fn is_dir(&self)->bool;
+pub fn is_file(&self)->bool;
+pub fn is_symlink(&self)->bool;
+pub fn len(&self)->u64;
+pub fn permissions(&self)->Permissions;
+pub fn modified(&self)->io::Result<SystemTime>;
+pub fn accessed(&self)->io::Result<SystemTime>;
+pub fn created(&self)->io::Result<SystemTime>;
+}
+impl fmt::Debug for Metadata{}
+impl IntoInner<fs_imp::FileAttr>for Metadata{}
+impl AsInner<fs_imp::FileAttr>for Metadata{}
+impl FromInner<fs_imp::FileAttr>for Metadata{}
+impl FileTimes{
+pub fn new()->Self;
+pub fn set_accessed(mut self,t:SystemTime)->Self;
+pub fn set_modified(mut self,t:SystemTime)->Self;
+}
+impl AsInnerMut<fs_imp::FileTimes>for FileTimes{}
+impl Permissions{
+pub fn readonly(&self)->bool;
+pub fn set_readonly(&mut self,readonly:bool);
+}
+impl FileType{
+pub fn is_dir(&self)->bool;
+pub fn is_file(&self)->bool;
+pub fn is_symlink(&self)->bool;
+}
+impl fmt::Debug for FileType{}
+impl AsInner<fs_imp::FileType>for FileType{}
+impl FromInner<fs_imp::FilePermissions>for Permissions{}
+impl AsInner<fs_imp::FilePermissions>for Permissions{}
+impl ReadDir{
+pub fn dir(&self)->io::Result<Dir>;
+}
+impl Iterator for ReadDir{
+type Item=io::Result<DirEntry>;
+}
+impl DirEntry{
+pub fn path(&self)->PathBuf;
+pub fn metadata(&self)->io::Result<Metadata>;
+pub fn file_type(&self)->io::Result<FileType>;
+pub fn file_name(&self)->OsString;
+}
+impl fmt::Debug for DirEntry{}
+impl AsInner<fs_imp::DirEntry>for DirEntry{}
+pub fn remove_file<P:AsRef<Path>>(path:P)->io::Result<()>;
+pub fn metadata<P:AsRef<Path>>(path:P)->io::Result<Metadata>;
+pub fn symlink_metadata<P:AsRef<Path>>(path:P)->io::Result<Metadata>;
+pub fn rename<P:AsRef<Path>,Q:AsRef<Path>>(from:P,to:Q)->io::Result<()>;
+pub fn rename_noreplace<P:AsRef<Path>,Q:AsRef<Path>>(from:P,to:Q)->io::Result<()>;
+pub fn copy<P:AsRef<Path>,Q:AsRef<Path>>(from:P,to:Q)->io::Result<u64>;
+pub fn hard_link<P:AsRef<Path>,Q:AsRef<Path>>(original:P,link:Q)->io::Result<()>;
+pub fn soft_link<P:AsRef<Path>,Q:AsRef<Path>>(original:P,link:Q)->io::Result<()>;
+pub fn read_link<P:AsRef<Path>>(path:P)->io::Result<PathBuf>;
+pub fn canonicalize<P:AsRef<Path>>(path:P)->io::Result<PathBuf>;
+pub fn create_dir<P:AsRef<Path>>(path:P)->io::Result<()>;
+pub fn create_dir_all<P:AsRef<Path>>(path:P)->io::Result<()>;
+pub fn remove_dir<P:AsRef<Path>>(path:P)->io::Result<()>;
+pub fn remove_dir_all<P:AsRef<Path>>(path:P)->io::Result<()>;
+pub fn read_dir<P:AsRef<Path>>(path:P)->io::Result<ReadDir>;
+pub fn set_permissions<P:AsRef<Path>>(path:P,perm:Permissions)->io::Result<()>;
+pub fn set_permissions_nofollow<P:AsRef<Path>>(path:P,perm:Permissions)->io::Result<()>;
+impl DirBuilder{
+pub fn new()->DirBuilder;
+pub fn recursive(&mut self,recursive:bool)-> &mut Self;
+pub fn create<P:AsRef<Path>>(&self,path:P)->io::Result<()>;
+}
+impl AsInnerMut<fs_imp::DirBuilder>for DirBuilder{}
+pub fn exists<P:AsRef<Path>>(path:P)->io::Result<bool>;
+}
+pub mod hash {
+mod random {
+use super::{BuildHasher,Hasher,SipHasher13};
+use crate::cell::Cell;
+use crate::fmt;
+use crate::sys::random::hashmap_random_keys;
+pub struct RandomState{}
+impl RandomState{
+pub fn new()->RandomState;
+}
+impl BuildHasher for RandomState{
+type Hasher=DefaultHasher;
+}
+pub struct DefaultHasher(SipHasher13);
+impl DefaultHasher{
+pub fn new()->DefaultHasher;
+}
+impl Default for DefaultHasher{}
+impl Hasher for DefaultHasher{}
+impl Default for RandomState{}
+impl fmt::Debug for RandomState{}
+}
+pub use core::hash::*;
+pub use self::random::{DefaultHasher,RandomState};
+}
+pub mod io {
+use alloc_crate::io::OsFunctions;
+pub use alloc_crate::io::RawOsError;
+pub use alloc_crate::io::SimpleMessage;
+pub use alloc_crate::io::WriterPanicked;
+pub use alloc_crate::io::const_error;
+pub use alloc_crate::io::read_to_string;
+pub use alloc_crate::io::{BorrowedBuf,BorrowedCursor};
+pub use alloc_crate::io::{BufRead,BufReader,BufWriter,Bytes,Chain,Cursor,Empty,Error,ErrorKind,IntoInnerError,LineWriter,Lines,Read,Repeat,Result,Seek,SeekFrom,Sink,Split,Take,Write,copy,empty,repeat,sink,};
+use alloc_crate::io::{CopyState,DEFAULT_BUF_SIZE,SpecCopy,default_read_buf,default_read_vectored,default_write_vectored,};
+use alloc_crate::io::{IoHandle,SpecReadByte,default_read_to_end,default_read_to_string,stream_len_default,};
+pub use alloc_crate::io::{IoSlice,IoSliceMut};
+pub use self::pipe::{PipeReader,PipeWriter,pipe};
+pub use self::stdio::IsTerminal;
+pub use self::stdio::{_eprint,_print};
+pub use self::stdio::{Stderr,StderrLock,Stdin,StdinLock,Stdout,StdoutLock,stderr,stdin,stdout,};
+use self::stdio::{attempt_print_to_stderr,cleanup};
+pub use self::stdio::{set_output_capture,try_set_output_capture};
+mod error {
+use crate::{io::{Error,OsFunctions,RawOsError},sys::io::{decode_error_kind,errno,format_error,is_interrupted},};
+impl Error{
+pub fn last_os_error()->Error;
+pub fn from_raw_os_error(code:RawOsError)->Error;
+}
+}
+mod pipe {
+use crate::io;
+use crate::sys::{FromInner,IntoInner,pipe as imp};
+pub fn pipe()->io::Result<(PipeReader,PipeWriter)>;
+pub struct PipeReader(pub(crate)imp::Pipe);
+pub struct PipeWriter(pub(crate)imp::Pipe);
+impl FromInner<imp::Pipe>for PipeReader{}
+impl IntoInner<imp::Pipe>for PipeReader{}
+impl FromInner<imp::Pipe>for PipeWriter{}
+impl IntoInner<imp::Pipe>for PipeWriter{}
+impl PipeReader{
+pub fn try_clone(&self)->io::Result<Self>;
+}
+impl PipeWriter{
+pub fn try_clone(&self)->io::Result<Self>;
+}
+impl io::Read for&PipeReader{}
+impl io::Read for PipeReader{}
+impl io::Write for&PipeWriter{}
+impl io::Write for PipeWriter{}
+}
+pub mod prelude {
+pub use super::{BufRead,Read,Seek,Write};
+}
+mod stdio {
+use crate::cell::{Cell,RefCell};
+use crate::fmt;
+use crate::fs::File;
+use crate::io::prelude::*;
+use crate::io::{self,BorrowedCursor,BufReader,IoSlice,IoSliceMut,LineWriter,Lines,SpecReadByte,};
+use crate::panic::{RefUnwindSafe,UnwindSafe};
+use crate::sync::atomic::{Atomic,AtomicBool,Ordering};
+use crate::sync::{Arc,Mutex,MutexGuard,OnceLock,ReentrantLock,ReentrantLockGuard};
+use crate::sys::stdio;
+use crate::thread::AccessError;
+type LocalStream=Arc<Mutex<Vec<u8>>>;
+struct StdinRaw(stdio::Stdin);
+struct StdoutRaw(stdio::Stdout);
+struct StderrRaw(stdio::Stderr);
+impl Read for StdinRaw{}
+impl Write for StdoutRaw{}
+impl Write for StderrRaw{}
+pub struct Stdin{}
+pub struct StdinLock<'a>{}
+pub fn stdin()->Stdin;
+impl Stdin{
+pub fn lock(&self)->StdinLock<'static>;
+pub fn read_line(&self,buf: &mut String)->io::Result<usize>;
+pub fn lines(self)->Lines<StdinLock<'static>>;
+}
+impl fmt::Debug for Stdin{}
+impl Read for Stdin{}
+impl Read for&Stdin{}
+impl Read for StdinLock<'_>{}
+impl BufRead for StdinLock<'_>{}
+impl fmt::Debug for StdinLock<'_>{}
+pub struct Stdout{}
+pub struct StdoutLock<'a>{}
+pub fn stdout()->Stdout;
+impl Stdout{
+pub fn lock(&self)->StdoutLock<'static>;
+}
+impl fmt::Debug for Stdout{}
+impl Write for Stdout{}
+impl Write for&Stdout{}
+impl Write for StdoutLock<'_>{}
+impl fmt::Debug for StdoutLock<'_>{}
+pub struct Stderr{}
+pub struct StderrLock<'a>{}
+pub fn stderr()->Stderr;
+impl Stderr{
+pub fn lock(&self)->StderrLock<'static>;
+}
+impl fmt::Debug for Stderr{}
+impl Write for Stderr{}
+impl Write for&Stderr{}
+impl Write for StderrLock<'_>{}
+impl fmt::Debug for StderrLock<'_>{}
+pub fn set_output_capture(sink:Option<LocalStream>)->Option<LocalStream>;
+pub fn try_set_output_capture(sink:Option<LocalStream>,)->Result<Option<LocalStream>,AccessError>;
+pub trait IsTerminal{
+fn is_terminal(&self)->bool;
+}
+pub fn _print(args:fmt::Arguments<'_>);
+pub fn _eprint(args:fmt::Arguments<'_>);
+}
+}
+pub mod net {
+pub use core::net::AddrParseError;
+pub use self::hostname::hostname;
+pub use self::ip_addr::{IpAddr,Ipv4Addr,Ipv6Addr,Ipv6MulticastScope};
+pub use self::socket_addr::{SocketAddr,SocketAddrV4,SocketAddrV6,ToSocketAddrs};
+pub use self::tcp::IntoIncoming;
+pub use self::tcp::{Incoming,TcpListener,TcpStream};
+pub use self::udp::UdpSocket;
+mod hostname {
+use crate::ffi::OsString;
+pub fn hostname()->crate::io::Result<OsString>;
+}
+mod ip_addr {
+pub use core::net::IpAddr;
+pub use core::net::Ipv6MulticastScope;
+pub use core::net::{Ipv4Addr,Ipv6Addr};
+}
+mod socket_addr {
+pub use core::net::{SocketAddr,SocketAddrV4,SocketAddrV6};
+use crate::net::{IpAddr,Ipv4Addr,Ipv6Addr};
+use crate::{io,iter,option,slice,vec};
+pub trait ToSocketAddrs{
+type Iter:Iterator<Item=SocketAddr>;
+fn to_socket_addrs(&self)->io::Result<Self::Iter>;
+}
+impl ToSocketAddrs for SocketAddr{
+type Iter=option::IntoIter<SocketAddr>;
+}
+impl ToSocketAddrs for SocketAddrV4{
+type Iter=option::IntoIter<SocketAddr>;
+}
+impl ToSocketAddrs for SocketAddrV6{
+type Iter=option::IntoIter<SocketAddr>;
+}
+impl ToSocketAddrs for(IpAddr,u16){
+type Iter=option::IntoIter<SocketAddr>;
+}
+impl ToSocketAddrs for(Ipv4Addr,u16){
+type Iter=option::IntoIter<SocketAddr>;
+}
+impl ToSocketAddrs for(Ipv6Addr,u16){
+type Iter=option::IntoIter<SocketAddr>;
+}
+impl ToSocketAddrs for(&str,u16){
+type Iter=vec::IntoIter<SocketAddr>;
+}
+impl ToSocketAddrs for(String,u16){
+type Iter=vec::IntoIter<SocketAddr>;
+}
+impl ToSocketAddrs for str{
+type Iter=vec::IntoIter<SocketAddr>;
+}
+impl<'a>ToSocketAddrs for&'a[SocketAddr]{
+type Iter=iter::Cloned<slice::Iter<'a,SocketAddr>>;
+}
+impl<T:ToSocketAddrs+ ?Sized>ToSocketAddrs for&T{
+type Iter=T::Iter;
+}
+impl ToSocketAddrs for String{
+type Iter=vec::IntoIter<SocketAddr>;
+}
+}
+mod tcp {
+use crate::fmt;
+use crate::io::prelude::*;
+use crate::io::{self,BorrowedCursor,IoSlice,IoSliceMut};
+use crate::iter::FusedIterator;
+use crate::net::{Shutdown,SocketAddr,ToSocketAddrs};
+use crate::sys::{AsInner,FromInner,IntoInner,net as net_imp};
+use crate::time::Duration;
+pub struct TcpStream(net_imp::TcpStream);
+pub struct TcpListener(net_imp::TcpListener);
+pub struct Incoming<'a>{}
+pub struct IntoIncoming{}
+impl TcpStream{
+pub fn connect<A:ToSocketAddrs>(addr:A)->io::Result<TcpStream>;
+pub fn connect_timeout(addr: &SocketAddr,timeout:Duration)->io::Result<TcpStream>;
+pub fn peer_addr(&self)->io::Result<SocketAddr>;
+pub fn local_addr(&self)->io::Result<SocketAddr>;
+pub fn shutdown(&self,how:Shutdown)->io::Result<()>;
+pub fn try_clone(&self)->io::Result<TcpStream>;
+pub fn set_read_timeout(&self,dur:Option<Duration>)->io::Result<()>;
+pub fn set_write_timeout(&self,dur:Option<Duration>)->io::Result<()>;
+pub fn read_timeout(&self)->io::Result<Option<Duration>>;
+pub fn write_timeout(&self)->io::Result<Option<Duration>>;
+pub fn peek(&self,buf: &mut[u8])->io::Result<usize>;
+pub fn set_linger(&self,linger:Option<Duration>)->io::Result<()>;
+pub fn linger(&self)->io::Result<Option<Duration>>;
+pub fn set_keepalive(&self,keepalive:bool)->io::Result<()>;
+pub fn keepalive(&self)->io::Result<bool>;
+pub fn set_nodelay(&self,nodelay:bool)->io::Result<()>;
+pub fn nodelay(&self)->io::Result<bool>;
+pub fn set_ttl(&self,ttl:u32)->io::Result<()>;
+pub fn ttl(&self)->io::Result<u32>;
+pub fn set_hop_limit_v6(&self,limit:u8)->io::Result<()>;
+pub fn hop_limit_v6(&self)->io::Result<u8>;
+pub fn take_error(&self)->io::Result<Option<io::Error>>;
+pub fn set_nonblocking(&self,nonblocking:bool)->io::Result<()>;
+}
+impl Read for TcpStream{}
+impl Write for TcpStream{}
+impl Read for&TcpStream{}
+impl Write for&TcpStream{}
+impl AsInner<net_imp::TcpStream>for TcpStream{}
+impl FromInner<net_imp::TcpStream>for TcpStream{}
+impl IntoInner<net_imp::TcpStream>for TcpStream{}
+impl fmt::Debug for TcpStream{}
+impl TcpListener{
+pub fn bind<A:ToSocketAddrs>(addr:A)->io::Result<TcpListener>;
+pub fn local_addr(&self)->io::Result<SocketAddr>;
+pub fn try_clone(&self)->io::Result<TcpListener>;
+pub fn accept(&self)->io::Result<(TcpStream,SocketAddr)>;
+pub fn incoming(&self)->Incoming<'_>;
+pub fn into_incoming(self)->IntoIncoming;
+pub fn set_ttl(&self,ttl:u32)->io::Result<()>;
+pub fn ttl(&self)->io::Result<u32>;
+pub fn set_hop_limit_v6(&self,limit:u8)->io::Result<()>;
+pub fn hop_limit_v6(&self)->io::Result<u8>;
+pub fn set_only_v6(&self,only_v6:bool)->io::Result<()>;
+pub fn only_v6(&self)->io::Result<bool>;
+pub fn take_error(&self)->io::Result<Option<io::Error>>;
+pub fn set_nonblocking(&self,nonblocking:bool)->io::Result<()>;
+}
+impl<'a>Iterator for Incoming<'a>{
+type Item=io::Result<TcpStream>;
+}
+impl FusedIterator for Incoming<'_>{}
+impl Iterator for IntoIncoming{
+type Item=io::Result<TcpStream>;
+}
+impl FusedIterator for IntoIncoming{}
+impl AsInner<net_imp::TcpListener>for TcpListener{}
+impl FromInner<net_imp::TcpListener>for TcpListener{}
+impl IntoInner<net_imp::TcpListener>for TcpListener{}
+impl fmt::Debug for TcpListener{}
+}
+mod udp {
+use crate::fmt;
+use crate::io::{self,ErrorKind};
+use crate::net::{Ipv4Addr,Ipv6Addr,SocketAddr,ToSocketAddrs};
+use crate::sys::{AsInner,FromInner,IntoInner,net as net_imp};
+use crate::time::Duration;
+pub struct UdpSocket(net_imp::UdpSocket);
+impl UdpSocket{
+pub fn bind<A:ToSocketAddrs>(addr:A)->io::Result<UdpSocket>;
+pub fn recv_from(&self,buf: &mut[u8])->io::Result<(usize,SocketAddr)>;
+pub fn peek_from(&self,buf: &mut[u8])->io::Result<(usize,SocketAddr)>;
+pub fn send_to<A:ToSocketAddrs>(&self,buf: &[u8],addr:A)->io::Result<usize>;
+pub fn peer_addr(&self)->io::Result<SocketAddr>;
+pub fn local_addr(&self)->io::Result<SocketAddr>;
+pub fn try_clone(&self)->io::Result<UdpSocket>;
+pub fn set_read_timeout(&self,dur:Option<Duration>)->io::Result<()>;
+pub fn set_write_timeout(&self,dur:Option<Duration>)->io::Result<()>;
+pub fn read_timeout(&self)->io::Result<Option<Duration>>;
+pub fn write_timeout(&self)->io::Result<Option<Duration>>;
+pub fn set_broadcast(&self,broadcast:bool)->io::Result<()>;
+pub fn broadcast(&self)->io::Result<bool>;
+pub fn set_multicast_loop_v4(&self,multicast_loop_v4:bool)->io::Result<()>;
+pub fn multicast_loop_v4(&self)->io::Result<bool>;
+pub fn set_multicast_ttl_v4(&self,multicast_ttl_v4:u32)->io::Result<()>;
+pub fn multicast_ttl_v4(&self)->io::Result<u32>;
+pub fn set_multicast_loop_v6(&self,multicast_loop_v6:bool)->io::Result<()>;
+pub fn multicast_loop_v6(&self)->io::Result<bool>;
+pub fn set_ttl(&self,ttl:u32)->io::Result<()>;
+pub fn ttl(&self)->io::Result<u32>;
+pub fn set_hop_limit_v6(&self,limit:u8)->io::Result<()>;
+pub fn hop_limit_v6(&self)->io::Result<u8>;
+pub fn set_multicast_hop_limit_v6(&self,limit:u8)->io::Result<()>;
+pub fn multicast_hop_limit_v6(&self)->io::Result<u8>;
+pub fn join_multicast_v4(&self,multiaddr: &Ipv4Addr,interface: &Ipv4Addr)->io::Result<()>;
+pub fn join_multicast_v6(&self,multiaddr: &Ipv6Addr,interface:u32)->io::Result<()>;
+pub fn leave_multicast_v4(&self,multiaddr: &Ipv4Addr,interface: &Ipv4Addr)->io::Result<()>;
+pub fn leave_multicast_v6(&self,multiaddr: &Ipv6Addr,interface:u32)->io::Result<()>;
+pub fn take_error(&self)->io::Result<Option<io::Error>>;
+pub fn connect<A:ToSocketAddrs>(&self,addr:A)->io::Result<()>;
+pub fn send(&self,buf: &[u8])->io::Result<usize>;
+pub fn recv(&self,buf: &mut[u8])->io::Result<usize>;
+pub fn peek(&self,buf: &mut[u8])->io::Result<usize>;
+pub fn set_nonblocking(&self,nonblocking:bool)->io::Result<()>;
+}
+impl AsInner<net_imp::UdpSocket>for UdpSocket{}
+impl FromInner<net_imp::UdpSocket>for UdpSocket{}
+impl IntoInner<net_imp::UdpSocket>for UdpSocket{}
+impl fmt::Debug for UdpSocket{}
+}
+pub enum Shutdown{Read,Write,Both,}
+}
+pub mod num {
+pub use core::num::Complex;
+pub use core::num::FloatErrorKind;
+pub use core::num::IntErrorKind;
+pub use core::num::NonZero;
+pub use core::num::Saturating;
+pub use core::num::Wrapping;
+pub use core::num::ZeroablePrimitive;
+pub use core::num::{FpCategory,ParseFloatError,ParseIntError,TryFromIntError};
+pub use core::num::{NonZeroI8,NonZeroI16,NonZeroI32,NonZeroI64,NonZeroI128,NonZeroIsize};
+pub use core::num::{NonZeroU8,NonZeroU16,NonZeroU32,NonZeroU64,NonZeroU128,NonZeroUsize};
+}
+pub mod os {
+pub mod raw {
+}
+pub mod fd {
+mod raw {
+use hermit_abi as libc;
+use moto_rt::libc;
+use super::owned::OwnedFd;
+use crate::alloc::Allocator;
+use crate::fs;
+use crate::io;
+use crate::macros::rustdoc_skip_body;
+use crate::os::hermit::io::OwnedFd;
+use crate::os::raw;
+use crate::os::unix::io::AsFd;
+use crate::os::unix::io::OwnedFd;
+use crate::os::wasi::io::OwnedFd;
+use crate::sys::{AsInner,FromInner,IntoInner};
+pub type RawFd=raw::c_int;
+pub type RawFd=i32;
+pub trait AsRawFd{
+fn as_raw_fd(&self)->RawFd;
+}
+pub trait FromRawFd{
+fn from_raw_fd(fd:RawFd)->Self;
+}
+pub trait IntoRawFd{
+fn into_raw_fd(self)->RawFd;
+}
+impl AsRawFd for RawFd{}
+impl IntoRawFd for RawFd{}
+impl FromRawFd for RawFd{}
+impl AsRawFd for fs::File{}
+impl FromRawFd for fs::File{}
+impl IntoRawFd for fs::File{}
+impl AsRawFd for io::Stdin{}
+impl AsRawFd for io::Stdout{}
+impl AsRawFd for io::Stderr{}
+impl<'a>AsRawFd for io::StdinLock<'a>{}
+impl<'a>AsRawFd for io::StdoutLock<'a>{}
+impl<'a>AsRawFd for io::StderrLock<'a>{}
+impl<T:AsRawFd>AsRawFd for crate::sync::Arc<T>{}
+impl<T:AsRawFd>AsRawFd for crate::rc::Rc<T>{}
+impl<T:AsRawFd+ ?Sized>AsRawFd for crate::rc::UniqueRc<T>{}
+impl<T:AsRawFd,A:Allocator>AsRawFd for Box<T,A>{}
+impl AsRawFd for io::PipeReader{}
+impl FromRawFd for io::PipeReader{}
+impl IntoRawFd for io::PipeReader{}
+impl AsRawFd for io::PipeWriter{}
+impl FromRawFd for io::PipeWriter{}
+impl IntoRawFd for io::PipeWriter{}
+}
+mod owned {
+use moto_rt::libc;
+use super::raw::{AsRawFd,FromRawFd,IntoRawFd,RawFd};
+use crate::alloc::Allocator;
+use crate::fs;
+use crate::macros::rustdoc_skip_body;
+use crate::marker::PhantomData;
+use crate::mem::ManuallyDrop;
+use crate::sys::cvt;
+use crate::sys::{AsInner,FromInner,IntoInner};
+use crate::{fmt,io};
+type ValidRawFd=core::num::niche_types::NotAllOnes<RawFd>;
+pub struct BorrowedFd<'fd>{}
+pub struct OwnedFd{}
+impl BorrowedFd<'_>{
+pub fn borrow_raw(fd:RawFd)->Self;
+pub fn to_view<T>(&self)-> &T where Self:AsRef<T>,;
+}
+impl OwnedFd{
+pub fn try_clone(&self)->io::Result<Self>;
+}
+impl BorrowedFd<'_>{
+pub fn try_clone_to_owned(&self)->io::Result<OwnedFd>;
+pub fn try_clone_to_owned(&self)->io::Result<OwnedFd>;
+pub fn try_clone_to_owned(&self)->io::Result<OwnedFd>;
+}
+impl AsRawFd for BorrowedFd<'_>{}
+impl AsRawFd for OwnedFd{}
+impl IntoRawFd for OwnedFd{}
+impl FromRawFd for OwnedFd{}
+impl fmt::Debug for BorrowedFd<'_>{}
+impl fmt::Debug for OwnedFd{}
+pub trait AsFd{
+fn as_fd(&self)->BorrowedFd<'_>;
+}
+impl<T:AsFd+ ?Sized>AsFd for&T{}
+impl<T:AsFd+ ?Sized>AsFd for&mut T{}
+impl AsFd for BorrowedFd<'_>{}
+impl AsFd for OwnedFd{}
+impl AsFd for fs::File{}
+impl From<fs::File>for OwnedFd{}
+impl From<OwnedFd>for fs::File{}
+impl AsFd for crate::net::TcpStream{}
+impl From<crate::net::TcpStream>for OwnedFd{}
+impl From<OwnedFd>for crate::net::TcpStream{}
+impl AsFd for crate::net::TcpListener{}
+impl From<crate::net::TcpListener>for OwnedFd{}
+impl From<OwnedFd>for crate::net::TcpListener{}
+impl AsFd for crate::net::UdpSocket{}
+impl From<crate::net::UdpSocket>for OwnedFd{}
+impl From<OwnedFd>for crate::net::UdpSocket{}
+impl<T:AsFd+ ?Sized>AsFd for crate::sync::Arc<T>{}
+impl<T:AsFd+ ?Sized>AsFd for crate::rc::Rc<T>{}
+impl<T:AsFd+ ?Sized>AsFd for crate::rc::UniqueRc<T>{}
+impl<T:AsFd+ ?Sized,A:Allocator>AsFd for Box<T,A>{}
+impl AsFd for io::Stdin{}
+impl<'a>AsFd for io::StdinLock<'a>{}
+impl AsFd for io::Stdout{}
+impl<'a>AsFd for io::StdoutLock<'a>{}
+impl AsFd for io::Stderr{}
+impl<'a>AsFd for io::StderrLock<'a>{}
+impl AsFd for io::PipeReader{}
+impl From<io::PipeReader>for OwnedFd{}
+impl AsFd for io::PipeWriter{}
+impl From<io::PipeWriter>for OwnedFd{}
+impl From<OwnedFd>for io::PipeReader{}
+impl From<OwnedFd>for io::PipeWriter{}
+}
+mod net {
+use crate::os::fd::owned::OwnedFd;
+use crate::os::fd::raw::{AsRawFd,FromRawFd,IntoRawFd,RawFd};
+use crate::sys::{AsInner,FromInner,IntoInner};
+use crate::{net,sys};
+}
+mod stdio {
+use super::BorrowedFd;
+pub const STDIN:BorrowedFd<'static> =unsafe{BorrowedFd::borrow_raw(0)};
+pub const STDOUT:BorrowedFd<'static> =unsafe{BorrowedFd::borrow_raw(1)};
+pub const STDERR:BorrowedFd<'static> =unsafe{BorrowedFd::borrow_raw(2)};
+}
+pub use owned::*;
+pub use raw::*;
+pub use stdio::*;
+}
+mod net {
+mod linux_ext {
+mod addr {
+use crate::os::unix::net::SocketAddr;
+pub trait SocketAddrExt{
+fn from_abstract_name<N>(name:N)->crate::io::Result<SocketAddr>where N:AsRef<[u8]>;
+fn as_abstract_name(&self)->Option<&[u8]>;
+}
+}
+mod socket {
+use crate::io;
+use crate::macros::rustdoc_skip_body;
+use crate::os::unix::net;
+use crate::sys::AsInner;
+pub trait UnixSocketExt{
+fn passcred(&self)->io::Result<bool>;
+fn set_passcred(&self,passcred:bool)->io::Result<()>;
+}
+impl UnixSocketExt for net::UnixDatagram{}
+impl UnixSocketExt for net::UnixStream{}
+}
+mod tcp {
+use crate::macros::rustdoc_skip_body;
+use crate::sys::AsInner;
+use crate::time::Duration;
+use crate::{io,net};
+pub trait TcpStreamExt{
+fn set_quickack(&self,quickack:bool)->io::Result<()>;
+fn quickack(&self)->io::Result<bool>;
+fn set_deferaccept(&self,accept:Duration)->io::Result<()>;
+fn deferaccept(&self)->io::Result<Duration>;
+}
+impl TcpStreamExt for net::TcpStream{}
+}
+}
+}
+pub mod android {
+pub mod fs {
+use crate::fs::Metadata;
+use crate::os::android::raw;
+use crate::sys::AsInner;
+pub trait MetadataExt{
+fn as_raw_stat(&self)-> &raw::stat;
+fn st_dev(&self)->u64;
+fn st_ino(&self)->u64;
+fn st_mode(&self)->u32;
+fn st_nlink(&self)->u64;
+fn st_uid(&self)->u32;
+fn st_gid(&self)->u32;
+fn st_rdev(&self)->u64;
+fn st_size(&self)->u64;
+fn st_atime(&self)->i64;
+fn st_atime_nsec(&self)->i64;
+fn st_mtime(&self)->i64;
+fn st_mtime_nsec(&self)->i64;
+fn st_ctime(&self)->i64;
+fn st_ctime_nsec(&self)->i64;
+fn st_blksize(&self)->u64;
+fn st_blocks(&self)->u64;
+}
+impl MetadataExt for Metadata{}
+}
+pub mod net {
+pub use crate::os::net::linux_ext::addr::SocketAddrExt;
+pub use crate::os::net::linux_ext::socket::UnixSocketExt;
+pub use crate::os::net::linux_ext::tcp::TcpStreamExt;
+}
+pub mod raw {
+use crate::os::raw::c_long;
+pub type pthread_t=c_long;
+pub use self::arch::{blkcnt_t,blksize_t,dev_t,ino_t,mode_t,nlink_t,off_t,stat,time_t};
+}
+}
+pub mod emscripten {
+pub mod fs {
+use crate::fs::Metadata;
+use crate::os::emscripten::raw;
+use crate::sys::AsInner;
+pub trait MetadataExt{
+fn as_raw_stat(&self)-> &raw::stat;
+fn st_dev(&self)->u64;
+fn st_ino(&self)->u64;
+fn st_mode(&self)->u32;
+fn st_nlink(&self)->u64;
+fn st_uid(&self)->u32;
+fn st_gid(&self)->u32;
+fn st_rdev(&self)->u64;
+fn st_size(&self)->u64;
+fn st_atime(&self)->i64;
+fn st_atime_nsec(&self)->i64;
+fn st_mtime(&self)->i64;
+fn st_mtime_nsec(&self)->i64;
+fn st_ctime(&self)->i64;
+fn st_ctime_nsec(&self)->i64;
+fn st_blksize(&self)->u64;
+fn st_blocks(&self)->u64;
+}
+impl MetadataExt for Metadata{}
+}
+pub mod raw {
+use crate::os::raw::{c_long,c_short,c_uint,c_ulong};
+pub type dev_t=u64;
+pub type mode_t=u32;
+pub type pthread_t=c_ulong;
+pub type blkcnt_t=u64;
+pub type blksize_t=u64;
+pub type ino_t=u64;
+pub type nlink_t=u64;
+pub type off_t=u64;
+pub type time_t=c_long;
+pub struct stat{pub st_dev:u64,pub __pad1:c_short,pub __st_ino:u32,pub st_mode:u32,pub st_nlink:u32,pub st_uid:u32,pub st_gid:u32,pub st_rdev:u64,pub __pad2:c_uint,pub st_size:i64,pub st_blksize:i32,pub st_blocks:i64,pub st_atime:time_t,pub st_atime_nsec:c_long,pub st_mtime:time_t,pub st_mtime_nsec:c_long,pub st_ctime:time_t,pub st_ctime_nsec:c_long,pub st_ino:u64,}
+}
+}
+pub mod fortanix_sgx {
+pub mod usercalls {
+pub use crate::sys::abi::usercalls::*;
+pub mod alloc {
+pub use crate::sys::abi::usercalls::alloc::*;
+}
+pub mod raw {
+pub use crate::sys::abi::usercalls::raw::{ByteBuffer,Cancel,EV_RETURNQ_NOT_EMPTY,EV_UNPARK,EV_USERCALLQ_NOT_FULL,Error,FD_STDERR,FD_STDIN,FD_STDOUT,Fd,FifoDescriptor,RESULT_SUCCESS,Register,RegisterArgument,Result,Return,ReturnValue,Tcs,USERCALL_USER_DEFINED,Usercall,Usercalls as UsercallNrs,WAIT_INDEFINITE,WAIT_NO,accept_stream,alloc,async_queues,bind_stream,close,connect_stream,do_usercall,exit,flush,free,insecure_time,launch_thread,read,read_alloc,send,wait,write,};
+}
+}
+pub mod mem {
+pub use crate::sys::abi::mem::*;
+}
+pub mod ffi {
+mod os_str {
+}
+pub use self::os_str::{OsStrExt,OsStringExt};
+}
+pub mod io {
+use crate::net;
+pub use crate::sys::abi::usercalls::raw::Fd as RawFd;
+use crate::sys::{self,AsInner,FromInner,IntoInner,TryIntoInner};
+pub trait AsRawFd{
+fn as_raw_fd(&self)->RawFd;
+}
+pub trait FromRawFd{
+type Metadata:Default;
+fn from_raw_fd(fd:RawFd,metadata:Self::Metadata)->Self;
+}
+pub trait TryIntoRawFd:Sized{
+fn try_into_raw_fd(self)->Result<RawFd,Self>;
+}
+impl AsRawFd for net::TcpStream{}
+impl AsRawFd for net::TcpListener{}
+pub struct TcpStreamMetadata{pub local_addr:Option<String>,pub peer_addr:Option<String>,}
+impl FromRawFd for net::TcpStream{
+type Metadata=TcpStreamMetadata;
+}
+pub struct TcpListenerMetadata{pub local_addr:Option<String>,}
+impl FromRawFd for net::TcpListener{
+type Metadata=TcpListenerMetadata;
+}
+impl TryIntoRawFd for net::TcpStream{}
+impl TryIntoRawFd for net::TcpListener{}
+}
+pub mod thread {
+pub use crate::sys::abi::thread::current;
+}
+}
+pub mod ios {
+pub mod fs {
+pub use crate::os::darwin::fs::FileTimesExt;
+pub use crate::os::darwin::fs::MetadataExt;
+}
+pub mod raw {
+pub use crate::os::darwin::raw::*;
+}
+}
+pub mod macos {
+pub mod fs {
+pub use crate::os::darwin::fs::FileTimesExt;
+pub use crate::os::darwin::fs::MetadataExt;
+}
+pub mod raw {
+pub use crate::os::darwin::raw::*;
+}
+}
+}
+pub mod panic {
+use crate::any::Any;
+use crate::sync::atomic::{Atomic,AtomicU8,Ordering};
+use crate::sync::{Condvar,Mutex,RwLock};
+use crate::thread::Result;
+use crate::{collections,fmt,panicking};
+pub type PanicInfo<'a> =PanicHookInfo<'a>;
+pub struct PanicHookInfo<'a>{}
+impl<'a>PanicHookInfo<'a>{
+pub fn payload(&self)-> &(dyn Any+Send);
+pub fn payload_as_str(&self)->Option<&str>;
+pub fn location(&self)->Option<&'static Location<'static>>;
+pub fn can_unwind(&self)->bool;
+pub fn force_no_backtrace(&self)->bool;
+}
+impl fmt::Display for PanicHookInfo<'_>{}
+pub use core::panic::Location;
+pub use core::panic::panic_2021;
+pub use core::panic::{AssertUnwindSafe,RefUnwindSafe,UnwindSafe};
+pub use crate::panicking::update_hook;
+pub use crate::panicking::{set_hook,take_hook};
+pub fn panic_any<M:'static+Any+Send>(msg:M)-> !;
+pub use core::panic::abort_on_unwind;
+pub fn catch_unwind<F:FnOnce()->R+UnwindSafe,R>(f:F)->Result<R>;
+pub fn resume_unwind(payload:Box<dyn Any+Send>)-> !;
+pub fn always_abort();
+pub enum BacktraceStyle{Short,Full,Off,}
+pub fn set_backtrace_style(style:BacktraceStyle);
+pub fn get_backtrace_style()->Option<BacktraceStyle>;
+}
+pub mod pat {
+pub use core::pattern_type;
+}
+pub mod path {
+use core::clone::CloneToUninit;
+use crate::alloc::Allocator;
+use crate::borrow::{Borrow,Cow};
+use crate::collections::TryReserveError;
+use crate::error::Error;
+use crate::ffi::{OsStr,OsString,os_str};
+use crate::hash::{Hash,Hasher};
+use crate::iter::FusedIterator;
+use crate::ops::{self,Deref};
+use crate::rc::Rc;
+use crate::str::FromStr;
+use crate::sync::Arc;
+use crate::sys::path::{HAS_PREFIXES,is_sep_byte,is_verbatim_sep,parse_prefix};
+use crate::{cmp,fmt,fs,io,sys};
+pub enum Prefix<'a>{Verbatim(&'a OsStr),VerbatimUNC(&'a OsStr,&'a OsStr,),VerbatimDisk(u8),DeviceNS(&'a OsStr),UNC(&'a OsStr,&'a OsStr,),Disk(u8),}
+impl<'a>Prefix<'a>{
+pub fn is_verbatim(&self)->bool;
+}
+pub fn is_separator(c:char)->bool;
+pub const SEPARATORS: &[char];
+pub const SEPARATORS_STR: &[&str];
+pub const MAIN_SEPARATOR:char;
+pub const MAIN_SEPARATOR_STR: &str;
+enum State{Prefix=0,StartDir=1,Body=2,Done=3,}
+pub struct PrefixComponent<'a>{}
+impl<'a>PrefixComponent<'a>{
+pub fn kind(&self)->Prefix<'a>;
+pub fn as_os_str(&self)-> &'a OsStr;
+}
+impl<'a>PartialEq for PrefixComponent<'a>{}
+impl<'a>PartialOrd for PrefixComponent<'a>{}
+impl Ord for PrefixComponent<'_>{}
+impl Hash for PrefixComponent<'_>{}
+pub enum Component<'a>{Prefix(PrefixComponent<'a>),RootDir,CurDir,ParentDir,Normal(&'a OsStr),}
+impl<'a>Component<'a>{
+pub fn as_os_str(self)-> &'a OsStr;
+}
+impl AsRef<OsStr>for Component<'_>{}
+impl AsRef<Path>for Component<'_>{}
+pub struct Components<'a>{}
+pub struct Iter<'a>{}
+impl fmt::Debug for Components<'_>{}
+impl<'a>Components<'a>{
+pub fn as_path(&self)-> &'a Path;
+}
+impl AsRef<Path>for Components<'_>{}
+impl AsRef<OsStr>for Components<'_>{}
+impl fmt::Debug for Iter<'_>{}
+impl<'a>Iter<'a>{
+pub fn as_path(&self)-> &'a Path;
+}
+impl AsRef<Path>for Iter<'_>{}
+impl AsRef<OsStr>for Iter<'_>{}
+impl<'a>Iterator for Iter<'a>{
+type Item= &'a OsStr;
+}
+impl<'a>DoubleEndedIterator for Iter<'a>{}
+impl FusedIterator for Iter<'_>{}
+impl<'a>Iterator for Components<'a>{
+type Item=Component<'a>;
+}
+impl<'a>DoubleEndedIterator for Components<'a>{}
+impl FusedIterator for Components<'_>{}
+impl<'a>PartialEq for Components<'a>{}
+impl Eq for Components<'_>{}
+impl<'a>PartialOrd for Components<'a>{}
+impl Ord for Components<'_>{}
+pub struct Ancestors<'a>{}
+impl<'a>Iterator for Ancestors<'a>{
+type Item= &'a Path;
+}
+impl FusedIterator for Ancestors<'_>{}
+pub struct PathBuf{}
+impl PathBuf{
+pub fn new()->PathBuf;
+pub fn with_capacity(capacity:usize)->PathBuf;
+pub fn as_path(&self)-> &Path;
+pub fn leak<'a>(self)-> &'a mut Path;
+pub fn push<P:AsRef<Path>>(&mut self,path:P);
+pub fn pop(&mut self)->bool;
+pub fn set_trailing_sep(&mut self,trailing_sep:bool);
+pub fn push_trailing_sep(&mut self);
+pub fn pop_trailing_sep(&mut self);
+pub fn set_file_name<S:AsRef<OsStr>>(&mut self,file_name:S);
+pub fn set_extension<S:AsRef<OsStr>>(&mut self,extension:S)->bool;
+pub fn add_extension<S:AsRef<OsStr>>(&mut self,extension:S)->bool;
+pub fn as_mut_os_string(&mut self)-> &mut OsString;
+pub fn into_os_string(self)->OsString;
+pub fn into_string(self)->Result<String,PathBuf>;
+pub fn into_boxed_path(self)->Box<Path>;
+pub fn capacity(&self)->usize;
+pub fn clear(&mut self);
+pub fn reserve(&mut self,additional:usize);
+pub fn try_reserve(&mut self,additional:usize)->Result<(),TryReserveError>;
+pub fn reserve_exact(&mut self,additional:usize);
+pub fn try_reserve_exact(&mut self,additional:usize)->Result<(),TryReserveError>;
+pub fn shrink_to_fit(&mut self);
+pub fn shrink_to(&mut self,min_capacity:usize);
+}
+impl Clone for PathBuf{}
+impl From<&Path>for Box<Path>{}
+impl From<&mut Path>for Box<Path>{}
+impl From<Cow<'_,Path>>for Box<Path>{}
+impl From<Box<Path>>for PathBuf{}
+impl From<PathBuf>for Box<Path>{}
+impl<A:Allocator+Clone>Clone for Box<Path,A>{}
+impl<T: ?Sized+AsRef<OsStr>>From<&T>for PathBuf{}
+impl From<OsString>for PathBuf{}
+impl From<PathBuf>for OsString{}
+impl From<String>for PathBuf{}
+impl FromStr for PathBuf{
+type Err= !;
+}
+impl<P:AsRef<Path>>FromIterator<P>for PathBuf{}
+impl<P:AsRef<Path>>Extend<P>for PathBuf{}
+impl fmt::Debug for PathBuf{}
+impl ops::Deref for PathBuf{
+type Target=Path;
+}
+impl ops::DerefMut for PathBuf{}
+impl Borrow<Path>for PathBuf{}
+impl Default for PathBuf{}
+impl<'a>From<&'a Path>for Cow<'a,Path>{}
+impl<'a>From<PathBuf>for Cow<'a,Path>{}
+impl<'a>From<&'a PathBuf>for Cow<'a,Path>{}
+impl<'a>From<Cow<'a,Path>>for PathBuf{}
+impl From<PathBuf>for Arc<Path>{}
+impl From<&Path>for Arc<Path>{}
+impl From<&mut Path>for Arc<Path>{}
+impl From<PathBuf>for Rc<Path>{}
+impl From<&Path>for Rc<Path>{}
+impl From<&mut Path>for Rc<Path>{}
+impl ToOwned for Path{
+type Owned=PathBuf;
+}
+impl PartialEq for PathBuf{}
+impl cmp::PartialEq<str>for PathBuf{}
+impl cmp::PartialEq<PathBuf>for str{}
+impl cmp::PartialEq<String>for PathBuf{}
+impl cmp::PartialEq<PathBuf>for String{}
+impl Hash for PathBuf{}
+impl Eq for PathBuf{}
+impl PartialOrd for PathBuf{}
+impl Ord for PathBuf{}
+impl AsRef<OsStr>for PathBuf{}
+pub struct Path{}
+pub struct StripPrefixError(());
+pub struct NormalizeError;
+impl Path{
+pub fn new<S:AsRef<OsStr> + ?Sized>(s: &S)-> &Path;
+pub fn as_os_str(&self)-> &OsStr;
+pub fn as_mut_os_str(&mut self)-> &mut OsStr;
+pub fn to_str(&self)->Option<&str>;
+pub fn to_string_lossy(&self)->Cow<'_,str>;
+pub fn to_path_buf(&self)->PathBuf;
+pub fn is_absolute(&self)->bool;
+pub fn is_relative(&self)->bool;
+pub fn has_root(&self)->bool;
+pub fn parent(&self)->Option<&Path>;
+pub fn ancestors(&self)->Ancestors<'_>;
+pub fn file_name(&self)->Option<&OsStr>;
+pub fn strip_prefix<P>(&self,base:P)->Result<&Path,StripPrefixError>where P:AsRef<Path>,;
+pub fn trim_prefix<P>(&self,base:P)-> &Path where P:AsRef<Path>,;
+pub fn starts_with<P:AsRef<Path>>(&self,base:P)->bool;
+pub fn ends_with<P:AsRef<Path>>(&self,child:P)->bool;
+pub fn is_empty(&self)->bool;
+pub fn file_stem(&self)->Option<&OsStr>;
+pub fn file_prefix(&self)->Option<&OsStr>;
+pub fn extension(&self)->Option<&OsStr>;
+pub fn has_trailing_sep(&self)->bool;
+pub fn with_trailing_sep(&self)->Cow<'_,Path>;
+pub fn trim_trailing_sep(&self)-> &Path;
+pub fn join<P:AsRef<Path>>(&self,path:P)->PathBuf;
+pub fn with_file_name<S:AsRef<OsStr>>(&self,file_name:S)->PathBuf;
+pub fn with_extension<S:AsRef<OsStr>>(&self,extension:S)->PathBuf;
+pub fn with_added_extension<S:AsRef<OsStr>>(&self,extension:S)->PathBuf;
+pub fn components(&self)->Components<'_>;
+pub fn iter(&self)->Iter<'_>;
+pub fn display(&self)->Display<'_>;
+pub fn as_path(&self)-> &Path;
+pub fn metadata(&self)->io::Result<fs::Metadata>;
+pub fn symlink_metadata(&self)->io::Result<fs::Metadata>;
+pub fn canonicalize(&self)->io::Result<PathBuf>;
+pub fn absolute(&self)->io::Result<PathBuf>;
+pub fn normalize_lexically(&self)->Result<PathBuf,NormalizeError>;
+pub fn read_link(&self)->io::Result<PathBuf>;
+pub fn read_dir(&self)->io::Result<fs::ReadDir>;
+pub fn exists(&self)->bool;
+pub fn try_exists(&self)->io::Result<bool>;
+pub fn is_file(&self)->bool;
+pub fn is_dir(&self)->bool;
+pub fn is_symlink(&self)->bool;
+pub fn into_path_buf(self:Box<Self>)->PathBuf;
+}
+impl AsRef<OsStr>for Path{}
+impl fmt::Debug for Path{}
+pub struct Display<'a>{}
+impl fmt::Debug for Display<'_>{}
+impl fmt::Display for Display<'_>{}
+impl PartialEq for Path{}
+impl cmp::PartialEq<str>for Path{}
+impl cmp::PartialEq<Path>for str{}
+impl cmp::PartialEq<String>for Path{}
+impl cmp::PartialEq<Path>for String{}
+impl Hash for Path{}
+impl Eq for Path{}
+impl PartialOrd for Path{}
+impl Ord for Path{}
+impl AsRef<Path>for Path{}
+impl AsRef<Path>for OsStr{}
+impl AsRef<Path>for Cow<'_,OsStr>{}
+impl AsRef<Path>for OsString{}
+impl AsRef<Path>for str{}
+impl AsRef<Path>for String{}
+impl AsRef<Path>for PathBuf{}
+impl<'a>IntoIterator for&'a PathBuf{
+type Item= &'a OsStr;
+type IntoIter=Iter<'a>;
+}
+impl<'a>IntoIterator for&'a Path{
+type Item= &'a OsStr;
+type IntoIter=Iter<'a>;
+}
+impl fmt::Display for StripPrefixError{}
+impl Error for StripPrefixError{}
+impl fmt::Display for NormalizeError{}
+impl Error for NormalizeError{}
+pub fn absolute<P:AsRef<Path>>(path:P)->io::Result<PathBuf>;
+}
+pub mod process {
+use crate::ffi::OsStr;
+use crate::io::prelude::*;
+use crate::io::{self,BorrowedCursor,IoSlice,IoSliceMut};
+use crate::num::NonZero;
+use crate::path::Path;
+use crate::sys::{AsInner,AsInnerMut,FromInner,IntoInner,process as imp};
+use crate::{fmt,format_args_nl,fs,str};
+pub struct Child{pub stdin:Option<ChildStdin>,pub stdout:Option<ChildStdout>,pub stderr:Option<ChildStderr>,}
+impl AsInner<imp::Process>for Child{}
+impl FromInner<(imp::Process,StdioPipes)>for Child{}
+impl IntoInner<imp::Process>for Child{}
+impl fmt::Debug for Child{}
+struct StdioPipes{pub stdin:Option<imp::ChildPipe>,pub stdout:Option<imp::ChildPipe>,pub stderr:Option<imp::ChildPipe>,}
+pub struct ChildStdin{}
+impl Write for ChildStdin{}
+impl Write for&ChildStdin{}
+impl AsInner<imp::ChildPipe>for ChildStdin{}
+impl IntoInner<imp::ChildPipe>for ChildStdin{}
+impl FromInner<imp::ChildPipe>for ChildStdin{}
+impl fmt::Debug for ChildStdin{}
+pub struct ChildStdout{}
+impl Read for ChildStdout{}
+impl AsInner<imp::ChildPipe>for ChildStdout{}
+impl IntoInner<imp::ChildPipe>for ChildStdout{}
+impl FromInner<imp::ChildPipe>for ChildStdout{}
+impl fmt::Debug for ChildStdout{}
+pub struct ChildStderr{}
+impl Read for ChildStderr{}
+impl AsInner<imp::ChildPipe>for ChildStderr{}
+impl IntoInner<imp::ChildPipe>for ChildStderr{}
+impl FromInner<imp::ChildPipe>for ChildStderr{}
+impl fmt::Debug for ChildStderr{}
+pub struct Command{}
+impl Command{
+pub fn new<S:AsRef<OsStr>>(program:S)->Command;
+pub fn arg<S:AsRef<OsStr>>(&mut self,arg:S)-> &mut Command;
+pub fn args<I,S>(&mut self,args:I)-> &mut Command where I:IntoIterator<Item=S>,S:AsRef<OsStr>,;
+pub fn env<K,V>(&mut self,key:K,val:V)-> &mut Command where K:AsRef<OsStr>,V:AsRef<OsStr>,;
+pub fn envs<I,K,V>(&mut self,vars:I)-> &mut Command where I:IntoIterator<Item=(K,V)>,K:AsRef<OsStr>,V:AsRef<OsStr>,;
+pub fn env_remove<K:AsRef<OsStr>>(&mut self,key:K)-> &mut Command;
+pub fn env_clear(&mut self)-> &mut Command;
+pub fn current_dir<P:AsRef<Path>>(&mut self,dir:P)-> &mut Command;
+pub fn stdin<T:Into<Stdio>>(&mut self,cfg:T)-> &mut Command;
+pub fn stdout<T:Into<Stdio>>(&mut self,cfg:T)-> &mut Command;
+pub fn stderr<T:Into<Stdio>>(&mut self,cfg:T)-> &mut Command;
+pub fn spawn(&mut self)->io::Result<Child>;
+pub fn output(&mut self)->io::Result<Output>;
+pub fn status(&mut self)->io::Result<ExitStatus>;
+pub fn get_program(&self)-> &OsStr;
+pub fn get_args(&self)->CommandArgs<'_>;
+pub fn get_envs(&self)->CommandEnvs<'_>;
+pub fn get_resolved_envs(&self)->CommandResolvedEnvs;
+pub fn get_current_dir(&self)->Option<&Path>;
+pub fn get_env_clear(&self)->bool;
+}
+impl fmt::Debug for Command{}
+impl AsInner<imp::Command>for Command{}
+impl AsInnerMut<imp::Command>for Command{}
+pub struct CommandArgs<'a>{}
+impl<'a>Iterator for CommandArgs<'a>{
+type Item= &'a OsStr;
+}
+impl<'a>ExactSizeIterator for CommandArgs<'a>{}
+pub struct CommandEnvs<'a>{}
+impl<'a>Iterator for CommandEnvs<'a>{
+type Item=(&'a OsStr,Option<&'a OsStr>);
+}
+impl<'a>ExactSizeIterator for CommandEnvs<'a>{}
+impl<'a>fmt::Debug for CommandEnvs<'a>{}
+pub use imp::CommandResolvedEnvs;
+pub struct Output{pub status:ExitStatus,pub stdout:Vec<u8>,pub stderr:Vec<u8>,}
+impl Output{
+pub fn exit_ok(self)->Result<Self,ExitStatusError>;
+}
+impl fmt::Debug for Output{}
+pub struct Stdio(imp::Stdio);
+impl Stdio{
+pub fn piped()->Stdio;
+pub fn inherit()->Stdio;
+pub fn null()->Stdio;
+pub fn makes_pipe(&self)->bool;
+}
+impl FromInner<imp::Stdio>for Stdio{}
+impl fmt::Debug for Stdio{}
+impl From<ChildStdin>for Stdio{}
+impl From<ChildStdout>for Stdio{}
+impl From<ChildStderr>for Stdio{}
+impl From<fs::File>for Stdio{}
+impl From<io::Stdout>for Stdio{}
+impl From<io::Stderr>for Stdio{}
+impl From<io::PipeWriter>for Stdio{}
+impl From<io::PipeReader>for Stdio{}
+pub struct ExitStatus(imp::ExitStatus);
+impl Default for ExitStatus{}
+impl ExitStatus{
+pub fn exit_ok(&self)->Result<(),ExitStatusError>;
+pub fn success(&self)->bool;
+pub fn code(&self)->Option<i32>;
+}
+impl AsInner<imp::ExitStatus>for ExitStatus{}
+impl FromInner<imp::ExitStatus>for ExitStatus{}
+impl fmt::Display for ExitStatus{}
+pub struct ExitStatusError(imp::ExitStatusError);
+impl ExitStatusError{
+pub fn code(&self)->Option<i32>;
+pub fn code_nonzero(&self)->Option<NonZero<i32>>;
+pub fn into_status(&self)->ExitStatus;
+}
+impl From<ExitStatusError>for ExitStatus{}
+impl fmt::Display for ExitStatusError{}
+impl crate::error::Error for ExitStatusError{}
+pub struct ExitCode(imp::ExitCode);
+impl ExitCode{
+pub const SUCCESS:ExitCode;
+pub const FAILURE:ExitCode;
+pub fn exit_process(self)-> !;
+}
+impl ExitCode{
+pub fn to_i32(self)->i32;
+}
+impl Default for ExitCode{}
+impl From<u8>for ExitCode{}
+impl AsInner<imp::ExitCode>for ExitCode{}
+impl FromInner<imp::ExitCode>for ExitCode{}
+impl Child{
+pub fn kill(&mut self)->io::Result<()>;
+pub fn id(&self)->u32;
+pub fn wait(&mut self)->io::Result<ExitStatus>;
+pub fn try_wait(&mut self)->io::Result<Option<ExitStatus>>;
+pub fn wait_with_output(mut self)->io::Result<Output>;
+}
+pub fn exit(code:i32)-> !;
+pub fn abort()-> !;
+pub use core::process::crash;
+pub use core::process::resumable_breakpoint;
+pub fn id()->u32;
+pub trait Termination{
+fn report(self)->ExitCode;
+}
+impl Termination for(){}
+impl Termination for!{}
+impl Termination for ExitCode{}
+impl<T:Termination,E:fmt::Debug>Termination for Result<T,E>{}
+}
+pub mod random {
+pub use core::random::*;
+use crate::sys::random as sys;
+pub struct SystemRng;
+impl Rng for SystemRng{}
+pub fn random<T>(dist:impl Distribution<T>)->T;
+}
+pub mod sync {
+pub use core::sync::SyncView;
+pub use core::sync::atomic;
+pub use alloc_crate::sync::UniqueArc;
+pub use alloc_crate::sync::{Arc,Weak};
+pub mod mpmc {
+mod array {
+use super::context::Context;
+use super::error::*;
+use super::select::{Operation,Selected,Token};
+use super::utils::{Backoff,CachePadded};
+use super::waker::SyncWaker;
+use crate::cell::UnsafeCell;
+use crate::mem::MaybeUninit;
+use crate::ptr;
+use crate::sync::atomic::{self,Atomic,AtomicUsize,Ordering};
+use crate::time::Instant;
+struct Slot<T>{}
+struct ArrayToken{}
+impl Default for ArrayToken{}
+struct Channel<T>{}
+}
+mod context {
+use super::select::Selected;
+use super::waker::current_thread_id;
+use crate::cell::Cell;
+use crate::ptr;
+use crate::sync::Arc;
+use crate::sync::atomic::{Atomic,AtomicPtr,AtomicUsize,Ordering};
+use crate::thread::{self,Thread};
+use crate::time::Instant;
+struct Context{}
+struct Inner{}
+}
+mod counter {
+use crate::sync::atomic::{Atomic,AtomicBool,AtomicUsize,Ordering};
+use crate::{ops,process};
+struct Counter<C>{}
+struct Sender<C>{}
+impl<C>ops::Deref for Sender<C>{
+type Target=C;
+}
+impl<C>PartialEq for Sender<C>{}
+struct Receiver<C>{}
+impl<C>ops::Deref for Receiver<C>{
+type Target=C;
+}
+impl<C>PartialEq for Receiver<C>{}
+}
+mod error {
+pub use crate::sync::mpsc::{RecvError,RecvTimeoutError,SendError,TryRecvError,TrySendError};
+use crate::{error,fmt};
+pub enum SendTimeoutError<T>{Timeout(T),Disconnected(T),}
+impl<T>fmt::Debug for SendTimeoutError<T>{}
+impl<T>fmt::Display for SendTimeoutError<T>{}
+impl<T>error::Error for SendTimeoutError<T>{}
+impl<T>From<SendError<T>>for SendTimeoutError<T>{}
+}
+mod list {
+use super::context::Context;
+use super::error::*;
+use super::select::{Operation,Selected,Token};
+use super::utils::{Backoff,CachePadded};
+use super::waker::SyncWaker;
+use crate::cell::UnsafeCell;
+use crate::marker::PhantomData;
+use crate::mem::MaybeUninit;
+use crate::ptr;
+use crate::sync::atomic::{self,Atomic,AtomicPtr,AtomicUsize,Ordering};
+use crate::time::Instant;
+struct Slot<T>{}
+struct Block<T>{}
+struct Position<T>{}
+struct ListToken{}
+impl Default for ListToken{}
+struct Channel<T>{}
+}
+mod select {
+struct Token{}
+struct Operation(usize);
+enum Selected{Waiting,Aborted,Disconnected,Operation(Operation),}
+impl From<usize>for Selected{}
+impl Into<usize>for Selected{}
+}
+mod utils {
+use crate::cell::Cell;
+use crate::ops::{Deref,DerefMut};
+struct CachePadded<T>{}
+impl<T>Deref for CachePadded<T>{
+type Target=T;
+}
+impl<T>DerefMut for CachePadded<T>{}
+struct Backoff{}
+}
+mod waker {
+use super::context::Context;
+use super::select::{Operation,Selected};
+use crate::ptr;
+use crate::sync::Mutex;
+use crate::sync::atomic::{Atomic,AtomicBool,Ordering};
+struct Entry{}
+struct Waker{}
+struct SyncWaker{}
+}
+mod zero {
+use super::context::Context;
+use super::error::*;
+use super::select::{Operation,Selected,Token};
+use super::utils::Backoff;
+use super::waker::Waker;
+use crate::cell::UnsafeCell;
+use crate::marker::PhantomData;
+use crate::sync::Mutex;
+use crate::sync::atomic::{Atomic,AtomicBool,Ordering};
+use crate::time::Instant;
+use crate::{fmt,ptr};
+struct ZeroToken(*mut());
+impl Default for ZeroToken{}
+impl fmt::Debug for ZeroToken{}
+struct Packet<T>{}
+struct Inner{}
+struct Channel<T>{}
+}
+pub use error::*;
+use crate::fmt;
+use crate::panic::{RefUnwindSafe,UnwindSafe};
+use crate::time::{Duration,Instant};
+pub fn channel<T>()->(Sender<T>,Receiver<T>);
+pub fn sync_channel<T>(cap:usize)->(Sender<T>,Receiver<T>);
+pub struct Sender<T>{}
+enum SenderFlavor<T>{Array(counter::Sender<array::Channel<T>>),List(counter::Sender<list::Channel<T>>),Zero(counter::Sender<zero::Channel<T>>),}
+impl<T>Sender<T>{
+pub fn try_send(&self,msg:T)->Result<(),TrySendError<T>>;
+pub fn send(&self,msg:T)->Result<(),SendError<T>>;
+}
+impl<T>Sender<T>{
+pub fn send_timeout(&self,msg:T,timeout:Duration)->Result<(),SendTimeoutError<T>>;
+pub fn send_deadline(&self,msg:T,deadline:Instant)->Result<(),SendTimeoutError<T>>;
+pub fn is_empty(&self)->bool;
+pub fn is_full(&self)->bool;
+pub fn len(&self)->usize;
+pub fn capacity(&self)->Option<usize>;
+pub fn same_channel(&self,other: &Sender<T>)->bool;
+pub fn is_disconnected(&self)->bool;
+}
+impl<T>Clone for Sender<T>{}
+impl<T>fmt::Debug for Sender<T>{}
+pub struct Receiver<T>{}
+pub struct Iter<'a,T:'a>{}
+pub struct TryIter<'a,T:'a>{}
+pub struct IntoIter<T>{}
+impl<'a,T>Iterator for Iter<'a,T>{
+type Item=T;
+}
+impl<'a,T>Iterator for TryIter<'a,T>{
+type Item=T;
+}
+impl<'a,T>IntoIterator for&'a Receiver<T>{
+type Item=T;
+type IntoIter=Iter<'a,T>;
+}
+impl<T>Iterator for IntoIter<T>{
+type Item=T;
+}
+impl<T>IntoIterator for Receiver<T>{
+type Item=T;
+type IntoIter=IntoIter<T>;
+}
+enum ReceiverFlavor<T>{Array(counter::Receiver<array::Channel<T>>),List(counter::Receiver<list::Channel<T>>),Zero(counter::Receiver<zero::Channel<T>>),}
+impl<T>Receiver<T>{
+pub fn try_recv(&self)->Result<T,TryRecvError>;
+pub fn recv(&self)->Result<T,RecvError>;
+pub fn recv_timeout(&self,timeout:Duration)->Result<T,RecvTimeoutError>;
+pub fn recv_deadline(&self,deadline:Instant)->Result<T,RecvTimeoutError>;
+pub fn try_iter(&self)->TryIter<'_,T>;
+}
+impl<T>Receiver<T>{
+pub fn is_empty(&self)->bool;
+pub fn is_full(&self)->bool;
+pub fn len(&self)->usize;
+pub fn capacity(&self)->Option<usize>;
+pub fn same_channel(&self,other: &Receiver<T>)->bool;
+pub fn iter(&self)->Iter<'_,T>;
+pub fn is_disconnected(&self)->bool;
+}
+impl<T>Clone for Receiver<T>{}
+impl<T>fmt::Debug for Receiver<T>{}
+}
+pub mod mpsc {
+use core::clone::Share;
+use crate::sync::mpmc;
+use crate::time::{Duration,Instant};
+use crate::{error,fmt};
+pub struct Receiver<T>{}
+pub struct Iter<'a,T:'a>{}
+pub struct TryIter<'a,T:'a>{}
+pub struct IntoIter<T>{}
+pub struct Sender<T>{}
+pub struct SyncSender<T>{}
+pub struct SendError<T>(pub T);
+pub struct RecvError;
+pub enum TryRecvError{Empty,Disconnected,}
+pub enum RecvTimeoutError{Timeout,Disconnected,}
+pub enum TrySendError<T>{Full(T),Disconnected(T),}
+impl<T>TrySendError<T>{
+pub fn into_inner(self)->T;
+}
+pub fn channel<T>()->(Sender<T>,Receiver<T>);
+pub fn sync_channel<T>(bound:usize)->(SyncSender<T>,Receiver<T>);
+impl<T>Sender<T>{
+pub fn send(&self,t:T)->Result<(),SendError<T>>;
+pub fn is_disconnected(&self)->bool;
+pub fn is_empty(&self)->bool;
+pub fn len(&self)->usize;
+}
+impl<T>Clone for Sender<T>{}
+impl<T>Share for Sender<T>{}
+impl<T>fmt::Debug for Sender<T>{}
+impl<T>SyncSender<T>{
+pub fn send(&self,t:T)->Result<(),SendError<T>>;
+pub fn try_send(&self,t:T)->Result<(),TrySendError<T>>;
+pub fn send_timeout(&self,t:T,timeout:Duration)->Result<(),mpmc::SendTimeoutError<T>>;
+pub fn is_empty(&self)->bool;
+pub fn len(&self)->usize;
+}
+impl<T>Clone for SyncSender<T>{}
+impl<T>Share for SyncSender<T>{}
+impl<T>fmt::Debug for SyncSender<T>{}
+impl<T>Receiver<T>{
+pub fn try_recv(&self)->Result<T,TryRecvError>;
+pub fn recv(&self)->Result<T,RecvError>;
+pub fn recv_timeout(&self,timeout:Duration)->Result<T,RecvTimeoutError>;
+pub fn recv_deadline(&self,deadline:Instant)->Result<T,RecvTimeoutError>;
+pub fn iter(&self)->Iter<'_,T>;
+pub fn try_iter(&self)->TryIter<'_,T>;
+pub fn is_disconnected(&self)->bool;
+pub fn is_empty(&self)->bool;
+pub fn len(&self)->usize;
+}
+impl<'a,T>Iterator for Iter<'a,T>{
+type Item=T;
+}
+impl<'a,T>Iterator for TryIter<'a,T>{
+type Item=T;
+}
+impl<'a,T>IntoIterator for&'a Receiver<T>{
+type Item=T;
+type IntoIter=Iter<'a,T>;
+}
+impl<T>Iterator for IntoIter<T>{
+type Item=T;
+}
+impl<T>IntoIterator for Receiver<T>{
+type Item=T;
+type IntoIter=IntoIter<T>;
+}
+impl<T>fmt::Debug for Receiver<T>{}
+impl<T>fmt::Debug for SendError<T>{}
+impl<T>fmt::Display for SendError<T>{}
+impl<T>error::Error for SendError<T>{}
+impl<T>fmt::Debug for TrySendError<T>{}
+impl<T>fmt::Display for TrySendError<T>{}
+impl<T>error::Error for TrySendError<T>{}
+impl<T>From<SendError<T>>for TrySendError<T>{}
+impl fmt::Display for RecvError{}
+impl error::Error for RecvError{}
+impl fmt::Display for TryRecvError{}
+impl error::Error for TryRecvError{}
+impl From<RecvError>for TryRecvError{}
+impl fmt::Display for RecvTimeoutError{}
+impl error::Error for RecvTimeoutError{}
+impl From<RecvError>for RecvTimeoutError{}
+}
+pub mod oneshot {
+use crate::sync::mpmc;
+use crate::sync::mpsc::{RecvError,SendError};
+use crate::time::{Duration,Instant};
+use crate::{error,fmt};
+pub fn channel<T>()->(Sender<T>,Receiver<T>);
+pub struct Sender<T>{}
+impl<T>Sender<T>{
+pub fn send(self,t:T)->Result<(),SendError<T>>;
+pub fn is_closed(&self)->bool;
+}
+impl<T>fmt::Debug for Sender<T>{}
+pub struct Receiver<T>{}
+impl<T>Receiver<T>{
+pub fn recv(self)->Result<T,RecvError>;
+pub fn is_ready(&self)->Result<bool,RecvError>;
+pub fn try_recv(self)->Result<T,TryRecvError<T>>;
+pub fn recv_timeout(self,timeout:Duration)->Result<T,RecvTimeoutError<T>>;
+pub fn recv_deadline(self,deadline:Instant)->Result<T,RecvTimeoutError<T>>;
+}
+impl<T>fmt::Debug for Receiver<T>{}
+pub enum TryRecvError<T>{Empty(Receiver<T>),Disconnected,}
+pub enum RecvTimeoutError<T>{Timeout(Receiver<T>),Disconnected,}
+impl<T>fmt::Debug for TryRecvError<T>{}
+impl<T>fmt::Display for TryRecvError<T>{}
+impl<T>error::Error for TryRecvError<T>{}
+impl<T>From<RecvError>for TryRecvError<T>{}
+impl<T>fmt::Debug for RecvTimeoutError<T>{}
+impl<T>fmt::Display for RecvTimeoutError<T>{}
+impl<T>error::Error for RecvTimeoutError<T>{}
+impl<T>From<RecvError>for RecvTimeoutError<T>{}
+}
+mod once {
+use crate::fmt;
+use crate::panic::{RefUnwindSafe,UnwindSafe};
+use crate::sys::sync as sys;
+pub struct Once{}
+pub struct OnceState{}
+enum OnceExclusiveState{Incomplete,Poisoned,Complete,}
+pub const ONCE_INIT:Once;
+impl Once{
+pub fn new()->Once;
+pub fn call_once<F>(&self,f:F)where F:FnOnce(),;
+pub fn call_once_force<F>(&self,f:F)where F:FnOnce(&OnceState),;
+pub fn is_completed(&self)->bool;
+pub fn wait(&self);
+pub fn wait_force(&self);
+}
+impl fmt::Debug for Once{}
+impl Default for Once{}
+impl OnceState{
+pub fn is_poisoned(&self)->bool;
+}
+impl fmt::Debug for OnceState{}
+}
+pub use self::once::{Once,OnceState};
+pub use self::once::ONCE_INIT;
+mod barrier {
+use crate::fmt;
+use crate::panic::RefUnwindSafe;
+use crate::sync::nonpoison::{Condvar,Mutex};
+pub struct Barrier{}
+struct BarrierState{}
+pub struct BarrierWaitResult(bool);
+impl fmt::Debug for Barrier{}
+impl Barrier{
+pub fn new(n:usize)->Barrier;
+pub fn wait(&self)->BarrierWaitResult;
+}
+impl fmt::Debug for BarrierWaitResult{}
+impl BarrierWaitResult{
+pub fn is_leader(&self)->bool;
+}
+}
+mod lazy_lock {
+use super::once::OnceExclusiveState;
+use crate::cell::UnsafeCell;
+use crate::mem::ManuallyDrop;
+use crate::ops::{Deref,DerefMut};
+use crate::panic::{RefUnwindSafe,UnwindSafe};
+use crate::sync::Once;
+use crate::{fmt,ptr};
+union Data<T,F>{}
+pub struct LazyLock<T,F=fn()->T>{}
+impl<T,F:FnOnce()->T>LazyLock<T,F>{
+pub fn new(f:F)->LazyLock<T,F>;
+pub fn into_inner(mut this:Self)->Result<T,F>;
+pub fn force_mut(this: &mut LazyLock<T,F>)-> &mut T;
+pub fn force(this: &LazyLock<T,F>)-> &T;
+}
+impl<T,F>LazyLock<T,F>{
+pub fn get_mut(this: &mut LazyLock<T,F>)->Option<&mut T>;
+pub fn get(this: &LazyLock<T,F>)->Option<&T>;
+pub fn get_unchecked(this: &LazyLock<T,F>)-> &T;
+pub fn get_unchecked_mut(this: &mut LazyLock<T,F>)-> &mut T;
+}
+impl<T,F:FnOnce()->T>Deref for LazyLock<T,F>{
+type Target=T;
+}
+impl<T,F:FnOnce()->T>DerefMut for LazyLock<T,F>{}
+impl<T:Default>Default for LazyLock<T>{}
+impl<T:fmt::Debug,F>fmt::Debug for LazyLock<T,F>{}
+impl<T,F>From<T>for LazyLock<T,F>{}
+}
+mod once_lock {
+use super::once::OnceExclusiveState;
+use crate::cell::UnsafeCell;
+use crate::fmt;
+use crate::marker::PhantomData;
+use crate::mem::MaybeUninit;
+use crate::panic::{RefUnwindSafe,UnwindSafe};
+use crate::sync::Once;
+pub struct OnceLock<T>{}
+impl<T>OnceLock<T>{
+pub fn new()->OnceLock<T>;
+pub fn new_init(init_value:T)->OnceLock<T>;
+pub fn get(&self)->Option<&T>;
+pub fn get_mut(&mut self)->Option<&mut T>;
+pub fn wait(&self)-> &T;
+pub fn set(&self,value:T)->Result<(),T>;
+pub fn try_insert(&self,value:T)->Result<&T,(&T,T)>;
+pub fn get_or_init<F>(&self,f:F)-> &T where F:FnOnce()->T,;
+pub fn get_mut_or_init<F>(&mut self,f:F)-> &mut T where F:FnOnce()->T,;
+pub fn get_or_try_init<F,E>(&self,f:F)->Result<&T,E>where F:FnOnce()->Result<T,E>,;
+pub fn get_mut_or_try_init<F,E>(&mut self,f:F)->Result<&mut T,E>where F:FnOnce()->Result<T,E>,;
+pub fn into_inner(mut self)->Option<T>;
+pub fn take(&mut self)->Option<T>;
+pub fn get_unchecked(&self)-> &T;
+pub fn get_unchecked_mut(&mut self)-> &mut T;
+}
+impl<T>Default for OnceLock<T>{}
+impl<T:fmt::Debug>fmt::Debug for OnceLock<T>{}
+impl<T:Clone>Clone for OnceLock<T>{}
+impl<T>From<T>for OnceLock<T>{}
+impl<T:PartialEq>PartialEq for OnceLock<T>{}
+impl<T:Eq>Eq for OnceLock<T>{}
+}
+mod reentrant_lock {
+use crate::cell::UnsafeCell;
+use crate::fmt;
+use crate::ops::Deref;
+use crate::panic::{RefUnwindSafe,UnwindSafe};
+use crate::sys::sync as sys;
+use crate::thread::{ThreadId,current_id};
+pub struct ReentrantLock<T: ?Sized>{}
+pub struct ReentrantLockGuard<'a,T: ?Sized+'a,>{}
+impl<T>ReentrantLock<T>{
+pub fn new(t:T)->ReentrantLock<T>;
+pub fn into_inner(self)->T;
+}
+impl<T: ?Sized>ReentrantLock<T>{
+pub fn lock(&self)->ReentrantLockGuard<'_,T>;
+pub fn get_mut(&mut self)-> &mut T;
+pub fn try_lock(&self)->Option<ReentrantLockGuard<'_,T>>;
+pub fn data_ptr(&self)-> *const T;
+}
+impl<T:fmt::Debug+ ?Sized>fmt::Debug for ReentrantLock<T>{}
+impl<T:Default>Default for ReentrantLock<T>{}
+impl<T>From<T>for ReentrantLock<T>{}
+impl<T: ?Sized>Deref for ReentrantLockGuard<'_,T>{
+type Target=T;
+}
+impl<T:fmt::Debug+ ?Sized>fmt::Debug for ReentrantLockGuard<'_,T>{}
+impl<T:fmt::Display+ ?Sized>fmt::Display for ReentrantLockGuard<'_,T>{}
+}
+pub use self::barrier::{Barrier,BarrierWaitResult};
+pub use self::lazy_lock::LazyLock;
+pub use self::once_lock::OnceLock;
+pub use self::reentrant_lock::{ReentrantLock,ReentrantLockGuard};
+pub mod nonpoison {
+use crate::fmt;
+pub type TryLockResult<Guard> =Result<Guard,WouldBlock>;
+pub struct WouldBlock;
+impl fmt::Debug for WouldBlock{}
+impl fmt::Display for WouldBlock{}
+pub use self::condvar::Condvar;
+pub use self::mutex::MappedMutexGuard;
+pub use self::mutex::{Mutex,MutexGuard};
+pub use self::rwlock::{MappedRwLockReadGuard,MappedRwLockWriteGuard};
+pub use self::rwlock::{RwLock,RwLockReadGuard,RwLockWriteGuard};
+mod condvar {
+use crate::fmt;
+use crate::ops::DerefMut;
+use crate::sync::WaitTimeoutResult;
+use crate::sync::nonpoison::{MutexGuard,mutex};
+use crate::sys::sync as sys;
+use crate::time::{Duration,Instant};
+pub struct Condvar{}
+impl Condvar{
+pub fn new()->Condvar;
+pub fn wait<T>(&self,guard: &mut MutexGuard<'_,T>);
+pub fn wait_while<T,F>(&self,guard: &mut MutexGuard<'_,T>,mut condition:F)where F:FnMut(&mut T)->bool,;
+pub fn wait_timeout<T>(&self,guard: &mut MutexGuard<'_,T>,dur:Duration,)->WaitTimeoutResult;
+pub fn wait_timeout_while<T,F>(&self,guard: &mut MutexGuard<'_,T>,dur:Duration,mut condition:F,)->WaitTimeoutResult where F:FnMut(&mut T)->bool,;
+pub fn notify_one(&self);
+pub fn notify_all(&self);
+}
+impl fmt::Debug for Condvar{}
+impl Default for Condvar{}
+}
+mod mutex {
+use crate::cell::UnsafeCell;
+use crate::fmt;
+use crate::marker::PhantomData;
+use crate::mem::{self,ManuallyDrop};
+use crate::ops::{Deref,DerefMut};
+use crate::ptr::NonNull;
+use crate::sync::nonpoison::{TryLockResult,WouldBlock};
+use crate::sys::sync as sys;
+pub struct Mutex<T: ?Sized>{}
+pub struct MutexGuard<'a,T: ?Sized+'a,>{}
+pub struct MappedMutexGuard<'a,T: ?Sized+'a,>{}
+impl<T>Mutex<T>{
+pub fn new(t:T)->Mutex<T>;
+pub fn get_cloned(&self)->T where T:Clone,;
+pub fn set(&self,value:T);
+pub fn replace(&self,value:T)->T;
+}
+impl<T: ?Sized>Mutex<T>{
+pub fn lock(&self)->MutexGuard<'_,T>;
+pub fn try_lock(&self)->TryLockResult<MutexGuard<'_,T>>;
+pub fn into_inner(self)->T where T:Sized,;
+pub fn get_mut(&mut self)-> &mut T;
+pub fn data_ptr(&self)-> *mut T;
+pub fn with_mut<F,R>(&self,f:F)->R where F:FnOnce(&mut T)->R,;
+}
+impl<T>From<T>for Mutex<T>{}
+impl<T:Default>Default for Mutex<T>{}
+impl<T: ?Sized+fmt::Debug>fmt::Debug for Mutex<T>{}
+impl<T: ?Sized>Deref for MutexGuard<'_,T>{
+type Target=T;
+}
+impl<T: ?Sized>DerefMut for MutexGuard<'_,T>{}
+impl<T: ?Sized+fmt::Debug>fmt::Debug for MutexGuard<'_,T>{}
+impl<T: ?Sized+fmt::Display>fmt::Display for MutexGuard<'_,T>{}
+impl<'a,T: ?Sized>MutexGuard<'a,T>{
+pub fn map<U,F>(orig:Self,f:F)->MappedMutexGuard<'a,U>where F:FnOnce(&mut T)-> &mut U,U: ?Sized,;
+pub fn filter_map<U,F>(orig:Self,f:F)->Result<MappedMutexGuard<'a,U>,Self>where F:FnOnce(&mut T)->Option<&mut U>,U: ?Sized,;
+}
+impl<T: ?Sized>Deref for MappedMutexGuard<'_,T>{
+type Target=T;
+}
+impl<T: ?Sized>DerefMut for MappedMutexGuard<'_,T>{}
+impl<T: ?Sized+fmt::Debug>fmt::Debug for MappedMutexGuard<'_,T>{}
+impl<T: ?Sized+fmt::Display>fmt::Display for MappedMutexGuard<'_,T>{}
+impl<'a,T: ?Sized>MappedMutexGuard<'a,T>{
+pub fn map<U,F>(mut orig:Self,f:F)->MappedMutexGuard<'a,U>where F:FnOnce(&mut T)-> &mut U,U: ?Sized,;
+pub fn filter_map<U,F>(mut orig:Self,f:F)->Result<MappedMutexGuard<'a,U>,Self>where F:FnOnce(&mut T)->Option<&mut U>,U: ?Sized,;
+}
+}
+mod rwlock {
+use crate::cell::UnsafeCell;
+use crate::fmt;
+use crate::marker::PhantomData;
+use crate::mem::{self,ManuallyDrop,forget};
+use crate::ops::{Deref,DerefMut};
+use crate::ptr::NonNull;
+use crate::sync::nonpoison::{TryLockResult,WouldBlock};
+use crate::sys::sync as sys;
+pub struct RwLock<T: ?Sized>{}
+pub struct RwLockReadGuard<'rwlock,T: ?Sized+'rwlock,>{}
+pub struct RwLockWriteGuard<'rwlock,T: ?Sized+'rwlock,>{}
+pub struct MappedRwLockReadGuard<'rwlock,T: ?Sized+'rwlock,>{}
+pub struct MappedRwLockWriteGuard<'rwlock,T: ?Sized+'rwlock,>{}
+impl<T>RwLock<T>{
+pub fn new(t:T)->RwLock<T>;
+pub fn get_cloned(&self)->T where T:Clone,;
+pub fn set(&self,value:T);
+pub fn replace(&self,value:T)->T;
+}
+impl<T: ?Sized>RwLock<T>{
+pub fn read(&self)->RwLockReadGuard<'_,T>;
+pub fn try_read(&self)->TryLockResult<RwLockReadGuard<'_,T>>;
+pub fn write(&self)->RwLockWriteGuard<'_,T>;
+pub fn try_write(&self)->TryLockResult<RwLockWriteGuard<'_,T>>;
+pub fn into_inner(self)->T where T:Sized,;
+pub fn get_mut(&mut self)-> &mut T;
+pub fn data_ptr(&self)-> *mut T;
+pub fn with<F,R>(&self,f:F)->R where F:FnOnce(&T)->R,;
+pub fn with_mut<F,R>(&self,f:F)->R where F:FnOnce(&mut T)->R,;
+}
+impl<T: ?Sized+fmt::Debug>fmt::Debug for RwLock<T>{}
+impl<T:Default>Default for RwLock<T>{}
+impl<T>From<T>for RwLock<T>{}
+impl<'rwlock,T: ?Sized>RwLockReadGuard<'rwlock,T>{
+pub fn map<U,F>(orig:Self,f:F)->MappedRwLockReadGuard<'rwlock,U>where F:FnOnce(&T)-> &U,U: ?Sized,;
+pub fn filter_map<U,F>(orig:Self,f:F)->Result<MappedRwLockReadGuard<'rwlock,U>,Self>where F:FnOnce(&T)->Option<&U>,U: ?Sized,;
+}
+impl<'rwlock,T: ?Sized>RwLockWriteGuard<'rwlock,T>{
+pub fn downgrade(s:Self)->RwLockReadGuard<'rwlock,T>;
+pub fn map<U,F>(orig:Self,f:F)->MappedRwLockWriteGuard<'rwlock,U>where F:FnOnce(&mut T)-> &mut U,U: ?Sized,;
+pub fn filter_map<U,F>(orig:Self,f:F)->Result<MappedRwLockWriteGuard<'rwlock,U>,Self>where F:FnOnce(&mut T)->Option<&mut U>,U: ?Sized,;
+}
+impl<'rwlock,T: ?Sized>MappedRwLockReadGuard<'rwlock,T>{
+pub fn map<U,F>(orig:Self,f:F)->MappedRwLockReadGuard<'rwlock,U>where F:FnOnce(&T)-> &U,U: ?Sized,;
+pub fn filter_map<U,F>(orig:Self,f:F)->Result<MappedRwLockReadGuard<'rwlock,U>,Self>where F:FnOnce(&T)->Option<&U>,U: ?Sized,;
+}
+impl<'rwlock,T: ?Sized>MappedRwLockWriteGuard<'rwlock,T>{
+pub fn map<U,F>(mut orig:Self,f:F)->MappedRwLockWriteGuard<'rwlock,U>where F:FnOnce(&mut T)-> &mut U,U: ?Sized,;
+pub fn filter_map<U,F>(mut orig:Self,f:F,)->Result<MappedRwLockWriteGuard<'rwlock,U>,Self>where F:FnOnce(&mut T)->Option<&mut U>,U: ?Sized,;
+}
+impl<T: ?Sized>Deref for RwLockReadGuard<'_,T>{
+type Target=T;
+}
+impl<T: ?Sized>Deref for RwLockWriteGuard<'_,T>{
+type Target=T;
+}
+impl<T: ?Sized>DerefMut for RwLockWriteGuard<'_,T>{}
+impl<T: ?Sized>Deref for MappedRwLockReadGuard<'_,T>{
+type Target=T;
+}
+impl<T: ?Sized>Deref for MappedRwLockWriteGuard<'_,T>{
+type Target=T;
+}
+impl<T: ?Sized>DerefMut for MappedRwLockWriteGuard<'_,T>{}
+impl<T: ?Sized+fmt::Debug>fmt::Debug for RwLockReadGuard<'_,T>{}
+impl<T: ?Sized+fmt::Display>fmt::Display for RwLockReadGuard<'_,T>{}
+impl<T: ?Sized+fmt::Debug>fmt::Debug for RwLockWriteGuard<'_,T>{}
+impl<T: ?Sized+fmt::Display>fmt::Display for RwLockWriteGuard<'_,T>{}
+impl<T: ?Sized+fmt::Debug>fmt::Debug for MappedRwLockReadGuard<'_,T>{}
+impl<T: ?Sized+fmt::Display>fmt::Display for MappedRwLockReadGuard<'_,T>{}
+impl<T: ?Sized+fmt::Debug>fmt::Debug for MappedRwLockWriteGuard<'_,T>{}
+impl<T: ?Sized+fmt::Display>fmt::Display for MappedRwLockWriteGuard<'_,T>{}
+}
+}
+pub mod poison {
+pub use self::condvar::Condvar;
+pub use self::mutex::MappedMutexGuard;
+pub use self::mutex::{Mutex,MutexGuard};
+pub use self::rwlock::{MappedRwLockReadGuard,MappedRwLockWriteGuard};
+pub use self::rwlock::{RwLock,RwLockReadGuard,RwLockWriteGuard};
+use crate::error::Error;
+use crate::fmt;
+use crate::sync::atomic::{Atomic,AtomicBool,Ordering};
+use crate::thread;
+mod condvar {
+use crate::fmt;
+use crate::sync::WaitTimeoutResult;
+use crate::sync::poison::{self,LockResult,MutexGuard,PoisonError,mutex};
+use crate::sys::sync as sys;
+use crate::time::{Duration,Instant};
+pub struct Condvar{}
+impl Condvar{
+pub fn new()->Condvar;
+pub fn wait<'a,T>(&self,guard:MutexGuard<'a,T>)->LockResult<MutexGuard<'a,T>>;
+pub fn wait_while<'a,T,F>(&self,mut guard:MutexGuard<'a,T>,mut condition:F,)->LockResult<MutexGuard<'a,T>>where F:FnMut(&mut T)->bool,;
+pub fn wait_timeout_ms<'a,T>(&self,guard:MutexGuard<'a,T>,ms:u32,)->LockResult<(MutexGuard<'a,T>,bool)>;
+pub fn wait_timeout<'a,T>(&self,guard:MutexGuard<'a,T>,dur:Duration,)->LockResult<(MutexGuard<'a,T>,WaitTimeoutResult)>;
+pub fn wait_timeout_while<'a,T,F>(&self,mut guard:MutexGuard<'a,T>,dur:Duration,mut condition:F,)->LockResult<(MutexGuard<'a,T>,WaitTimeoutResult)>where F:FnMut(&mut T)->bool,;
+pub fn notify_one(&self);
+pub fn notify_all(&self);
+}
+impl fmt::Debug for Condvar{}
+impl Default for Condvar{}
+}
+mod mutex {
+use crate::cell::UnsafeCell;
+use crate::fmt;
+use crate::marker::PhantomData;
+use crate::mem::{self,ManuallyDrop};
+use crate::ops::{Deref,DerefMut};
+use crate::ptr::NonNull;
+use crate::sync::{LockResult,PoisonError,TryLockError,TryLockResult,poison};
+use crate::sys::sync as sys;
+pub struct Mutex<T: ?Sized>{}
+pub struct MutexGuard<'a,T: ?Sized+'a,>{}
+pub struct MappedMutexGuard<'a,T: ?Sized+'a,>{}
+impl<T>Mutex<T>{
+pub fn new(t:T)->Mutex<T>;
+pub fn get_cloned(&self)->Result<T,PoisonError<()>>where T:Clone,;
+pub fn set(&self,value:T)->Result<(),PoisonError<T>>;
+pub fn replace(&self,value:T)->LockResult<T>;
+}
+impl<T: ?Sized>Mutex<T>{
+pub fn lock(&self)->LockResult<MutexGuard<'_,T>>;
+pub fn try_lock(&self)->TryLockResult<MutexGuard<'_,T>>;
+pub fn is_poisoned(&self)->bool;
+pub fn clear_poison(&self);
+pub fn into_inner(self)->LockResult<T>where T:Sized,;
+pub fn get_mut(&mut self)->LockResult<&mut T>;
+pub fn data_ptr(&self)-> *mut T;
+}
+impl<T>From<T>for Mutex<T>{}
+impl<T:Default>Default for Mutex<T>{}
+impl<T: ?Sized+fmt::Debug>fmt::Debug for Mutex<T>{}
+impl<T: ?Sized>Deref for MutexGuard<'_,T>{
+type Target=T;
+}
+impl<T: ?Sized>DerefMut for MutexGuard<'_,T>{}
+impl<T: ?Sized+fmt::Debug>fmt::Debug for MutexGuard<'_,T>{}
+impl<T: ?Sized+fmt::Display>fmt::Display for MutexGuard<'_,T>{}
+impl<'a,T: ?Sized>MutexGuard<'a,T>{
+pub fn map<U,F>(orig:Self,f:F)->MappedMutexGuard<'a,U>where F:FnOnce(&mut T)-> &mut U,U: ?Sized,;
+pub fn filter_map<U,F>(orig:Self,f:F)->Result<MappedMutexGuard<'a,U>,Self>where F:FnOnce(&mut T)->Option<&mut U>,U: ?Sized,;
+}
+impl<T: ?Sized>Deref for MappedMutexGuard<'_,T>{
+type Target=T;
+}
+impl<T: ?Sized>DerefMut for MappedMutexGuard<'_,T>{}
+impl<T: ?Sized+fmt::Debug>fmt::Debug for MappedMutexGuard<'_,T>{}
+impl<T: ?Sized+fmt::Display>fmt::Display for MappedMutexGuard<'_,T>{}
+impl<'a,T: ?Sized>MappedMutexGuard<'a,T>{
+pub fn map<U,F>(mut orig:Self,f:F)->MappedMutexGuard<'a,U>where F:FnOnce(&mut T)-> &mut U,U: ?Sized,;
+pub fn filter_map<U,F>(mut orig:Self,f:F)->Result<MappedMutexGuard<'a,U>,Self>where F:FnOnce(&mut T)->Option<&mut U>,U: ?Sized,;
+}
+}
+mod rwlock {
+use crate::cell::UnsafeCell;
+use crate::fmt;
+use crate::marker::PhantomData;
+use crate::mem::{self,ManuallyDrop,forget};
+use crate::ops::{Deref,DerefMut};
+use crate::ptr::NonNull;
+use crate::sync::{LockResult,PoisonError,TryLockError,TryLockResult,poison};
+use crate::sys::sync as sys;
+pub struct RwLock<T: ?Sized>{}
+pub struct RwLockReadGuard<'rwlock,T: ?Sized+'rwlock,>{}
+pub struct RwLockWriteGuard<'rwlock,T: ?Sized+'rwlock,>{}
+pub struct MappedRwLockReadGuard<'rwlock,T: ?Sized+'rwlock,>{}
+pub struct MappedRwLockWriteGuard<'rwlock,T: ?Sized+'rwlock,>{}
+impl<T>RwLock<T>{
+pub fn new(t:T)->RwLock<T>;
+pub fn get_cloned(&self)->Result<T,PoisonError<()>>where T:Clone,;
+pub fn set(&self,value:T)->Result<(),PoisonError<T>>;
+pub fn replace(&self,value:T)->LockResult<T>;
+}
+impl<T: ?Sized>RwLock<T>{
+pub fn read(&self)->LockResult<RwLockReadGuard<'_,T>>;
+pub fn try_read(&self)->TryLockResult<RwLockReadGuard<'_,T>>;
+pub fn write(&self)->LockResult<RwLockWriteGuard<'_,T>>;
+pub fn try_write(&self)->TryLockResult<RwLockWriteGuard<'_,T>>;
+pub fn is_poisoned(&self)->bool;
+pub fn clear_poison(&self);
+pub fn into_inner(self)->LockResult<T>where T:Sized,;
+pub fn get_mut(&mut self)->LockResult<&mut T>;
+pub fn data_ptr(&self)-> *mut T;
+}
+impl<T: ?Sized+fmt::Debug>fmt::Debug for RwLock<T>{}
+impl<T:Default>Default for RwLock<T>{}
+impl<T>From<T>for RwLock<T>{}
+impl<'rwlock,T: ?Sized>RwLockReadGuard<'rwlock,T>{
+pub fn map<U,F>(orig:Self,f:F)->MappedRwLockReadGuard<'rwlock,U>where F:FnOnce(&T)-> &U,U: ?Sized,;
+pub fn filter_map<U,F>(orig:Self,f:F)->Result<MappedRwLockReadGuard<'rwlock,U>,Self>where F:FnOnce(&T)->Option<&U>,U: ?Sized,;
+}
+impl<'rwlock,T: ?Sized>RwLockWriteGuard<'rwlock,T>{
+pub fn downgrade(s:Self)->RwLockReadGuard<'rwlock,T>;
+pub fn map<U,F>(orig:Self,f:F)->MappedRwLockWriteGuard<'rwlock,U>where F:FnOnce(&mut T)-> &mut U,U: ?Sized,;
+pub fn filter_map<U,F>(orig:Self,f:F)->Result<MappedRwLockWriteGuard<'rwlock,U>,Self>where F:FnOnce(&mut T)->Option<&mut U>,U: ?Sized,;
+}
+impl<'rwlock,T: ?Sized>MappedRwLockReadGuard<'rwlock,T>{
+pub fn map<U,F>(orig:Self,f:F)->MappedRwLockReadGuard<'rwlock,U>where F:FnOnce(&T)-> &U,U: ?Sized,;
+pub fn filter_map<U,F>(orig:Self,f:F)->Result<MappedRwLockReadGuard<'rwlock,U>,Self>where F:FnOnce(&T)->Option<&U>,U: ?Sized,;
+}
+impl<'rwlock,T: ?Sized>MappedRwLockWriteGuard<'rwlock,T>{
+pub fn map<U,F>(mut orig:Self,f:F)->MappedRwLockWriteGuard<'rwlock,U>where F:FnOnce(&mut T)-> &mut U,U: ?Sized,;
+pub fn filter_map<U,F>(mut orig:Self,f:F,)->Result<MappedRwLockWriteGuard<'rwlock,U>,Self>where F:FnOnce(&mut T)->Option<&mut U>,U: ?Sized,;
+}
+impl<T: ?Sized>Deref for RwLockReadGuard<'_,T>{
+type Target=T;
+}
+impl<T: ?Sized>Deref for RwLockWriteGuard<'_,T>{
+type Target=T;
+}
+impl<T: ?Sized>DerefMut for RwLockWriteGuard<'_,T>{}
+impl<T: ?Sized>Deref for MappedRwLockReadGuard<'_,T>{
+type Target=T;
+}
+impl<T: ?Sized>Deref for MappedRwLockWriteGuard<'_,T>{
+type Target=T;
+}
+impl<T: ?Sized>DerefMut for MappedRwLockWriteGuard<'_,T>{}
+impl<T: ?Sized+fmt::Debug>fmt::Debug for RwLockReadGuard<'_,T>{}
+impl<T: ?Sized+fmt::Display>fmt::Display for RwLockReadGuard<'_,T>{}
+impl<T: ?Sized+fmt::Debug>fmt::Debug for RwLockWriteGuard<'_,T>{}
+impl<T: ?Sized+fmt::Display>fmt::Display for RwLockWriteGuard<'_,T>{}
+impl<T: ?Sized+fmt::Debug>fmt::Debug for MappedRwLockReadGuard<'_,T>{}
+impl<T: ?Sized+fmt::Display>fmt::Display for MappedRwLockReadGuard<'_,T>{}
+impl<T: ?Sized+fmt::Debug>fmt::Debug for MappedRwLockWriteGuard<'_,T>{}
+impl<T: ?Sized+fmt::Display>fmt::Display for MappedRwLockWriteGuard<'_,T>{}
+}
+struct Flag{}
+struct Guard{}
+pub struct PoisonError<T>{}
+pub enum TryLockError<T>{Poisoned(PoisonError<T>),WouldBlock,}
+pub type LockResult<T> =Result<T,PoisonError<T>>;
+pub type TryLockResult<Guard> =Result<Guard,TryLockError<Guard>>;
+impl<T>fmt::Debug for PoisonError<T>{}
+impl<T>fmt::Display for PoisonError<T>{}
+impl<T>Error for PoisonError<T>{}
+impl<T>PoisonError<T>{
+pub fn new(data:T)->PoisonError<T>;
+pub fn new(_data:T)->PoisonError<T>;
+pub fn into_inner(self)->T;
+pub fn get_ref(&self)-> &T;
+pub fn get_mut(&mut self)-> &mut T;
+}
+impl<T>From<PoisonError<T>>for TryLockError<T>{}
+impl<T>fmt::Debug for TryLockError<T>{}
+impl<T>fmt::Display for TryLockError<T>{}
+impl<T>Error for TryLockError<T>{}
+}
+pub use self::poison::{LockResult,PoisonError};
+pub use self::poison::{TryLockError,TryLockResult,Mutex,MutexGuard,RwLock,RwLockReadGuard,RwLockWriteGuard,Condvar,};
+pub use self::poison::{MappedMutexGuard,MappedRwLockReadGuard,MappedRwLockWriteGuard};
+pub struct WaitTimeoutResult(bool);
+impl WaitTimeoutResult{
+pub fn timed_out(&self)->bool;
+}
+}
+pub mod time {
+pub use core::time::Duration;
+pub use core::time::TryFromFloatSecsError;
+use crate::error::Error;
+use crate::fmt;
+use crate::ops::{Add,AddAssign,Sub,SubAssign};
+use crate::sys::{FromInner,IntoInner,time};
+pub struct Instant(time::Instant);
+pub struct SystemTime(time::SystemTime);
+pub struct SystemTimeError(Duration);
+impl Instant{
+pub fn now()->Instant;
+pub fn duration_since(&self,earlier:Instant)->Duration;
+pub fn checked_duration_since(&self,earlier:Instant)->Option<Duration>;
+pub fn saturating_duration_since(&self,earlier:Instant)->Duration;
+pub fn elapsed(&self)->Duration;
+pub fn checked_add(&self,duration:Duration)->Option<Instant>;
+pub fn checked_sub(&self,duration:Duration)->Option<Instant>;
+}
+impl Add<Duration>for Instant{
+type Output=Instant;
+}
+impl AddAssign<Duration>for Instant{}
+impl Sub<Duration>for Instant{
+type Output=Instant;
+}
+impl SubAssign<Duration>for Instant{}
+impl Sub<Instant>for Instant{
+type Output=Duration;
+}
+impl fmt::Debug for Instant{}
+impl SystemTime{
+pub const UNIX_EPOCH:SystemTime;
+pub const MAX:SystemTime;
+pub const MIN:SystemTime;
+pub fn now()->SystemTime;
+pub fn duration_since(&self,earlier:SystemTime)->Result<Duration,SystemTimeError>;
+pub fn elapsed(&self)->Result<Duration,SystemTimeError>;
+pub fn checked_add(&self,duration:Duration)->Option<SystemTime>;
+pub fn checked_sub(&self,duration:Duration)->Option<SystemTime>;
+pub fn saturating_add(&self,duration:Duration)->SystemTime;
+pub fn saturating_sub(&self,duration:Duration)->SystemTime;
+pub fn saturating_duration_since(&self,earlier:SystemTime)->Duration;
+}
+impl Add<Duration>for SystemTime{
+type Output=SystemTime;
+}
+impl AddAssign<Duration>for SystemTime{}
+impl Sub<Duration>for SystemTime{
+type Output=SystemTime;
+}
+impl SubAssign<Duration>for SystemTime{}
+impl fmt::Debug for SystemTime{}
+pub const UNIX_EPOCH:SystemTime;
+impl SystemTimeError{
+pub fn duration(&self)->Duration;
+}
+impl Error for SystemTimeError{}
+impl fmt::Display for SystemTimeError{}
+impl FromInner<time::SystemTime>for SystemTime{}
+impl IntoInner<time::SystemTime>for SystemTime{}
+}
+pub mod view {
+pub use core::view_type;
+}
+mod std_float {
+use core::intrinsics::simd as intrinsics;
+use core::simd;
+use core_simd::simd;
+use simd::Simd;
+pub trait StdFloat:Sized{
+fn mul_add(self,a:Self,b:Self)->Self{}
+fn sqrt(self)->Self{}
+fn sin(self)->Self{}
+fn cos(self)->Self{}
+fn exp(self)->Self{}
+fn exp2(self)->Self{}
+fn ln(self)->Self{}
+fn log(self,base:Self)->Self{}
+fn log2(self)->Self{}
+fn log10(self)->Self{}
+fn ceil(self)->Self{}
+fn floor(self)->Self{}
+fn round(self)->Self{}
+fn trunc(self)->Self{}
+fn round_ties_even(self)->Self{}
+fn fract(self)->Self;
+}
+impl<const N:usize>StdFloat for Simd<f16,N>{}
+impl<const N:usize>StdFloat for Simd<f32,N>{}
+impl<const N:usize>StdFloat for Simd<f64,N>{}
+}
+pub mod autodiff {
+pub use core::autodiff::{autodiff_forward,autodiff_reverse};
+}
+pub mod offload {
+pub use core::offload::{offload,offload_kernel};
+}
+pub mod task {
+pub use alloc::task::*;
+pub use core::task::*;
+}
+pub use std_detect::is_x86_feature_detected;
+pub mod alloc {
+pub use alloc_crate::alloc::*;
+use crate::ptr::NonNull;
+use crate::sync::atomic::{AtomicBool,AtomicPtr,Ordering};
+use crate::sys::alloc as imp;
+use crate::{hint,mem,ptr};
+pub struct System;
+impl core::alloc::AllocatorClone for System{}
+impl core::alloc::StaticAllocator for System{}
+impl GlobalAllocator for System{}
+pub fn set_alloc_error_hook(hook:fn(Layout));
+pub fn take_alloc_error_hook()->fn(Layout);
+pub fn rust_oom(layout:Layout)-> !;
+pub mod __default_lib_allocator {
+use super::Layout;
+use crate::sys::alloc as imp;
+pub fn __rdl_alloc(size:usize,align:usize)-> *mut u8;
+pub fn __rdl_dealloc(ptr: *mut u8,size:usize,align:usize);
+pub fn __rdl_realloc(ptr: *mut u8,old_size:usize,align:usize,new_size:usize,)-> *mut u8;
+pub fn __rdl_alloc_zeroed(size:usize,align:usize)-> *mut u8;
+}
+impl AllocatorNightly for System{}
+}
+mod panicking {
+use alloc::panicking::PanicPayload;
+use core::panic::Location;
+use crate::any::Any;
+use crate::io::try_set_output_capture;
+use crate::mem::{self,ManuallyDrop};
+use crate::panic::{BacktraceStyle,PanicHookInfo};
+use crate::sync::atomic::{Atomic,AtomicBool,Ordering};
+use crate::sync::nonpoison::RwLock;
+use crate::sys::backtrace;
+use crate::sys::stdio::panic_output;
+use crate::{fmt,intrinsics,process,thread};
+enum Hook{Default,Custom(Box<dyn Fn(&PanicHookInfo<'_>)+'static+Sync+Send>),}
+pub fn set_hook(hook:Box<dyn Fn(&PanicHookInfo<'_>)+'static+Sync+Send>);
+pub fn take_hook()->Box<dyn Fn(&PanicHookInfo<'_>)+'static+Sync+Send>;
+pub fn update_hook<F>(hook_fn:F)where F:Fn(&(dyn Fn(&PanicHookInfo<'_>)+Send+Sync+'static),&PanicHookInfo<'_>)+Sync+Send+'static,;
+pub mod panic_count {
+pub enum MustAbort{AlwaysAbort,PanicInHook,}
+pub fn increase(run_panic_hook:bool)->Option<MustAbort>;
+pub fn finished_panic_hook();
+pub fn decrease();
+pub fn set_always_abort();
+pub fn get_count()->usize;
+pub fn count_is_zero()->bool;
+}
+pub mod panic_count {
+use crate::cell::Cell;
+use crate::sync::atomic::{Atomic,AtomicUsize,Ordering};
+pub enum MustAbort{AlwaysAbort,PanicInHook,}
+pub fn increase(run_panic_hook:bool)->Option<MustAbort>;
+pub fn finished_panic_hook();
+pub fn decrease();
+pub fn set_always_abort();
+pub fn get_count()->usize;
+pub fn count_is_zero()->bool;
+}
+pub fn catch_unwind<R,F:FnOnce()->R>(f:F)->Result<R,Box<dyn Any+Send>>;
+pub fn begin_panic<M:Any+Send>(msg:M)-> !;
+}
+pub use core::cfg_select;
+pub use core::concat_bytes;
+pub use core::derive;
+pub use core::gca;
+pub use core::matches;
+pub use core::primitive;
+pub use core::todo;
+pub use core::{assert,cfg,column,compile_error,concat,const_format_args,env,file,format_args,format_args_nl,include,include_bytes,include_str,line,log_syntax,module_path,option_env,stringify,trace_macros,};
+pub use core::{assert_eq,assert_ne,debug_assert,debug_assert_eq,debug_assert_ne,r#try,unimplemented,unreachable,write,writeln,};
+pub use core::{assert_matches,debug_assert_matches};
+pub mod from {
+pub use core::from::From;
+}
+mod __restricted_std_workaround {
+}
