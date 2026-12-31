@@ -2355,7 +2355,10 @@ fn typescript_private_abstract_and_too_early() {
              export class Sub extends S { x() { return this.get() } }\n\
              export function makeId(s: string) { return s }\n",
         ),
-        ("b.ts", "import { S, makeId } from './a'\nnew S().get()\nnew S()[\"get\"]()\nconst { get } = new S()\nexport function f() { const id = makeId('a'); return id }\n"),
+        (
+            "b.ts",
+            "import { S, makeId } from './a'\nnew S().get()\nnew S()[\"get\"]()\nconst { get } = new S()\nexport function f() { const id = makeId('a'); return id }\n",
+        ),
     ]);
     let lines = |t: &str, title: &str| -> Vec<String> {
         let s = section(t, title);
@@ -2390,4 +2393,29 @@ fn go_says_each_call_once() {
     r.edit("m/a.go", "n int)", "k int, n int)");
     let t = r.check();
     assert!(t.contains("CALLS THAT DO NOT FIT: 2 places"), "{t}");
+}
+
+/// tRPC, Zustand and the like: a library gives back what it was handed, under the same names.
+#[test]
+fn keys_handed_to_a_library() {
+    let r = Repo::with(&[
+        ("package.json", "{\"dependencies\":{\"@trpc/server\":\"11\",\"@trpc/react-query\":\"11\"}}"),
+        ("server/trpc.ts", "import { initTRPC } from '@trpc/server'\nconst t = initTRPC.create()\nexport const router = t.router\nexport const open = t.procedure\n"),
+        ("server/user.ts", "import { router, open } from './trpc'\nexport const userRouter = router({\n  byId: open.query(() => ({ id: 1 })),\n  list: open.query(() => []),\n})\n"),
+        ("server/app.ts", "import { router } from './trpc'\nimport { userRouter } from './user'\nexport const appRouter = router({ user: userRouter })\nexport type AppRouter = typeof appRouter\n"),
+        ("api.ts", "import { createTRPCReact } from '@trpc/react-query'\nimport type { AppRouter } from './server/app'\nexport const trpc = createTRPCReact<AppRouter>()\n"),
+        ("page.ts", "import { trpc } from './api'\nexport const q = trpc.user.byId.useQuery()\nexport const l = trpc.user.list.useQuery()\n"),
+    ]);
+    r.edit("server/user.ts", "byId:", "find:");
+    let t = r.check();
+    let s = section(&t, "NEEDS A LOOK");
+    assert!(s.contains("byId of userRouter") && s.contains("page.ts:2") && !s.contains("page.ts:3"), "{t}");
+    r.undo();
+    r.edit("server/app.ts", "user: userRouter", "people: userRouter");
+    let t = r.check();
+    assert!(section(&t, "NEEDS A LOOK").contains("page.ts:2, page.ts:3"), "{t}");
+    // One that is added takes nothing away.
+    r.undo();
+    r.edit("server/user.ts", "  list:", "  all: open.query(() => []),\n  list:");
+    assert!(!r.check().contains("NEEDS A LOOK"));
 }

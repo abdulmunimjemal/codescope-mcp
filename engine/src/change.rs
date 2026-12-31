@@ -122,7 +122,10 @@ pub enum FaultKind {
 
 /// Uses that may be of something that changed: what they are used on is not known.
 pub struct Unsure {
-    pub def: Gid,
+    pub name: String,
+    /// `Cart.total`, and where that is, or was.
+    pub title: String,
+    pub place: String,
     pub at: Vec<(u32, u32)>,
     /// It went away, and nothing else in the project has that name.
     pub alone: bool,
@@ -468,11 +471,13 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
             } else {
                 g.possible(c.def).to_vec()
             };
-            (!at.is_empty()).then_some(Unsure { def: c.def, at, alone: c.what == What::Removed })
+            let (title, place) = (graph.title(c.def), graph.at(c.def));
+            (!at.is_empty()).then_some(Unsure { name: name.to_string(), title, place, at, alone: c.what == What::Removed })
         })
         .collect();
-    let gone = never_made(&g, unsure.iter().filter(|u| u.alone).map(|u| og.def(u.def).name.to_string()).collect(), true);
-    unsure.iter_mut().for_each(|u| u.alone &= gone.contains(&*og.def(u.def).name));
+    keys_gone(&g, &og, &pairs, &mut unsure);
+    let gone = never_made(&g, unsure.iter().filter(|u| u.alone).map(|u| u.name.clone()).collect(), true);
+    unsure.iter_mut().for_each(|u| u.alone &= gone.contains(&u.name));
     unsure.sort_by_key(|u| !u.alone);
     let files_changed = changes.len();
     let moved_files = changes.iter().filter_map(|c| Some((c.old.clone()?, c.new.clone()?))).filter(|(a, b)| a != b).collect();
@@ -824,10 +829,8 @@ fn broken(
             Lost::Maybe => true,
             Lost::Yes => false,
         };
-        if r.kind == RefKind::Key && kept && unsure
+        if r.kind == RefKind::Key && kept && unsure {
             // The member is still there; what the object is for changed.
-            && bad_calls.iter().any(|b| b.at.0 == nf && (g.rf(b.at).line..g.rf(b.at).line + 6).contains(&r.line))
-        {
             continue;
         }
         out.push(Broken { at: (nf, nr), was: e.to, now, unsure, echo: false });
@@ -1188,6 +1191,84 @@ fn plain(g: &Graph, f: u32) -> bool {
     x.is_script() && !x.unchecked && is_script(g.path(f)) && module && x.component.is_none()
 }
 
+/// `router({ byId: .. })`, `create((set) => ({ add: .. }))`: keys of objects handed to something
+/// from outside, which gives them back in a way of its own. Those that went away and are still read.
+fn keys_gone(g: &Graph, og: &Graph, pairs: &[Pair], unsure: &mut Vec<Unsure>) {
+    for p in pairs {
+        let Some((o, text)) = p.old.filter(|o| og.facts(o.0).is_script()) else { continue };
+        let facts = og.facts(o);
+        // Settings are plain values, and what reads those is not here.
+        let says = |e: ExId| !matches!(facts.exs[e as usize], Ex::Prim | Ex::Num | Ex::Nil | Ex::Sum | Ex::Str | Ex::Lit(_) | Ex::Unknown);
+        let keys = |f: &FileFacts, all: bool| -> FxHashSet<Name> {
+            let own = f.shapes.iter().filter(|s| s.owner.is_none()).flat_map(|s| &s.members);
+            own.filter(|m| all || m.def.is_none() && m.ex.is_some_and(says)).map(|m| m.name).collect()
+        };
+        let mut gone = keys(facts, false);
+        if let Some((n, _)) = p.new {
+            let still = keys(g.facts(n), true);
+            gone.retain(|k| !still.contains(k));
+        }
+        if gone.is_empty() {
+            continue;
+        }
+        let went = |l: u32| p.new.is_none() || p.change.hunks.iter().any(|h| h.old <= l && l < h.old + h.old_len);
+        for (i, line) in text.lines().enumerate().filter(|(i, _)| went(*i as u32 + 1)) {
+            for word in line.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$'))).filter(|w| !w.is_empty()) {
+                if !gone.remove(&crate::facts::name(word)) || unsure.iter().any(|u| u.name == word) {
+                    continue;
+                }
+                // `(e) => e.currentTarget` is the browser's, whatever went away here.
+                let known = include_str!("tslib.txt").split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == word);
+                let (mut at, l) = (if known { vec![] } else { g.possible_named(word) }, i as u32 + 1);
+                at.extend(read_through(g, crate::facts::name(word)));
+                let around = |d: &&Def| d.line <= l && l <= d.end_line;
+                let of = facts.defs.iter().filter(around).min_by_key(|d| d.end_line - d.line);
+                let title = of.map_or(word.to_string(), |d| format!("{word} of {}", d.name));
+                if !at.is_empty() {
+                    unsure.push(Unsure { name: word.into(), title, place: format!("{}:{l}", og.path(o)), at, alone: true });
+                }
+            }
+        }
+    }
+}
+
+/// Reads of a member called `n` on what something from outside made of something of ours:
+/// `trpc.user.byId`, where `trpc` is ours and what `createTRPCReact<AppRouter>()` gave.
+fn read_through(g: &Graph, n: Name) -> Vec<(u32, u32)> {
+    let mut out = vec![];
+    for (f, file) in g.p.own().iter().enumerate().filter(|(_, f)| f.facts.is_script()) {
+        let facts = &file.facts;
+        let ours = |mut e: ExId| {
+            loop {
+                match &facts.exs[e as usize] {
+                    Ex::Member(o, _) | Ex::Index(o) | Ex::Call(o, ..) | Ex::Await(o) => e = *o,
+                    Ex::Sym(s) => {
+                        return match &facts.syms[*s as usize].src {
+                            SymSrc::Import(spec, _) => matches!(file.dests.get(spec), Some(crate::link::Dest::File(_))),
+                            SymSrc::Init(_) => true,
+                            _ => false,
+                        };
+                    }
+                    _ => return false,
+                }
+            }
+        };
+        for (i, r) in facts.refs.iter().enumerate() {
+            let at = (f as u32, i as u32);
+            if let Target::Ex(e) = r.target
+                && let Ex::Member(o, name) = facts.exs[e as usize]
+                && name == n
+                && ours(o)
+                && g.targets(at.0, at.1).next().is_none()
+                && !g.is_possible(at.0, at.1)
+            {
+                out.push(at);
+            }
+        }
+    }
+    out
+}
+
 /// Plain JavaScript can be given a member or a global from anywhere, in ways that cannot
 /// be followed. Of `words`, those that nothing in the project writes, lists or names as text.
 /// `members`: they stand after a dot.
@@ -1205,7 +1286,8 @@ fn never_made(g: &Graph, mut words: FxHashSet<String>, members: bool) -> FxHashS
                 || ["+=", "-=", "||=", "&&=", "??=", "++", "--"].iter().any(|o| after.starts_with(o));
             let owner = before.trim_end().strip_suffix('.');
             if members {
-                return set || owner.is_none();
+                // `from "./user"` names a file.
+                return set || owner.is_none() && !before.ends_with('/');
             }
             let line = &before[before.rfind('\n').map_or(0, |n| n + 1)..];
             let of = |o: &str| ["global", "globalThis", "window", "self", "root"].iter().any(|w| o.ends_with(w));

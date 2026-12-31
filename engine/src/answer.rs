@@ -617,16 +617,13 @@ fn open(g: &Graph, told: &Lines, u: (u32, u32)) -> bool {
 }
 
 /// Uses of a changed name on values nobody can tell the type of. `alone`: of names that nothing here has any more.
-fn untyped(c: &Check, g: &Graph, og: &Graph, told: &Lines, alone: bool) -> String {
+fn untyped(c: &Check, g: &Graph, told: &Lines, alone: bool) -> String {
     let mut out = String::new();
-    let some =
-        c.unsure.iter().filter(|u| u.alone == alone).map(|u| (u.def, u.at.iter().filter(|a| open(g, told, **a)).collect::<Vec<_>>()));
+    let some = c.unsure.iter().filter(|u| u.alone == alone).map(|u| (u, u.at.iter().filter(|a| open(g, told, **a)).collect::<Vec<_>>()));
     let some: Vec<_> = some.filter(|u| !u.1.is_empty()).collect();
-    for (def, at) in some.iter().take(8) {
-        let gone = c.changed.iter().any(|x| x.what == What::Removed && x.def == *def);
-        let graph = if gone { og } else { g };
+    for (u, at) in some.iter().take(8) {
         let v: Vec<String> = at.iter().take(4).map(|u| format!("{}:{}", g.path(u.0), g.rf(**u).line)).collect();
-        let (n, name, title) = (plural(at.len(), "use"), &graph.def(*def).name, graph.title(*def));
+        let (n, name, title) = (plural(at.len(), "use"), &u.name, &u.title);
         let places = format!("{}{}", v.join(", "), if at.len() > 4 { ", …" } else { "" });
         let _ = match alone {
             true => writeln!(out, "  {n} of `.{name}`, which was {title}, and nothing here has that name now: {places}"),
@@ -682,7 +679,7 @@ fn doubts(c: &Check, g: &Graph, og: &Graph, t: &Texts, told: &Lines) -> String {
     if v.len() > 8 {
         let _ = writeln!(out, "  … {} more like these", v.len() - 8);
     }
-    out += &untyped(c, g, og, told, true);
+    out += &untyped(c, g, told, true);
     out
 }
 
@@ -810,7 +807,7 @@ pub fn check(c: &Check, all: bool) -> String {
 
     out += &tests(c, &g, all);
 
-    let more_uses = untyped(c, &g, &og, &told, false);
+    let more_uses = untyped(c, &g, &told, false);
     if !more_uses.is_empty() {
         let _ = write!(out, "\nCANNOT TELL\n{more_uses}");
     }
@@ -1127,12 +1124,11 @@ fn keys_of(s: &Section) -> Vec<String> {
 const LOOK: &str = "NEEDS A LOOK, may be broken";
 
 /// Uses of a name that nothing here has any more, on values of unknown type.
-fn to_look_at<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>) -> Section<'a, 'p> {
+fn to_look_at<'a, 'p>(c: &Check, g: &'a Graph<'p>, t: &'a Texts<'p>) -> Section<'a, 'p> {
     let mut s = Section { g, t, limit: 10, groups: vec![] };
     for u in c.unsure.iter().filter(|u| u.alone) {
-        u.at.iter().for_each(|at| {
-            s.add(format!("{} ({}) went away, and nothing here has that name now", og.title(u.def), og.at(u.def)), *at, String::new())
-        });
+        u.at.iter()
+            .for_each(|at| s.add(format!("{} ({}) went away, and nothing here has that name now", u.title, u.place), *at, String::new()));
     }
     s
 }
@@ -1140,7 +1136,7 @@ fn to_look_at<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>)
 pub fn problem_keys(c: &Check) -> std::collections::BTreeSet<String> {
     let (g, og, t) = (Graph::new(&c.now), Graph::new(&c.old), Texts::new(&c.now));
     let syntax = c.syntax.iter().map(syntax_key);
-    let look = keys_of(&to_look_at(c, &g, &og, &t));
+    let look = keys_of(&to_look_at(c, &g, &t));
     problems(c, &g, &og, &t, 10).iter().flat_map(|(_, s)| keys_of(s)).chain(syntax).chain(look).collect()
 }
 
@@ -1159,7 +1155,7 @@ pub fn urgent(c: &Check, told: &std::collections::BTreeSet<String>, done: bool) 
     let mut all = problems(c, &g, &og, &t, 10);
     // Not certain enough to keep anybody from finishing.
     if !done {
-        all.push((LOOK, to_look_at(c, &g, &og, &t)));
+        all.push((LOOK, to_look_at(c, &g, &t)));
     }
     for (title, mut s) in all {
         // An import often comes one edit before its first use.
