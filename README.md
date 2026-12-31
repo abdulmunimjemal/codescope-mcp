@@ -107,8 +107,8 @@ engine had not seen before.
 
 The edits are random: a name changed in one place, an import dropped, a parameter added. Each row is the first look at projects
 that build had never seen. When codescope misses one, the usual reason is that something was hidden from it, such as a header that is not on
-the machine, and then it does not guess. In JavaScript, Python and PHP the judge does not report everything: the lines it does not
-confirm were gone through by hand, and they are real mistakes too.
+the machine, and then it does not guess. In JavaScript, Python and PHP the judge does not report everything. The 48 JavaScript lines
+it did not confirm were read by hand, and all are real mistakes. [How the others were checked](./BENCHMARKS.md#2-edits-that-break-something-unseen).
 
 Finding who calls what, over 205,570 calls in 14 other projects:
 

@@ -27,7 +27,7 @@ Nothing was run or installed, so codescope did not see the projects' dependencie
 | All | 17,877 | 1,105 | 62 | 38.1% | 1,149 of 1,166 (98.5%) | 254 of 399 | 5,406 of 16,312 (33.1%) |
 
 "Objects" means a problem in the project's own code. Many agents also leave scratch files behind (`reproduce_issue.py`,
-a second `main` in Go). A patch where codescope found fault only with those, or only with test files, is in the third
+a second `main` in Go). A patch where codescope found fault only with those, or only with test files, has its own
 column. These say little about the fix itself.
 
 What to know about this table:
@@ -53,24 +53,25 @@ Random edits to real projects: something is renamed where it is defined and nowh
 deleted, a parameter added, a name made up. The judge says which lines have an error now that had none before. An
 edit counts as noticed when codescope names at least one of those lines.
 
-| Language | Judge | Projects | Edits that broke something | Noticed | Lines reported | Right | Lines the judge names | Found | Harmless edits | Objected to |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| TypeScript | TypeScript | 8 | 374 | 87.4% | 1,396 | 99.3% | 2,060 | 66.1% | 67 | 0 |
-| JavaScript | TypeScript, reading JavaScript | 4 | 133 | 87.2% | 550 | 91.3% | 585 | 85.0% | 91 | 12 |
-| Python | pyright | 4 | 167 | 91.6% | 1,043 | 89.2% | 965 | 96.4% | 73 | 1 |
-| Go | go/types | 4 | 219 | 98.6% | 2,150 | 99.7% | 2,077 | 99.7% | 20 | 0 |
-| Java | javac | 4 | 197 | 94.9% | 1,754 | 99.5% | 1,624 | 95.6% | 25 | 0 |
-| C# | Roslyn | 3 | 100 | 95.0% | 253 | 99.6% | 259 | 97.3% | 79 | 0 |
-| Rust | `cargo check` | 2 | 72 | 90.3% | 221 | 100.0% | 295 | 74.9% | 5 | 0 |
-| C | clang | 5 | 137 | 86.9% | 896 | 99.9% | 1,120 | 76.1% | 63 | 0 |
-| C++ | clang | 5 | 127 | 78.0% | 378 | 100.0% | 1,379 | 25.6% | 73 | 0 |
-| PHP | PHPStan | 4 | 167 | 94.0% | 820 | 93.9% | 926 | 83.0% | 72 | 0 |
+| Language | Judge | Projects | Noticed, of the edits that broke something | Right, of the lines reported | Found, of the lines the judge names | Harmless edits it objected to |
+|---|---|--:|--:|--:|--:|--:|
+| TypeScript | TypeScript | 8 | 87.4% of 374 | 99.3% of 1,396 | 66.1% of 2,060 | 0 of 67 |
+| JavaScript | TypeScript, reading JavaScript | 4 | 87.2% of 133 | 91.3% of 550 | 85.0% of 585 | 12 of 91 |
+| Python | pyright | 4 | 91.6% of 167 | 89.2% of 1,043 | 96.4% of 965 | 1 of 73 |
+| Go | go/types | 4 | 98.6% of 219 | 99.7% of 2,150 | 99.7% of 2,077 | 0 of 20 |
+| Java | javac | 4 | 94.9% of 197 | 99.5% of 1,754 | 95.6% of 1,624 | 0 of 25 |
+| C# | Roslyn | 3 | 95.0% of 100 | 99.6% of 253 | 97.3% of 259 | 0 of 79 |
+| Rust | `cargo check` | 2 | 90.3% of 72 | 100.0% of 221 | 74.9% of 295 | 0 of 5 |
+| C | clang | 5 | 86.9% of 137 | 99.9% of 896 | 76.1% of 1,120 | 0 of 63 |
+| C++ | clang | 5 | 78.0% of 127 | 100.0% of 378 | 25.6% of 1,379 | 0 of 73 |
+| PHP | PHPStan | 4 | 94.0% of 167 | 93.9% of 820 | 83.0% of 926 | 0 of 72 |
 
 What to know about this table:
 
 - **"Right" counts what the judge agrees with, and codescope is sometimes ahead of it.** In JavaScript the compiler confirms 502 of 550 lines. The other 48 were
   read by hand and are all real: it does not check what a plain JavaScript value has. The same goes for the 12 "harmless" edits it objected to there. In Python
-  one of 73 edits meant to be harmless did break something. In PHP, the 50 lines PHPStan does not confirm are of the same kinds as the ones it does.
+  the 113 lines pyright does not confirm all name the thing that was removed, through a test fixture or a re-export whose type it does not know. A script checked that and
+  a sample was read by hand. One of the 73 Python edits meant to be harmless did break something. In PHP, the 50 lines PHPStan does not confirm are of the same kinds as the ones it does.
 - **"Found" is low for TypeScript, C and C++** because one edit can cause hundreds of errors in a chain: deleting `then` from one type, or changing one header.
   codescope names the first place that is wrong and not what follows from it.
 - **C and C++ were weak at first.** The first projects they met came out at 36 to 100% noticed (libuv 21 of 36, CLI11 22 of 41, fmt 31 of 42, jansson 40 of 42,
@@ -80,8 +81,8 @@ What to know about this table:
   another file. The marks were blanked for the second run, which is the one counted. The first gave 25 of 27.
 - clang can only judge the sources it compiles without an error to begin with, and nothing was built or configured for it. That was 3 of 201
   sources in Catch2 (one of them is the whole library in one file), 10 of 151 in nanopb and 43 of 186 in json. In the others it was most of them.
-- After the C and C++ run one false objection was fixed, found in the history of RocksDB. Most of the edits it missed were new names that a header
-  missing from the machine might have declared. It now lists those under "needs a look". After the PHP run two causes of missed edits were fixed. The table still shows the first look.
+- After the C and C++ run one false objection was fixed, found in the history of RocksDB. Many of the edits it missed were new names that a header
+  missing from the machine might have declared. It now lists those under "needs a look". In a repeat of the same edits with the released build, 18 of the 47 it missed got a line there, and there was still no false objection. After the PHP run two causes of missed edits were fixed. The table still shows the first look.
 - Rust: 2 projects and 72 edits is a small sample. `cargo check` runs build scripts, so only projects that could be shut in were used.
 - C#: the weakest project was Humanizer with 76%. What source generators write is not there to read.
 
@@ -186,7 +187,7 @@ spdlog, SFML, CLI11) were replayed in the same way. The last round had one objec
 
 Median of five runs on an Apple M4 Pro with 14 cores, with the files in the system's cache. `check` reads the project twice, as it was and as it is.
 The hook takes as long as `check`. codegraph then keeps its index up to date and answers from it in well under a second, so for many questions in a
-row on a very large project an index is faster. The index takes 183 MB for Django, 1.2 GB for Kubernetes and 2.6 GB for VS Code. codescope writes nothing.
+row on a very large project an index is faster. The index takes 183 MB for Django, 1.2 GB for Kubernetes and 2.6 GB for VS Code. codescope keeps none.
 
 ## What this does not show
 
