@@ -1424,7 +1424,7 @@ impl<'s> P<'s> {
     fn macro_def(&mut self, a: &Attrs, t: Tok, vis: Vis) -> Ok_<()> {
         let K::Open(c) = self.t().k else { return self.fail() };
         let end = self.t().pair as usize;
-        let mut words: Vec<Name> = self.toks[self.i..end.min(self.toks.len())].iter().filter(|t| t.name != 0).map(|t| t.name).collect();
+        let mut words = self.loud(self.i, end);
         // `[<foo_ $x>]`
         self.r.pastes |= self.toks[self.i..end.min(self.toks.len())].windows(2).any(|w| w[0].k == K::Open(b'[') && w[1].k == K::P(b'<'))
             && words.iter().any(|w| matches!(*w, n if n == name("paste") || n == name("paste_item")));
@@ -1614,7 +1614,10 @@ impl<'s> P<'s> {
         };
         if !known {
             self.i = start;
-            let words: Vec<Name> = self.toks[start..end.min(self.toks.len())].iter().filter(|t| t.name != 0).map(|t| t.name).collect();
+            let words: Vec<Name> = match listed {
+                true => self.loud(start, end),
+                false => self.toks[start..end.min(self.toks.len())].iter().filter(|t| t.name != 0).map(|t| t.name).collect(),
+            };
             self.r.makers.push(Maker { path, words });
             let m = self.r.makers.len() as Ix - 1;
             match own {
@@ -1633,6 +1636,35 @@ impl<'s> P<'s> {
             self.eat_sign(";");
         }
         Ok(())
+    }
+
+    /// The words between two tokens that may be what is declared there, and not only mentioned: no `B` of `a: &B`.
+    fn loud(&self, from: usize, end: usize) -> Vec<Name> {
+        let all = &self.toks[from..end.min(self.toks.len())];
+        let mut out = vec![];
+        // `use a::B;`, or what is given to another macro.
+        let mut until = 0;
+        for (i, t) in all.iter().enumerate().filter(|(_, t)| t.name != 0) {
+            let next = |n: usize| all.get(i + n).map(|t| t.k);
+            if t.name == name("use") {
+                until = i + all[i..].iter().position(|t| t.k == K::P(b';')).unwrap_or(all.len());
+            }
+            let call = next(1) == Some(K::P(b'!'));
+            if call && let Some(open) = all.get(i + 2).filter(|t| matches!(t.k, K::Open(_))) {
+                until = until.max((open.pair as usize).saturating_sub(from));
+            }
+            let (one, two) = (i.checked_sub(1).map(|i| all[i].k), i.checked_sub(2).map(|i| all[i].k));
+            let part = match one {
+                Some(K::P(b'.' | b'&' | b':' | b'<' | b'+' | b'?')) | Some(K::Life) => true,
+                Some(K::P(b'>')) => two == Some(K::P(b'-')),
+                Some(K::Word) => [name("dyn"), name("mut"), name("in"), name("as")].contains(&all[i - 1].name),
+                _ => false,
+            };
+            if i < until || call || !part {
+                out.push(t.name);
+            }
+        }
+        out
     }
 
     fn words(&self, from: usize, end: usize) -> Box<[Name]> {

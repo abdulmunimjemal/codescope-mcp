@@ -1936,13 +1936,17 @@ impl<'w, 'a> Infer<'w, 'a> {
             let g = self.res_gid(*res);
             self.edge(segs[*i].rf, g);
         }
-        if let End::Missing(i, _) = w.end
+        if let End::Missing(i, _) | End::Doubt(i) = w.end
             && segs[i].rf != NO
         {
-            let inner = !self.w.scope(self.m).module;
             let n = segs[i].name;
-            let soft = i == 0 && (self.is_soft(n) || self.given().contains(&n)) || inner && self.is_made(n);
-            let to = if soft { &mut self.out.possible } else { &mut self.out.undeclared };
+            let soft = if i == 0 { self.is_soft(n).or_else(|| self.given().contains(&n).then_some(true)) } else { None };
+            let to = match w.end {
+                _ if soft == Some(true) => &mut self.out.possible,
+                End::Doubt(_) => &mut self.out.inherited,
+                _ if soft.is_some() => &mut self.out.inherited,
+                _ => &mut self.out.undeclared,
+            };
             to.push(segs[i].rf);
         }
     }
@@ -2207,8 +2211,7 @@ impl<'w, 'a> Infer<'w, 'a> {
         }
     }
 
-    /// May a macro called as a statement here have declared `n`?
-    /// Words given to macros that stand like statements in this file: they may declare any of them.
+    /// Words given to macros that stand like statements in this file, or written in them: they may declare any of them.
     fn given(&mut self) -> Rc<FxHashSet<Name>> {
         if let Some((f, all)) = &self.given
             && *f == self.f
@@ -2221,9 +2224,15 @@ impl<'w, 'a> Infer<'w, 'a> {
             let E::Block(stmts, ..) = e else { continue };
             for s in stmts.iter() {
                 if let Stmt::Ex(e, _) = s
-                    && let E::Soft(_, _, words) = &r.exs[*e as usize]
+                    && let E::Soft(_, p, words) = &r.exs[*e as usize]
                 {
                     all.extend(words.iter().copied());
+                    let last = r.paths[*p as usize].segs.last().map_or(0, |s| s.name);
+                    for m in self.n.macro_named(self.m, last) {
+                        if let What::Macro { words, .. } = &self.w.item(m).what {
+                            all.extend(words);
+                        }
+                    }
                 }
             }
         }
@@ -2232,12 +2241,20 @@ impl<'w, 'a> Infer<'w, 'a> {
         all
     }
 
-    fn is_soft(&self, n: Name) -> bool {
-        self.softs.iter().any(|p| {
+    /// May a macro called as a statement here have declared `n`? `Some(false)`: only one that nobody can look into.
+    fn is_soft(&self, n: Name) -> Option<bool> {
+        let mut out = None;
+        for p in &self.softs {
             let last = self.w.rs(self.f).paths[*p as usize].segs.last().map_or(0, |s| s.name);
             let known = self.n.macro_named(self.m, last);
-            known.is_empty() || known.iter().any(|k| matches!(&self.w.item(*k).what, What::Macro { words, .. } if words.contains(&n)))
-        })
+            if known.iter().any(|k| matches!(&self.w.item(*k).what, What::Macro { words, .. } if words.contains(&n))) {
+                return Some(true);
+            }
+            if known.is_empty() {
+                out = Some(false);
+            }
+        }
+        out
     }
 
     fn ex(&mut self, e: Ix, want: Ty) -> Ty {

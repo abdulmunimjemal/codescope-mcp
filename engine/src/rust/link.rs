@@ -218,10 +218,15 @@ fn outside_functions(inf: &mut Infer, found: &mut Found, f: u32) {
         let m = base + u.scope;
         let kinds: &[Ns] = if u.name.is_none() || u.only_type { &[Ns::Type] } else { &[Ns::Type, Ns::Value, Ns::Macro] };
         let ends: Vec<Walked> = kinds.iter().map(|ns| inf.n.walk(m, p, *ns, true)).collect();
-        for e in ends.iter().filter(|e| !matches!(e.end, End::Missing(..))) {
+        let found = ends.iter().any(|e| matches!(e.end, End::Found(_)));
+        for e in ends.iter().filter(|e| !matches!(e.end, End::Missing(..)) && !(found && matches!(e.end, End::Doubt(_)))) {
             inf.link_steps(&p.segs, e, true);
         }
-        if ends.iter().all(|e| matches!(e.end, End::Missing(..) | End::Of(..))) {
+        // `mod ensure` that is private says nothing of `ensure!`.
+        let hidden = ends.iter().find(|e| matches!(e.end, End::Missing(_, Some(Res::Item(i, _))) if w.is_own(i.file))).filter(|_| !found);
+        if let Some(e) = hidden {
+            inf.link_steps(&p.segs, e, true);
+        } else if ends.iter().all(|e| matches!(e.end, End::Missing(..) | End::Of(..))) {
             // As far as any of them got.
             let far = |e: &&Walked| if let End::Missing(i, _) = e.end { i + 1 } else { 0 };
             let best = ends.iter().max_by_key(far).expect("one at least");

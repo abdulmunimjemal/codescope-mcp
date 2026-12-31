@@ -131,6 +131,7 @@ pub fn read(root: &Path, own: &[&str], disk: &Disk, kept: &Kept) -> (Crates, Vec
     // First every crate here, then what each depends on.
     let mut libs: FxHashMap<String, u32> = FxHashMap::default();
     let mut found: Vec<(u32, usize)> = vec![];
+    let mut on = features(&manifests);
     for (m, (dir, v)) in manifests.iter().enumerate() {
         let Some(p) = v.get("package").or(v.get("project")) else { continue };
         let up = workspace(&manifests, dir);
@@ -140,7 +141,7 @@ pub fn read(root: &Path, own: &[&str], disk: &Disk, kept: &Kept) -> (Crates, Vec
         };
         let package = p.get("name").and_then(Value::as_str).unwrap_or("").to_string();
         let edition = said("edition").and_then(Value::as_str).and_then(|e| e.parse().ok()).unwrap_or(2015);
-        let features = Arc::new(features(&manifests, dir, v));
+        let features = Arc::new(std::mem::take(&mut on[m]));
         let at = |f: &str| join(dir, f);
         let has = |f: &str| there.contains(&*at(f));
         let mut add = |n: &str, path: &str, sort: Sort| {
@@ -257,28 +258,55 @@ pub fn read(root: &Path, own: &[&str], disk: &Disk, kept: &Kept) -> (Crates, Vec
     (out, files)
 }
 
-/// The features of a package that are on when the whole project is built.
-fn features(all: &[(&str, Value)], dir: &str, v: &Value) -> FxHashSet<Name> {
-    let empty = Map::new();
-    let said = v.get("features").and_then(Value::as_object).unwrap_or(&empty);
-    let mut todo: Vec<String> = vec!["default".into()];
-    // Another package here may ask for more.
-    for (d, m) in all {
-        for (_, x) in depends(m, false) {
-            if x.get("path").and_then(Value::as_str).is_some_and(|p| join(d, p) == dir) {
-                todo.extend(x.get("features").and_then(Value::as_array).into_iter().flatten().filter_map(|f| f.as_str()).map(String::from));
+/// The features of each package that are on when the whole project is built.
+fn features(all: &[(&str, Value)]) -> Vec<FxHashSet<Name>> {
+    // Packages here that each depends on, and by what name.
+    let to: Vec<FxHashMap<String, usize>> = all
+        .iter()
+        .map(|(dir, m)| {
+            let near = |(n, x): (String, Value)| {
+                let (at, x) = if x.get("workspace").is_some() {
+                    let up = all.iter().filter(|(d, v)| is_below(dir, d) && v.get("workspace").is_some()).max_by_key(|(d, _)| d.len())?;
+                    (up.0, up.1.get("workspace")?.get("dependencies")?.get(&n)?.clone())
+                } else {
+                    (*dir, x)
+                };
+                let path = join(at, x.get("path")?.as_str()?);
+                Some((n, all.iter().position(|(d, _)| *d == path)?))
+            };
+            depends(m, false).into_iter().filter_map(near).collect()
+        })
+        .collect();
+    let mut on = vec![FxHashSet::default(); all.len()];
+    let strings = |v: Option<&Value>| -> Vec<String> {
+        v.and_then(Value::as_array).into_iter().flatten().filter_map(|f| f.as_str()).map(String::from).collect()
+    };
+    let mut todo: Vec<(usize, String)> = (0..all.len()).map(|m| (m, "default".into())).collect();
+    for (m, (_, v)) in all.iter().enumerate() {
+        for (n, x) in depends(v, false) {
+            if let Some(t) = to[m].get(&n) {
+                todo.extend(strings(x.get("features")).into_iter().map(|f| (*t, f)));
             }
         }
     }
-    let mut on = FxHashSet::default();
-    while let Some(f) = todo.pop() {
-        // `dep:x`, `x/std`
-        let f = f.strip_prefix("dep:").unwrap_or(&f).split(['/', '?']).next().unwrap_or("").to_string();
-        if on.insert(name(&f)) {
-            todo.extend(said.get(&f).and_then(Value::as_array).into_iter().flatten().filter_map(|f| f.as_str()).map(String::from));
+    while let Some((m, f)) = todo.pop() {
+        // `dep:x`, `x/std`, `x?/std`
+        let f = f.strip_prefix("dep:").unwrap_or(&f);
+        let (own, far) = f.split_once('/').map_or((f, None), |(a, b)| (a, Some(b)));
+        if let Some(far) = far
+            && let Some(t) = to[m].get(own.trim_end_matches('?'))
+        {
+            todo.push((*t, far.to_string()));
+        }
+        if !own.ends_with('?') && on[m].insert(name(own)) {
+            todo.extend(strings(all[m].1.get("features").and_then(|v| v.get(own))).into_iter().map(|f| (m, f)));
         }
     }
     on
+}
+
+fn is_below(dir: &str, up: &str) -> bool {
+    up.is_empty() || dir == up || dir.strip_prefix(up).is_some_and(|r| r.starts_with('/'))
 }
 
 fn std_too(deps: &mut Vec<(Name, Option<u32>)>) {

@@ -239,6 +239,8 @@ struct Bench {
     root: PathBuf,
     /// Files of each target, by its first file and whether it is built for tests.
     parts: HashMap<String, BTreeSet<String>>,
+    /// Targets whose code for tests was looked at in the last run, whatever came of it.
+    tested: HashSet<String>,
 }
 
 impl Bench {
@@ -252,15 +254,24 @@ impl Bench {
             .args(extra.split_whitespace())
             .current_dir(&self.root)
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
             .output()
             .expect("cargo check");
+        self.tested.clear();
+        let failed: HashSet<String> = String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .filter(|l| l.contains("could not compile") && l.contains(" test)"))
+            .filter_map(|l| Some(l.split('`').nth(1)?.replace('-', "_")))
+            .collect();
         let mut errors = Errors::new();
         let mut seen = HashSet::new();
         for l in String::from_utf8_lossy(&out.stdout).lines() {
             let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
             let src = v["target"]["src_path"].as_str().unwrap_or("");
             let Some(src) = self.rel(src) else { continue };
+            let called = v["target"]["name"].as_str().unwrap_or("").replace('-', "_");
+            if v["profile"]["test"] == true || failed.contains(&called) {
+                self.tested.insert(src.clone());
+            }
             match v["reason"].as_str() {
                 Some("compiler-artifact") => {
                     seen.insert(src.clone());
@@ -339,8 +350,9 @@ fn main() {
         s = s.wrapping_mul(1664525).wrapping_add(1013904223);
         (s as u64 * n as u64 >> 32) as usize
     };
-    let mut b = Bench { root: root.clone(), parts: HashMap::new() };
+    let mut b = Bench { root: root.clone(), parts: HashMap::new(), tested: HashSet::new() };
     let (was, _) = b.check(true);
+    let testable = b.tested.clone();
     let built: BTreeSet<String> = b.parts.values().flatten().cloned().collect();
     let listed = Command::new("git").arg("-C").arg(&root).args(["ls-files", "*.rs"]).output().expect("git");
     let mut kinds: BTreeMap<&str, Vec<Edit>> = BTreeMap::new();
@@ -412,7 +424,11 @@ fn main() {
             }
             let shares = near.best.is_some_and(|(x, y)| (x..=y).any(|l| all.contains_key(&(k.0.clone(), l))));
             let late = early && !how[k].starts_with("undeclared") && !how[k].starts_with("import");
-            looked.contains(&k.0) && !shares && !late
+            // Tests of a library may need what depends on that library, and are not built without.
+            let test = text.lines().position(|l| l.trim_start().starts_with("#[cfg(test)]")).is_some_and(|l| k.1 as usize > l);
+            let unseen = |src: &&String| testable.contains(*src) && !b.tested.contains(*src);
+            let untested = test && b.parts.iter().filter(|p| p.1.contains(&k.0)).map(|p| p.0).any(|src| unseen(&src));
+            looked.contains(&k.0) && !shares && !late && !untested
         });
         skipped += before - got.len();
         // edits, broke, noticed, want, hit, told, said, right, quiet, cried
