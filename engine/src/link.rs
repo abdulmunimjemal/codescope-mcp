@@ -647,7 +647,7 @@ pub fn explain(files: &[File], own: usize, complete: bool, path: &str, line: u32
             if let Some(w) = ev.not_closed(v, 0) {
                 let _ = write!(out, "\n    open: {w}");
             }
-            if unknown {
+            if defs.is_empty() {
                 ev.start();
                 let absent = ev.is_absent(f as u32, r);
                 let (l, t, n) = (ev.limited, ev.tainted, ev.is_narrowed(f as u32, o));
@@ -1430,7 +1430,16 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn lacks(&mut self, file: u32, line: u32, need: Vec<(Name, Gid)>, have: V<'a>, out: &mut Links) {
+        let have = self.present(have);
+        let ts = !self.py && !self.go;
         let (by, keys) = match *have.0 {
+            // `new Map()` for a `Cache` of ours.
+            N::Std(Std::Record, [k, _]) if ts && matches!(k.0, N::Str) => (None, Some(vec![])),
+            N::Std(s @ (Std::Map | Std::Set), _) if ts => {
+                let mut ks: Vec<Name> = self.lib.members.get(&s).into_iter().flatten().copied().collect();
+                ks.sort_unstable();
+                (None, Some(ks).filter(|k| !k.is_empty()))
+            }
             N::Inst(g, _) => (Some(g), self.keys(have, 0)),
             N::Shape(..) => (None, self.keys(have, 0)),
             // `const run: Task = () => {}`, where a `Task` also has members.
@@ -4122,8 +4131,19 @@ impl<'g, 'a> Eval<'g, 'a> {
         found
     }
 
+    /// `T | undefined`: the `T`.
+    fn present(&self, v: V<'a>) -> V<'a> {
+        let N::Union(u) = *v.0 else { return v };
+        let mut some = u.iter().filter(|v| !matches!(v.0, N::Prim));
+        match (some.next(), some.next()) {
+            (Some(one), None) if !self.py && !self.go => *one,
+            _ => v,
+        }
+    }
+
     /// Members an object written for `v` cannot leave out.
     fn required(&mut self, v: V<'a>, d: u32) -> Option<Vec<(Name, Gid)>> {
+        let v = self.present(v);
         if self.deep() {
             return None;
         }
@@ -4340,7 +4360,17 @@ impl<'g, 'a> Eval<'g, 'a> {
             N::Union(u) if u.iter().any(|v| matches!(*v.0, N::Static(g) if self.def(g).kind == Kind::Namespace)) => {
                 u.iter().all(|v| matches!(v.0, N::Over(g, _) if g.file as usize >= self.amb.own) || self.has_not(*v, name))
             }
-            N::Union(u) => u.iter().all(|v| self.has_not(*v, name)),
+            N::Union(u) => {
+                // `given || {}`: the empty one says nothing of its own.
+                let is_blank = |v: &&V<'a>| {
+                    matches!(*v.0, N::Shape(f, s, _) if {
+                        let s = &self.facts(f).shapes[s as usize];
+                        s.members.is_empty() && s.spreads.is_empty() && s.index.is_none() && !s.open && s.calls.is_empty() && s.news.is_empty()
+                    })
+                };
+                let vs: Vec<V> = u.iter().filter(|v| !is_blank(v)).copied().collect();
+                (if vs.is_empty() { u } else { &vs }).iter().all(|v| self.has_not(*v, name))
+            }
             N::Module(f) if self.facts(f).py => self.py_module_lacks(f, name),
             N::Inst(g, _) | N::Static(g) if self.facts(g.file).py => self.py_lacks(g, name),
             // `(await import("pkg")).default`: a CommonJS package has one without saying so.

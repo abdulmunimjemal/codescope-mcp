@@ -88,6 +88,17 @@ for (const f of src) {
   };
   ts.forEachChild(sf, visit);
 }
+const shares = (k, all) => {
+  const [f, l] = k.split(/:(?=\d+$)/), sf = svc.getProgram().getSourceFile(abs(f)), at = sf.getLineStarts()[l - 1];
+  if (at === undefined) return false;
+  const pos = at + /^\s*/.exec(sf.text.slice(at))[0].length, line = (p) => sf.getLineAndCharacterOfPosition(p).line + 1;
+  let best;
+  const down = (n) => { if (n.pos <= pos && pos < n.end) { if (ts.isExpressionStatement(n) || ts.isVariableStatement(n) || ts.isReturnStatement(n) || ts.isIfStatement(n)) best = n; ts.forEachChild(n, down); } };
+  down(sf);
+  if (!best) return false;
+  for (let i = line(best.getStart(sf)); i <= line(best.end); i++) if (all.has(`${f}:${i}`)) return true;
+  return false;
+};
 const kinds = [...new Set(edits.map((e) => e.kind))].map((k) => edits.filter((e) => e.kind === k));
 const score = {}, detail = [];
 let ms = 0;
@@ -110,7 +121,9 @@ for (let i = 0; i < Number(count); i++) {
   const r = JSON.parse(execFileSync(bin, ["check", "--json", "--root", root], { encoding: "utf8", maxBuffer: 1 << 28 }));
   ms += performance.now() - t0;
   // The compiler does not look at JavaScript here, so it cannot judge claims there.
-  const got = new Map([...r.problems, ...r.syntax_errors.map((e) => ({ ...e, problem: "syntax" }))].filter((p) => p.problem !== "follows" && text.has(abs(p.file))).map((p) => [`${p.file}:${p.line}`, p]));
+  const said = new Map([...r.problems, ...r.syntax_errors.map((e) => ({ ...e, problem: "syntax" }))].filter((p) => p.problem !== "follows" && text.has(abs(p.file))).map((p) => [`${p.file}:${p.line}`, p]));
+  // One statement, one complaint: the compiler names the call or the first of its arguments.
+  const got = new Map([...said].filter(([k]) => all.has(k) || !shares(k, all)));
   const soft = new Set([...r.problems, ...r.unsure].map((p) => `${p.file}:${p.line}`));
   const st = (score[e.kind] ??= { edits: 0, broke: 0, noticed: 0, want: 0, hit: 0, told: 0, said: 0, right: 0, quiet: 0, cried: 0 });
   st.edits++; st.want += want.size; st.said += got.size;

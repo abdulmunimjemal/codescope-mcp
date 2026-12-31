@@ -2706,9 +2706,15 @@ impl<'a> Visit<'a> for X<'_> {
     }
 
     fn visit_expression_statement(&mut self, s: &ExpressionStatement<'a>) {
-        // `assertIsFoo(x);`
-        if let Expression::CallExpression(_) = &s.expression {
-            self.guards(&s.expression);
+        // `assertIsFoo(x);`, which has to be a plain name.
+        if let Expression::CallExpression(c) = &s.expression {
+            let mut callee = &c.callee;
+            while let Expression::StaticMemberExpression(m) = callee {
+                callee = &m.object;
+            }
+            if matches!(callee, Expression::Identifier(_) | Expression::ThisExpression(_)) {
+                self.guards(&s.expression);
+            }
         }
         walk::walk_expression_statement(self, s);
     }
