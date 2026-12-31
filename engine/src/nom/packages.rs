@@ -563,8 +563,25 @@ fn is_tool(id: &str) -> bool {
 
 /// Those whose code generators add nothing that anyone has to know of.
 fn is_plain(id: &str) -> bool {
-    const PLAIN: [&str; 4] = ["microsoft.extensions.", "microsoft.aspnetcore.", "system.", "xunit."];
+    // The last one writes what newer versions of .NET have themselves.
+    const PLAIN: [&str; 5] = ["microsoft.extensions.", "microsoft.aspnetcore.", "system.", "xunit.", "polysharp"];
     is_tool(id) || PLAIN.iter().any(|p| id.starts_with(p))
+}
+
+/// Is there source text with more than types that newer versions of .NET have themselves?
+fn adds_names(dir: &Path, depth: u32) -> bool {
+    names(dir).iter().any(|n| {
+        let at = dir.join(n);
+        if at.is_dir() {
+            return depth > 6 || adds_names(&at, depth + 1);
+        }
+        if !n.ends_with(".cs") && !n.ends_with(".cs.pp") {
+            return false;
+        }
+        let text = std::fs::read_to_string(&at).unwrap_or_default();
+        let mut spaces = text.lines().filter_map(|l| l.trim_start().strip_prefix("namespace ")).peekable();
+        spaces.peek().is_none() || spaces.any(|s| !s.trim().starts_with("System")) || text.contains("(this ")
+    })
 }
 
 fn read(id: &str, dir: &Path, target: For) -> Pack {
@@ -587,7 +604,7 @@ fn read(id: &str, dir: &Path, target: For) -> Pack {
         p.none = false;
         break;
     }
-    p.adds = has("contentFiles") && names(&dir.join("contentFiles")).iter().any(|l| l == "cs" || l == "any");
+    p.adds = has("contentFiles") && ["cs", "any"].iter().any(|l| adds_names(&dir.join("contentFiles").join(l), 0));
     if has("analyzers") {
         let at = |d: &str| dir.join("analyzers/dotnet").join(d);
         let mut dlls: Vec<PathBuf> = vec![];
