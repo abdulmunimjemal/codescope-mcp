@@ -83,6 +83,10 @@ impl Project {
             return matches!(file.dests.get(spec), Some(Dest::Missing));
         }
         if file.facts.py {
+            // `from settings import X`, where the folder it is in was only just added.
+            if file.facts.moves_path && !spec.contains('.') {
+                return false;
+            }
             let sub = file.facts.subs.get(&(spec.clone(), *name)).and_then(|s| file.dests.get(s));
             return match file.dests.get(spec) {
                 _ if matches!(sub, Some(Dest::File(_))) => false,
@@ -92,7 +96,7 @@ impl Project {
                         && (*d < self.own as u32 || crate::link::closed(&self.files, *d, 0))
                         && (!self.files[*d as usize].path.starts_with(crate::outside::TYPESHED) || crate::link::std_lacks(spec, *name))
                         && !crate::link::exports(&self.files, *d, *name)
-                        && !crate::link::exports(&self.files, *d, crate::facts::name("__getattr__"))
+                        && !crate::link::makes_names(&self.files, *d, 0)
                 }
                 Some(Dest::Missing) => *name == crate::facts::WHOLE,
                 Some(Dest::External) => crate::link::std_lacks(spec, *name) && !(*name == crate::facts::WHOLE && spec.is_empty()),
@@ -347,6 +351,17 @@ pub struct Cache {
     installed: crate::outside::Installed,
 }
 
+impl Cache {
+    /// Reads what files of both the project as it is and as it was use of libraries, so
+    /// that building the two does not do it twice.
+    pub fn prepare<'a>(&self, root: &Path, files: impl Iterator<Item = &'a Parsed>) {
+        let all: Vec<_> = files.filter(|f| f.facts.nom.is_some()).map(|f| (&f.path[..], &f.facts)).collect();
+        if !all.is_empty() {
+            crate::nom::outside::java(root, &all, &Disk::default(), &self.installed.java);
+        }
+    }
+}
+
 /// Every source file under `root`, parsed, and the files left out.
 pub fn read(root: &Path, cache: Option<&Cache>, times: &mut Times) -> (Vec<Parsed>, Left) {
     let t = Instant::now();
@@ -464,8 +479,9 @@ pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, 
     let mut langs: Vec<crate::nom::Lang> = files[..own].iter().filter_map(|f| Some(f.facts.nom.as_ref()?.lang)).collect();
     langs.sort_unstable_by_key(|l| *l as u32);
     langs.dedup();
-    let units = if langs.contains(&crate::nom::Lang::CSharp) { crate::nom::units::read(root, &files[..own], disk) } else { vec![] };
-    for (path, facts) in units.into_iter().chain(langs.into_iter().flat_map(crate::nom::library)) {
+    let known: Vec<(String, Arc<FileFacts>)> =
+        langs.into_iter().flat_map(|l| l.outside(root, &files[..own], disk, &cache.installed.java)).collect();
+    for (path, facts) in known {
         files.push(File { path, facts, dests: FxHashMap::default(), jsx: None, lost: vec![], nowhere: vec![], auto: None });
     }
     if files.iter().any(|f| f.facts.py) {

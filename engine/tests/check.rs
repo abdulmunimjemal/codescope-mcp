@@ -1688,3 +1688,203 @@ fn line_endings_are_not_a_change() {
     assert_eq!(c.changed.len(), 1, "one renamed");
     assert!(!c.broken.is_empty(), "its uses are found");
 }
+
+const JAVA: &[(&str, &str)] = &[
+    ("pom.xml", "<project/>"),
+    ("core/pom.xml", "<project/>"),
+    (
+        "core/src/main/java/shop/Store.java",
+        "package shop;\n\nimport java.util.List;\n\npublic interface Store<T> {\n  T find(String id);\n  List<T> all();\n}\n",
+    ),
+    (
+        "core/src/main/java/shop/Orders.java",
+        "package shop;\n\nimport java.util.ArrayList;\nimport java.util.List;\n\npublic class Orders implements Store<Order> {\n  private final List<Order> held = new ArrayList<>();\n\n  @Override\n  public Order find(String id) {\n    return held.stream().filter(o -> o.id().equals(id)).findFirst().orElse(null);\n  }\n\n  @Override\n  public List<Order> all() {\n    return held;\n  }\n\n  public void add(Order o) {\n    held.add(o);\n  }\n}\n",
+    ),
+    ("core/src/main/java/shop/Paid.java", "package shop;\n\npublic class Paid extends Orders {\n}\n"),
+    ("core/src/main/java/shop/Order.java", "package shop;\n\npublic record Order(String id, int cents) {\n}\n"),
+    (
+        "core/src/test/java/shop/OrdersTest.java",
+        "package shop;\n\nimport org.junit.jupiter.api.Test;\n\nclass OrdersTest {\n  @Test\n  void finds() {\n    Orders o = new Orders();\n    o.add(new Order(\"a\", 5));\n    var first = o.find(\"a\");\n    System.out.println(first.cents());\n  }\n}\n",
+    ),
+];
+
+#[test]
+fn java_is_followed_through_generics_and_lambdas() {
+    let r = Repo::with(JAVA);
+    assert!(!r.check().contains("BROKEN"), "{}", r.check());
+    r.write("core/src/main/java/shop/Order.java", &JAVA[5].1.replace("String id", "String key").replace("int cents", "int cents, int tax"));
+    let t = r.check();
+    assert!(section(&t, "BROKEN").contains("Orders.java:11"), "the parameter of a lambda: {t}");
+    assert!(section(&t, "CALLS THAT DO NOT FIT").contains("OrdersTest.java:9"), "a record is made as it is written: {t}");
+    let run = "mvn test -pl core -am -Dsurefire.failIfNoSpecifiedTests=false -Dtest='OrdersTest#finds'";
+    assert!(t.contains(run), "{t}");
+}
+
+#[test]
+fn java_contracts() {
+    let r = Repo::with(JAVA);
+    r.write("core/src/main/java/shop/Store.java", &JAVA[2].1.replace("List<T> all();", "List<T> every();"));
+    let t = r.check();
+    assert!(t.contains("core/src/main/java/shop/Orders.java:6"), "lacks what is asked now: {t}");
+    assert!(!t.contains("Paid.java"), "said once, where the compiler says it: {t}");
+    assert!(section(&t, "OVERRIDES NOTHING").contains("Orders.java:14"), "{t}");
+}
+
+#[test]
+fn java_functions_that_never_end() {
+    let text = "package shop;\n\nimport java.util.function.Supplier;\n\nclass Tries {\n  static int of(Supplier<Integer> s) {\n    return 1;\n  }\n\n  static int of(Runnable a, int b) {\n    return 2;\n  }\n\n  int run(int i) {\n    return of(() -> {\n      switch (i) {\n        case 0:\n          throw new IllegalStateException();\n        default:\n          throw new IllegalArgumentException();\n      }\n    });\n  }\n}\n";
+    let r = Repo::with(JAVA);
+    r.write("core/src/main/java/shop/Tries.java", text);
+    let t = r.check();
+    assert!(!t.contains("DO NOT FIT"), "{t}");
+}
+
+/// `from p import identify`, where `p` takes everything from a module that makes names when asked.
+#[test]
+fn python_names_made_when_asked_for() {
+    let made = "__all__ = [\"identify\", \"b\"]\nb = 1\n\n\ndef __getattr__(name):\n    if name in __all__:\n        return 1\n    raise AttributeError\n";
+    let owner = "class Owner:\n    @property\n    def size(self) -> int:\n        return 1\n";
+    let r = Repo::with(&[("p/__init__.py", "from .c import *\n"), ("p/c.py", made), ("p/q.py", owner), ("use.py", "")]);
+    r.write(
+        "use.py",
+        "from p import identify\nfrom p.c import identify as same\nfrom p.q import Owner\nprint(Owner.size.fget, identify, same)\n",
+    );
+    assert!(r.check().contains("Nothing broken"), "{}", r.check());
+}
+
+#[test]
+fn python_a_twin_made_by_hand() {
+    let text = "class Empty:\n    pass\n\n\nclass Query:\n    def limit(self, n):\n        return n\n\n    def clone(self):\n        twin = Empty()\n        twin.__class__ = self.__class__\n        return twin\n\n    def split(self):\n        return 1\n";
+    let r = Repo::with(&[("query.py", text)]);
+    r.write("query.py", &text.replace("        return 1\n", "        q = self.clone()\n        return q.limit(1)\n"));
+    assert!(!r.check().contains("BROKEN") && !r.check().contains("NO SUCH"), "{}", r.check());
+    r.write("query.py", &text.replace("        return 1\n", "        q = self.clone()\n        return q.limits(1)\n"));
+    assert!(section(&r.check(), "NO SUCH MEMBER").contains("query.py:16"), "{}", r.check());
+}
+
+#[test]
+fn python_members_from_elsewhere() {
+    let text = "from wsgiref.simple_server import ServerHandler\n\n\nclass Shape:\n    def draw(self):\n        return self\n\n\nclass Circle(Shape):\n    labels = []\n\n\nclass Handler(ServerHandler):\n    pass\n\n\ndef find(n) -> Shape:\n    return SHAPES[n]\n\n\ndef made(size):\n    return type('Form', (Shape,), {'size': size})\n";
+    let r = Repo::with(&[("a.py", text)]);
+    r.write(
+        "a.py",
+        &(text
+            .replace("        return self\n", "        return self.size\n")
+            .replace("    pass\n", "    def head(self):\n        return self.environ\n")
+            + "\n\nprint(find(1).labels)\n"),
+    );
+    assert!(!r.check().contains("NO SUCH"), "{}", r.check());
+    r.write(
+        "a.py",
+        &(text
+            .replace("        return self\n", "        return self.sizes\n")
+            .replace("    pass\n", "    def head(self):\n        return self.environs\n")
+            + "\n\nprint(find(1).label)\n"),
+    );
+    let bad = r.check();
+    for line in ["a.py:6", "a.py:15", "a.py:26"] {
+        assert!(section(&bad, "NO SUCH MEMBER").contains(line), "{line} {bad}");
+    }
+    let old = "try:\n    from collections.abc import MutableSet\nexcept ImportError:\n    from collections import MutableSet\n";
+    r.write("a.py", &format!("{old}{text}"));
+    assert!(!r.check().contains("BROKEN"), "{}", r.check());
+}
+
+#[test]
+fn python_mixins_and_paths_that_move() {
+    let fields = "class Mixin:\n    def prep(self, v):\n        return v\n\n    def save(self, v):\n        return self.prep(v)\n\n\nclass Field:\n    def prep(self, v):\n        return int(v)\n\n\nclass Auto(Mixin, Field):\n    pass\n\n\nclass Alone:\n    def prep(self, v):\n        return v\n\n    def save(self, v):\n        return self.prep(v)\n";
+    let load = "from tools import extend_sys_path\n\n\ndef load(d):\n    with extend_sys_path(d):\n        from settings import DEBUG\n    return DEBUG\n";
+    let r = Repo::with(&[("fields.py", fields), ("app/load.py", load)]);
+    r.write("fields.py", &fields.replacen("    def prep(self, v):\n        return v\n\n", "", 1));
+    r.write("settings.py", "NAME = 1\n");
+    assert!(!r.check().contains("BROKEN"), "{}", r.check());
+    r.write("fields.py", &fields.replace("class Alone:\n    def prep(self, v):\n        return v\n\n", "class Alone:\n"));
+    assert!(section(&r.check(), "BROKEN").contains("fields.py:19"), "{}", r.check());
+}
+
+/// What Go's compiler refuses in a file by itself: found in changes agents made.
+#[test]
+fn go_refuses_these_by_themselves() {
+    let r = Repo::with(&[
+        ("go.mod", "module x\n\ngo 1.24\n\nrequire example.com/go-yaml v1.0.0\n"),
+        (
+            "a.go",
+            "package x\n\nimport (\n\t\"example.com/go-yaml\"\n\t\"strings\"\n)\n\ntype T struct {\n\tA int\n\tB int\n}\n\nfunc f(n int) string {\n\tif n > 0 {\n\t\treturn strings.ToUpper(\"a\")\n\t}\n\treturn \"\"\n}\n\nfunc g() { yaml.Do() }\n",
+        ),
+    ]);
+    // Every one of these ends as it should.
+    r.write(
+        "ends.go",
+        "package x\n\nfunc a(n int) int {\n\tswitch {\n\tcase n > 1:\n\t\tfallthrough\n\tcase n > 0:\n\t\treturn 1\n\tdefault:\n\t\tpanic(\"no\")\n\t}\n}\n\nfunc b(c chan int) int {\nouter:\n\tfor {\n\t\tselect {\n\t\tcase v := <-c:\n\t\t\tif v > 0 {\n\t\t\t\treturn v\n\t\t\t}\n\t\t\tbreak\n\t\tdefault:\n\t\t\tcontinue outer\n\t\t}\n\t}\n}\n\nfunc c(n any) (s string) {\n\tif n == nil {\n\t\treturn\n\t} else if n == 1 {\n\t\tgoto end\n\t} else {\n\t\treturn \"b\"\n\t}\nend:\n\treturn \"a\"\n}\n\nfunc d(c chan int) func() int {\n\treturn func() int {\n\t\tselect {\n\t\tcase <-c:\n\t\t\treturn 1\n\t\t}\n\t}\n}\n\nfunc e() int {\n\t{\n\t\tfor {\n\t\t}\n\t}\n}\n",
+    );
+    quiet(&r.check());
+    r.edit("a.go", "\treturn \"\"\n", "");
+    r.edit("a.go", "\tB int\n", "\tB int\n\tA string\n");
+    r.edit("a.go", "\t\"strings\"\n", "\t\"strings\"\n\t\"strings\"\n");
+    r.edit("a.go", "yaml.Do()", "Extract()");
+    r.write(
+        "c.go",
+        "package x\n\nimport (\n\t\"encoding/json\"\n\tjson \"strings\"\n)\n\nfunc two() (int, error) { return 1, nil }\n\nfunc one(m map[int]int) (n int, err error) {\n\ta, b := m[1]\n\tc := two()\n\tc, d := two()\n\te, k := one\n\tif b {\n\t\treturn a\n\t}\n\tif json.Valid(nil) {\n\t\treturn two()\n\t}\n\tvar x, y, z = two()\n\t_, _, _, _, _, _, _ = c, d, e, k, x, y, z\n\treturn\n}\n",
+    );
+    r.write("b.go", "package x\n\nfunc h(n int) int {\nouter:\n\tfor {\n\t\tfor n < 3 {\n\t\t\tbreak outer\n\t\t}\n\t}\n}\n\nfunc i(n int) func() int {\n\treturn func() int {\n\t\tswitch n {\n\t\tcase 1:\n\t\t\treturn 2\n\t\t}\n\t}\n}\n");
+    let t = r.check();
+    let ends = section(&t, "WRONG NUMBER OF VALUES");
+    for at in ["a.go:19", "b.go:10", "b.go:18"] {
+        assert!(ends.contains(at), "{at}: {t}");
+    }
+    let twice = section(&t, "DECLARED TWICE");
+    assert!(twice.contains("a.go:12") && twice.contains("`A`") && twice.contains("a.go:6"), "{t}");
+    assert!(twice.contains("`json` is the name of two imports") && twice.contains("c.go:5"), "{t}");
+    for at in ["c.go:14", "c.go:16"] {
+        assert!(ends.contains(at), "{at}: {t}");
+    }
+    for at in ["c.go:11", "c.go:13", "c.go:19", "c.go:23"] {
+        assert!(!t.contains(&format!("{at}:")), "{at}: {t}");
+    }
+    let calls = section(&t, "CALLS THAT DO NOT FIT");
+    assert!(calls.contains("c.go:12") && calls.contains("c.go:21") && calls.contains("gives 2 values, and 1 is expected"), "{t}");
+    assert!(section(&t, "UNDECLARED NAMES").contains("Extract"), "{t}");
+    assert!(t.contains("\"example.com/go-yaml\" is imported and not used"), "{t}");
+    assert!(!t.contains("\"strings\" is imported and not used"), "{t}");
+}
+
+/// Values that have to have the methods of an interface: by their place in a struct,
+/// for an interface without a name, for a function type that has one.
+#[test]
+fn go_values_that_have_to_have_a_method() {
+    let r = Repo::with(&[
+        ("go.mod", "module x\n\ngo 1.24\n"),
+        (
+            "a.go",
+            "package x\n\ntype Namer interface{ Name() string }\n\ntype Ready func(Namer) bool\n\ntype T struct{}\n\nfunc (*T) Name() string { return \"\" }\n",
+        ),
+        (
+            "b.go",
+            "package x\n\nvar _ interface {\n\tNamer\n} = (*T)(nil)\n\nfunc run(ready Ready) bool {\n\tt := &T{}\n\tall := []struct {\n\t\tn int\n\t\tof interface{ Namer }\n\t}{\n\t\t{1, &T{}},\n\t}\n\treturn ready(t) && len(all) > 0\n}\n",
+        ),
+    ]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    r.edit("a.go", "{ Name() string }", "{ Name() string; Size() int }");
+    let t = r.check();
+    let s = section(&t, "MISSING A MEMBER");
+    for at in ["b.go:5", "b.go:13", "b.go:15"] {
+        assert!(s.contains(at), "{at}: {t}");
+    }
+}
+
+/// A method that can end without the value it promises: javac refuses it.
+#[test]
+fn java_methods_that_run_off_their_end() {
+    let good = "package p;\n\nenum Kind { ONE, TWO }\n\nabstract class Good {\n    static final boolean ON = true;\n    abstract int none();\n    int a(int n) { while (true) { if (n > 1) return n; n++; } }\n    int b(int n) { while (ON) { n++; } }\n    int c(int n) { for (;;) { switch (n) { case 1: break; default: return 2; } } }\n    int d(Kind k) { return switch (k) { case ONE -> 1; case TWO -> 2; }; }\n    int e(int n) { switch (n) { case 1: return 1; case 2: default: throw new RuntimeException(); } }\n    int f(int n) { try { return n; } catch (RuntimeException e) { throw e; } finally { n++; } }\n    int g(int n) { try { n++; } finally { return n; } }\n    int h(int n) { synchronized (this) { if (n > 1) { return 1; } else return 2; } }\n    int i(int n) { do { if (n > 2) return n; n++; } while (true); }\n    int j(int n) { outer: while (true) { while (n > 1) { n--; break; } return n; } }\n    void k(int n) { n++; }\n    int l(Kind k) { switch (k) { case ONE -> { return 1; } default -> throw new RuntimeException(); } }\n    Runnable m() { return () -> { int x = 1; }; } // the end\n    int o(int n) { throw new RuntimeException(); /* the end */ }\n}\n";
+    let r = Repo::with(&[("src/main/java/p/Good.java", good)]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    r.write(
+        "src/main/java/p/Bad.java",
+        "package p;\n\nclass Bad {\n    int a(int n) { if (n > 1) { return 1; } }\n    int b(int n) { while (n > 1) { return 1; } }\n    int c(int n) { while (true) { if (n > 1) break; } }\n    int d(Kind k) { switch (k) { case ONE -> { return 1; } case TWO -> { return 2; } } }\n    int e(int n) { try { return n; } catch (RuntimeException e) { n++; } }\n    int f(int n) { for (int x : new int[n]) { return x; } }\n    int g() { }\n    int h(int n) { switch (n) { case 1: break; default: return 2; } }\n}\n",
+    );
+    let t = r.check();
+    let s = section(&t, "WRONG NUMBER OF VALUES");
+    for line in 4..=11 {
+        assert!(s.contains(&format!("Bad.java:{line}:")), "{line}: {t}");
+    }
+}

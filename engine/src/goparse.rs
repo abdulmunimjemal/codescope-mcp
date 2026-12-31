@@ -161,7 +161,8 @@ pub enum S<'s> {
         /// `x += y` reads `x`, which `x = y` does not.
         op: bool,
     },
-    Return(Vec<E<'s>>),
+    /// The values, and where it stands.
+    Return(Vec<E<'s>>, u32),
     Block(Vec<S<'s>>),
     If(Option<Box<S<'s>>>, Option<E<'s>>, Vec<S<'s>>, Option<Box<S<'s>>>),
     Switch(Option<Box<S<'s>>>, Option<Box<S<'s>>>, Vec<(Vec<E<'s>>, Vec<S<'s>>)>),
@@ -176,7 +177,19 @@ pub enum S<'s> {
         body: Vec<S<'s>>,
     },
     Decl(Decl<'s>),
+    /// `L: for ..`
+    Label(&'s str, Box<S<'s>>),
+    /// `break L`, `continue`, `goto L` or `fallthrough`, and the label.
+    Jump(Jump, Option<&'s str>),
     Empty,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Jump {
+    Break,
+    Continue,
+    Goto,
+    Through,
 }
 
 #[derive(Debug)]
@@ -229,6 +242,8 @@ pub struct File<'s> {
     pub decls: Vec<Decl<'s>>,
     pub comments: Vec<(u32, u32)>,
     pub errors: Errors,
+    /// Where functions with results end that can get there without a return.
+    pub open_ends: Vec<u32>,
 }
 
 fn keyword(s: &str) -> T {
@@ -484,6 +499,7 @@ struct P<'s> {
     errors: Errors,
     /// Function bodies are passed over.
     surface: bool,
+    open_ends: Vec<u32>,
 }
 
 /// Deeper nesting than any person writes.
@@ -502,9 +518,10 @@ fn parse_as(text: &str, surface: bool) -> File<'_> {
     let mut f = File::default();
     let mut errors = Errors::default();
     let toks = lex(text, &mut f.comments, &mut errors, surface);
-    let mut p = P { text, toks, i: 0, lev: 0, depth: 0, errors, surface };
+    let mut p = P { text, toks, i: 0, lev: 0, depth: 0, errors, surface, open_ends: vec![] };
     p.file(&mut f);
     f.errors = p.errors;
+    f.open_ends = p.open_ends;
     f
 }
 
@@ -606,7 +623,11 @@ impl<'s> P<'s> {
         }
         while self.t() != T::Eof {
             let at = self.i;
+            let import = self.t() == T::Import;
             if let Some(d) = self.decl(true) {
+                if import && f.decls.last().is_some_and(|d| !matches!(d, Decl::Import(_))) {
+                    self.errors.add(self.toks[at].pos);
+                }
                 f.decls.push(d);
                 self.done();
             }
@@ -758,7 +779,7 @@ impl<'s> P<'s> {
         let sig = self.sig();
         let at = (self.t() == T::LBrace).then(|| self.pos());
         self.lev = 0;
-        let body = at.is_some().then(|| if self.surface { self.skip_block() } else { self.block() });
+        let body = at.is_some().then(|| if self.surface { self.skip_block() } else { self.body(&sig) });
         Some(FuncDecl { name, recv, tparams, sig, body, start, at, end: self.end() })
     }
 
@@ -1077,7 +1098,7 @@ impl<'s> P<'s> {
                 let s = self.sig();
                 if self.t() == T::LBrace {
                     let lev = std::mem::replace(&mut self.lev, 0);
-                    let b = self.block();
+                    let b = self.body(&s);
                     self.lev = lev;
                     return E::Func(Box::new(s), b);
                 }
@@ -1223,6 +1244,15 @@ impl<'s> P<'s> {
         vec![]
     }
 
+    /// The block of a function.
+    fn body(&mut self, sig: &Sig<'s>) -> Vec<S<'s>> {
+        let b = self.block();
+        if !sig.results.is_empty() && !ends(&b) {
+            self.open_ends.push(self.end().saturating_sub(1));
+        }
+        b
+    }
+
     fn block(&mut self) -> Vec<S<'s>> {
         if !self.want(T::LBrace) {
             return vec![];
@@ -1269,19 +1299,24 @@ impl<'s> P<'s> {
             T::Const | T::Var | T::Type => self.decl(false).map_or(S::Empty, S::Decl),
             T::LBrace => S::Block(self.block()),
             T::Return => {
+                let at = self.pos();
                 self.next();
-                S::Return(if matches!(self.t(), T::Semi | T::RBrace) { vec![] } else { self.exprs() })
+                S::Return(if matches!(self.t(), T::Semi | T::RBrace) { vec![] } else { self.exprs() }, at)
             }
             T::Go | T::Defer => {
                 self.next();
                 S::Expr(self.expr())
             }
-            T::Break | T::Continue | T::Goto | T::Fallthrough => {
+            t @ (T::Break | T::Continue | T::Goto | T::Fallthrough) => {
                 self.next();
-                if self.t() == T::Name {
-                    self.next();
-                }
-                S::Empty
+                let label = if self.t() == T::Name { self.id().map(|i| i.s) } else { None };
+                let jump = match t {
+                    T::Break => Jump::Break,
+                    T::Continue => Jump::Continue,
+                    T::Goto => Jump::Goto,
+                    _ => Jump::Through,
+                };
+                S::Jump(jump, label)
             }
             T::If => self.if_stmt(),
             T::Switch => self.switch(),
@@ -1304,9 +1339,9 @@ impl<'s> P<'s> {
             }
             T::For => self.for_stmt(),
             T::Name if self.peek(1) == T::Colon => {
+                let label = self.id().map_or("", |i| i.s);
                 self.next();
-                self.next();
-                if self.t() == T::RBrace { S::Empty } else { self.stmt() }
+                S::Label(label, Box::new(if self.t() == T::RBrace { S::Empty } else { self.stmt() }))
             }
             _ => self.simple(),
         }
@@ -1446,6 +1481,46 @@ impl<'s> P<'s> {
     }
 }
 
+/// Does this list end in what Go's specification calls a terminating statement?
+fn ends(b: &[S]) -> bool {
+    b.last().is_some_and(|s| stops(s, None))
+}
+
+fn stops(s: &S, label: Option<&str>) -> bool {
+    match s {
+        S::Return(..) | S::Jump(Jump::Goto, _) => true,
+        S::Expr(E::Call(c)) => matches!(&c.f, E::Name(n) if n.s == "panic"),
+        S::Block(b) => ends(b),
+        S::If(_, _, then, Some(other)) => ends(then) && stops(other, None),
+        S::For(_, None, _, b) => !leaves(b, label, false),
+        S::Switch(_, _, c) | S::TypeSwitch(_, _, _, c) => {
+            c.iter().any(|(on, _)| on.is_empty())
+                && c.iter().all(|(_, b)| (ends(b) || matches!(b.last(), Some(S::Jump(Jump::Through, _)))) && !leaves(b, label, false))
+        }
+        S::Select(c) => c.iter().all(|(_, b)| ends(b) && !leaves(b, label, false)),
+        S::Label(l, s) => stops(s, Some(l)),
+        _ => false,
+    }
+}
+
+/// Does a `break` in here end the statement around it, which has this label?
+/// Within another loop or switch only one that names it does.
+fn leaves(b: &[S], label: Option<&str>, inner: bool) -> bool {
+    b.iter().any(|s| match s {
+        S::Jump(Jump::Break, None) => !inner,
+        S::Jump(Jump::Break, l) => *l == label,
+        S::Block(b) => leaves(b, label, inner),
+        S::If(_, _, then, other) => {
+            leaves(then, label, inner) || other.as_deref().is_some_and(|s| leaves(std::slice::from_ref(s), label, inner))
+        }
+        S::Label(_, s) => leaves(std::slice::from_ref(&**s), label, inner),
+        S::For(_, _, _, b) | S::Range { body: b, .. } => leaves(b, label, true),
+        S::Switch(_, _, c) | S::TypeSwitch(_, _, _, c) => c.iter().any(|(_, b)| leaves(b, label, true)),
+        S::Select(c) => c.iter().any(|(_, b)| leaves(b, label, true)),
+        _ => false,
+    })
+}
+
 /// Every identifier in the tree, in order of position: for checking the parser.
 pub fn names(f: &File) -> Vec<u32> {
     let mut out = Names(vec![]);
@@ -1570,9 +1645,10 @@ impl Names {
 
     fn s(&mut self, s: &S) {
         match s {
-            S::Empty => {}
+            S::Empty | S::Jump(..) => {}
+            S::Label(_, s) => self.s(s),
             S::Expr(e) => self.e(e),
-            S::Exprs(v) | S::Return(v) => self.all(v),
+            S::Exprs(v) | S::Return(v, _) => self.all(v),
             S::Assign { lhs, rhs, .. } => {
                 self.all(lhs);
                 self.all(rhs);

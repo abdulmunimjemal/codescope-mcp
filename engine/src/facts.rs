@@ -305,13 +305,25 @@ pub struct Shape {
     pub line: u32,
     /// `{...} as T`: allowed to lack members of `T`.
     pub cast: bool,
+    /// Go: an interface without a name.
+    pub asks: bool,
     pub ctx: Option<CtxIx>,
+}
+
+impl Shape {
+    /// `{}`
+    pub fn is_blank(&self) -> bool {
+        let none = self.members.is_empty() && self.spreads.is_empty() && self.calls.is_empty() && self.news.is_empty();
+        none && self.index.is_none() && !self.open
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Func {
     pub params: Vec<(Option<SymIx>, Option<TyId>)>,
     pub ret: Option<TyId>,
+    /// Go: how many results.
+    pub gives: u32,
     pub rets: Vec<ExId>,
     pub is_async: bool,
     pub is_gen: bool,
@@ -321,6 +333,31 @@ pub struct Func {
     /// How many leading parameters a call must provide.
     pub required: u32,
     pub ctx: Option<CtxIx>,
+}
+
+/// `isFoo(x)`, `x instanceof Foo`, `"a" in x`
+#[derive(Debug, Clone)]
+pub struct Check {
+    /// The variable or `this` that it is about,
+    pub on: Checked,
+    /// or this member of a member of that. `None` is one only known when the code runs.
+    pub path: Box<[Option<Name>]>,
+    pub by: By,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Checked {
+    Sym(SymIx),
+    This(ThisCtx),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum By {
+    /// The function asked.
+    Call(ExId),
+    Class(ExId),
+    /// It has a member of this name, if that is known.
+    In(Option<Name>),
 }
 
 #[derive(Debug, Clone)]
@@ -351,8 +388,6 @@ pub struct Sym {
     pub name: Str,
     pub src: SymSrc,
     pub defs: Vec<DefIx>,
-    /// Some check in this file narrows its type.
-    pub narrowed: bool,
     /// Some check compares a member of it: `x.kind === "a"` tells which half of a union it is.
     pub sorted: bool,
 }
@@ -487,6 +522,8 @@ pub struct FileFacts {
     pub stored: Vec<Name>,
     /// `globals()[..] = ..`: names appear while it runs.
     pub open: bool,
+    /// Python: `sys.path.insert(..)`, `with extend_sys_path(..)`. Where a module comes from changes while it runs.
+    pub moves_path: bool,
     /// Fixtures every test nearby uses without naming them, and pytest hooks.
     pub autouse: Vec<DefIx>,
     /// Where a `#name` is used that no class around it declares.
@@ -541,6 +578,8 @@ pub struct FileFacts {
     pub may_be_built: bool,
     /// Go: `f(g())`, by position of `f`: the one argument, which may give several values.
     pub handed_on: rustc_hash::FxHashMap<u32, ExId>,
+    /// Go: `a, b := f()`, by position of `f`: how many values there is room for.
+    pub fills: rustc_hash::FxHashMap<u32, u32>,
     /// Go: `package x`.
     pub package: Str,
     /// Go: stand-ins for types of other files that this one declares methods on.
@@ -549,8 +588,8 @@ pub struct FileFacts {
     pub aliases: Vec<DefIx>,
     /// Python: where `passed` has what a call gives.
     pub call_at: rustc_hash::FxHashMap<ExId, u32>,
-    /// `this instanceof Foo`: where `this` may be more than its class says.
-    pub narrowed_this: Vec<ThisCtx>,
+    /// Where a value may turn out to be more than its type says.
+    pub checks: Vec<Check>,
     /// Object literals that are one way of several, `a ? b : {..}`, and all of those.
     pub either: rustc_hash::FxHashMap<ShapeIx, ExId>,
     /// `f.on = ..`: names of members given to something later.
@@ -567,6 +606,11 @@ pub struct FileFacts {
     pub subs: rustc_hash::FxHashMap<(Str, Name), Str>,
     /// What parses and is wrong all the same, with its line: a name declared twice in one place.
     pub twice: Vec<(u32, String)>,
+    /// Go: a function with a result that can end without a return, `return a, b` where one is
+    /// given, `a, b := 1`.
+    pub miscounts: Vec<(u32, String)>,
+    /// Go: imports whose names look alike: line, path, name, and whether it was given one.
+    pub alike: Vec<(u32, Str, Str, bool)>,
     /// Overloads of which only some are exported.
     pub uneven: Vec<(u32, String)>,
     /// Go: locals and imports nothing uses, which its compiler refuses.

@@ -22,6 +22,8 @@ public class Mutate {
     record Err(String code, String message) {}
     interface Put { void at(String kind, String name, int from, int to, String by); }
 
+    // Edits to what calls pass, of the project's functions and of a library's, only when asked for: -Dkinds=".* argument"
+    static final String KINDS = System.getProperty("kinds", "(?!.* argument).*");
     static Path root;
     static String cp = "";
     static final Map<String, String> text = new TreeMap<>();
@@ -206,7 +208,7 @@ public class Mutate {
     static void edits(CompilationUnitTree u, String f, SourcePositions pos, Map<String, List<Edit>> kinds) {
         String t = text.get(f);
         Put put = (kind, name, from, to, by) -> {
-            if (from < 0 || to < from) return;
+            if (from < 0 || to < from || !kind.matches(KINDS)) return;
             kinds.computeIfAbsent(kind, k -> new ArrayList<>()).add(new Edit(kind, name, f, t.substring(0, from) + by + t.substring(to), lines(t.substring(0, from)) + 1, lines(by) - lines(t.substring(from, to))));
         };
         for (var i : u.getImports()) {
@@ -244,6 +246,7 @@ public class Mutate {
                     if (!made) put.at("rename", n, at, at + n.length(), n + "Renamed");
                     put.at("delete member", n, start(m), end(m), "");
                     var ps = m.getParameters();
+                    if (!ps.isEmpty() && end(ps.get(ps.size() - 1)) < 0) return super.visitMethod(m, up);
                     boolean rest = !ps.isEmpty() && t.substring(start(ps.get(ps.size() - 1)), end(ps.get(ps.size() - 1))).contains("...");
                     if (!rest) {
                         int p = ps.isEmpty() ? t.indexOf('(', at) + 1 : end(ps.get(ps.size() - 1));
@@ -262,6 +265,23 @@ public class Mutate {
                     modifiers(v.getModifiers(), n);
                 }
                 return super.visitVariable(v, up);
+            }
+            void args(String n, List<? extends ExpressionTree> as, int close) {
+                if (close < 0 || !t.startsWith(")", close)) return;
+                put.at("added argument", n, close, close, as.isEmpty() ? "null" : ", null");
+                if (as.isEmpty()) return;
+                var last = as.get(as.size() - 1);
+                put.at("dropped argument", n, as.size() == 1 ? start(last) : end(as.get(as.size() - 2)), end(last), "");
+                put.at("other argument", n, start(last), end(last), "new StringBuilder()");
+            }
+            @Override public Void visitMethodInvocation(MethodInvocationTree c, ClassTree up) {
+                String n = c.getMethodSelect().toString();
+                args(n.substring(n.lastIndexOf('.') + 1), c.getArguments(), end(c) - 1);
+                return super.visitMethodInvocation(c, up);
+            }
+            @Override public Void visitNewClass(NewClassTree c, ClassTree up) {
+                if (c.getClassBody() == null) args(c.getIdentifier().toString(), c.getArguments(), end(c) - 1);
+                return super.visitNewClass(c, up);
             }
             @Override public Void visitMemberSelect(MemberSelectTree s, ClassTree up) {
                 String n = s.getIdentifier().toString();

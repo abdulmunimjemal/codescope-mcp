@@ -180,7 +180,7 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
             panicked: program.is_empty() && !ret.diagnostics.is_empty(),
             syms: scoping
                 .symbol_ids()
-                .map(|s| Sym { name: scoping.symbol_name(s).into(), src: SymSrc::None, defs: vec![], narrowed: false, sorted: false })
+                .map(|s| Sym { name: scoping.symbol_name(s).into(), src: SymSrc::None, defs: vec![], sorted: false })
                 .collect(),
             ..Default::default()
         },
@@ -375,8 +375,9 @@ impl<'s> X<'s> {
             Expression::UnaryExpression(u) => self.guards(&u.argument),
             Expression::AwaitExpression(u) => self.guards(&u.argument),
             Expression::CallExpression(c) => {
+                let by = By::Call(self.lower(&c.callee));
                 for a in c.arguments.iter().filter_map(|a| a.as_expression()) {
-                    self.narrow(a);
+                    self.narrow(a, by);
                     // `assert(isFoo(x))`
                     if matches!(
                         strip(a),
@@ -386,8 +387,14 @@ impl<'s> X<'s> {
                     }
                 }
             }
-            Expression::BinaryExpression(b) if b.operator == BinaryOperator::Instanceof => self.narrow(&b.left),
-            Expression::BinaryExpression(b) if b.operator == BinaryOperator::In => self.narrow(&b.right),
+            Expression::BinaryExpression(b) if b.operator == BinaryOperator::Instanceof => {
+                let by = By::Class(self.lower(&b.right));
+                self.narrow(&b.left, by);
+            }
+            Expression::BinaryExpression(b) if b.operator == BinaryOperator::In => {
+                let name = if let Expression::StringLiteral(s) = strip(&b.left) { Some(nm(js(&s.value))) } else { None };
+                self.narrow(&b.right, By::In(name));
+            }
             Expression::BinaryExpression(b) if b.operator.is_equality() => {
                 self.sort(&b.left);
                 self.sort(&b.right);
@@ -420,18 +427,22 @@ impl<'s> X<'s> {
         }
     }
 
-    fn narrow(&mut self, e: &Expression) {
-        match strip(e) {
-            Expression::Identifier(i) => {
-                if let Some(s) = self.sym_of(i) {
-                    self.f.syms[s as usize].narrowed = true;
-                }
-            }
-            Expression::StaticMemberExpression(m) => self.narrow(&m.object),
-            Expression::ComputedMemberExpression(m) => self.narrow(&m.object),
-            Expression::ThisExpression(_) => self.f.narrowed_this.push(self.this),
-            _ => {}
+    fn narrow(&mut self, e: &Expression, by: By) {
+        let (mut e, mut path) = (strip(e), vec![]);
+        while let Some(m) = e.as_member_expression() {
+            path.push(m.static_property_name().and_then(|n| n.as_str().map(nm)));
+            e = strip(m.object());
         }
+        path.reverse();
+        let on = match e {
+            Expression::Identifier(i) => match self.sym_of(i) {
+                Some(s) => Checked::Sym(s),
+                None => return,
+            },
+            Expression::ThisExpression(_) => Checked::This(self.this),
+            _ => return,
+        };
+        self.f.checks.push(Check { on, path: path.into(), by });
     }
 
     /// A Vue, Svelte or Astro file: a component around everything that runs when one is made.
@@ -447,7 +458,7 @@ impl<'s> X<'s> {
         self.f.quiet.extend(&m.quiet);
         self.f.unchecked |= !m.typed;
         let sym = self.f.syms.len() as u32;
-        self.f.syms.push(Sym { name: stem.into(), src: SymSrc::Typed(TY_UNKNOWN), defs: vec![d], narrowed: false, sorted: false });
+        self.f.syms.push(Sym { name: stem.into(), src: SymSrc::Typed(TY_UNKNOWN), defs: vec![d], sorted: false });
         self.f.exports.push((nm("default"), Export::Sym(sym)));
         self.kind_at.extend(m.tags.iter().map(|t| (*t, RefKind::Jsx)));
         if m.dialect == crate::markup::Dialect::Vue {
@@ -1453,8 +1464,14 @@ impl<'s> X<'s> {
             | TSType::TSNumberKeyword(_)
             | TSType::TSSymbolKeyword(_)
             | TSType::TSUndefinedKeyword(_)
-            | TSType::TSVoidKeyword(_)
-            | TSType::TSTypePredicate(_) => TY_PRIM,
+            | TSType::TSVoidKeyword(_) => TY_PRIM,
+            TSType::TSTypePredicate(p) => match &p.type_annotation {
+                Some(t) => {
+                    let t = self.lower_ty(&t.type_annotation);
+                    self.ty(Ty::Guard(t))
+                }
+                None => TY_PRIM,
+            },
             TSType::TSArrayType(a) => {
                 let e = self.lower_ty(&a.element_type);
                 self.ty(Ty::Array(e))
@@ -2149,6 +2166,10 @@ impl<'a> Visit<'a> for X<'_> {
         if self.bind_require(v) {
             return;
         }
+        // `const isLine = isLineElement(x)`, asked later.
+        if let (BindingPattern::BindingIdentifier(_), Some(e)) = (&v.id, &v.init) {
+            self.guards(e);
+        }
         let ty = v.type_annotation.as_ref().map(|t| self.lower_ty(&t.type_annotation));
         let mut def = None;
         if let BindingPattern::BindingIdentifier(b) = &v.id {
@@ -2690,9 +2711,15 @@ impl<'a> Visit<'a> for X<'_> {
     }
 
     fn visit_expression_statement(&mut self, s: &ExpressionStatement<'a>) {
-        // `assertIsFoo(x);`
-        if let Expression::CallExpression(_) = &s.expression {
-            self.guards(&s.expression);
+        // `assertIsFoo(x);`, which has to be a plain name.
+        if let Expression::CallExpression(c) = &s.expression {
+            let mut callee = &c.callee;
+            while let Expression::StaticMemberExpression(m) = callee {
+                callee = &m.object;
+            }
+            if matches!(callee, Expression::Identifier(_) | Expression::ThisExpression(_)) {
+                self.guards(&s.expression);
+            }
         }
         walk::walk_expression_statement(self, s);
     }

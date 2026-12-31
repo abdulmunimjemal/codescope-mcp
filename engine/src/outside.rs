@@ -22,6 +22,7 @@ pub struct Installed {
     dirs: Mutex<FxHashMap<PathBuf, Slot<Vec<PathBuf>>>>,
     names: Mutex<FxHashMap<PathBuf, Slot<Arc<FxHashSet<String>>>>>,
     adding: Mutex<FxHashMap<PathBuf, Slot<bool>>>,
+    pub java: crate::nom::outside::Kept,
 }
 
 fn once<K: std::hash::Hash + Eq + Clone, T: Clone>(m: &Mutex<FxHashMap<K, Slot<T>>>, k: &K, make: impl FnOnce() -> T) -> T {

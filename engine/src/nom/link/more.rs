@@ -649,7 +649,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             if let Some(p) = self.unboxed(t) {
                 return V::Prim(p);
             }
-            if Some(t) == self.text() {
+            if Some(t) == self.w.text {
                 return V::Prim(P::Str);
             }
         }
@@ -1209,7 +1209,7 @@ impl<'w, 'g> Eval<'w, 'g> {
     }
 
     /// Called through a variable or property that holds a function.
-    pub fn held(&mut self, f: u32, e: Ix) -> Option<Found> {
+    pub fn held_by(&mut self, f: u32, e: Ix) -> Option<Found> {
         let E::Call(c, ..) = &self.w.nom(f).exs[e as usize] else { return None };
         if !matches!(self.w.nom(f).exs[*c as usize], E::Name(..) | E::Member(..)) {
             return None;
@@ -1783,7 +1783,7 @@ impl<'w, 'g> Eval<'w, 'g> {
     fn converts(&mut self, p: &V, v: &V) -> bool {
         let word = name("op_Implicit");
         for of in [p, v] {
-            let whole = if let V::Prim(P::Str) = of { self.text().map(|t| V::Inst(t, Rc::from([]))) } else { self.object(of) };
+            let whole = if let V::Prim(P::Str) = of { self.w.text.map(|t| V::Inst(t, Rc::from([]))) } else { self.object(of) };
             let V::Inst(t, a) = whole.unwrap_or(of.clone()) else { continue };
             let env = self.env_of(t, &a);
             for (s, a) in self.supers(t).0.iter() {
@@ -2057,12 +2057,7 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     /// Library type `n`, whatever the project declares by that name.
     fn library_type(&self, space: &str, n: Name) -> Option<Id> {
-        self.w.spaces.get(&key(&parts(space)))?.types.get(&n)?.iter().find(|t| t.0 as usize >= self.w.own).copied()
-    }
-
-    pub fn known_type(&self, n: &str) -> Option<Id> {
-        let n = name(n);
-        self.w.lang.homes().iter().find_map(|p| self.library_type(p, n))
+        self.w.of_library(space, n)
     }
 
     /// The type a value of type parameter `p` is given as `v`.

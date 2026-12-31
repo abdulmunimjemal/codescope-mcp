@@ -114,6 +114,21 @@ impl<'g, 'a> Eval<'g, 'a> {
     /// The first or second value of `range v`; the first is also `<-v`.
     pub(super) fn range(&mut self, v: V<'a>, i: u8) -> V<'a> {
         let v = self.under(v);
+        // `T{a, b}`: from two on, the fields of a struct.
+        if i >= 2 {
+            let of = match *v.0 {
+                N::Inst(g, args) if self.def(g).kind == Kind::Class => {
+                    self.def(g).shape.map(|s| (g.file, s, self.bind(g.file, &self.def(g).tparams, args)))
+                }
+                N::Shape(f, s, env) => Some((f, s, env)),
+                _ => None,
+            };
+            if let Some((f, s, env)) = of {
+                let t = self.facts(f).shapes[s as usize].members.get(i as usize - 2).and_then(|m| m.ty);
+                return t.map_or(self.unknown, |t| self.ty(f, t, env));
+            }
+            return self.range(v, 1);
+        }
         match *v.0 {
             N::Std(Std::Array | Std::Tuple, _) => {
                 if i == 0 {
@@ -241,6 +256,13 @@ impl<'g, 'a> Eval<'g, 'a> {
         if let N::GoError = *v.0 {
             return Some(vec![(GO_ERROR_METHOD, self.amb.go_error?)]);
         }
+        if let N::Shape(f, s, _) = *v.0 {
+            let mut out = vec![];
+            if self.facts(f).go && self.facts(f).shapes[s as usize].asks {
+                self.go_methods(v, 0, &mut out);
+            }
+            return (!out.is_empty()).then_some(out);
+        }
         let N::Inst(g, _) = *v.0 else { return None };
         let v = if self.def(g).ty.is_some() { self.under(v) } else { v };
         let N::Inst(g, _) = *v.0 else { return None };
@@ -273,6 +295,25 @@ impl<'g, 'a> Eval<'g, 'a> {
     fn go_methods(&mut self, v: V<'a>, d: u32, out: &mut Vec<(Name, Gid)>) {
         if let (N::GoError, Some(g)) = (v.0, self.amb.go_error) {
             out.push((GO_ERROR_METHOD, g));
+        }
+        if let N::Shape(f, s, _) = *v.0
+            && d <= 6
+        {
+            let facts = self.facts(f);
+            let shape = &facts.shapes[s as usize];
+            for m in &shape.members {
+                if let Some(def) = m.def.filter(|d| facts.defs[*d as usize].kind == Kind::Method) {
+                    out.push((m.name, Gid { file: f, def }));
+                }
+            }
+            for x in &shape.spreads {
+                let v = self.ex(f, *x);
+                let mut more = vec![];
+                self.go_methods(v, d + 1, &mut more);
+                more.retain(|m| !out.iter().any(|o| o.0 == m.0));
+                out.extend(more);
+            }
+            return;
         }
         let N::Inst(g, args) = *v.0 else { return };
         if d > 6 || !self.facts(g.file).go {
@@ -313,16 +354,16 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// Is this call given the right number of arguments? Go allows no other.
     pub(super) fn go_misfit(&mut self, f: u32, e: ExId, r: &Ref) -> Option<(Gid, Why)> {
-        let argc = match (r.argc, self.facts(f).handed_on.get(&r.pos)) {
-            (Some(n), _) => n as usize,
-            (None, Some(x)) => match *self.ex(f, *x).0 {
-                N::Std(Std::Tuple, vs) => vs.len(),
-                N::Unknown | N::Ext => return None,
-                _ => 1,
-            },
-            _ => return None,
-        };
         let facts = self.facts(f);
+        let argc = match (r.argc, facts.handed_on.get(&r.pos)) {
+            (Some(n), _) => Some(n as usize),
+            (None, Some(x)) => match *self.ex(f, *x).0 {
+                N::Std(Std::Tuple, vs) => Some(vs.len()),
+                N::Unknown | N::Ext => None,
+                _ => Some(1),
+            },
+            _ => None,
+        };
         let v = self.ex(f, e);
         let v = self.under(v);
         let mut called = String::new();
@@ -342,20 +383,39 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             _ => return None,
         };
-        // `T.Method(x, ..)` takes the receiver first.
-        let on_type = match self.facts(f).exs[e as usize] {
-            Ex::Member(o, _) => matches!(self.ex(f, o).0, N::Static(_)),
-            _ => false,
-        };
-        let (n, need) = (argc, fun.required as usize + on_type as usize);
-        let wrong = n < need || n > need && !fun.rest;
         // What another build calls may be another variant of it.
         let variants = |x: &Self| {
             let named = x.amb.go.names.get(&(x.amb.go.of[g.file as usize], nm(&x.def(g).name)));
             named.is_some_and(|v| v.iter().filter(|o| o.file != g.file).count() > 0)
         };
-        let elsewhere = !facts.built && (g.file as usize >= self.amb.own || variants(self));
-        (wrong && !elsewhere).then(|| (g, (format!("passes {n}{called}, takes {need}{}", if fun.rest { " or more" } else { "" }), None)))
+        let elsewhere = |x: &Self| !facts.built && (g.file as usize >= x.amb.own || variants(x));
+        if let Some(n) = argc {
+            // `T.Method(x, ..)` takes the receiver first.
+            let on_type = match facts.exs[e as usize] {
+                Ex::Member(o, _) => matches!(self.ex(f, o).0, N::Static(_)),
+                _ => false,
+            };
+            let need = fun.required as usize + on_type as usize;
+            if (n < need || n > need && !fun.rest) && !elsewhere(self) {
+                return Some((g, (format!("passes {n}{called}, takes {need}{}", if fun.rest { " or more" } else { "" }), None)));
+            }
+        }
+        let room = *facts.fills.get(&r.pos)?;
+        (room != fun.gives && !elsewhere(self)).then(|| {
+            let of = if called.is_empty() { String::new() } else { called.replace(" to ", "") + " " };
+            (
+                g,
+                (
+                    format!(
+                        "{of}gives {} value{}, and {room} {} expected",
+                        fun.gives,
+                        if fun.gives == 1 { "" } else { "s" },
+                        if room == 1 { "is" } else { "are" }
+                    ),
+                    None,
+                ),
+            )
+        })
     }
 }
 
@@ -363,12 +423,7 @@ impl<'g, 'a> Eval<'g, 'a> {
 fn takes(files: &[File], g: Gid) -> Option<(usize, bool, usize)> {
     let facts = &files[g.file as usize].facts;
     let f = &facts.funcs[*facts.defs[g.def as usize].funcs.first()? as usize];
-    let gives = f.ret.map_or(0, |t| match &facts.tys[t as usize] {
-        Ty::Prim => 0,
-        Ty::Tuple(ts) => ts.len(),
-        _ => 1,
-    });
-    Some((f.params.len(), f.rest, gives))
+    Some((f.params.len(), f.rest, f.gives as usize))
 }
 
 /// Method of a type -> the method it stands behind in every interface it satisfies.
@@ -426,6 +481,25 @@ pub(super) fn implementations(files: &[File], own: usize, amb: &Ambient, out: &m
     }
 }
 
+/// The names `x` of every `x.y` that no scope of the file declares.
+pub fn qualifiers(facts: &FileFacts) -> FxHashSet<Name> {
+    let of_ex = facts.exs.iter().filter_map(|e| match e {
+        Ex::Member(o, _) => match facts.exs[*o as usize] {
+            Ex::Global(n) => Some(n),
+            _ => None,
+        },
+        _ => None,
+    });
+    let of_ty = facts.tys.iter().filter_map(|t| match t {
+        Ty::Qual(q, ..) => match facts.tys[*q as usize] {
+            Ty::GoName(n, ..) => Some(n),
+            _ => None,
+        },
+        _ => None,
+    });
+    of_ex.chain(of_ty).collect()
+}
+
 /// Is a name that nothing here declares surely a mistake? Only when every way it
 /// could come into the file is known.
 pub fn undeclared(files: &[File], f: u32, r: &Ref) -> bool {
@@ -452,6 +526,10 @@ pub fn undeclared(files: &[File], f: u32, r: &Ref) -> bool {
         },
         _ => return false,
     };
+    // A name nothing is asked of is not a package's.
+    if !qualifiers(facts).contains(&name) {
+        return true;
+    }
     // The package at `example.com/go-yaml` may well call itself `yaml`: an import
     // whose expected name is never used has another one.
     let used = |s: SymIx| {

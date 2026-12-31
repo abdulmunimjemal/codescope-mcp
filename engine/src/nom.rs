@@ -3,14 +3,21 @@
 //! works out what every name in it means. What the standard library offers is written
 //! down in each language's own words and read by the same reader.
 
+use crate::disk::Disk;
 use crate::facts::*;
+use crate::link::File;
 use rustc_hash::FxHashMap;
+use std::path::Path;
 use std::sync::Arc;
 use tree_sitter::Node;
 
+pub mod class;
 pub mod csharp;
+pub mod depends;
 pub mod java;
 pub mod link;
+pub mod outside;
+pub mod store;
 pub mod units;
 
 pub type Ix = u32;
@@ -50,6 +57,23 @@ impl Lang {
         match self {
             Lang::Java => &[("std.java", include_str!("nom/std.java"))],
             Lang::CSharp => &[("std.cs", include_str!("nom/std.cs"))],
+        }
+    }
+
+    /// What its files use and the project did not write: from where it is installed, or
+    /// else what is written down of the standard library.
+    pub fn outside(self, root: &Path, files: &[File], disk: &Disk, kept: &outside::Kept) -> Vec<(String, Arc<FileFacts>)> {
+        match self {
+            Lang::Java => {
+                let ours: Vec<(&str, &Arc<FileFacts>)> = files.iter().map(|f| (&f.path[..], &f.facts)).collect();
+                let (known, whole) = outside::java(root, &ours, disk, kept);
+                let mut out = known.to_vec();
+                if !whole {
+                    out.extend(library(self));
+                }
+                out
+            }
+            Lang::CSharp => units::read(root, files, disk).into_iter().chain(library(self)).collect(),
         }
     }
 
@@ -382,6 +406,10 @@ pub enum T {
     Goal(Ix),
     /// The first of these that there is: `[Foo]` may mean `FooAttribute`.
     Or(Ix, Ix),
+    /// Of a class file: the class with this whole name (see [`class::key`]), called this, of these.
+    Class(u64, Name, Box<[Ix]>),
+    /// Of a class file: type parameter `.2` of function `.1`, or if not `.0` of type `.1`.
+    Param(bool, Ix, u32),
 }
 
 /// Where names are looked up from.
@@ -576,6 +604,10 @@ pub struct Nom {
     pub dim: Vec<(u32, u32, Name)>,
     /// Some of it was not understood.
     pub broken: bool,
+    /// What may be a type written with its space, as in `a.b.C.d()`.
+    pub full: Vec<Str>,
+    /// Read from a class file: this is all there is to it.
+    pub made: Option<class::Made>,
 }
 
 /// Files that are compiled together.
