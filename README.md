@@ -16,8 +16,12 @@ the size of Django. It follows the code the way the language does (imports, scop
 your files with the last commit, and names the lines it is sure are broken, the ones that need a look,
 what else is affected and which tests to run.
 
-TypeScript, JavaScript, Python, Go, Java, C#, Rust, C, C++ and PHP. As a hook, over MCP, on the command line
-or in CI. No index to build, no server to keep warm, no network calls, no telemetry.
+Before the edit it answers what an agent would otherwise read twenty files for: who uses this, how does this
+work, which function runs for this web address, what changes along with it.
+
+TypeScript, JavaScript, Python, Go, Java, C#, Rust, C, C++ and PHP by meaning, and
+[23 more languages](https://oss.munim.io/codescope/languages/) by name. As a hook, over MCP, on the command
+line or in CI. No index to build, no server to keep warm, no network calls, no telemetry.
 
 ## Set it up
 
@@ -48,20 +52,38 @@ TESTS TO RUN: 1 file, likeliest first
   npx vitest run test/checkout.test.ts
 ```
 
-| | |
-|---|---|
-| `codescope check` | What did my edits break, what do they affect, and which tests should run? |
-| `codescope uses NAME` | Who depends on this? Every line, by meaning and not by text. |
-| `codescope find WORDS` | Where is that? The likeliest places for a question in words, when you do not know the name. |
-| `codescope show NAME` | Its source, what it uses and who uses it. Or the outline of a file. |
-| `codescope tests NAME` | Which tests run this, and the command to run them. |
-
 **BROKEN** means it followed the code and is certain. **NEEDS A LOOK** means a name went away and is still
 used on something whose type it cannot tell. Those are for you or the agent to decide.
 
-An agent gets the same five as one MCP tool, which only reads. In CI,
+## What you can ask it
+
+| After an edit | |
+|---|---|
+| `check` | What did my edits break, what do they affect, and which tests should run? |
+| `tests NAME` | Which tests run this, and the command to run them. |
+
+| Before one | |
+|---|---|
+| `uses NAME` | Who depends on this? Every line, by meaning and not by text. |
+| `callers NAME`, `calls NAME` | Who calls it, and who calls those. Or the other way round. |
+| `family NAME` | What is above and below a type, or the same method on them. |
+| `history NAME` | Who changed it and why, and which files change along with it. |
+| `rename NAME NEW` | The new name everywhere it is meant. It checks the whole project with it before `--write` writes anything. |
+
+| To find your way | |
+|---|---|
+| `find WORDS` | Where is that, when you do not know its name? |
+| `explore WORDS` | How does that work? The likeliest code, and how it hangs together. |
+| `show NAME` | Its source, what it uses and who uses it. Or the outline of a file. |
+| `path A B` | How does the one lead to the other? |
+| `routes [ADDRESS]` | Which function answers this web address, and what asks for it, also from another language. |
+| `map`, `unused` | What is in here, what most of it stands on, import cycles. What nothing uses. |
+
+An agent gets all of them as one MCP tool, which only reads. Its description takes about 700 tokens. In CI,
 `npx -y codescope-mcp check --base origin/main --exit-code` fails a pull request on what it breaks.
 GitHub's checkout fetches a single commit, so give `actions/checkout` `fetch-depth: 0`.
+
+`check` covers web addresses too. Rename a route in Python and it names the `fetch` in TypeScript that still asks for the old one.
 
 ## Does it catch what agents get wrong?
 
@@ -118,14 +140,29 @@ Finding who calls what, over 205,570 calls in 14 other projects:
 | Python | 4,138 | 85.4% | **99.3%** |
 | Go | 74,727 | 93.8% | **100.0%** |
 
-**On their own tests.** codegraph ships 12 questions about Elasticsearch: it answers 9, codescope 10, or 12
+**Which tests to run.** For 493 real bug fixes in twelve Python projects, the test file that the maintainers' own test went into came
+first in the list for 70%, and was among the eight or fewer it showed for 90%.
+
+**Renaming.** 132 functions, types and methods, picked at random in Go, TypeScript, Java, C, Rust and C# projects, were renamed with
+`--write`. The compiler accepted 131. The other needed a type that could not be followed, and codescope now lists such places.
+
+**Web addresses.** 36 open-source projects publish the list of their own addresses, 10,324 in all. We compared it with
+what each tool reads from the code:
+
+|  | Whole address | At least the end of it |
+|---|--:|--:|
+| codegraph 1.6.7 | 20% | 61% |
+| codescope, before it had seen these projects | **49%** | |
+| codescope now, after learning from them | **82%** | |
+
+Expect the first number to vary by framework: in 15 of the 36 projects it had 95% or more at first sight, in others almost nothing.
+
+**On the competitors' own tests.** codegraph ships 12 questions about Elasticsearch: it answers 9, codescope 10, or 12
 when it may list 40 names (codegraph lists up to 80). code-review-graph ships a search test: it scores 0.907,
-codescope 0.928. Its test of finding a place and then its neighbours is a tie, and it is better at guessing which
-files change together. On 1,824 questions made from the docstrings of eight projects, the right function came first
+codescope 0.928. Its test of finding a place and then its neighbours is a tie. Its test of guessing which files change together
+is close: 0.159 to 0.171, on 11 commits. On 1,824 questions made from the docstrings of eight projects, the right function came first
 for 35% with codescope, 30% with code-review-graph and its language model, 20% with codegraph. In the first ten,
 code-review-graph has it more often: 71% to 65%. [All of it](./BENCHMARKS.md).
-
-codegraph reads many more languages than codescope and is the better choice for those.
 
 **Staying quiet.** Over 2,227 commits that had been merged into 20 projects it spoke up on 14, and 11
 of those had a real problem.
@@ -149,13 +186,13 @@ How all of this was measured, and how to repeat it: [BENCHMARKS.md](./BENCHMARKS
 - **It does not judge behaviour.** That is why `check` ends with the tests to run.
 - **It does not guess.** Where the code cannot be followed (`any`, `getattr`, names built from
   strings) it says "possible" or stays silent.
-- **It reads ten languages.** Change a file in another one and it says that it did not check it.
+- **It is only sure about ten languages.** Ruby, Kotlin, Swift, Scala, Dart, Lua, shell and 16 others are read by name, without
+  types. It finds and follows things there, but never calls anything BROKEN.
 
 ## Coming from 0.5
 
-1.0 is a new program under the same name. Settings that start `codescope mcp .` keep working, and you can
-delete the `.codescope/` folder. It reads ten languages properly instead of 21 by name, and has one MCP tool
-instead of eleven. [What changed](https://oss.munim.io/codescope/upgrading/). The old one is still there:
+It is a new program under the same name since 1.0. Settings that start `codescope mcp .` keep working, and you can
+delete the `.codescope/` folder. It has one MCP tool instead of eleven. [What changed](https://oss.munim.io/codescope/upgrading/). The old one is still there:
 `npm install -g codescope-mcp@0.5`.
 
 ## Build it

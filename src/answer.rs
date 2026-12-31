@@ -1558,7 +1558,7 @@ pub fn check_json(c: &Check) -> String {
             v
         })
         .collect();
-    let tests: Vec<_> = c.tests.iter().map(|t| json!({"file": g.path(t.file), "distance": (t.distance != crate::change::FAR).then_some(t.distance), "names": t.names, "changed_with": t.beside.map(|b| json!({"times": b.0, "of": b.1}))})).collect();
+    let tests: Vec<_> = c.tests.iter().map(|t| json!({"file": g.path(t.file), "distance": (t.distance != crate::change::FAR).then_some(t.distance), "names": t.names, "far": t.afar, "changed_with": t.beside.map(|b| json!({"times": b.0, "of": b.1}))})).collect();
     json!({
         "base": c.base,
         "problems": problems,

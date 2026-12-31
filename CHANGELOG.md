@@ -2,6 +2,23 @@
 
 What changed in codescope, newest first. It follows [Semantic Versioning](https://semver.org).
 
+## 1.1.0
+
+The questions before an edit, and more languages. Still one program, no index and one MCP tool.
+
+- **`explore`**: how does something work? The likeliest code, and how it hangs together. **`path A B`**: how one leads to the other.
+- **`callers`, `calls`, `family`**: more than one step up, down and sideways.
+- **`routes`**: web addresses, the function that answers each, and the code that asks for it. For Express, Fastify, Hono, Koa, NestJS,
+  Next.js, SvelteKit, FastAPI, Flask, Flask-RESTful, Flask-AppBuilder, Django and its REST framework, Spring, JAX-RS, ASP.NET, Gin,
+  Echo, Chi, Gorilla, Beego, net/http, Laravel, Symfony, axum and Actix. `check` says when an edit leaves one without an answer.
+- **`rename`**: a new name everywhere it is meant. The project is checked with it before anything is written.
+- **`history`**: who changed something and why, and which files change along with it.
+- **`map`** and **`unused`**: what is in here, and what nothing uses.
+- **23 more languages, by name**: Ruby, Kotlin, Scala, Groovy, Swift, Objective-C, Dart, Lua, Elixir, Erlang, Zig, shell, R, Julia,
+  Haskell, OCaml, Perl, Solidity, SQL, Terraform, Protobuf, GraphQL and Cython. Without types, so nothing in them is called broken.
+- **Better tests to run.** Those that used to change with the code come first, and the list is short.
+- `check --json` has `far` for each test, and `addresses`.
+
 ## 1.0.0
 
 A new program under the same name, written from nothing in Rust.

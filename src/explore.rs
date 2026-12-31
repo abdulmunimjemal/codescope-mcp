@@ -348,7 +348,10 @@ pub fn family(p: &Project, what: &str, all: bool) -> String {
         }
     }
     let mut out = String::new();
-    for d in found.iter().take(4) {
+    // A field that shares the name says nothing next to a type.
+    let has = |d: &Gid| up.contains_key(d) || down.contains_key(d) || !g.bases(*d).is_empty() || !g.derived(*d).is_empty();
+    let some = found.iter().any(has);
+    for d in found.iter().filter(|d| !some || has(d)).take(4) {
         let _ = writeln!(out, "{}", describe(&g, *d));
         let is_member = g.def(*d).owner.is_some() && !up.contains_key(d) && !down.contains_key(d);
         for (label, of) in [("above", &up), ("below", &down)] {

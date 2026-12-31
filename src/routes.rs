@@ -903,7 +903,7 @@ fn read(path: &str, src: &Src) -> Said {
                             let whole = &s.text[s.t[a.0].s as usize..s.t[a.1 - 1].e as usize];
                             if a.1 > a.0 + 1 && whole.contains('"') || s.t[a.0].k == Tok::Holes {
                                 // `$"{Constants.Item}/x"`, see [`Attributes::worth`]
-                                let text = s.text.get(s.t[a.0].s as usize - 2..).filter(|t| t.starts_with("$\""));
+                                let text = s.text.get((s.t[a.0].s as usize).saturating_sub(2)..).filter(|t| t.starts_with("$\""));
                                 return text.map_or(whole.to_string(), |t| format!("{}\"", &t[..whole.len() + 2]));
                             }
                             let said = whole.trim_matches('"');
