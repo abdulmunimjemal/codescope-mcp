@@ -625,6 +625,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                     && !found.hits.iter().any(|h| self.near.has(h.0))
                     && !super::libc::may_have(word)
                     && self.is_missed(&found.hits)
+                    && !self.is_handed(n, facts.refs[i as usize].from)
                     && !self.is_made_up(n, word)
                 {
                     out.undeclared.push((f, i));
@@ -917,7 +918,9 @@ impl<'w, 'g> Eval<'w, 'g> {
             let key = (y.name, f.params.len());
             if !f.pure {
                 have.push(key);
-            } else if !have.contains(&key) {
+            } else if !have.contains(&key)
+                && !y.def.is_some_and(|d| self.w.files[r.0 as usize].facts.defs[d as usize].name.starts_with('~'))
+            {
                 open.push((r.0, *d));
             }
         }
@@ -1532,7 +1535,9 @@ impl<'w, 'g> Eval<'w, 'g> {
                     let n = if x.union { 0 } else { *n as usize };
                     // Not where some are only there in some builds.
                     let steady = x.fields.iter().take(n.saturating_add(1)).all(|d| !self.w.c(r.0).decls[*d as usize].cond);
-                    match x.fields.get(n) {
+                    let fields: Vec<Ix> =
+                        x.fields.iter().copied().filter(|d| self.w.c(r.0).decls[*d as usize].sort == Sort::Field).collect();
+                    match fields.get(n) {
                         Some(d) if steady && !x.open && self.makers(r).is_empty() && x.bases.is_empty() && !x.enumeration => {
                             self.ty(r.0, self.w.c(r.0).decls[*d as usize].ty)
                         }
@@ -1759,6 +1764,10 @@ impl<'w, 'g> Eval<'w, 'g> {
                 out.absent = out.hits.is_empty() && !unknown;
                 // Another version of a template may be the one.
                 out.weak |= !args.is_empty() && self.w.tags.get(&x.name).is_some_and(|t| t.len() > 1);
+                let is_version = |t: &Id| self.w.decl(*t).rec.is_some_and(|i| self.w.rec((t.0, i)).version);
+                out.weak |= self.w.tags.get(&x.name).is_some_and(|t| t.len() > 1 && t.iter().any(is_version));
+                // `template <class T> struct scanner {};`: others say what is in it.
+                out.weak |= !args.is_empty() && x.fields.iter().all(|d| me.decls[*d as usize].name == x.name);
                 let others = x.name != 0 && self.w.twins().get(&(x.name, self.w.place(*r))).is_some_and(|all| all.iter().any(|t| t != r));
                 let firm = !others || self.near.is_firm(r.0) || self.wide.as_ref().is_some_and(|w| w.is_firm(r.0));
                 out.weak |= !firm
@@ -2241,7 +2250,11 @@ impl<'w, 'g> Eval<'w, 'g> {
                             let v = self.w.seen(*s);
                             v.is_firm(self.f) && !v.doubt && !there(v)
                         }));
-            return if seen || self.cpp || self.elsewhere || at.soft || self.is_given(at) { Claim::None } else { Claim::Sure };
+            return if seen || self.cpp || self.elsewhere || at.soft || self.is_given(at) || self.is_handed(n, r.from) {
+                Claim::None
+            } else {
+                Claim::Sure
+            };
         }
         let loud = word.to_uppercase() == word;
         let config = self.near.config || self.wide.as_ref().is_some_and(|w| w.config);
@@ -2284,16 +2297,16 @@ impl<'w, 'g> Eval<'w, 'g> {
         if self.is_made_up(n, word) || self.w.hazy.iter().any(|h| h.1.contains(&n)) {
             return Claim::Likely;
         }
+        if !self.near.miss.is_empty() && self.has_kin(n, word) {
+            return Claim::Likely;
+        }
         // A macro that makes a test may name something for it.
         let test = |d: DefIx| self.w.files[self.f as usize].facts.defs[d as usize].kind == Kind::Test;
         if self.cpp && r.from.is_some_and(test) && self.w.in_macros().contains_key(&n) {
             return Claim::Likely;
         }
-        // `FOR_EACH(x, list)` may declare `x`.
-        for (from, w, call) in &me.handed {
-            if *w == n && *from == r.from && !self.is_plain(*call, None) {
-                return Claim::Likely;
-            }
+        if self.is_handed(n, r.from) {
+            return Claim::Likely;
         }
         if self.cpp {
             // Often used without saying that it is of `std`.
@@ -2317,6 +2330,22 @@ impl<'w, 'g> Eval<'w, 'g> {
             && !self.near.doubt
             && self.near.miss.iter().all(|m| m.1 != 0)
             && self.is_nowhere(n)
+    }
+
+    /// `FOR_EACH(x, list)` may declare `x`.
+    fn is_handed(&mut self, n: Name, by: Option<DefIx>) -> bool {
+        let handed = &self.w.c(self.f).handed;
+        handed.iter().any(|(from, w, call)| *w == n && *from == by && !self.is_plain(*call, None))
+    }
+
+    /// Are there other words in this file that start as this one does, and are nowhere either? `MHD_YES`
+    /// next to `MHD_NO`: both are of a header that is only included under some `#if`.
+    fn has_kin(&self, n: Name, word: &str) -> bool {
+        let Some(k) = word.find('_').filter(|k| *k > 1) else { return false };
+        let words = &self.w.c(self.f).words;
+        // `TPMT_HA` and `TPM2B_NAME`.
+        let start = if word.is_ascii() && word.to_uppercase() == word { &word[..k.min(3)] } else { &word[..=k] };
+        words.iter().any(|(m, w)| *m != n && w.starts_with(start) && self.is_nowhere(*m) && !super::libc::may_have(w))
     }
 
     /// May a macro have put this name together, or declare it?
@@ -2454,7 +2483,7 @@ impl<'w, 'g> Eval<'w, 'g> {
     fn fits(&mut self, h: Id, n: u32) -> Result<(), String> {
         let d = self.w.decl(h);
         let c = self.w.c(h.0);
-        let f = match d.sort {
+        let (g, f) = match d.sort {
             Sort::Macro => {
                 let m = &c.macros[d.mac.unwrap_or(0) as usize];
                 let Some(p) = m.params else { return Ok(()) };
@@ -2462,7 +2491,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 return if ok { Ok(()) } else { Err(takes(p, if m.rest { None } else { Some(p) })) };
             }
             _ => match self.called(h) {
-                Some((g, x)) => &self.w.c(g).funs[x as usize],
+                Some((g, x)) => (g, &self.w.c(g).funs[x as usize]),
                 None => return Ok(()),
             },
         };
@@ -2474,7 +2503,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             return Ok(());
         }
         // `int f(ARGS)`: what a macro stands for there, nobody has looked at.
-        if self.has_macro(h.0, &f.params) || self.cpp && d.sort == Sort::Fun && !d.body && self.is_object(h.0, &f.params) {
+        if self.has_macro(g, &f.params) || self.cpp && d.sort == Sort::Fun && !d.body && self.is_object(g, &f.params) {
             return Ok(());
         }
         Err(takes(f.required, if f.rest { None } else { Some(f.params.len() as u32) }))
@@ -2503,8 +2532,8 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// `Foo x(y);` reads as a function that takes a `y`, but `y` is no type: `x` is a `Foo`.
     fn is_object(&mut self, f: u32, params: &[Ix]) -> bool {
         params.iter().any(|p| {
-            let T::Path { segs, .. } = &self.w.c(f).tys[*p as usize] else { return false };
-            let hits = self.look(0, segs[segs.len() - 1]);
+            let T::Path { segs, scope, .. } = &self.w.c(f).tys[*p as usize] else { return false };
+            let hits = self.any(f, segs[segs.len() - 1], *scope);
             !hits.is_empty() && hits.iter().all(|h| matches!(self.w.decl(*h).sort, Sort::Fun | Sort::Var | Sort::Const))
         })
     }
@@ -2788,6 +2817,20 @@ impl<'w, 'g> Eval<'w, 'g> {
             let v = self.ty(d.0, *b);
             known &= self.is_known(&v);
             hits.extend(self.member(&v, self.w.decl(d).name).hits);
+        }
+        // One further up counts too, even where a class between them hides it.
+        let (mut todo, mut n) = (vec![(d.0, r)], 0);
+        while let Some(r) = todo.pop().filter(|_| n < 50) {
+            n += 1;
+            for b in self.w.rec(r).bases.clone() {
+                if let V::Rec(b, _) = self.ty(r.0, b) {
+                    let c = self.w.c(b.0);
+                    let more = self.w.rec(b).fields.iter().filter(|i| c.decls[**i as usize].name == self.w.decl(d).name).map(|i| (b.0, *i));
+                    let more: Vec<Id> = more.filter(|h| !hits.contains(h)).collect();
+                    hits.extend(more);
+                    todo.push(b);
+                }
+            }
         }
         let takes = |h: &Id| self.w.decl(*h).fun.map(|g| self.w.c(h.0).funs[g as usize].params.len());
         let same: Vec<Id> = hits.into_iter().filter(|h| takes(h) == Some(f.params.len())).collect();

@@ -578,6 +578,19 @@ public class Mill : Machine, IShelf<Gear>
 const PARTS: &str = r#"<PackageReference Include="Parts" Version="1.2.0" />"#;
 
 #[test]
+fn a_package_that_imports_for_every_file() {
+    let r = packaged(PARTS, &[]);
+    // What `Parts` had may now be somewhere else.
+    r.edit("App.cs", "using Parts.More;\n", "");
+    r.edit("App.csproj", r#"Version="1.2.0" />"#, r#"Version="1.2.0" /><PackageReference Include="Parts.Everywhere" Version="1.0.0" />"#);
+    quiet(&r.check());
+    r.undo();
+    r.edit("App.cs", "using Parts.More;\n", "");
+    let t = r.check();
+    assert!(t.contains("BROKEN") || t.contains("UNDECLARED") || t.contains("NO SUCH"), "{t}");
+}
+
+#[test]
 fn what_packages_have() {
     let r = packaged(PARTS, &[]);
     assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());

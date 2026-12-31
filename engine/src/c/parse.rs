@@ -346,7 +346,9 @@ impl<'s> Px<'s> {
     /// Written the way macros are, or known to be one.
     fn loud(&self, i: usize) -> bool {
         let s = self.say(i);
-        s.len() > 1 && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') || self.macs.contains(&name(s))
+        s.len() > 1 && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            || s.len() > 4 && s.starts_with('_') && s.ends_with('_') && !s.starts_with("__")
+            || self.macs.contains(&name(s))
     }
 
     fn ex(&mut self, e: E) -> Ix {
@@ -527,6 +529,9 @@ impl<'s> Px<'s> {
                     (35 | k::GLUE, _) | (_, k::GLUE) => Role::Other,
                     // Given on to what may be a macro itself, or in the place of a type.
                     (_, k::ID) | (k::STRUCT | k::UNION | k::ENUM | k::ID | k::TYPE | k::GOTO, _) => Role::Other,
+                    // `typeof(x) *(p) = ..`, `const char *p = ..`: declared there.
+                    (OPEN, CLOSE) if i > 1 && kind(i - 2) == STAR && kind(i + 2) == IS => Role::Other,
+                    (STAR, IS | COMMA | SEMI) if i > 1 && matches!(kind(i - 2), k::TYPE | k::ID | k::QUAL | CLOSE | STAR) => Role::Other,
                     (OPEN | COMMA, CLOSE | COMMA) => {
                         let mut depth = 0;
                         let open = (0..i).rev().find(|j| {
@@ -555,7 +560,7 @@ impl<'s> Px<'s> {
                 m.glues.push((start.into(), end.into()));
             }
             let named = b[i].k == k::ID
-                && matches!(before, k::ID | k::TYPE | STAR | COMMA)
+                && matches!(before, k::ID | k::TYPE | STAR | COMMA | UNCURL)
                 && matches!(kind(i + 1), SEMI | IS | OPEN | SQUARE | COMMA | 0);
             let last = b[i].k == k::ID
                 && kind(i + 1) == CLOSE
@@ -663,6 +668,20 @@ impl<'s> Px<'s> {
             // `public slots:`
             k::ID if self.k(1) == COLON && at != At::File && self.loud(self.i) => self.i += 2,
             k::ID if self.k(1) == OPEN && self.maker(at) => {}
+            // `static DEFINE_THING(foo, OTHER(bar));`
+            k::STATIC
+                if self.k(1) == k::ID
+                    && self.k(2) == OPEN
+                    && self.loud(self.i + 1)
+                    && self.at(self.end_of(self.i + 2) + 1) == SEMI
+                    && at == At::File =>
+            {
+                self.i += 1;
+                if !self.maker(at) {
+                    self.i -= 1;
+                    self.decl(at);
+                }
+            }
             // `API_ DEFINE_MUTEX_(lock);`
             k::ID
                 if at == At::File
@@ -1114,6 +1133,8 @@ impl<'s> Px<'s> {
 
     /// The condition of a `requires`, as far as it goes.
     fn requires(&mut self) {
+        // `requires requires (T t) { t.foo(); } {`: only the first braces are part of it.
+        let mut inner = false;
         loop {
             match self.k(0) {
                 OPEN | CURL => self.skip(self.end_of(self.i) + 1),
@@ -1124,14 +1145,16 @@ impl<'s> Px<'s> {
                     }
                 }
                 k::REQUIRES | k::LIT | 33 => {
+                    inner |= self.k(0) == k::REQUIRES;
                     self.i += 1;
                     continue;
                 }
                 _ => return,
             }
-            if !matches!(self.k(0), k::AND | k::OR | CURL) {
+            if !(matches!(self.k(0), k::AND | k::OR) || self.k(0) == CURL && inner) {
                 return;
             }
+            inner &= self.k(0) == CURL;
             self.i += (self.k(0) != CURL) as usize;
         }
     }
@@ -1526,6 +1549,12 @@ impl<'s> Px<'s> {
                 }
                 k::ID | k::SCOPE if s.typed || prim.is_some() => {
                     // `void WINAPI foo(`
+                    // `} _packed_ FOO;`
+                    let last = self.i > 0 && self.at(self.i - 1) == 125 && self.k(1) == k::ID && self.k(2) == SEMI;
+                    if last && self.k(0) == k::ID && !self.say(self.i + 1).starts_with('_') && (s.typedef || !self.loud(self.i + 1)) {
+                        self.word_ref();
+                        continue;
+                    }
                     // `bool _pure_ foo(`
                     if self.k(0) == k::ID
                         && self.k(1) == k::ID
@@ -1547,14 +1576,21 @@ impl<'s> Px<'s> {
                         continue;
                     }
                     Lead::Word => {
+                        // `Foo nonnull x`: which of the two is the macro, nobody can tell.
+                        let soft = self.soft;
+                        self.soft |= !self.loud(self.i);
                         self.word_ref();
+                        self.soft = soft;
                         continue;
                     }
                     Lead::Inside(end) => {
                         let loud = self.loud(self.i);
                         self.word_ref();
                         self.i += 1;
+                        // `ElfW(Phdr)` is `Elf64_Phdr`.
+                        let soft = std::mem::replace(&mut self.soft, true);
                         s.ty = self.type_name();
+                        self.soft = soft;
                         s.typed = true;
                         self.skip(end + 1);
                         // `API(char *) foo(void)` is a `char *`, but `array_of(char *) foo` is anything.
@@ -1665,7 +1701,7 @@ impl<'s> Px<'s> {
                     }
                     OPEN if self.at(end) == k::ID => {
                         let z = self.at(self.end_of(next) + 1);
-                        if starts(z) && !self.nl(self.end_of(next) + 1)
+                        if (starts(z) || z == k::QUAL && me && other) && !self.nl(self.end_of(next) + 1)
                             || z == k::ID && me && !self.nl(self.end_of(next) + 1) && !self.loud(self.end_of(next) + 1)
                         {
                             Lead::Word
@@ -1676,6 +1712,8 @@ impl<'s> Px<'s> {
                     _ => Lead::Type,
                 }
             }
+            // `NO_WARNING` and `[[deprecated]]` on the next line.
+            SQUARE if single && self.at(end + 1) == SQUARE && self.nl(end) => Lead::Word,
             k::ID => Lead::Type,
             k::QUAL if single => {
                 let mut j = end;
@@ -1696,6 +1734,7 @@ impl<'s> Px<'s> {
             OPEN if self.cpp
                 && single
                 && !self.is_to_member(end + 1)
+                && self.at(end + 1) != STAR
                 && self.owner_rec().is_some_and(|r| self.c.recs[r as usize].name == name(self.say(i))) =>
             {
                 Lead::Name
@@ -1711,7 +1750,7 @@ impl<'s> Px<'s> {
                 {
                     return Lead::Type;
                 }
-                let on = starts(next) || matches!(next, k::ID | k::QUAL | STAR | k::SCOPE);
+                let on = starts(next) || next == SQUARE && self.at(m + 2) == SQUARE || matches!(next, k::ID | k::QUAL | STAR | k::SCOPE);
                 if !on || self.nl(m + 1) && !self.is_type(end + 1, m) || self.cpp && param {
                     return if param { Lead::Type } else { Lead::Name };
                 }
@@ -1757,6 +1796,10 @@ impl<'s> Px<'s> {
             let end = self.end_of(self.i + 1);
             self.skip(end + 1);
         }
+        // `union _packed_ {`
+        if self.k(0) == k::ID && self.k(1) == CURL && self.say(self.i).starts_with('_') && self.say(self.i).ends_with('_') {
+            self.word_ref();
+        }
         let mut named = (self.k(0) == k::ID).then_some(self.i);
         let end = if named.is_some() || self.k(0) == k::SCOPE { self.path_end(self.i) } else { self.i };
         let special = named.is_some() && end > self.i + 1;
@@ -1794,6 +1837,15 @@ impl<'s> Px<'s> {
             let ty = self.type_path(true);
             // Named here for the first time, maybe.
             let mut d = self.blank(name(self.say(i)), Sort::Tag, self.t[i].line);
+            // `struct foo FOO_CONTENTS;`, where a macro has all that is between the braces.
+            if !special && self.blocks.is_empty() && self.k(0) == k::ID && self.macs.contains(&name(self.say(self.i))) {
+                let rec = self.rec(d.name);
+                (self.c.recs[rec as usize].open, self.c.recs[rec as usize].body) = (true, true);
+                (d.rec, d.body, d.cond) = (Some(rec), true, self.soft);
+                self.c.decls.push(d);
+                self.c.top.push(self.c.decls.len() as u32 - 1);
+                return (ty, None);
+            }
             if !special && self.k(0) != CURL {
                 let rec = self.rec(d.name);
                 (d.rec, d.cond) = (Some(rec), self.soft);
@@ -2154,8 +2206,11 @@ impl<'s> Px<'s> {
             // `int foo UNUSED = 3;`
             while self.k(0) == k::ID && (self.loud(self.i) || matches!(self.say(self.i), "override" | "final"))
                 || matches!(self.k(0), k::ATTR | k::ASM)
+                || self.k(0) == k::REQUIRES && d.fun.is_some()
             {
-                if self.k(0) == k::ID {
+                if self.eat(k::REQUIRES) {
+                    self.requires();
+                } else if self.k(0) == k::ID {
                     self.word_ref();
                     if self.k(0) == OPEN {
                         self.skip(self.end_of(self.i) + 1);
@@ -2261,7 +2316,14 @@ impl<'s> Px<'s> {
                 self.c.main = true;
             }
             let place = if global && at == At::Block { At::File } else { at };
-            let me = if s.friend { None } else { Some(self.put(v, place)) };
+            let me = if s.friend {
+                // Found by what a call passes to it.
+                (v.def, v.scope) = (None, 0);
+                self.c.decls.push(v);
+                None
+            } else {
+                Some(self.put(v, place))
+            };
             if let (Some(x), Some(me)) = (def, me)
                 && self.c.decls[me as usize].of.is_some()
                 && self.at(ni) != k::OPERATOR
@@ -2485,7 +2547,7 @@ impl<'s> Px<'s> {
                     if self.i > start
                         && (self.k(1) == k::ID
                             && self.is_plain(self.i + 1)
-                            && matches!(self.k(2), COMMA | CLOSE | IS | SEMI | OPEN | SQUARE | COLON)
+                            && matches!(self.k(2), COMMA | CLOSE | IS | SEMI | OPEN | SQUARE | COLON | k::EOF)
                             || matches!(self.k(1), STAR | k::QUAL)
                             || self.cpp && matches!(self.k(1), AMP)) =>
                 {
@@ -2716,7 +2778,19 @@ impl<'s> Px<'s> {
             let named =
                 b > a + 1 && self.at(b - 1) == k::ID && matches!(self.at(b - 2), k::ID | k::TYPE | STAR | AMP | GT | k::QUAL | k::AND);
             let split = (a..b).find(|j| self.at(*j) == IS).unwrap_or(b);
+            // `foo *nonnull x`, `foo (&x)[3]`
+            let worded =
+                b > a + 3 && self.at(b - 1) == k::ID && self.at(b - 2) == k::ID && self.at(b - 3) == STAR && self.is_type(a, b - 2);
+            let array = (a + 1..b).find(|j| self.at(*j) == OPEN).is_some_and(|j| {
+                self.at(j + 1) == AMP
+                    && self.at(j + 2) == k::ID
+                    && self.at(j + 3) == CLOSE
+                    && self.at(j + 4) == SQUARE
+                    && self.is_type(a, j)
+            });
             let ok = self.at(a) == k::DOTS
+                || worded
+                || array
                 || self.is_type(a, split)
                 || named && self.is_type(a, b - 1) && self.local(name(self.say(a))).is_none()
                 || split > a + 1 && self.is_type(a, split - 1)
@@ -2943,7 +3017,7 @@ impl<'s> Px<'s> {
             return;
         }
         let shown = self.shown.clone();
-        self.blocks.push(shown);
+        self.blocks.push(shown.clone());
         while self.i < self.stop {
             match self.k(0) {
                 k::ID | k::SCOPE => {
@@ -2982,6 +3056,7 @@ impl<'s> Px<'s> {
             }
         }
         self.blocks.pop();
+        self.shown = shown;
     }
 
     /// The base or a member: which, only the linker can say.
@@ -3321,6 +3396,8 @@ impl<'s> Px<'s> {
                             || next == OPEN && self.cpp
                             || next == k::ATTR
                             || next == k::ID && self.loud(j + 1)
+                            // `foo *RESTRICT x = y;`
+                            || next == k::ID && self.at(j - 1) == STAR && matches!(self.at(j + 2), IS | SEMI)
                     }
                     // `foo (*bar)(int)`
                     OPEN if self.at(j + 1) == STAR

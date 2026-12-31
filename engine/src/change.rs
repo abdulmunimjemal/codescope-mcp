@@ -2023,7 +2023,10 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
     }
     let sure = never_made(g, loose.iter().map(|l| l.1.clone()).collect(), false);
     names.extend(loose.into_iter().filter(|l| sure.contains(&l.1)));
-    for p in pairs {
+    // Other packages may import other things for every file, or have moved what they had.
+    let same = pairs.iter().any(|p| p.new.is_some_and(|n| g.facts(n.0).nom.as_ref().is_some_and(|n| n.lang.extends())))
+        && packages(g) == packages(og);
+    for p in pairs.iter().filter(|_| same) {
         names.extend(taken_away(g, og, p).into_iter().filter(|u| !told.contains(&u.0)));
     }
     // Languages of classes: the linker has found them already.
@@ -2177,6 +2180,24 @@ fn left_alone(g: &Graph, og: &Graph, pairs: &[Pair]) -> Vec<Undeclared> {
     let word = |u: (u32, u32)| Some(g.facts(u.0).c.as_ref()?.words.get(&nom_word(g.rf(u))?)?.to_string());
     let all = g.p.links.apart.iter().filter(|u| stood(u.0));
     all.filter_map(|u| word(*u).map(|w| (*u, w, None))).collect()
+}
+
+/// The packages of every unit, and what of them could be read.
+fn packages(g: &Graph) -> Vec<(String, Vec<String>, bool, Vec<Name>)> {
+    let sorted = |all: Vec<String>| {
+        let mut all = all;
+        all.sort_unstable();
+        all
+    };
+    let of = |u: &crate::nom::Unit| {
+        let names = sorted(u.packages.iter().chain(&u.lost).map(|p| p.to_string()).collect());
+        let mut libs = u.libs.to_vec();
+        libs.sort_unstable();
+        (u.dir.to_string(), names, u.known, libs)
+    };
+    let mut all: Vec<_> = g.p.files.iter().filter_map(|f| f.facts.nom.as_ref()?.unit.as_ref()).map(of).collect();
+    all.sort_unstable();
+    all
 }
 
 /// C#: what a dropped `using` gave. Something else that is not known here might give

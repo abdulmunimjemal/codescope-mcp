@@ -181,6 +181,7 @@ impl Includes<'_> {
         let mut near: Vec<_> = self.dirs.iter().filter(|d| dir.starts_with(&d.0)).collect();
         near.sort_by_key(|d| std::cmp::Reverse(d.0.components().count()));
         places.extend(near.iter().map(|d| plain(&d.1.join(path))));
+        let near = near.len();
         places.extend(["include", "src", ""].iter().map(|d| plain(&self.root.join(d).join(path))));
         places.push(plain(&dir.join(path)));
         // The folders above it, and `include` in them.
@@ -201,7 +202,10 @@ impl Includes<'_> {
         if let Some((n, i)) = places.iter().enumerate().find_map(|(n, p)| Some((n, *self.at.get(p)?))) {
             // Found where a build file of something else looks: one of several, maybe.
             let others = || self.named.get(file).into_iter().flatten().filter(fits).count() > 1;
-            return Ok((i, n >= sure && others()));
+            // Or in one of the folders that the same build file names, and another of them has one too.
+            let first = quoted as usize;
+            let both = || places[first..first + near].iter().filter_map(|p| self.at.get(p)).any(|j| *j != i);
+            return Ok((i, n >= sure && others() || n >= first && n < first + near && both()));
         }
         if !quoted && libc::is_known(path) {
             return Err(None);

@@ -387,6 +387,12 @@ impl Said<'_> {
                     }
                     // One of a given version is not what is made here, whatever its name.
                     "PackageReference" => {
+                        // Some import their own names for every file.
+                        for (p, spaces) in IMPORTING {
+                            if all.clone().any(|x| x.to_ascii_lowercase().starts_with(p)) {
+                                common.extend(spaces.split(' ').map(|s| import(s, None, false)));
+                            }
+                        }
                         let given = t.get("Version").or(t.get("VersionOverride")).is_some();
                         packages.extend(all.map(|p| if given { format!("{p}@").into() } else { Str::from(p) }))
                     }
@@ -433,6 +439,10 @@ impl Said<'_> {
         (r.done(), needs)
     }
 }
+
+/// Packages that import something for every file of the unit, by how their names start.
+const IMPORTING: [(&str, &str); 2] =
+    [("xunit.v3", "Xunit"), ("tunit", "TUnit.Core TUnit.Core.HookType TUnit.Assertions TUnit.Assertions.Extensions")];
 
 /// Notes what a tag says of the packages a unit needs.
 fn ask(needs: &mut Needs, t: &Tag, last: &mut String, fill: impl Fn(&str) -> String) {

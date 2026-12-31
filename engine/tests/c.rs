@@ -363,3 +363,51 @@ fn cpp_a_header_that_stands_on_its_own() {
     r.edit("tests/kit_test.cpp", "REQUIRE(kit::twice(2) == 4);", "REQUIRE(kit::twice(2) == Approx(4));");
     quiet(&r.check());
 }
+
+#[test]
+fn c_macros_that_declare() {
+    let r = Repo::with(&[
+        (
+            "macro.h",
+            "#pragma once\n#include <stdint.h>\n#include <stddef.h>\n#define _packed_ __attribute__((packed))\n#define _pure_ __attribute__((pure))\n#define FOREACH(i, l) for (typeof(*(l)) *(i) = (l); *(i); (i)++)\n#define ENUM_S64(id) id : int64_t\n#define FIELD(_name, _type) { .name = #_name, .type = &type_##_type }\n#define TABLE(_name, ...) const struct field table_##_name[] = { __VA_ARGS__ }\n#define PARSE_ARGS const char *file, int line, void *data\n",
+        ),
+        (
+            "base.h",
+            "#pragma once\n#include \"macro.h\"\nstruct field { const char *name; const int *type; };\nextern const int type_Stamp;\ntypedef enum ENUM_S64(mode_t2) {\n  MODE_A = 1,\n  MODE_B,\n} mode_t2;\ntypedef struct {\n  int id;\n} _packed_ BASE_PATH;\n#define HEADER_CONTENTS { int magic; int size; }\nstruct Header HEADER_CONTENTS;\ntypedef int (*parser)(PARSE_ARGS);\nstatic inline int _pure_ is_mode(int m) { return m == MODE_A || m == MODE_B; }\n",
+        ),
+        (
+            "main.c",
+            "#include \"base.h\"\n#if HAVE_HTTP\n#include <http/daemon.h>\n#endif\n\nstatic TABLE(all, FIELD(at, Stamp), FIELD(until, Stamp));\n\nunion _packed_ any { int a; char b[4]; };\n\nstruct box {\n  union _packed_ {\n    int width;\n    char raw[4];\n  };\n};\n\nint run(parser p, struct Header *h, BASE_PATH *b, struct box *x, const char *words) {\n  int n = h->magic + b->id + x->width + is_mode(3);\n  FOREACH(entry, words)\n    n += *entry;\n  if (n == HTTP_NO)\n    return HTTP_YES;\n  return p(\"a\", 1, NULL) + (int) table_all[0].type[0] + n;\n}\n",
+        ),
+    ]);
+    quiet(&r.check());
+    let p = project::load(&r.0, None);
+    assert_eq!(change::audit(&p), Vec::<String>::new());
+    r.edit("main.c", "x->width", "x->height");
+    let t = r.check();
+    assert!(section(&t, "NO SUCH MEMBER").contains("main.c:18"), "{t}");
+    r.undo();
+    r.edit("base.h", "  MODE_B,\n", "  MODE_C,\n");
+    let t = r.check();
+    assert!(t.contains("base.h:15"), "{t}");
+}
+
+#[test]
+fn cpp_macros_that_declare() {
+    let r = Repo::with(&[
+        (
+            "store.h",
+            "#pragma once\n#include <string>\n#include <utility>\n#define nonnull_\n#define RESTRICT __restrict\n#define BOTH(ret, fn, ...) \\\n  ret fn(__VA_ARGS__);     \\\n  ret fn##Later(__VA_ARGS__);\n\nclass Base {\n public:\n  virtual ~Base() = 0;\n  virtual int put(int a) = 0;\n  virtual int put(int a, int b) { return a + b; }\n};\n\nclass Middle : public Base {\n public:\n  int put(int a, int b) override { return b - a; }\n};\n\nclass Store : public Middle {\n public:\n  int put(int a) override { return a; }\n  BOTH(int, get, int key, int *into);\n  int get(int key, int *into, int size, bool *found);\n  template <class T>\n  int add(T value) requires(sizeof(T) > 1)\n  {\n    return size_ + int(value);\n  }\n  int last() { return size_; }\n\n private:\n  int size_ = 0;\n};\n\ninline void fill(std::string *nonnull_ into, int n) { into->append(n, 'x'); }\nvoid later(std::string *nonnull_ into, int &&n);\nint first(const int (&key)[4], int n);\n",
+        ),
+        (
+            "main.cc",
+            "#include \"store.h\"\n\nint one() { return 1; }\n\ntemplate <class F>\nstruct Ref {\n  Ref(F *f) : f_(f) {}\n  int operator()() { return f_(); }\n  F *f_;\n};\n\nint main() {\n  Store s;\n  int out = 0;\n  int *RESTRICT p = &out;\n  Ref<int()> ref(one);\n  std::string t;\n  fill(&t, 2);\n  s.get(1, p);\n  return s.put(1) + s.add(2L) + s.last() + ref() + *p;\n}\n",
+        ),
+    ]);
+    quiet(&r.check());
+    let p = project::load(&r.0, None);
+    assert_eq!(change::audit(&p), Vec::<String>::new());
+    r.edit("store.h", "int last()", "int final_one()");
+    let t = r.check();
+    assert!(t.contains("main.cc:20"), "{t}");
+}
