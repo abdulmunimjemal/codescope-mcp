@@ -73,6 +73,12 @@ fn is_instruction(word: &str) -> bool {
         || lanes(word)
 }
 
+/// Headers of test libraries: what they bring are macros, and names in spaces of their own.
+pub fn is_for_tests(path: &str) -> bool {
+    ["catch2/", "gtest/", "gmock/", "doctest/", "benchmark/benchmark.h", "boost/test/"].iter().any(|p| path.starts_with(p))
+        || ["catch.hpp", "doctest.h", "catch_amalgamated.hpp"].contains(&path)
+}
+
 pub fn is_cpp(path: &str) -> bool {
     !path.is_empty() && CPP.contains(&format!(" {path} "))
 }

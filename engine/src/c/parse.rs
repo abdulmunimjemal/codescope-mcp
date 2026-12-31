@@ -561,7 +561,10 @@ impl<'s> Px<'s> {
             }
             let named = b[i].k == k::ID
                 && matches!(before, k::ID | k::TYPE | STAR | COMMA | UNCURL)
-                && matches!(kind(i + 1), SEMI | IS | OPEN | SQUARE | COMMA | 0);
+                && matches!(kind(i + 1), SEMI | IS | OPEN | SQUARE | COMMA | 0)
+                // `using foo = ..`, `struct foo {`
+                || b[i].k == k::ID && before == k::USING && kind(i + 1) == IS
+                || b[i].k == k::ID && matches!(before, k::STRUCT | k::CLASS | k::UNION | k::ENUM) && kind(i + 1) == CURL;
             let last = b[i].k == k::ID
                 && kind(i + 1) == CLOSE
                 && (matches!(before, k::ID | k::TYPE) || before == STAR && i > 1 && matches!(kind(i - 2), OPEN | k::ID | k::TYPE));
@@ -738,6 +741,8 @@ impl<'s> Px<'s> {
             {
                 self.word_ref()
             }
+            // `API_EXPORT template <typename T> class foo {`
+            k::ID if self.k(1) == k::TEMPLATE && self.loud(self.i) => self.word_ref(),
             // `END_TEST` and then `START_TEST(b) {`, or two lines of what is said of the next one.
             k::ID
                 if self.k(1) == k::ID
@@ -994,6 +999,9 @@ impl<'s> Px<'s> {
         }
         let scope = self.scope;
         while matches!(self.k(0), k::ID | k::SCOPE | k::SPEC) {
+            if self.k(0) == k::ID {
+                self.c.spaces.push(name(self.say(self.i)));
+            }
             // What stands before the name is an attribute.
             if self.k(0) == k::ID && !(matches!(self.k(1), k::ID) && self.loud(self.i)) && !(inline && self.k(1) != k::SCOPE) {
                 let key = step(self.key(), name(self.say(self.i)));
@@ -1422,6 +1430,8 @@ impl<'s> Px<'s> {
                 STAR | AMP | k::AND | k::QUAL | k::DOTS | 94 | k::SPEC => i += 1,
                 // `foo (*)(int)`; `foo(x)` is a call.
                 OPEN if !built && !self.angled && !matches!(self.at(i + 1), STAR | 94) => return false,
+                // `(unsigned(x))` makes a value.
+                OPEN if self.cpp && !self.angled && self.at(i - 1) == k::TYPE && self.at(i + 1) == k::ID => return false,
                 OPEN if matches!(self.at(i + 1), STAR | 94) => {
                     // `(*)`, `(**)[3]`, `(*name)(int)`; `(*(p + 1))` is a value.
                     let close = self.end_of(i);
@@ -3346,7 +3356,9 @@ impl<'s> Px<'s> {
                 !(self.cpp && matches!(self.k(1), OPEN | CURL))
                     || self.k(1) == OPEN
                         && self.at(self.end_of(self.i + 1) + 1) == OPEN
-                        && matches!(self.at(self.end_of(self.i + 1) - 2), STAR)
+                        && (matches!(self.at(self.end_of(self.i + 1) - 2), STAR)
+                            // `void (*foo[])(int) = {`
+                            || self.k(2) == STAR && self.k(3) == k::ID && self.k(4) == SQUARE)
             }
             k::QUAL
             | k::TYPEDEF

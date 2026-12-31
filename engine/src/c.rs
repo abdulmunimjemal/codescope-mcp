@@ -323,6 +323,8 @@ pub struct C {
     pub top: Vec<Ix>,
     /// `inline namespace b` in `a`: the keys of `a::b` and `a`.
     pub inlines: Vec<(u64, u64)>,
+    /// The names of all spaces opened here.
+    pub spaces: Vec<Name>,
     /// Calls that stand where a declaration would: the macro, and the words it is given.
     pub makers: Vec<(Name, Vec<Str>)>,
     /// Functions given where a type is wanted: the value, the type, the line.

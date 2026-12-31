@@ -63,11 +63,19 @@ struct View {
     doubt: bool,
     /// One is made by the build, for macros.
     config: bool,
+    /// One is of a test library: macros, and spaces of its own.
+    tests: bool,
+    /// Those that are there without anything that is not known coming along in the same branch.
+    clear: Vec<u64>,
 }
 
 impl View {
     fn has(&self, f: u32) -> bool {
         self.files[f as usize / 64] >> (f % 64) & 1 == 1
+    }
+
+    fn is_clear(&self, f: u32) -> bool {
+        self.clear.get(f as usize / 64).is_some_and(|w| w >> (f % 64) & 1 == 1)
     }
 
     fn is_firm(&self, f: u32) -> bool {
@@ -111,6 +119,7 @@ struct World<'g> {
 }
 
 const STD: Name = name("std");
+const TESTS: [Name; 5] = [name("testing"), name("Catch"), name("doctest"), name("benchmark"), name("boost")];
 const ITERATOR: Name = name("iterator");
 const ITERATORS: [Name; 4] = [ITERATOR, name("const_iterator"), name("reverse_iterator"), name("const_reverse_iterator")];
 
@@ -257,13 +266,37 @@ impl<'g> World<'g> {
                         Some(h) => _ = v.heads.insert(h),
                         None if super::libc::is_cpp(&i.path) => v.cpp = true,
                         None if super::libc::is_of_compiler(&i.path) => {}
+                        None if super::libc::is_for_tests(&i.path) => (v.tests, v.cpp) = (true, true),
                         None => miss(&mut v, i),
                     },
                 }
             }
         }
         v.whole = v.miss.is_empty() || !self.is_cut_short(&v, from);
+        if v.whole && !v.miss.is_empty() {
+            v.clear = self.clear(&v, from);
+        }
         v
+    }
+
+    /// What `from` lead to without a branch that has a header in it that is not known.
+    fn clear(&self, v: &View, from: &[u32]) -> Vec<u64> {
+        let lost: FxHashSet<(u32, u32)> = v.miss.iter().copied().collect();
+        let mut out = vec![0; v.files.len()];
+        let mut todo = from.to_vec();
+        while let Some(f) = todo.pop() {
+            if out[f as usize / 64] >> (f % 64) & 1 == 1 {
+                continue;
+            }
+            out[f as usize / 64] |= 1u64 << (f % 64);
+            let dests = &self.files[f as usize].dests;
+            for i in self.c(f).includes.iter().filter(|i| i.cond == 0 || !lost.contains(&(f, i.cond))) {
+                if let Some(Dest::File(t)) = dests.get(&*format!("{}{}", if i.quoted { '"' } else { '<' }, i.path)) {
+                    todo.push(*t);
+                }
+            }
+        }
+        out
     }
 
     /// Does one of `from` need a header that is not known, whichever way each `#if` goes?
@@ -991,6 +1024,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         let e = match r {
             R::Ex(e) => e,
             R::Call(x) => c.calls[x as usize].callee,
+            R::Ty(..) => return false,
             _ => return self.is_member(r),
         };
         !matches!(c.exs[e as usize], E::Path(_)) && self.is_member(r)
@@ -1058,12 +1092,38 @@ impl<'w, 'g> Eval<'w, 'g> {
         hits
     }
 
-    /// Is a class around scope `s` not known in full?
+    /// Does this type wait for what a template is given?
+    fn is_dependent(&self, f: u32, t: Ix) -> bool {
+        let c = self.w.c(f);
+        match &c.tys[t as usize] {
+            T::Local(d) => c.decls[*d as usize].sort == Sort::TParam,
+            T::Path { args, .. } => args.iter().any(|a| self.is_dependent(f, *a)),
+            T::Ptr(x) | T::Ref(x) | T::Array(x) => self.is_dependent(f, *x),
+            _ => false,
+        }
+    }
+
+    /// Is a class around scope `s` not known in full? A base that waits for what a template is given
+    /// has no say: names on their own are not looked for in it.
     fn is_vague(&mut self, f: u32, s: Ix) -> bool {
         let mut at = Some(s);
         while let Some(i) = at {
             let x = &self.w.c(f).scopes[i as usize];
             let v = match x.around {
+                Around::Rec(r) if self.w.rec((f, r)).bases.iter().any(|b| self.is_dependent(f, *b)) => {
+                    let r = self.w.rec((f, r));
+                    let others = || r.bases.iter().filter(|b| !self.is_dependent(f, **b)).copied().collect::<Vec<_>>();
+                    if r.open
+                        || !r.body
+                        || others().into_iter().any(|b| {
+                            let v = self.ty(f, b);
+                            !self.is_known(&v)
+                        })
+                    {
+                        return true;
+                    }
+                    None
+                }
                 Around::Rec(r) => Some(V::Rec((f, r), [].into())),
                 Around::Out(t) => Some(self.ty(f, t)),
                 // Only a name for the test, if it is no class.
@@ -1076,7 +1136,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 _ => None,
             };
             let known = |me: &mut Self, v: V| match version {
-                Some(r) => r.bases.iter().all(|b| {
+                Some(r) => r.bases.iter().filter(|b| !me.is_dependent(f, **b)).copied().collect::<Vec<_>>().iter().all(|b| {
                     let v = me.ty(f, *b);
                     me.is_known(&v)
                 }),
@@ -1293,12 +1353,23 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// Does this space take in no other that is not known?
     fn is_closed(&mut self, k: u64) -> bool {
         let w = self.w;
-        w.usings.get(&k).into_iter().flatten().all(|(f, t)| self.space(*f, *t).is_some_and(|k| !self.is_std(k)))
+        // What is in `std` is known by its name.
+        let std = |(f, t): &Id| matches!(&w.c(*f).tys[*t as usize], T::Path { segs, .. } if segs[0] == STD);
+        w.usings.get(&k).into_iter().flatten().all(|u| std(u) || self.space(u.0, u.1).is_some_and(|k| !self.is_std(k)))
     }
 
     /// `std`, or something in it: ours adds to it, and no more.
     fn is_std(&self, k: u64) -> bool {
-        let std = step(0, STD);
+        // Nor is all of `testing` ours, where a test adds to it.
+        if self.near.tests || self.wide.as_ref().is_some_and(|w| w.tests) {
+            TESTS.iter().any(|t| self.is_in(k, step(0, *t))) || self.is_in(k, step(0, STD))
+        } else {
+            self.is_in(k, step(0, STD))
+        }
+    }
+
+    /// Is this space `std`, or one inside it?
+    fn is_in(&self, k: u64, std: u64) -> bool {
         k == std
             || self.w.files.iter().filter_map(c).any(|c| {
                 c.scopes.iter().any(|s| {
@@ -1449,10 +1520,23 @@ impl<'w, 'g> Eval<'w, 'g> {
             let mut hits = self.look_through(k, *last, &mut vec![]);
             if hits.is_empty() && !self.w.hazy.is_empty() {
                 hits = self.outside_of(segs);
-                return Found { unknown: hits.is_empty(), hits, ..Found::default() };
+                // A macro opens the space around, so where things are is not sure, but this is nowhere.
+                let absent = hits.is_empty()
+                    && !super::libc::is_std(*last)
+                    && self.is_nowhere(*last)
+                    && !self.is_space(self.inner(k, *last))
+                    && self.near.whole
+                    && !self.is_std(k)
+                    && self.is_closed(k);
+                return Found { unknown: hits.is_empty() && !absent, hits, absent, ..Found::default() };
             }
             // A space of ours that has no such thing, unless there is one inside it.
-            let absent = hits.is_empty() && !self.is_space(self.inner(k, *last)) && self.near.whole && !self.is_std(k) && self.is_closed(k);
+            let absent = hits.is_empty()
+                && !super::libc::is_std(*last)
+                && !self.is_space(self.inner(k, *last))
+                && self.near.whole
+                && !self.is_std(k)
+                && self.is_closed(k);
             return Found { unknown: hits.is_empty() && !absent, hits, absent, ..Found::default() };
         }
         let mut on = self.part_of(f, up, scope, false, global);
@@ -1696,7 +1780,10 @@ impl<'w, 'g> Eval<'w, 'g> {
                 let me = self.w.c(r.0);
                 let mut out = Found::default();
                 // C: `struct foo` with all of it said nowhere has no members to ask for.
+                let elsewhere = |t: &Id| self.w.decl(*t).rec.is_some_and(|i| self.w.rec((t.0, i)).body);
                 let bare = !x.body
+                    // `class space::foo {`
+                    && !(self.cpp && self.w.tags.get(&x.name).is_some_and(|all| all.iter().any(elsewhere)))
                     && !x.open
                     && !self.look(0, x.name).iter().any(|h| self.w.decl(*h).mac.is_some())
                     && self.is_whole()
@@ -2294,6 +2381,10 @@ impl<'w, 'g> Eval<'w, 'g> {
         if self.elsewhere || soft || me.strange || !seen && !(at.cond == 0 && self.is_on_its_own(n)) || self.is_given(at) {
             return Claim::Likely;
         }
+        // Where a macro opens the spaces, which of them one is in is not known.
+        if self.cpp && !self.w.hazy.is_empty() && !self.is_nowhere(n) {
+            return Claim::Likely;
+        }
         if self.is_made_up(n, word) || self.w.hazy.iter().any(|h| h.1.contains(&n)) {
             return Claim::Likely;
         }
@@ -2312,6 +2403,11 @@ impl<'w, 'g> Eval<'w, 'g> {
             // Often used without saying that it is of `std`.
             if super::libc::is_std(n) {
                 return Claim::None;
+            }
+            // `TEST_CASE`, `Catch::Approx`, `testing::Values`.
+            let tests = self.near.tests || self.wide.as_ref().is_some_and(|w| w.tests);
+            if tests && (!word.starts_with(|c: char| c.is_ascii_lowercase()) || TESTS.contains(&n) || word == "info") {
+                return Claim::Likely;
             }
             // A function is found by what it is given, too, wherever that is from.
             return match if matches!(at.r, R::Call(_)) && self.w.called().contains_key(&n) { Claim::Likely } else { self.in_reach() } {
@@ -2411,7 +2507,8 @@ impl<'w, 'g> Eval<'w, 'g> {
                 || (nowhere || !self.near.doubt)
                     && self.by.iter().any(|s| {
                         let v = self.w.seen(*s);
-                        v.whole && (nowhere && (v.miss.is_empty() || v.is_firm(self.f)) || !v.doubt && v.is_firm(self.f))
+                        v.whole
+                            && (nowhere && (v.miss.is_empty() || v.is_firm(self.f) || v.is_clear(self.f)) || !v.doubt && v.is_firm(self.f))
                     }))
     }
 
@@ -2432,7 +2529,9 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     /// C++: is every `using namespace` seen from here one that is known?
     fn in_reach(&mut self) -> Claim {
-        let has = |f: u32| self.near.has(f) || self.wide.as_ref().is_some_and(|w| w.has(f));
+        // What a source says for itself comes after the headers it includes.
+        let after = |f: u32| f != self.f && is_source(&self.w.files[f as usize].path);
+        let has = |f: u32| !after(f) && (self.near.has(f) || self.wide.as_ref().is_some_and(|w| w.has(f)));
         let all: Vec<Id> = self.w.usings.values().flatten().filter(|u| has(u.0)).copied().collect();
         let std = |w: &World, (f, t): Id| matches!(&w.c(f).tys[t as usize], T::Path { segs, .. } if segs[0] == STD && (segs.len() == 1 || ["literals", "string_literals", "string_view_literals", "chrono_literals", "placeholders"].iter().any(|w| segs[1] == name(w))));
         match all.into_iter().all(|(f, t)| std(self.w, (f, t)) || self.space(f, t).is_some_and(|k| !self.is_std(k))) {
@@ -2877,6 +2976,8 @@ impl World<'_> {
                 c.decls.iter().filter(|d| !matches!(d.sort, Sort::Var | Sort::TParam)).chain(c.top.iter().map(|d| &c.decls[*d as usize]))
             })
             .map(|d| d.name)
+            .chain(self.files.iter().filter_map(c).flat_map(|c| c.spaces.iter().copied()))
+            .chain(self.hazy.iter().flat_map(|h| h.1.iter().copied()))
             .collect()
         })
     }

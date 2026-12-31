@@ -411,3 +411,63 @@ fn cpp_macros_that_declare() {
     let t = r.check();
     assert!(t.contains("main.cc:20"), "{t}");
 }
+
+/// What is made in other ways than most: by a macro, out of its space, for a test.
+#[test]
+fn cpp_said_in_other_ways() {
+    let r = Repo::with(&[
+        (
+            "a.h",
+            "#pragma once\n#include <array>\n#define API\n#define MAKE(cv) \\\n  template <class R> struct Impl<R() cv> { \\\n    template <class F> using Valid = R; \\\n  };\n\
+         namespace ns {\nclass Fwd;\ntemplate <class S> struct Impl {};\nMAKE(const)\nMAKE()\n\
+         template <class S, class F> using Can = typename Impl<S>::template Valid<F>;\n\
+         API template <class T> class Store { public: void push(T); };\n}\n",
+        ),
+        (
+            "a.cc",
+            "#include \"a.h\"\nclass ns::Fwd { public: static int join(int a) { return a; } };\nint f() { return ns::Fwd::join(1); }\n\
+         namespace ns { int g() { Store<int> s; s.push(1); return Fwd::join(2); } }\nstruct Dummy {};\nvoid one(Dummy) {}\nvoid h() {\n\
+         \x20 void (*all[])(Dummy d) = { &one, };\n  int n = sizeof(all) / sizeof(all[0]);\n  all[n - 1](Dummy());\n}\n\
+         bool un(const char* src, const std::array<signed char, 256>& un64) {\n  int temp;\n\
+         \x20 if (!src[0] || ((temp = ((unsigned(un64[src[0]]) << 18) | (unsigned(un64[src[1]])))) & 0x8000)) return false;\n  return temp;\n}\n",
+        ),
+        (
+            "test.cc",
+            "#include <gtest/gtest.h>\n#include \"a.h\"\nnamespace testing { namespace { int mine() { return 1; } } }\n\
+         testing::AssertionResult ok() { return testing::AssertionSuccess() << testing::mine(); }\n\
+         TEST(A, B) { EXPECT_TRUE(ok()); ns::Store<int> s; s.push(2); }\nint main(int c, char** v) { testing::InitGoogleTest(&c, v); return RUN_ALL_TESTS(); }\n",
+        ),
+    ]);
+    quiet(&r.check());
+    let p = project::load(&r.0, None);
+    assert_eq!(change::audit(&p), Vec::<String>::new());
+}
+
+/// Names that are gone, where a good part of what is around cannot be known.
+#[test]
+fn cpp_gone_from_hazy_places() {
+    let r = Repo::with(&[
+        (
+            "log.h",
+            "#pragma once\n#include <string>\n#ifdef OTHER_FMT\n#include <other/fmt.h>\n#endif\n#define LOG_BEGIN namespace log { inline namespace v1 {\n#define LOG_END } }\nLOG_BEGIN\nnamespace detail {\n\
+             inline int allocate(int n) { return n; }\n}\n\
+             template <class T> class buffer {\n public:\n  int size() const { return 0; }\n};\n\
+             template <class T> class memory : public buffer<T> {\n  int count_ = 0;\n public:\n  int grow(int by) { int next = by + 1; count_ = next; return detail::allocate(next); }\n};\nLOG_END\n",
+        ),
+        (
+            "test.cc",
+            "#include <catch2/catch_all.hpp>\n#include \"log.h\"\nstatic int pad(int n) { return n; }\nTEST_CASE(\"grow\") { log::memory<int> m; REQUIRE(m.grow(pad(1)) == 2); }\n",
+        ),
+    ]);
+    quiet(&r.check());
+    let p = project::load(&r.0, None);
+    assert_eq!(change::audit(&p), Vec::<String>::new());
+    r.edit("log.h", "inline int allocate(", "inline int take(");
+    assert!(r.check().contains("log.h:19"), "gone from a space a macro opens:\n{}", r.check());
+    r.undo();
+    r.edit("log.h", "int next = by", "int then = by");
+    assert!(r.check().contains("log.h:19"), "in a class with a base that waits:\n{}", r.check());
+    r.undo();
+    r.edit("test.cc", "int pad(", "int fill(");
+    assert!(r.check().contains("test.cc:4"), "beside a test library:\n{}", r.check());
+}
