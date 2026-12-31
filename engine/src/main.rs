@@ -71,8 +71,10 @@ fn run() -> Result<String, String> {
         "check" if a.json => Ok(answer::check_json(&change::check(&root, a.base.as_deref(), None)?)),
         "check" => Ok(answer::check(&change::check(&root, a.base.as_deref(), None)?, a.all)),
         "tests" if !rest.is_empty() => Ok(answer::tests_of(&project::load(&root, None), &rest, a.all)),
-        "serve" => {
-            serve::serve(a.root.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into())));
+        // `mcp DIR` is what versions before 1.0 wrote into agents' settings.
+        "serve" | "mcp" => {
+            let dir = a.root.clone().or_else(|| a.words.get(1).map(PathBuf::from));
+            serve::serve(dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into())));
             Ok(String::new())
         }
         "hook" => {
@@ -84,14 +86,13 @@ fn run() -> Result<String, String> {
             if rest.is_empty() {
                 return Err(format!("{w} for which agent? {}", install::AGENTS.join(", ")));
             }
-            // On the PATH, the name is enough and keeps working after an upgrade.
             let me = std::env::current_exe().map_err(|e| e.to_string())?;
-            let dirs = std::env::var_os("PATH").unwrap_or_default();
-            let on_path = std::env::split_paths(&dirs).any(|d| d.join("codescope").canonicalize().ok() == me.canonicalize().ok());
-            let bin = if on_path { "codescope".to_string() } else { me.to_string_lossy().into_owned() };
+            let launcher = std::env::var_os("CODESCOPE_LAUNCHER").map(PathBuf::from);
+            let dirs: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+            let command = install::command(&me, launcher.as_deref(), &dirs);
             let mut out = String::new();
             for agent in &a.words[1..] {
-                for l in install::set(&root, agent, &bin, w == "install")? {
+                for l in install::set(&root, agent, &command, w == "install")? {
                     out += &format!("{l}\n");
                 }
             }
