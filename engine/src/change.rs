@@ -329,7 +329,7 @@ struct Pair<'a> {
 fn says(p: &str) -> bool {
     let name = p.rsplit('/').next().unwrap_or(p);
     [".json", ".csproj", ".props", ".targets"].iter().any(|e| p.ends_with(e))
-        || matches!(name, "go.mod" | "go.work")
+        || matches!(name, "go.mod" | "go.work" | "Cargo.toml" | "Cargo.lock")
         || crate::nom::depends::says(name)
         || crate::c::paths::says(name)
 }
@@ -441,6 +441,10 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         syntax.push((f.path.clone(), line, what));
         let Some(was) = was else { return false };
         if was.facts.parse_errors > 0 {
+            // Rust is read by our own parser: what it could not read before may well be fine.
+            if f.facts.rust.is_some() {
+                syntax.pop();
+            }
             return false;
         }
         f.facts = was.facts;
@@ -1116,7 +1120,7 @@ fn lost(g: &Graph, at: (u32, u32), word: &str) -> Lost {
             Lost::Varies
         } else if g.p.links.inherited.binary_search(&at).is_ok() {
             // The class had it; its base from outside is unlikely to.
-            Lost::Yes
+            if facts.rust.is_some() && may_grow(g, word) { Lost::Maybe } else { Lost::Yes }
         } else if g.is_possible(at.0, at.1) || r.kind == RefKind::Key {
             Lost::Maybe
         } else {
@@ -1602,6 +1606,9 @@ pub fn audit(p: &Project) -> Vec<String> {
     let ok = |f: u32, l: u32| strict(&g, f) && !g.facts(f).excused.contains(&l);
     let all: Vec<FileChange> = p.own().iter().map(|f| FileChange { old: None, new: Some(f.path.clone()), hunks: vec![] }).collect();
     let new: Vec<Pair> = all.iter().enumerate().map(|(i, change)| Pair { old: None, new: Some((i as u32, "")), change }).collect();
+    for f in p.own().iter().filter(|f| f.facts.rust.is_some()) {
+        out.extend(f.facts.first_error.iter().map(|(line, what)| format!("syntax    {}:{line} {what}", f.path)));
+    }
     out.extend(faults(&g, None, &new).iter().map(|f| format!("fault     {}:{} {}", g.path(f.at.0), f.at.1, f.what)));
     for m in &p.links.misfits {
         let r = g.rf(m.at);
@@ -1815,7 +1822,11 @@ fn faults(g: &Graph, og: Option<&Graph>, pairs: &[Pair]) -> Vec<Fault> {
     let called = |g: &Graph, d: &Gid| (g.path(d.file).to_string(), g.title(*d));
     let before: FxHashSet<(String, String)> = og.map(|g| g.p.links.strays.iter().map(|(d, _)| called(g, d)).collect()).unwrap_or_default();
     for (d, line) in g.p.links.strays.iter().filter(|(d, _)| !before.contains(&called(g, d))) {
-        let what = format!("`{}` is said to override something, but nothing it is based on has it with these parameters", g.title(*d));
+        let what = if g.facts(d.file).rust.is_some() {
+            format!("`{}` is written for a trait that has no such item", g.title(*d))
+        } else {
+            format!("`{}` is said to override something, but nothing it is based on has it with these parameters", g.title(*d))
+        };
         out.push(Fault { at: (d.file, *line), what, kind: FaultKind::Stray });
     }
     let before: FxHashSet<(String, String)> = og.map(|g| g.p.links.shut.iter().map(|(d, _)| called(g, d)).collect()).unwrap_or_default();
@@ -2052,9 +2063,81 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
                 (u, word, there)
             }),
     );
+    for (at, word) in no_longer(g, og, pairs, &told) {
+        if !word.starts_with('.') {
+            names.push((at, word.clone(), g.find_exported(&word)));
+        }
+    }
     names.sort_by_key(|n| (n.0.0, g.rf(n.0).line));
     names.dedup_by(|a, b| (a.0.0, g.rf(a.0).line, &a.1) == (b.0.0, g.rf(b.0).line, &b.1));
-    (no_members(g, og, pairs, broken, |l| &l.absent), names)
+    let mut members = no_members(g, og, pairs, broken, |l| &l.absent);
+    members.extend(no_longer(g, og, pairs, &told).into_iter().filter_map(|(at, word)| Some((at, word.strip_prefix('.')?.to_string()))));
+    (members, names)
+}
+
+/// Rust: names and members (with their dot) that a macro or an unknown trait might give, but that were
+/// clear until now. Whatever was there before the change did not give them.
+fn no_longer(g: &Graph, og: &Graph, pairs: &[Pair], told: &FxHashSet<(u32, u32)>) -> Vec<((u32, u32), String)> {
+    let mut out = vec![];
+    for p in pairs {
+        let (Some((f, text)), Some(o)) = (p.new, p.old.map(|o| o.0)) else { continue };
+        if g.facts(f).rust.is_none() {
+            continue;
+        }
+        fn of(all: &[(u32, u32)], f: u32) -> impl Iterator<Item = u32> {
+            all[all.partition_point(|u| u.0 < f)..].iter().take_while(move |u| u.0 == f).map(|u| u.1)
+        }
+        let was = og.facts(o);
+        let l = &og.p.links;
+        let vague: FxHashSet<u32> = [&l.possible, &l.inherited, &l.absent, &l.undeclared].into_iter().flat_map(|all| of(all, o)).collect();
+        let named = |clear: bool| -> FxHashSet<Name> {
+            let refs = was.refs.iter().enumerate().filter(|(i, _)| vague.contains(&(*i as u32)) != clear);
+            refs.filter_map(|(_, r)| ref_name(was, r)).collect()
+        };
+        let (clear, vague) = (named(true), named(false));
+        for i in of(&g.p.links.inherited, f) {
+            let r = g.rf((f, i));
+            let Some(n) = ref_name(g.facts(f), r) else { continue };
+            let word = word_at(text, r.pos);
+            if clear.contains(&n) && !vague.contains(&n) && !told.contains(&(f, i)) && !may_grow(g, word) {
+                let dot = text[..r.pos as usize].trim_end().ends_with('.');
+                out.push(((f, i), format!("{}{word}", if dot { "." } else { "" })));
+            }
+        }
+    }
+    // Elsewhere each reference is the one it was: a macro may have made what is missing now.
+    let (l, was) = (&g.p.links, &og.p.links);
+    let changed: FxHashSet<u32> = pairs.iter().filter_map(|p| p.new).map(|n| n.0).collect();
+    let mut far: Vec<(u32, u32)> = [&l.undeclared, &l.inherited, &l.absent].into_iter().flatten().copied().collect();
+    far.retain(|at| g.facts(at.0).rust.is_some() && !changed.contains(&at.0) && !told.contains(at));
+    if far.is_empty() {
+        return out;
+    }
+    let places: FxHashMap<&str, u32> = og.p.own().iter().enumerate().map(|(i, f)| (f.path.as_str(), i as u32)).collect();
+    for at in far {
+        let Some(o) = places.get(g.path(at.0)).map(|o| (*o, at.1)) else { continue };
+        if [&was.possible, &was.inherited, &was.absent, &was.undeclared].into_iter().any(|all| all.binary_search(&o).is_ok()) {
+            continue;
+        }
+        let text = std::fs::read_to_string(g.p.root.join(g.path(at.0))).unwrap_or_default();
+        let r = g.rf(at);
+        let word = word_at(&text, r.pos);
+        if l.inherited.binary_search(&at).is_err() || !may_grow(g, word) {
+            let dot = text[..r.pos as usize].trim_end().ends_with('.');
+            out.push((at, format!("{}{word}", if dot { "." } else { "" })));
+        }
+    }
+    out
+}
+
+/// Rust: `FooBuilder` may come from a derive or an attribute on `Foo`.
+fn may_grow(g: &Graph, word: &str) -> bool {
+    let plain = |s: &str| s.replace('_', "").to_lowercase();
+    let word = plain(word);
+    g.p.own().iter().any(|f| {
+        let items = f.facts.rust.iter().flat_map(|r| &r.items).filter(|i| i.grown || i.open);
+        items.filter_map(|i| Some(plain(&f.facts.defs[i.def? as usize].name))).any(|n| n.len() > 2 && word != n && word.contains(&n))
+    })
 }
 
 /// C: what is wrong now in files the change did not touch, and was not before.
@@ -2170,9 +2253,14 @@ fn no_members(
         for u in all[all.partition_point(|u| u.0 < f)..].iter().take_while(|u| u.0 == f) {
             let line = g.rf(*u).line;
             // C#: what a dropped `using` brought is missed on lines the change did not write.
+            // Rust: a dropped trait, or another type for what it is asked of.
             let had = || {
-                let o = p.old.map(|o| og.facts(o.0)).filter(|o| o.nom.as_ref().is_some_and(|n| n.lang.extends()));
-                o.is_some_and(|o| o.refs.iter().any(|r| nom_word(r).is_some() && nom_word(r) == nom_word(g.rf(*u))))
+                let Some(o) = p.old.map(|o| og.facts(o.0)) else { return false };
+                if o.rust.is_some() {
+                    return named(g, u).is_some_and(|n| o.refs.iter().any(|r| ref_name(o, r) == Some(n)));
+                }
+                o.nom.as_ref().is_some_and(|n| n.lang.extends())
+                    && o.refs.iter().any(|r| nom_word(r).is_some() && nom_word(r) == nom_word(g.rf(*u)))
             };
             if (fresh(p.change, line) || had())
                 && (strict(g, f) || plain(g, f))
@@ -2253,7 +2341,8 @@ pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestH
                 (*f, None)
             }
         };
-        if g.is_test(f) && has_tests(g, f) {
+        // In Rust the tests stand among the code.
+        if if g.facts(f).rust.is_some() { name.is_some() } else { g.is_test(f) && has_tests(g, f) } {
             hits.entry(f).or_default().push((*d, name, *n));
         }
     }

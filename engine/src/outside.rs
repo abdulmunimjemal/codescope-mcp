@@ -25,6 +25,7 @@ pub struct Installed {
     adding: Mutex<FxHashMap<PathBuf, Slot<bool>>>,
     pub java: crate::nom::outside::Kept,
     pub php: crate::php::composer::Kept,
+    pub rust: crate::rust::cargo::Kept,
 }
 
 fn once<K: std::hash::Hash + Eq + Clone, T: Clone>(m: &Mutex<FxHashMap<K, Slot<T>>>, k: &K, make: impl FnOnce() -> T) -> T {

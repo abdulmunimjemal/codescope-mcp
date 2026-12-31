@@ -127,6 +127,9 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
     if crate::c::is_c(path) {
         return crate::c::read(path, text);
     }
+    if path.ends_with(".rs") {
+        return crate::rust::extract(path, text);
+    }
     if let Some(lang) = crate::nom::Lang::of(path) {
         return lang.read(path, text);
     }

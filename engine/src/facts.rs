@@ -624,6 +624,8 @@ pub struct FileFacts {
     /// Of a language in `nom`: what it says.
     pub nom: Option<Box<crate::nom::Nom>>,
     pub php: Option<Box<crate::php::Php>>,
+    /// Of a Rust file: what it says.
+    pub rust: Option<Box<crate::rust::Rs>>,
     /// Of a Vue, Svelte or Astro file: the component, and where its scripts are. The rest is markup.
     pub component: Option<DefIx>,
     /// What it takes, as a value with a member for each.
@@ -719,7 +721,7 @@ impl Shared {
 impl FileFacts {
     /// Is it TypeScript or JavaScript, alone or in markup?
     pub fn is_script(&self) -> bool {
-        !self.py && !self.go && self.nom.is_none() && self.php.is_none() && self.c.is_none()
+        !self.py && !self.go && self.nom.is_none() && self.php.is_none() && self.c.is_none() && self.rust.is_none()
     }
 
     /// Gives back what the vectors took for growing.

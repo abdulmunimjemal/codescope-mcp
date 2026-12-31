@@ -182,6 +182,13 @@ impl<'p> Graph<'p> {
                 let union = c.recs.iter().any(|r| r.union && r.decl.is_some_and(|d| c.decls[d as usize].def == Some(g.def)));
                 if union { "union" } else { "struct" }
             }
+            k if self.facts(g.file).rust.is_some() => match k {
+                Kind::Class => "struct",
+                Kind::Interface => "trait",
+                Kind::Namespace => "module",
+                Kind::Property => "field",
+                _ => k.label(),
+            },
             k => k.label(),
         }
     }
@@ -203,13 +210,16 @@ impl<'p> Graph<'p> {
     /// Definitions a user might mean by `what`: `name`, `Owner.name`, `file:name`,
     /// `file:line`, or a file. Best matches only.
     pub fn find(&self, what: &str) -> Vec<Gid> {
-        // PHP: `App\Store::save`, `Store::$items`, `$store->save`. `Foo::bar` of C++ is told apart from `file:bar`.
-        let plain = what.trim().trim_end_matches("()").replace("::", ".").replace("->", ".").replace('$', "");
+        // PHP: `App\Store::save`, `Store::$items`, `$store->save`. `Foo::bar` of C++ and Rust is told
+        // apart from `file:bar`; pytest writes its names so too, with the file before them.
+        let what = what.trim().trim_end_matches("()");
+        let plain = if what.contains(".py::") { what.into() } else { what.replace("::", ".").replace("->", ".").replace('$', "") };
         let what = match plain.rsplit_once('\\') {
             Some((_, last)) if self.p.own().iter().any(|f| f.facts.php.is_some()) => last,
             _ => &plain,
         };
         let what = what.trim_start_matches('.');
+        let what = what.strip_prefix("crate.").unwrap_or(what);
         let (file, rest) = match what.rsplit_once(':') {
             Some((f, r)) if !f.is_empty() && !r.is_empty() => (Some(f), r),
             _ => (None, what),
@@ -446,6 +456,14 @@ pub fn title(f: &FileFacts, d: DefIx) -> String {
             Some(o) => format!("{}::{}", f.defs[o as usize].name, def.name),
             None => def.name.to_string(),
         };
+    }
+    // `tests::saves`, as cargo writes it.
+    if f.rust.is_some() && def.kind == Kind::Test {
+        let up = std::iter::successors(def.parent, |p| f.defs[*p as usize].parent).map(|p| &f.defs[p as usize]);
+        let mut parts: Vec<&str> = up.filter(|d| d.kind == Kind::Namespace).map(|d| &*d.name).collect();
+        parts.reverse();
+        parts.push(&def.name);
+        return parts.join("::");
     }
     let mut parts = vec![&*def.name];
     let mut at = if def.kind == Kind::Test { def.parent } else { def.owner.or(def.parent) };

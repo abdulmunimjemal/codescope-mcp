@@ -523,7 +523,7 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
     let amb = &ambient(files, own, complete);
     // Big files first and in parts, so no thread is left holding one at the end.
     let mut order: Vec<(u32, Part)> = vec![];
-    let apart = |f: &FileFacts| f.nom.is_some() || f.php.is_some() || f.c.is_some();
+    let apart = |f: &FileFacts| f.nom.is_some() || f.php.is_some() || f.c.is_some() || f.rust.is_some();
     for f in (0..own as u32).filter(|f| !apart(&files[*f as usize].facts)) {
         let n = files[f as usize].facts.refs.len();
         order.extend((0..n.div_ceil(PART)).map(|i| (f, Part::Refs(i * PART, n.min((i + 1) * PART)))));
@@ -598,6 +598,7 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
     crate::nom::link::link(files, own, &mut out);
     crate::php::link::link(files, own, &mut out);
     crate::c::link::link(files, own, &mut out);
+    crate::rust::link::link(files, own, &mut out);
     for (t, ps) in amb.adds.iter().filter(|(t, _)| (t.file as usize) < own && files[t.file as usize].facts.go) {
         out.parts.extend(ps.iter().map(|p| (*p, *t)));
     }
@@ -714,6 +715,9 @@ pub fn explain(files: &[File], own: usize, complete: bool, path: &str, line: u32
     }
     if facts.php.is_some() {
         return crate::php::link::explain(files, own, f as u32, line);
+    }
+    if facts.rust.is_some() {
+        return crate::rust::link::explain(files, own, f as u32, line);
     }
     (ev.py, ev.go) = (facts.py, facts.go);
     for r in facts.refs.iter().filter(|r| r.line == line) {

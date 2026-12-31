@@ -24,7 +24,6 @@ pub struct Left {
 
 fn language(ext: &str) -> Option<&'static str> {
     Some(match ext {
-        "rs" => "Rust",
         "kt" | "kts" => "Kotlin",
         "rb" => "Ruby",
         "swift" => "Swift",
@@ -43,7 +42,7 @@ fn language(ext: &str) -> Option<&'static str> {
 
 pub const EXTS: &[&str] = &[
     "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte", "astro", "py", "go", "java", "cs", "php", "phtml", "c", "h",
-    "cc", "cpp", "cxx", "hh", "hpp", "hxx", "ipp", "tpp", "tcc", "inl",
+    "cc", "cpp", "cxx", "hh", "hpp", "hxx", "ipp", "tpp", "tcc", "inl", "rs",
 ];
 /// Bigger files are bundles or generated data, and are reported as skipped.
 const MAX_BYTES: u64 = 2_000_000;
@@ -212,6 +211,8 @@ fn is_output(p: &Path) -> bool {
         Some("go" | "php" | "phtml") => has(&["vendor"]),
         // What the compiler makes of a project goes beside it.
         Some("cs") => has(&["obj", "bin"]),
+        // `src/build`, `src/out` are modules like others.
+        Some("rs") => has(&["target"]),
         // `setup.py build` copies the package to `build/lib`.
         Some("py" | "pyi") => p.components().zip(p.components().skip(1)).any(|(a, b)| {
             a.as_os_str() == "build" && b.as_os_str().to_str().is_some_and(|b| b.starts_with("lib") || b.starts_with("bdist"))
@@ -382,7 +383,9 @@ impl Cache {
     /// Reads what files of both the project as it is and as it was use of libraries, so
     /// that building the two does not do it twice.
     pub fn prepare<'a>(&self, root: &Path, files: impl Iterator<Item = &'a Parsed>) {
-        let all: Vec<_> = files.filter(|f| f.facts.nom.is_some()).map(|f| (&f.path[..], &f.facts)).collect();
+        let files: Vec<&Parsed> = files.collect();
+        crate::rust::cargo::outside(root, files.iter().map(|f| (&f.path[..], &f.facts)), &Disk::default(), &self.installed.rust);
+        let all: Vec<_> = files.into_iter().filter(|f| f.facts.nom.is_some()).map(|f| (&f.path[..], &f.facts)).collect();
         if !all.is_empty() {
             crate::nom::outside::java(root, &all, &Disk::default(), &self.installed.java);
             crate::nom::outside::foresee(&all, &self.installed.java);
@@ -515,6 +518,9 @@ pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, 
                 };
                 return (f.facts.specs.iter().map(one).collect(), None, lost, vec![]);
             }
+            if f.facts.rust.is_some() {
+                return Default::default();
+            }
             let abs = root.join(&f.path);
             let jsx = jsx_module(&res, f, &abs, &configs);
             let all = f.facts.specs.iter().chain(&jsx);
@@ -554,6 +560,7 @@ pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, 
     if files[..own].iter().any(|f| f.facts.php.is_some()) {
         known.extend(crate::php::composer::add(root, &files[..own], disk, &cache.installed.php));
     }
+    known.extend(crate::rust::cargo::outside(root, files[..own].iter().map(|f| (&f.path[..], &f.facts)), disk, &cache.installed.rust));
     for (path, facts) in known {
         files.push(File { path, facts, dests: FxHashMap::default(), jsx: None, lost: vec![], nowhere: vec![], auto: None });
     }

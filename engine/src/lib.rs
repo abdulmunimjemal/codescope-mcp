@@ -27,4 +27,5 @@ pub mod project;
 pub mod pyimport;
 pub mod python;
 pub mod runner;
+pub mod rust;
 pub mod serve;

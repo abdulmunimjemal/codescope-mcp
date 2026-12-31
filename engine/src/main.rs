@@ -212,6 +212,14 @@ fn find_debug(p: &Project, file: &str, set: &[String]) -> Result<String, String>
 
 fn debug(a: &[String]) -> Result<String, String> {
     let root = a.first().ok_or("debug what?")?;
+    if a.get(1).is_some_and(|w| w == "--parses") {
+        let dir = PathBuf::from(root);
+        let work = std::thread::Builder::new().stack_size(1 << 30).spawn(move || parses(&dir)).map_err(|e| e.to_string())?;
+        return work.join().map_err(|_| "the reader broke down".into());
+    }
+    if a.get(1).is_some_and(|w| w == "--outline") {
+        return Ok(codescope::rust::outline::outline(Path::new(root), &a[2..]));
+    }
     let p = project::load(Path::new(root), None);
     match (a.get(1).map(|s| s.as_str()), a.get(2)) {
         (Some("--explain"), Some(at)) => {
@@ -240,6 +248,12 @@ fn debug(a: &[String]) -> Result<String, String> {
             };
             return Ok(all.map(line).collect());
         }
+        (Some("--known"), _) => {
+            let all = codescope::rust::link::known(&p.files, p.own);
+            let sum = all.iter().fold((0, 0), |s, f| (s.0 + f.1, s.1 + f.2));
+            let each: String = all.iter().filter(|f| f.1 < f.2).map(|f| format!("{}/{} {}\n", f.1, f.2, f.0)).collect();
+            return Ok(format!("{each}{}/{} of the owners of members are known\n", sum.0, sum.1));
+        }
         (Some("--reach"), _) => return Ok(reach(&p)),
         (Some("--dump"), Some(file)) => std::fs::write(file, dump(&p)).map_err(|e| e.to_string())?,
         _ => {}
@@ -258,6 +272,26 @@ fn debug(a: &[String]) -> Result<String, String> {
         t.resolve,
         t.link
     ))
+}
+
+/// The Rust files below `dir` that the reader stumbles over, and how fast it is.
+fn parses(dir: &Path) -> String {
+    let mut out = String::new();
+    let (mut n, mut bytes, mut spent) = (0, 0, std::time::Duration::ZERO);
+    for e in ignore::WalkBuilder::new(dir).standard_filters(false).build().flatten() {
+        if e.path().extension().is_none_or(|x| x != "rs") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
+        let t = std::time::Instant::now();
+        let f = codescope::rust::parse::read(&text, false);
+        spent += t.elapsed();
+        (n, bytes) = (n + 1, bytes + text.len());
+        if let Some((l, what)) = f.first_error {
+            out += &format!("{}:{l} {what}: {}\n", e.path().display(), text.lines().nth(l as usize - 1).unwrap_or("").trim());
+        }
+    }
+    out + &format!("{n} files, {} MB, {spent:?}\n", bytes / 1_000_000)
 }
 
 /// Which tests each function outside the tests would be answered with, a line of JSON each.

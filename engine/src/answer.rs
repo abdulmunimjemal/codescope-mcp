@@ -1003,11 +1003,13 @@ fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
         let (php, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).php.is_some());
         let (c, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).c.is_some());
         let (go, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).go);
+        let (rust, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).rust.is_some());
         let (py, js): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).py);
         let (django, py) = if has_pytest(g) { (vec![], py) } else { django_test(g, &py) };
         let cmds = crate::runner::javascript(g, &js).into_iter().chain(django).chain((!py.is_empty()).then(|| pytest(g, &py)));
         let classes = java_test(g, &java).into_iter().chain(dotnet_test(g, &dotnet));
-        cmds.chain(go_test(g, &go)).chain(php_test(g, &php)).chain(classes).chain(c_test(g, &c)).for_each(|c| {
+        let own = go_test(g, &go).into_iter().chain(cargo_test(g, &rust)).chain(php_test(g, &php));
+        cmds.chain(own).chain(classes).chain(c_test(g, &c)).for_each(|c| {
             let _ = writeln!(out, "  {c}");
         });
     }
@@ -1238,6 +1240,43 @@ fn php_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
             }
         };
         out.push(format!("{}{run} {what}", if module.is_empty() { String::new() } else { format!("cd {module} && ") }));
+    }
+    out
+}
+
+/// One `cargo test` for each package, by test name when they are few.
+fn cargo_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
+    let mut out = vec![];
+    for (dir, hs) in by_module(g, tests, &["Cargo.toml"]) {
+        let Ok(text) = std::fs::read_to_string(g.p.root.join(&dir).join("Cargo.toml")) else { continue };
+        let called = text.split("[package]").nth(1).and_then(|t| {
+            let line = t.lines().take_while(|l| !l.starts_with('[')).find(|l| l.split('=').next().is_some_and(|k| k.trim() == "name"))?;
+            line.split(['"', '\'']).nth(1)
+        });
+        let mut cmd = "cargo test".to_string();
+        if let Some(n) = called {
+            let _ = write!(cmd, " -p {n}");
+        }
+        // `tests/api.rs` is a program of its own.
+        let own = |h: &&crate::change::TestHit| {
+            let p = g.path(h.file).strip_prefix(dir.as_str()).unwrap_or(g.path(h.file)).trim_start_matches('/');
+            let n = p.strip_prefix("tests/")?;
+            n.strip_suffix("/main.rs").or(n.strip_suffix(".rs")).filter(|n| !n.contains('/')).map(String::from)
+        };
+        let targets: Option<Vec<String>> = hs.iter().map(own).collect();
+        for t in targets.into_iter().flatten() {
+            let _ = write!(cmd, " --test {t}");
+        }
+        let mut names: Vec<&str> = hs.iter().flat_map(|h| h.names.iter().map(|n| n.as_str())).collect();
+        names.sort_unstable();
+        names.dedup();
+        match names[..] {
+            [] => {}
+            [one] => cmd.push_str(&format!(" {one}")),
+            _ if names.len() <= 8 => cmd.push_str(&format!(" -- {}", names.join(" "))),
+            _ => {}
+        }
+        out.push(cmd);
     }
     out
 }
