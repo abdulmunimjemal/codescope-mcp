@@ -280,6 +280,13 @@ impl<'s> Lexer<'s> {
         self.i = end;
     }
 
+    /// `"text"_s`
+    fn suffix(&mut self) {
+        if self.cpp && matches!(self.at(0), b'a'..=b'z' | b'_') {
+            self.word();
+        }
+    }
+
     /// The next word. Blanks before it are gone already.
     fn next(&mut self, cond: u32) -> Tok {
         let (s, line, nl) = (self.i, self.line, std::mem::take(&mut self.nl));
@@ -291,6 +298,7 @@ impl<'s> Lexer<'s> {
                 match (w, self.at(0)) {
                     ("L" | "u8" | "u" | "U", b'"') => {
                         self.quoted(b'"');
+                        self.suffix();
                         k::STR
                     }
                     ("L" | "u8" | "u" | "U", b'\'') => {
@@ -299,6 +307,7 @@ impl<'s> Lexer<'s> {
                     }
                     ("R" | "LR" | "u8R" | "uR" | "UR", b'"') if self.cpp => {
                         self.raw();
+                        self.suffix();
                         k::STR
                     }
                     _ => keyword(w, self.cpp),
@@ -308,10 +317,7 @@ impl<'s> Lexer<'s> {
             b'.' if self.at(1).is_ascii_digit() => self.number(),
             b'"' => {
                 self.quoted(b'"');
-                // `"text"_s`
-                if self.cpp && matches!(self.at(0), b'a'..=b'z' | b'_') {
-                    self.word();
-                }
+                self.suffix();
                 k::STR
             }
             b'\'' => {

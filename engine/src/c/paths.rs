@@ -169,8 +169,9 @@ impl Includes<'_> {
         let (quoted, path) = (spec.starts_with('"'), &spec[1..]);
         let dir = from.parent().unwrap_or(from).to_path_buf();
         if !quoted && libc::is_known(path) {
-            // `<regex.h>` with one of our own beside it: either.
-            return self.at.get(&plain(&dir.join(path))).map(|i| (*i, true)).ok_or(None);
+            // `<regex.h>` with one of our own beside it: either. In `uv/errno.h`, `<errno.h>` is not that file.
+            let beside = plain(&dir.join(path));
+            return self.at.get(&beside).filter(|_| beside != plain(from)).map(|i| (*i, true)).ok_or(None);
         }
         let mut places: Vec<PathBuf> = vec![];
         if quoted {

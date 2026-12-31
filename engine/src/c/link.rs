@@ -99,6 +99,7 @@ struct World<'g> {
     called: std::sync::OnceLock<FxHashMap<Name, Vec<Id>>>,
     said: std::sync::OnceLock<FxHashSet<Name>>,
     in_macros: std::sync::OnceLock<FxHashMap<Name, FxHashSet<Name>>>,
+    macros_in: std::sync::OnceLock<FxHashMap<Name, Vec<Name>>>,
     inlines: FxHashMap<u64, u64>,
     /// A macro opens some namespace: what is in it does not seem to be.
     hazy: Vec<(u32, &'g [Name])>,
@@ -143,6 +144,7 @@ impl<'g> World<'g> {
             called: std::sync::OnceLock::new(),
             said: std::sync::OnceLock::new(),
             in_macros: std::sync::OnceLock::new(),
+            macros_in: std::sync::OnceLock::new(),
             hazy: files
                 .iter()
                 .enumerate()
@@ -233,22 +235,11 @@ impl<'g> World<'g> {
             v.files[f as usize / 64] |= 1 << (f % 64);
             v.list.push(f);
             let file = &self.files[f as usize];
-            // By `#if`: how many of its branches have one that is not known.
-            let mut forks: Vec<((u32, u32), Vec<u32>)> = vec![];
             let c = self.c(f);
             v.config |= c.config;
-            let mut miss = |v: &mut View, i: &Include| {
+            let miss = |v: &mut View, i: &Include| {
                 v.odd.extend(c.about.get(i.cond as usize).into_iter().flatten());
                 v.miss.push((f, i.cond));
-                match i.fork {
-                    _ if i.cond == 0 => v.whole = false,
-                    (0, _) => {}
-                    fork => match forks.iter_mut().find(|x| x.0 == fork) {
-                        Some(x) if x.1.contains(&i.cond) => {}
-                        Some(x) => x.1.push(i.cond),
-                        None => forks.push((fork, vec![i.cond])),
-                    },
-                }
             };
             for i in &c.includes {
                 let spec: Str = format!("{}{}", if i.quoted { '"' } else { '<' }, i.path).into();
@@ -266,9 +257,58 @@ impl<'g> World<'g> {
                     },
                 }
             }
-            v.whole &= !forks.iter().any(|(fork, some)| some.len() as u32 == fork.1);
         }
+        v.whole = v.miss.is_empty() || !self.is_cut_short(&v, from);
         v
+    }
+
+    /// Does one of `from` need a header that is not known, whichever way each `#if` goes?
+    fn is_cut_short(&self, v: &View, from: &[u32]) -> bool {
+        let lost: FxHashSet<(u32, u32)> = v.miss.iter().copied().collect();
+        let mut short: FxHashSet<u32> = FxHashSet::default();
+        loop {
+            let before = short.len();
+            for &f in &v.list {
+                if short.contains(&f) {
+                    continue;
+                }
+                // By `#if`: how many of its branches have one that is not known.
+                let mut forks: Vec<((u32, u32), Vec<u32>)> = vec![];
+                let dests = &self.files[f as usize].dests;
+                let to = |i: &Include| match dests.get(&*format!("{}{}", if i.quoted { '"' } else { '<' }, i.path)) {
+                    Some(Dest::File(t)) => Some(*t),
+                    _ => None,
+                };
+                let is_short = self.c(f).includes.iter().any(|i| {
+                    if !lost.contains(&(f, i.cond)) && short.is_empty()
+                        || !to(i).map_or(lost.contains(&(f, i.cond)), |t| short.contains(&t))
+                    {
+                        return false;
+                    }
+                    if i.cond == 0 {
+                        return true;
+                    }
+                    let (fork, n) = (i.fork, i.fork.1);
+                    if fork.0 == 0 {
+                        return false;
+                    }
+                    let at = forks.iter().position(|x| x.0 == fork).unwrap_or_else(|| {
+                        forks.push((fork, vec![]));
+                        forks.len() - 1
+                    });
+                    if !forks[at].1.contains(&i.cond) {
+                        forks[at].1.push(i.cond);
+                    }
+                    forks[at].1.len() as u32 == n
+                });
+                if is_short {
+                    short.insert(f);
+                }
+            }
+            if short.len() == before {
+                return from.iter().any(|f| short.contains(f));
+            }
+        }
     }
 
     /// Every file that includes `f`, directly or not.
@@ -328,6 +368,8 @@ pub fn link(files: &[File], own: usize, out: &mut Links) {
         out.possible.extend(p.possible);
         out.absent.extend(p.absent);
         out.undeclared.extend(p.undeclared);
+        out.apart.extend(p.apart);
+        out.loose.extend(p.loose);
         out.inherited.extend(p.inherited);
         out.misfits.extend(p.misfits);
         out.strays.extend(p.strays);
@@ -482,7 +524,7 @@ impl<'w, 'g> Eval<'w, 'g> {
     fn is_elsewhere(&self) -> bool {
         let path = self.w.files[self.f as usize].path.to_ascii_lowercase();
         let odd = |v: &View| {
-            !(v.odd.is_empty() && v.whole)
+            !(v.odd.is_empty() && v.miss.is_empty())
                 && (path.contains("win")
                     || path.contains("msvc")
                     || v.list.iter().any(|f| {
@@ -574,11 +616,12 @@ impl<'w, 'g> Eval<'w, 'g> {
                 if alone
                     && !first
                     && !self.is_way(f, place.r, n)
-                    && !(self.cpp && super::libc::is_std(n))
+                    && !(self.cpp && (super::libc::is_std(n) || n == STD || self.is_open_call(f, place.r)))
                     && self.wide.is_some()
                     && !found.hits.iter().any(|h| self.near.has(h.0))
                     && !super::libc::may_have(word)
                     && self.is_missed(&found.hits)
+                    && !self.is_made_up(n, word)
                 {
                     out.undeclared.push((f, i));
                 }
@@ -607,7 +650,15 @@ impl<'w, 'g> Eval<'w, 'g> {
             } else if !matches!(place.r, R::Cond(_)) && !self.is_member(place.r) {
                 match self.claim(n, word, &place, r) {
                     Claim::Sure => out.undeclared.push((f, i)),
-                    Claim::Likely => out.inherited.push((f, i)),
+                    Claim::Apart => {
+                        out.apart.push((f, i));
+                        out.inherited.push((f, i));
+                        out.loose.push(f);
+                    }
+                    Claim::Likely => {
+                        out.inherited.push((f, i));
+                        out.loose.push(f);
+                    }
                     Claim::None => {}
                 }
             }
@@ -983,6 +1034,13 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
     }
 
+    /// `to_string(x)`, where `x` is of a type that the code around it is given: it may be found there.
+    fn is_open_call(&mut self, f: u32, r: R) -> bool {
+        let R::Call(c) = r else { return false };
+        let args = &self.w.c(f).calls[c as usize].args;
+        args.iter().any(|a| matches!(self.ex(f, *a), V::Unknown))
+    }
+
     /// In C the name of a struct says nothing without `struct` before it.
     fn values(&self, mut hits: Vec<Id>) -> Vec<Id> {
         // A header that could be of either language, for sources of C++.
@@ -1005,7 +1063,19 @@ impl<'w, 'g> Eval<'w, 'g> {
                 Around::Made(t) => Some(self.ty(f, t)).filter(|v| matches!(v, V::Rec(..))),
                 _ => None,
             };
-            if v.is_some_and(|v| !self.is_known(&v)) {
+            // From inside it is clear which version of a template this is.
+            let version = match x.around {
+                Around::Rec(r) => Some(self.w.rec((f, r))).filter(|r| r.version),
+                _ => None,
+            };
+            let known = |me: &mut Self, v: V| match version {
+                Some(r) => r.bases.iter().all(|b| {
+                    let v = me.ty(f, *b);
+                    me.is_known(&v)
+                }),
+                None => me.is_known(&v),
+            };
+            if v.is_some_and(|v| !known(self, v)) {
                 return true;
             }
             at = x.up;
@@ -1649,17 +1719,24 @@ impl<'w, 'g> Eval<'w, 'g> {
                     };
                     out.hits.extend(me.top.iter().filter(inner).map(|d| (r.0, *d)));
                 }
-                let macros = if out.hits.is_empty() { &x.macros[..] } else { &[] };
-                for m in macros {
+                let mut macros = if out.hits.is_empty() { x.macros.clone() } else { vec![] };
+                let mut at = 0;
+                while let Some(m) = macros.get(at).copied() {
+                    let m = &m;
+                    at += 1;
                     let by: Vec<Id> = self.look(0, *m).iter().filter(|h| self.w.decl(**h).mac.is_some()).copied().collect();
                     unknown |= by.is_empty();
                     let has = |h: &Id| {
                         let m = &self.w.c(h.0).macros[self.w.decl(*h).mac.unwrap_or(0) as usize];
                         m.makes.contains(&n)
                     };
-                    // One macro in another is not followed.
                     let hits: Vec<Id> = by.iter().filter(|h| has(h)).copied().collect();
                     out.hits.extend(hits);
+                    for w in self.w.macros_in().get(m).into_iter().flatten().filter(|w| !x.macros.contains(w)) {
+                        if !macros.contains(w) {
+                            macros.push(*w);
+                        }
+                    }
                 }
                 if out.hits.is_empty() {
                     for b in &x.bases {
@@ -2176,7 +2253,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                             let v = self.w.seen(*s);
                             v.is_firm(self.f) && !v.doubt && !there(v)
                         }));
-            return if seen || self.cpp || at.soft || self.is_given(at) { Claim::None } else { Claim::Sure };
+            return if seen || self.cpp || self.elsewhere || at.soft || self.is_given(at) { Claim::None } else { Claim::Sure };
         }
         let loud = word.to_uppercase() == word;
         let config = self.near.config || self.wide.as_ref().is_some_and(|w| w.config);
@@ -2212,7 +2289,8 @@ impl<'w, 'g> Eval<'w, 'g> {
                 && !self.w.names.contains_key(&(0, n))
                 && apart_from(&self.near)
                 && self.wide.as_ref().is_none_or(apart_from));
-        if apart || self.elsewhere || soft || me.strange || !self.is_seen(n) || self.is_given(at) {
+        let seen = !apart && self.is_seen(n);
+        if self.elsewhere || soft || me.strange || !seen && !(at.cond == 0 && self.is_on_its_own(n)) || self.is_given(at) {
             return Claim::Likely;
         }
         if self.is_made_up(n, word) || self.w.hazy.iter().any(|h| h.1.contains(&n)) {
@@ -2235,9 +2313,22 @@ impl<'w, 'g> Eval<'w, 'g> {
                 return Claim::None;
             }
             // A function is found by what it is given, too, wherever that is from.
-            return if matches!(at.r, R::Call(_)) && self.w.called().contains_key(&n) { Claim::Likely } else { self.in_reach() };
+            return match if matches!(at.r, R::Call(_)) && self.w.called().contains_key(&n) { Claim::Likely } else { self.in_reach() } {
+                Claim::Sure if !seen => Claim::Apart,
+                other => other,
+            };
         }
         Claim::Sure
+    }
+
+    /// C++: a header brings all it needs itself, as far as can be seen, and the project does not have
+    /// this name anywhere. Only a header from outside, included before it, could.
+    fn is_on_its_own(&self, n: Name) -> bool {
+        self.cpp
+            && !self.w.c(self.f).includes.is_empty()
+            && !self.near.doubt
+            && self.near.miss.iter().all(|m| m.1 != 0)
+            && self.is_nowhere(n)
     }
 
     /// May a macro have put this name together, or declare it?
@@ -2253,7 +2344,9 @@ impl<'w, 'g> Eval<'w, 'g> {
             let made = c.makers.iter().any(|(by, words)| {
                 let known = self.look(0, *by).iter().any(|h| self.w.decl(*h).mac.is_some());
                 let ends = |w: &str| w.len() > 2 && (first && word.starts_with(w) || last && word.ends_with(w));
-                words.iter().any(|w| if known { **w == *word || ends(w) } else { w.len() > 1 && word.contains(&**w) })
+                // `TEST(file, size)` in a source comes after the headers it includes.
+                let after = f != self.f && is_source(&self.w.files[f as usize].path);
+                !after && words.iter().any(|w| if known { **w == *word || ends(w) } else { w.len() > 1 && word.contains(&**w) })
             }) || c.macros.iter().any(|m| m.makes.contains(&n));
             glues.extend(
                 c.macros
@@ -2313,6 +2406,7 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// A header counts on what is included before it: does some source that has it lack these?
     fn is_missed(&self, hits: &[Id]) -> bool {
         !self.is_doubtful()
+            && !self.elsewhere
             && self.by.iter().any(|s| {
                 let v = self.w.seen(*s);
                 v.whole && !v.doubt && v.is_firm(self.f) && !self.w.c(*s).strange && !hits.iter().any(|h| v.has(h.0))
@@ -2736,6 +2830,21 @@ impl World<'_> {
         })
     }
 
+    /// The macros that others use, by the name of the other. A word that is loud and nowhere is one, too.
+    fn macros_in(&self) -> &FxHashMap<Name, Vec<Name>> {
+        self.macros_in.get_or_init(|| {
+            let mut out: FxHashMap<Name, Vec<Name>> = FxHashMap::default();
+            for (n, by) in self.in_macros() {
+                let all = self.names.get(&(0, *n));
+                let loud = || self.files.iter().filter_map(c).find_map(|c| c.words.get(n)).is_some_and(|w| w.to_uppercase() == **w);
+                if all.map_or_else(loud, |all| all.iter().any(|d| self.decl(*d).mac.is_some())) {
+                    by.iter().for_each(|m| out.entry(*m).or_default().push(*n));
+                }
+            }
+            out
+        })
+    }
+
     /// The names that macros use, and which do.
     fn in_macros(&self) -> &FxHashMap<Name, FxHashSet<Name>> {
         self.in_macros.get_or_init(|| {
@@ -2775,6 +2884,8 @@ impl World<'_> {
 #[derive(Debug)]
 enum Claim {
     Sure,
+    /// If the file got along without a name from who knows where until now.
+    Apart,
     Likely,
     None,
 }

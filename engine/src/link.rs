@@ -74,6 +74,10 @@ pub struct Links {
     pub absent: Vec<(u32, u32)>,
     /// Names on their own that nothing declares or imports, in languages of [`crate::nom`].
     pub undeclared: Vec<(u32, u32)>,
+    /// C++: names that nothing here declares, where a header from outside that is not known might. It
+    /// does not if the file had no such name before: those with one are `loose`.
+    pub apart: Vec<(u32, u32)>,
+    pub loose: Vec<u32>,
     /// The same for a type that also gets attributes while it runs.
     pub doubtful: Vec<(u32, u32)>,
     /// Definitions said (on this line) to replace one of a base type, where none has it.
@@ -607,6 +611,9 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
     out.possible.sort_unstable();
     out.absent.sort_unstable();
     out.undeclared.sort_unstable();
+    out.apart.sort_unstable();
+    out.loose.sort_unstable();
+    out.loose.dedup();
     out.doubtful.sort_unstable();
     out.misfits.sort_unstable();
     out.doubts.sort_unstable();

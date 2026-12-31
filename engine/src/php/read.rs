@@ -1495,10 +1495,12 @@ impl<'a> Rd<'a> {
 
     /// Does it ask what there is, or which version this is?
     fn asks(&self, c: Span) -> bool {
-        const WORDS: [&str; 8] =
-            ["_exists", "defined(", "_VERSION", "version_compare", "extension_loaded", "is_callable", "InstalledVersions", "HHVM"];
+        const WORDS: [&str; 7] =
+            ["defined(", "_VERSION", "version_compare", "extension_loaded", "is_callable", "InstalledVersions", "HHVM"];
         let t = self.text.get(c.start.offset as usize..c.end.offset as usize).unwrap_or("");
-        WORDS.iter().any(|w| t.contains(w))
+        // `array_key_exists` and `file_exists` ask for something else.
+        let exists = || t.match_indices("_exists").any(|(i, _)| !t[..i].ends_with("key") && !t[..i].ends_with("file"));
+        WORDS.iter().any(|w| t.contains(w)) || exists()
     }
 
     /// What was read since reference `from` depends on such a question.
@@ -1517,6 +1519,8 @@ impl<'a> Rd<'a> {
                 R::Method(o, m, c) => self.n.refs[at as usize] = R::Method(self.ex(E::Loose(o)), m, c),
                 R::SMethod(o, m, c) => self.n.refs[at as usize] = R::SMethod(self.ex(E::Loose(o)), m, c),
                 R::Prop(o, m) => self.n.refs[at as usize] = R::Prop(self.ex(E::Loose(o)), m),
+                // `self::MAX` is in this very class, whatever else there is.
+                R::CConst(o, _) if matches!(self.n.exs[o as usize], E::Own(_, Own::Itself)) => {}
                 R::CConst(o, m) => self.n.refs[at as usize] = R::CConst(self.ex(E::Loose(o)), m),
                 _ => {}
             }

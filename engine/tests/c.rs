@@ -297,3 +297,69 @@ fn cpp_enums_and_errors() {
     let t = r.check();
     assert!(section(&t, "BROKEN").contains("src/way.cpp:10"), "a name in a class based on one of std:\n{t}");
 }
+
+#[test]
+fn c_headers_of_other_systems() {
+    let r = Repo::with(&[
+        (
+            "include/net.h",
+            "#ifndef NET_H\n#define NET_H\n#ifdef _WIN32\n#include \"net/win.h\"\n#else\n#include \"net/unix.h\"\n#endif\n#include \"net/errno.h\"\n#define HANDLE_FIELDS \\\n  void *data; \\\n  HANDLE_PRIVATE_FIELDS\nstruct handle {\n  HANDLE_FIELDS\n};\nstruct stream {\n  HANDLE_FIELDS\n  STREAM_FIELDS\n};\nint net_open(struct handle *h);\n#endif\n",
+        ),
+        ("include/net/errno.h", "#include <errno.h>\n#define NET_EAGAIN (-EAGAIN)\n"),
+        (
+            "include/net/win.h",
+            "#include <winsock2.h>\n#include <windows.h>\n#define HANDLE_PRIVATE_FIELDS int flags;\n#define STREAM_FIELDS int reqs;\n",
+        ),
+        ("include/net/unix.h", "#include <stdint.h>\n#define HANDLE_PRIVATE_FIELDS unsigned flags;\n#define STREAM_FIELDS int fd;\n"),
+        (
+            "src/net.c",
+            "#include \"net.h\"\n#define Array(T) struct { T *items; int n; }\n\nint net_open(struct handle *h) {\n  struct stream s;\n  Array(int) a;\n  a.n = 0;\n  s.fd = 1;\n  h->flags = 0;\n  return a.n + s.fd + s.flags + NET_EAGAIN;\n}\n",
+        ),
+        ("src/main.c", "#include \"net.h\"\n\nint main(void) {\n  struct handle h;\n  return net_open(&h);\n}\n"),
+    ]);
+    quiet(&r.check());
+    let p = project::load(&r.0, None);
+    assert_eq!(change::audit(&p), Vec::<String>::new());
+
+    // What the header for Windows needs is not known, but it is not for this one.
+    r.edit("src/main.c", "net_open(&h)", "net_start(&h)");
+    let t = r.check();
+    assert!(section(&t, "UNDECLARED").contains("src/main.c:5"), "{t}");
+    r.undo();
+    r.edit("src/net.c", "int net_open(struct handle *h)", "int net_open(struct handle *h, int now)");
+    let t = r.check();
+    assert!(section(&t, "DECLARED ANOTHER WAY").contains("src/net.c:4"), "{t}");
+}
+
+#[test]
+fn cpp_a_header_that_stands_on_its_own() {
+    let r = Repo::with(&[
+        (
+            "include/kit.hpp",
+            "#pragma once\n#include <string>\n#include <utility>\n\nnamespace kit {\n\ntemplate <typename T, typename C = char>\nstruct Show;\n\ntemplate <typename C>\nstruct Show<int, C> {\n  void mark(char c) { open_ = c; }\n  char open_ = '[';\n};\n\ninline int twice(int size) { return size * 2; }\n\ntemplate <typename T>\nusing shown = decltype(show_as(std::declval<const T &>()));\n\ntemplate <typename R>\nauto all(R &&range) -> std::pair<decltype(std::begin(range)), decltype(std::end(range))> {\n  return {range.begin(), range.end()};\n}\n\n}  // namespace kit\n",
+        ),
+        (
+            "tests/kit_test.cpp",
+            "#include <catch2/catch_all.hpp>\n#include \"kit.hpp\"\n\nint show_as(int v) { return v; }\n\nTEST_CASE(\"size\") {\n  struct addrinfo hints {};\n  hints.ai_family = 1;\n  REQUIRE(kit::twice(2) == 4);\n}\n",
+        ),
+        ("src/kit.cppm", "module;\n#include \"kit.hpp\"\nexport module kit;\nexport namespace kit { int once(int); }\n"),
+        ("tests/module_test.cpp", "import kit;\n\nint main() { return kit::once(1); }\n"),
+    ]);
+    quiet(&r.check());
+    let p = project::load(&r.0, None);
+    assert_eq!(change::audit(&p), Vec::<String>::new());
+
+    // The test library is not here, but the header never needed anything of it.
+    r.edit("include/kit.hpp", "return size * 2;", "return size_of_it * 2;");
+    let t = r.check();
+    assert!(section(&t, "UNDECLARED").contains("include/kit.hpp:16"), "{t}");
+    r.undo();
+    // In one version of a template it is clear which one is meant.
+    r.edit("include/kit.hpp", "{ open_ = c; }", "{ opened_ = c; }");
+    let t = r.check();
+    assert!(section(&t, "UNDECLARED").contains("include/kit.hpp:12"), "{t}");
+    r.undo();
+    // The test itself may get any name from there.
+    r.edit("tests/kit_test.cpp", "REQUIRE(kit::twice(2) == 4);", "REQUIRE(kit::twice(2) == Approx(4));");
+    quiet(&r.check());
+}

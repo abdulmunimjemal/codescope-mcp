@@ -877,3 +877,17 @@ fn parts_of_a_project_in_packages_of_their_own() {
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(told[0].contains("src/All.php:5"), "{told:?}");
 }
+
+#[test]
+fn a_key_that_exists_says_nothing_of_a_class() {
+    let r = Repo::with(&[(
+        "src/Routes.php",
+        "<?php\nclass Routes\n{\n    public const NAME = '_name';\n    public const LEAST_VERSION = '7.66';\n\n    public function add(array $more): string\n    {\n        if (array_key_exists(self::NAME, $more)) {\n            return $more[self::NAME];\n        }\n        return version_compare($more[0], self::LEAST_VERSION, '<') ? '' : 'x';\n    }\n}\n",
+    )]);
+    quiet(&r.check());
+    r.edit("src/Routes.php", "return $more[self::NAME];", "return $more[self::NAEM];");
+    says(&r, "NO SUCH", &["src/Routes.php:10"]);
+    r.undo();
+    r.edit("src/Routes.php", "const LEAST_VERSION", "const FIRST_VERSION");
+    says(&r, "BROKEN", &["src/Routes.php:12"]);
+}

@@ -2063,6 +2063,7 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
                 (u, word, there)
             }),
     );
+    names.extend(left_alone(g, og, pairs).into_iter().filter(|u| !told.contains(&u.0)));
     for (at, word) in no_longer(g, og, pairs, &told) {
         if !word.starts_with('.') {
             names.push((at, word.clone(), g.find_exported(&word)));
@@ -2161,6 +2162,19 @@ fn since<'a>(
             && !touched.contains(&u.0)
             && old_ix.get(g.path(u.0)).is_some_and(|o| list(&og.p.links).binary_search(&(*o, u.1)).is_err())
     })
+}
+
+/// C++: names that only a header nobody can find might declare, in files that needed none until now.
+fn left_alone(g: &Graph, og: &Graph, pairs: &[Pair]) -> Vec<Undeclared> {
+    if g.p.links.apart.is_empty() {
+        return vec![];
+    }
+    let mut places: FxHashMap<&str, u32> = og.p.own().iter().enumerate().map(|(i, f)| (f.path.as_str(), i as u32)).collect();
+    places.extend(pairs.iter().filter_map(|p| Some((g.path(p.new?.0), p.old?.0))));
+    let stood = |f: u32| places.get(g.path(f)).is_some_and(|o| og.facts(*o).c.is_some() && og.p.links.loose.binary_search(o).is_err());
+    let word = |u: (u32, u32)| Some(g.facts(u.0).c.as_ref()?.words.get(&nom_word(g.rf(u))?)?.to_string());
+    let all = g.p.links.apart.iter().filter(|u| stood(u.0));
+    all.filter_map(|u| word(*u).map(|w| (*u, w, None))).collect()
 }
 
 /// C#: what a dropped `using` gave. Something else that is not known here might give

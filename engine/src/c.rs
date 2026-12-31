@@ -168,6 +168,8 @@ pub struct Rec {
     pub bases: Vec<Ix>,
     /// There is more in it than could be read.
     pub open: bool,
+    /// `struct Foo<int> { .. }`: it is in full view, only not from outside, where another `Foo` may be meant.
+    pub version: bool,
     /// `CommonHeader;`: macros that stand for members.
     pub macros: Vec<Name>,
     pub union: bool,

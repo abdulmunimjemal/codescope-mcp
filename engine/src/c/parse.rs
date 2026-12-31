@@ -663,6 +663,54 @@ impl<'s> Px<'s> {
             // `public slots:`
             k::ID if self.k(1) == COLON && at != At::File && self.loud(self.i) => self.i += 2,
             k::ID if self.k(1) == OPEN && self.maker(at) => {}
+            // `API_ DEFINE_MUTEX_(lock);`
+            k::ID
+                if at == At::File
+                    && self.k(1) == k::ID
+                    && self.k(2) == OPEN
+                    && self.loud(self.i)
+                    && self.loud(self.i + 1)
+                    && !self.nl(self.i + 1)
+                    && self.at(self.end_of(self.i + 2) + 1) == SEMI
+                    && self.end_of(self.i + 2) == self.i + 4 =>
+            {
+                self.word_ref();
+                if !self.maker(at) {
+                    self.decl(at);
+                }
+            }
+            // `HANDLE_FIELDS`, which stands for members.
+            k::ID
+                if matches!(at, At::Rec(_))
+                    && self.loud(self.i)
+                    && self.nl(self.i)
+                    && (self.k(1) == UNCURL || self.nl(self.i + 1) && (self.k(1) == k::ID || is_start(self.k(1)))) =>
+            {
+                let n = name(self.say(self.i));
+                if let At::Rec(r) = at {
+                    match self.cpp {
+                        true => self.c.recs[r as usize].open = true,
+                        false => self.c.recs[r as usize].macros.push(n),
+                    }
+                }
+                self.word_ref();
+            }
+            // `export module fmt;`, `import fmt;`: what comes with it cannot be told.
+            k::ID if self.cpp && at == At::File && self.nl(self.i) && matches!(self.say(self.i), "module" | "import" | "export") => {
+                let word = self.say(self.i).to_string();
+                let next = self.say(self.i + 1).to_string();
+                match (word.as_str(), self.k(1)) {
+                    ("module", SEMI | COLON | k::ID) | ("import", k::ID | COLON | k::STR | LT) => self.unit(),
+                    ("export", k::ID) if matches!(&*next, "module" | "import") => self.unit(),
+                    ("export", CURL) => {
+                        self.i += 1;
+                        self.inside(at);
+                    }
+                    ("export", k::ID | k::NAMESPACE | k::TEMPLATE | k::USING) => self.i += 1,
+                    ("export", t) if is_start(t) => self.i += 1,
+                    _ => self.decl(at),
+                }
+            }
             // A macro on a line of its own.
             k::ID
                 if self.nl(self.i + 1)
@@ -697,6 +745,22 @@ impl<'s> Px<'s> {
         if self.i == start {
             self.skip(start + 1);
         }
+    }
+
+    /// `Array(int) a;`
+    fn is_made_type(&self) -> bool {
+        let end = self.end_of(self.i + 1);
+        self.at(end + 1) == k::ID && !self.nl(end + 1) && matches!(self.at(end + 2), SEMI | IS | COMMA | SQUARE)
+    }
+
+    /// A line about a module of C++20.
+    fn unit(&mut self) {
+        let line = self.t[self.i].line;
+        while self.i < self.stop && self.k(0) != SEMI {
+            self.i += 1;
+        }
+        self.eat(SEMI);
+        self.c.includes.push(Include { path: "".into(), quoted: false, line, cond: 0, fork: (0, 0) });
     }
 
     /// What is in the braces here.
@@ -1219,6 +1283,12 @@ impl<'s> Px<'s> {
             self.i += 1;
             return self.ty(T::Local(d));
         }
+        // `ratio<1, pow10(digits)>` looks like a type that takes one.
+        if self.cpp && self.angled && !tag && self.k(0) == k::ID && self.path_end(self.i) == self.i + 1 && self.local(n).is_some() {
+            self.refer(RefKind::Use, self.i, R::Local);
+            self.i += 1;
+            return 0;
+        }
         let global = self.cpp && self.eat(k::SCOPE);
         let end = self.path_end(self.i);
         let (mut segs, mut args, mut at) = (vec![], vec![], vec![]);
@@ -1427,12 +1497,13 @@ impl<'s> Px<'s> {
                 }
                 k::ATOMIC => {}
                 k::TYPEOF => {
+                    let value = self.say(self.i) == "decltype";
                     self.i += 1;
                     s.typed = true;
                     if self.k(0) == OPEN {
                         let end = self.end_of(self.i);
                         self.i += 1;
-                        s.ty = if self.is_type(self.i, end) {
+                        s.ty = if !value && self.is_type(self.i, end) {
                             self.type_name()
                         } else {
                             let e = self.comma();
@@ -1656,9 +1727,11 @@ impl<'s> Px<'s> {
             self.attributes();
         }
         // `class EXPORT Foo`
+        // In a function, `struct addrinfo hints {}` is a variable.
+        let inside = self.blocks.len() > self.generic as usize;
         while self.k(0) == k::ID
             && matches!(self.k(1), k::ID | k::ATTR)
-            && (self.cpp || self.loud(self.i))
+            && (self.cpp && !inside || self.loud(self.i))
             && self.say(self.i + 1) != "final"
         {
             let end = self.path_end(self.i + 1);
@@ -1732,7 +1805,6 @@ impl<'s> Px<'s> {
         if special {
             // `struct Foo<int> {`: another version of it. `struct Foo::Bar {`: said to be in there.
             if self.at(end - 1) == GT {
-                self.c.recs[rec as usize].open = true;
                 whose = Some(self.type_path(true));
             } else {
                 of = Some(self.type_path(true));
@@ -1813,6 +1885,10 @@ impl<'s> Px<'s> {
             self.i = close + 1;
         }
         (self.scope, self.owner, self.from) = (scope, owner, from);
+        if whose.is_some() {
+            let me = &mut self.c.recs[rec as usize];
+            (me.version, me.open) = (!me.open, true);
+        }
         while matches!(self.k(0), k::ATTR) {
             self.attributes();
         }
@@ -3019,6 +3095,25 @@ impl<'s> Px<'s> {
                 self.block();
                 self.blocks.pop();
             }
+            // `Array(int) a;`: a macro says the type.
+            k::ID if self.k(1) == OPEN && self.is_made_type() => {
+                let end = self.end_of(self.i + 1);
+                self.word_ref();
+                self.soup(self.i + 1, end);
+                self.i = end + 1;
+                while self.k(0) == k::ID {
+                    let v = self.blank(name(self.say(self.i)), Sort::Var, self.t[self.i].line);
+                    self.put(v, At::Block);
+                    self.i += 1;
+                    if self.eat(IS) {
+                        self.assign();
+                    }
+                    if !self.eat(COMMA) {
+                        break;
+                    }
+                }
+                self.to_semi(At::Block);
+            }
             _ if self.is_decl() => self.decl(At::Block),
             _ => {
                 self.comma();
@@ -3977,4 +4072,24 @@ enum Lead {
     Call(usize),
     /// No type: this is the name itself.
     Name,
+}
+
+/// Does this word start a declaration?
+fn is_start(k: K) -> bool {
+    matches!(
+        k,
+        k::TYPE
+            | k::STRUCT
+            | k::UNION
+            | k::ENUM
+            | k::CLASS
+            | k::QUAL
+            | k::SPEC
+            | k::EXTERN
+            | k::TYPENAME
+            | k::TYPEOF
+            | k::AUTO
+            | k::USING
+            | k::TYPEDEF
+    )
 }
