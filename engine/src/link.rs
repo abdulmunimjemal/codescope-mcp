@@ -4439,7 +4439,9 @@ impl<'g, 'a> Eval<'g, 'a> {
                 self.keys(v, 0).is_some_and(|k| (!k.is_empty() || self.is_empty_type(v)) && k.binary_search(&name).is_err())
             }
             N::GoError => name != GO_ERROR_METHOD,
-            N::Std(..) | N::Str | N::Lit(_) if self.go => false,
+            // Go: slices, maps, strings and functions without a name of their own have no members.
+            N::Std(..) | N::Str | N::Fn(..) if self.go => true,
+            N::Lit(_) if self.go => false,
             N::Static(g) if self.facts(g.file).go => {
                 let v = self.inst(g, &[]);
                 self.has_not(v, name)

@@ -1095,6 +1095,14 @@ impl<'s> G<'s> {
             _ => (None, None),
         };
         let mut others = vec![];
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
+        for (k, _) in v.iter().filter(|_| elem_t.is_none()) {
+            if let Some(E::Name(n)) = k
+                && !seen.insert(n.s)
+            {
+                self.f.twice.push((self.line(n.pos), format!("`{}` is given twice in one literal", n.s)));
+            }
+        }
         for (i, (k, x)) in v.iter().enumerate() {
             let mut inner = None;
             let mut to = None;

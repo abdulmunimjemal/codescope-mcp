@@ -1854,7 +1854,10 @@ fn go_refuses_these_by_themselves() {
 fn go_values_that_have_to_have_a_method() {
     let r = Repo::with(&[
         ("go.mod", "module x\n\ngo 1.24\n"),
-        ("a.go", "package x\n\ntype Namer interface{ Name() string }\n\ntype Ready func(Namer) bool\n\ntype T struct{}\n\nfunc (*T) Name() string { return \"\" }\n"),
+        (
+            "a.go",
+            "package x\n\ntype Namer interface{ Name() string }\n\ntype Ready func(Namer) bool\n\ntype T struct{}\n\nfunc (*T) Name() string { return \"\" }\n",
+        ),
         (
             "b.go",
             "package x\n\nvar _ interface {\n\tNamer\n} = (*T)(nil)\n\nfunc run(ready Ready) bool {\n\tt := &T{}\n\tall := []struct {\n\t\tn int\n\t\tof interface{ Namer }\n\t}{\n\t\t{1, &T{}},\n\t}\n\treturn ready(t) && len(all) > 0\n}\n",
