@@ -4169,8 +4169,26 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
     }
 
-    /// `interface Options {}`
+    /// `interface Options {}`, `type Props = {}`
     fn is_empty_type(&self, v: V<'a>) -> bool {
+        // Written out under a name of its own. Elsewhere `{}` is what a type
+        // parameter falls back to, and says that nothing was found.
+        if let N::Shape(f, s, _) = *v.0 {
+            let (facts, own) = (self.facts(f), (f as usize) < self.amb.own);
+            let sh = &facts.shapes[s as usize];
+            return own
+                && sh.members.is_empty()
+                && sh.spreads.is_empty()
+                && sh.index.is_none()
+                && !sh.open
+                && sh.calls.is_empty()
+                && sh.news.is_empty()
+                && sh.owner.is_some_and(|d| {
+                    let d = &facts.defs[d as usize];
+                    let whole = d.ty.is_some_and(|t| matches!(facts.tys[t as usize], Ty::Shape(x) if x == s));
+                    d.kind == Kind::Type && d.tparams.is_empty() && whole
+                });
+        }
         let N::Inst(g, _) = *v.0 else { return false };
         let d = self.def(g);
         d.kind == Kind::Interface && (g.file as usize) < self.amb.own && d.bases.is_empty() && d.extends.is_none() && d.tparams.is_empty()

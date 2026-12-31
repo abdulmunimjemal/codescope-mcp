@@ -121,6 +121,17 @@ fn nothing_changed() {
 }
 
 #[test]
+fn the_last_member_of_a_type() {
+    let r = Repo::with(&[(
+        "a.ts",
+        "export type Props = {\n  open?: boolean\n}\nexport const panel = ({ open }: Props) => open\nexport const f = <T = {}>(x?: unknown) => x as T\nexport const g = (p: Props) => [p, f()]\n",
+    )]);
+    r.edit("a.ts", "  open?: boolean\n", "");
+    let t = r.check();
+    assert!(t.contains("a.ts:3: export const panel"), "{t}");
+}
+
+#[test]
 fn renamed_and_edited_at_once() {
     let r = Repo::with(&[
         ("package.json", "{\"type\":\"module\"}"),
