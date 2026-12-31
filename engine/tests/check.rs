@@ -1018,6 +1018,24 @@ fn go_named_types_and_methods() {
     assert!(t.contains("b.go:3"), "{t}");
 }
 
+/// `type Config = Base` and `func (*Config) Check()`: it is `Base` that has `Check`.
+#[test]
+fn go_methods_on_an_alias() {
+    let r = Repo::with(&[
+        ("go.mod", "module x\n\ngo 1.24\n"),
+        ("base.go", "package x\n\ntype Base struct{ n int }\n\ntype Here = Base\n\nfunc (h *Here) Near() {}\n\ntype Config = Base\n"),
+        ("more.go", "package x\n\nfunc (c *Config) Check() error { return nil }\n"),
+        ("use.go", "package x\n\ntype checker interface{ Check() error }\n\nfunc run(b *Base) checker {\n\tb.Near()\n\treturn b\n}\n"),
+        ("fast.go", "//go:build fast\n\npackage x\n\nfunc pick(n int) int { return n }\n"),
+        ("slow.go", "//go:build !fast\n\npackage x\n\nfunc pick() int { return 0 }\n"),
+        ("fast_use.go", "//go:build fast\n\npackage x\n\nvar _ = pick(1)\n"),
+    ]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    r.edit("more.go", "Check()", "Verify()");
+    let t = r.check();
+    assert!(t.contains("use.go:7") && t.contains("Check"), "{t}");
+}
+
 /// A library's function with several signatures: only what is wrong under all of them is wrong.
 #[test]
 fn typescript_weighs_every_signature_that_may_apply() {
@@ -1374,6 +1392,20 @@ const ACCEPTED: &[(&str, &str)] = &[
     ("mod.ts", include_str!("accepted/mod.ts")),
     ("deep.ts", include_str!("accepted/deep.ts")),
     ("cjs.d.ts", include_str!("accepted/cjs.d.ts")),
+    ("shapes.ts", include_str!("accepted/shapes.ts")),
+    ("lone.ts", include_str!("accepted/lone.ts")),
+    ("node_modules/whole/package.json", r#"{ "name": "whole", "version": "1.0.0", "types": "index.d.ts" }"#),
+    ("node_modules/whole/index.d.ts", "declare namespace Inner { type Data = { n: number } }\nexport import Data = Inner.Data;\n"),
+    (
+        "node_modules/versioned/package.json",
+        r#"{ "name": "versioned", "version": "1.0.0", "types": "old.d.ts", "typesVersions": { "<=4.0": { "*": ["none/*"] }, ">=4.1": { "old.d.ts": ["new.d.ts"] } } }"#,
+    ),
+    ("node_modules/versioned/old.d.ts", "export const Stale: number;\n"),
+    ("node_modules/versioned/new.d.ts", "export const Fresh: { next: number };\n"),
+    // Without a word in its package.json: `index.ts` comes first.
+    ("node_modules/twofold/package.json", r#"{ "name": "twofold", "version": "1.0.0" }"#),
+    ("node_modules/twofold/index.ts", "export const both = { typed: 1 };\n"),
+    ("node_modules/twofold/index.d.ts", "export const other: number;\n"),
     // Without `export {}`, a declaration file exports all it declares.
     ("node_modules/plain/package.json", r#"{ "name": "plain", "version": "1.0.0", "types": "index.d.ts" }"#),
     ("node_modules/plain/index.d.ts", "type Quiet = Loud | string;\nexport class Loud { x: number }\n"),
@@ -1410,6 +1442,17 @@ fn what_the_compiler_accepts_is_not_objected_to() {
         ("makers.ts", "m3(Sync).sut.nothing();"),
         ("split.ts", "a.item(0).nothing;"),
         ("imports.ts", "import { Nope } from 'plain'"),
+        ("shapes.ts", "s1.state.nothing;"),
+        ("shapes.ts", "s2.state.nothing;"),
+        ("shapes.ts", "use(boxed).nothing;"),
+        ("shapes.ts", "page.nothing;"),
+        ("shapes.ts", "page.tool.kind.nothing;"),
+        ("shapes.ts", "Fresh.nothing;"),
+        ("shapes.ts", "both.nothing;"),
+        ("shapes.ts", "export type Not = Whole.Nothing;"),
+        ("shapes.ts", "export const h = async (l: Later) => (await l).nothing;"),
+        ("shapes.ts", "bytes('x').nothing;"),
+        ("shapes.ts", "new Base().nothing;"),
         ("imports.ts", "import { deeper } from './deep'"),
     ] {
         let was = r.read(file);

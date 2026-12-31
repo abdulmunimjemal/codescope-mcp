@@ -199,6 +199,7 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
         fns: vec![],
         exported: false,
         depth: 0,
+        space: None,
         has_jsx: false,
         markup: None,
         view: None,
@@ -335,6 +336,8 @@ struct X<'s> {
     exported: bool,
     /// Function/class/block nesting: 0 is module level.
     depth: u32,
+    /// Depth of what is directly in the namespace being read.
+    space: Option<u32>,
     has_jsx: bool,
     markup: Option<crate::markup::Markup>,
     /// Vue: where markup finds a name the script does not declare: props, or an object's `methods`.
@@ -371,6 +374,13 @@ impl<'s> X<'s> {
             Expression::CallExpression(c) => {
                 for a in c.arguments.iter().filter_map(|a| a.as_expression()) {
                     self.narrow(a);
+                    // `assert(isFoo(x))`
+                    if matches!(
+                        strip(a),
+                        Expression::CallExpression(_) | Expression::BinaryExpression(_) | Expression::LogicalExpression(_)
+                    ) {
+                        self.guards(a);
+                    }
                 }
             }
             Expression::BinaryExpression(b) if b.operator == BinaryOperator::Instanceof => self.narrow(&b.left),
@@ -402,7 +412,7 @@ impl<'s> X<'s> {
     fn cast(&mut self, v: ExId) {
         match &self.f.exs[v as usize] {
             Ex::Obj(s) => self.f.shapes[*s as usize].cast = true,
-            Ex::Array(vs) => vs.clone().iter().for_each(|v| self.cast(*v)),
+            Ex::Array(vs) | Ex::OneOf(vs) => vs.clone().iter().for_each(|v| self.cast(*v)),
             _ => {}
         }
     }
@@ -416,6 +426,7 @@ impl<'s> X<'s> {
             }
             Expression::StaticMemberExpression(m) => self.narrow(&m.object),
             Expression::ComputedMemberExpression(m) => self.narrow(&m.object),
+            Expression::ThisExpression(_) => self.f.narrowed_this.push(self.this),
             _ => {}
         }
     }
@@ -1081,6 +1092,9 @@ impl<'s> X<'s> {
             }
             Ex::OneOf(xs) => {
                 for x in xs.clone() {
+                    if let Ex::Obj(s) = self.f.exs[x as usize] {
+                        self.f.either.insert(s, e);
+                    }
                     self.give(x, c, pos);
                 }
             }
@@ -1511,7 +1525,15 @@ impl<'s> X<'s> {
             TSType::TSTypeQuery(q) => match &q.expr_name {
                 TSTypeQueryExprName::TSImportType(i) => {
                     let s = self.spec(js(&i.source.value));
-                    self.ty(Ty::Module(s, None))
+                    match &i.qualifier {
+                        Some(TSImportTypeQualifier::Identifier(n)) => {
+                            let m = self.ex(Ex::Module(s));
+                            let e = self.ex(Ex::Member(m, nm(&n.name)));
+                            self.ty(Ty::Typeof(e))
+                        }
+                        Some(_) => TY_UNKNOWN,
+                        None => self.ty(Ty::Module(s, None)),
+                    }
                 }
                 n => match n.as_ts_type_name() {
                     Some(n) => {
@@ -2129,7 +2151,7 @@ impl<'a> Visit<'a> for X<'_> {
             let sym = Self::sym_ix(b);
             let is_class = matches!(&v.init, Some(Expression::ClassExpression(_)));
             let is_fn = v.init.as_ref().is_some_and(is_fn_like);
-            if is_fn || is_class || self.depth == 0 || self.is_dts {
+            if is_fn || is_class || self.depth == 0 || self.is_dts || self.space == Some(self.depth) {
                 let d = if let Some(Expression::ClassExpression(c)) = &v.init {
                     self.class_def(c, Some((b.name.as_str(), b.span.start, sym)))
                 } else {
@@ -2256,7 +2278,9 @@ impl<'a> Visit<'a> for X<'_> {
         };
         self.f.shapes[shape as usize].owner = Some(d);
         self.f.defs[d as usize].shape = Some(shape);
+        let space = self.space.replace(self.depth + 1);
         self.with_def(Some(d), |x| walk::walk_ts_namespace_declaration(x, n));
+        self.space = space;
         let TSNamespaceDeclarationBody::TSModuleBlock(b) = &n.body else {
             // `namespace a.b {}`
             self.f.shapes[shape as usize].open = true;
@@ -2396,6 +2420,7 @@ impl<'a> Visit<'a> for X<'_> {
     }
 
     fn visit_ts_import_equals_declaration(&mut self, i: &TSImportEqualsDeclaration<'a>) {
+        self.export_sym(&i.id);
         let Some(s) = Self::sym_ix(&i.id) else { return };
         match &i.module_reference {
             TSModuleReference::ExternalModuleReference(m) => {
@@ -2544,6 +2569,9 @@ impl<'a> Visit<'a> for X<'_> {
     fn visit_assignment_expression(&mut self, a: &AssignmentExpression<'a>) {
         if let AssignmentTarget::StaticMemberExpression(m) = &a.left {
             let prop = m.property.name.as_str();
+            if let Expression::Identifier(_) = &m.object {
+                self.f.assigned.insert(nm(prop));
+            }
             match &m.object {
                 // `this.x = value` in a class that never declared `x` (plain JavaScript).
                 Expression::ThisExpression(_) => {

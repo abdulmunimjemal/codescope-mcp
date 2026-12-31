@@ -533,7 +533,10 @@ pub fn exports(files: &[File], f: u32, name: Name) -> bool {
         }
         _ => true,
     };
+    // `export default x`, where `x` comes round to this again.
+    let said = |e: &(Name, Export)| e.0 == name && matches!(e.1, Export::Ex(_) | Export::Def(_));
     !matches!(ev.export(f, name), Exported::Missing)
+        || !files[f as usize].facts.py && files[f as usize].facts.exports.iter().any(said)
         || whole
         || is_script(&files[f as usize].path) && files[f as usize].facts.exports.is_empty() && files[f as usize].facts.stars.is_empty()
 }
@@ -1200,7 +1203,18 @@ impl<'g, 'a> Eval<'g, 'a> {
             out.limited += self.limited as u32;
             out.edges.extend(defs.iter().map(|&to| Edge { file: f, rf: i as u32, to }));
             let far = |g: &Gid| g.file as usize >= self.amb.own;
-            if r.argc.is_some() && defs.iter().any(far) && !defs.iter().all(far) {
+            // `x.run(1)`, where `x` may also be something that says nothing about `run`.
+            if r.argc.is_some()
+                && !defs.is_empty()
+                && !facts.py
+                && !facts.go
+                && let Target::Ex(e) = r.target
+                && let Ex::Member(o, name) = facts.exs[e as usize]
+                && let N::Union(u) = *self.ex(f, o).0
+                && u.iter().any(|v| self.member_defs(*v, name).0.is_empty())
+            {
+                out.mixed.push((f, i as u32));
+            } else if r.argc.is_some() && defs.iter().any(far) && !defs.iter().all(far) {
                 out.mixed.push((f, i as u32));
             }
             if defs.is_empty() {
@@ -1265,7 +1279,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             let Some(have) = self.keys(me, 0) else {
                 continue;
             };
-            if self.limited || self.tainted || self.is_choice(f, c) {
+            if self.limited || self.tainted || self.is_choice(f, c) || self.is_beside_any(f, i as u32) {
                 continue;
             }
             let any = &self.on_any_object;
@@ -1326,6 +1340,9 @@ impl<'g, 'a> Eval<'g, 'a> {
             {
                 continue;
             }
+            if matches!(facts.exs[g.ex as usize], Ex::Obj(s) if self.is_beside_any(f, s)) {
+                continue;
+            }
             let want = self.expected(f, g.want);
             if facts.go {
                 let Some(need) = self.go_wanted(want) else { continue };
@@ -1366,6 +1383,8 @@ impl<'g, 'a> Eval<'g, 'a> {
             // `const run: Task = () => {}`, where a `Task` also has members.
             N::Fn(..) => {
                 let mut ks = vec![N_NAME, LENGTH, PROTOTYPE, BIND, CALL, APPLY, nm("arguments"), nm("caller")];
+                // `run.quick = true` further down.
+                ks.extend(self.facts(file).assigned.iter());
                 ks.sort_unstable();
                 (None, Some(ks))
             }
@@ -1691,6 +1710,8 @@ impl<'g, 'a> Eval<'g, 'a> {
                     Exported::Missing => match self.export_in(d, MODULE_EXPORTS, seen) {
                         // `import fs from "fs"`
                         Exported::Missing if self.files[d as usize].path.contains('#') => Exported::Module(d),
+                        // `import type Sass from "sass"`, which has no default: all of it.
+                        Exported::Missing if d as usize >= self.amb.own && !self.facts(d).exports.is_empty() => Exported::Module(d),
                         e => e,
                     },
                     e => e,
@@ -1806,8 +1827,14 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn qualified(&mut self, f: u32, left: TyId, name: Name) -> Exported {
+        let m = self.left_of(f, left);
+        self.inside(m, name)
+    }
+
+    /// `A` in `A.B`.
+    fn left_of(&mut self, f: u32, left: TyId) -> Exported {
         let facts = self.facts(f);
-        let m = match &facts.tys[left as usize] {
+        match &facts.tys[left as usize] {
             Ty::Sym(s, _) => self.sym_target(f, *s),
             Ty::Qual(l, n, _) => self.qualified(f, *l, *n),
             Ty::GoName(n, ..) => self.go_import(f, *n).map_or(Exported::External, Exported::Module),
@@ -1815,9 +1842,8 @@ impl<'g, 'a> Eval<'g, 'a> {
                 Some(ds) => Exported::Defs(ds.clone()),
                 None => Exported::External,
             },
-            _ => return Exported::Missing,
-        };
-        self.inside(m, name)
+            _ => Exported::Missing,
+        }
     }
 
     /// `name` in the module or namespace `m`.
@@ -3372,7 +3398,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         if self.deep() {
             return None;
         }
-        if v == p && !matches!(v.0, N::Prim | N::Ext) {
+        if v == p && !matches!(v.0, N::Unknown | N::Prim | N::Ext) {
             return Some(true);
         }
         let lits = |v: V| match *v.0 {
@@ -3665,6 +3691,14 @@ impl<'g, 'a> Eval<'g, 'a> {
                 if matches!(facts.exs[o as usize], Ex::This(ThisCtx::Shape(_) | ThisCtx::None)) {
                     return false;
                 }
+                // `import("x").then(..)`, also where `x` has `export = value`.
+                if matches!(facts.exs[o as usize], Ex::Module(_)) && matches!(name, THEN | CATCH | FINALLY) {
+                    return false;
+                }
+                // Anyone may add to those, and one is there to ask what is.
+                if !facts.py && !facts.go && self.is_global_this(f, o) {
+                    return false;
+                }
                 if facts.py {
                     if self.on_py_object.contains(&name) || !self.any_stored && self.amb.stored.contains(&name) {
                         return false;
@@ -3735,7 +3769,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                 if sh.cast || sh.open || !facts.py && !facts.go && self.is_loose(f, c, false) {
                     return false;
                 }
-                if self.is_inferred(f, c) {
+                if self.is_inferred(f, c) || self.is_beside_any(f, s) {
                     return false;
                 }
                 let v = self.expected(f, c);
@@ -3755,7 +3789,8 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let Ty::Qual(q, name, _) = facts.tys[t as usize] else {
                     return false;
                 };
-                return matches!(self.qualified(f, q, name), Exported::Missing);
+                let within = self.left_of(f, q);
+                return !matches!(within, Exported::Missing) && matches!(self.inside(within, name), Exported::Missing);
             }
             _ => return false,
         };
@@ -3853,12 +3888,18 @@ impl<'g, 'a> Eval<'g, 'a> {
                 if !targs.is_empty() {
                     return false;
                 }
-                let v = self.ex(f, *callee);
+                let mut v = self.ex(f, *callee);
+                // `class Event<T extends Data> { constructor(data: T) }`
+                let mut of_class: &[SymIx] = &[];
+                if let N::Static(g) = *v.0 {
+                    v = self.constructor(g);
+                    of_class = &self.def(g).tparams;
+                }
                 let (at, fs) = self.signatures(v);
                 let there = self.facts(at);
                 fs.iter().map(|fx| &there.funcs[*fx as usize]).any(|fun| {
                     let Some((_, Some(t))) = fun.params.get(i as usize) else { return false };
-                    fun.tparams.iter().any(|tp| self.is_bare_list(at, *t, *tp))
+                    fun.tparams.iter().chain(of_class).any(|tp| self.is_bare_list(at, *t, *tp))
                 })
             }
             _ => false,
@@ -4066,9 +4107,32 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
     }
 
+    /// `globalThis`, `const g = globalThis`
+    fn is_global_this(&self, f: u32, e: ExId) -> bool {
+        let facts = self.facts(f);
+        match &facts.exs[e as usize] {
+            Ex::Global(GLOBAL_THIS | GLOBAL) => true,
+            Ex::Sym(s) => {
+                matches!(facts.syms[*s as usize].src, SymSrc::Init(i) if matches!(facts.exs[i as usize], Ex::Global(GLOBAL_THIS | GLOBAL)))
+            }
+            _ => false,
+        }
+    }
+
+    /// `x ? JSON.parse(y) : {..}` is anything at all.
+    fn is_beside_any(&mut self, f: u32, s: ShapeIx) -> bool {
+        let facts = self.facts(f);
+        let Some(Ex::OneOf(xs)) = facts.either.get(&s).map(|e| &facts.exs[*e as usize]) else { return false };
+        xs.iter().any(|x| {
+            let v = self.ex(f, *x);
+            v == self.unknown || v == self.ext
+        })
+    }
+
     fn is_narrowed(&self, f: u32, e: ExId) -> bool {
         let facts = self.facts(f);
         match &facts.exs[e as usize] {
+            Ex::This(c) => facts.narrowed_this.contains(c),
             Ex::Sym(s) => facts.syms[*s as usize].narrowed,
             Ex::Member(o, _) => self.is_narrowed(f, *o),
             _ => false,
@@ -4101,6 +4165,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             N::Inst(g, _) | N::Static(g) if self.facts(g.file).py => self.py_lacks(g, name),
             // `(await import("pkg")).default`: a CommonJS package has one without saying so.
             N::Module(f) if name == DEFAULT && f as usize >= self.amb.own => false,
+            N::Inst(..) | N::Shape(..) | N::Static(_) | N::Inter(_) if name == DEFAULT && !self.go => false,
             N::Module(f) => matches!(self.export(f, name), Exported::Missing) && !matches!(name, THEN | CATCH | FINALLY),
             N::Inst(g, _) if self.amb.outside.contains(&g) => false,
             // `Intl.Collator.prototype`: what can be called or made is a function.
@@ -5309,10 +5374,21 @@ impl<'g, 'a> Eval<'g, 'a> {
                         return self.awaited(b);
                     }
                 }
-                v
+                self.thenable(v)
             }
+            N::Inst(..) | N::Shape(..) if !self.py => self.thenable(v),
             _ => v,
         }
+    }
+
+    /// `{ then(done: (text: string) => void): .. }` is awaited like a promise.
+    fn thenable(&mut self, v: V<'a>) -> V<'a> {
+        if self.py || self.member_defs(v, THEN).0.is_empty() {
+            return v;
+        }
+        let then = self.member_value(v, THEN);
+        let done = self.param_of(then, 0);
+        self.param_of(done, 0)
     }
 
     // ── Calls ─────────────────────────────────────────────────────────────
@@ -5377,7 +5453,11 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let plain = match self.facts(f).exs[*a as usize] {
                     // `{ [K in keyof T]: .. }` has members and cannot be called.
                     Ex::Fn(_) => matches!(self.facts(cf).tys[*t as usize], Ty::MapOver(..)),
-                    Ex::Nil if i >= fun.required as usize => false,
+                    Ex::Nil if i >= fun.required as usize => {
+                        // `null` is no value for `x?: string`, `undefined` is.
+                        blank |= !self.py && !self.go;
+                        false
+                    }
                     ref e @ (Ex::Num | Ex::Nil | Ex::Sum) => !self.takes_plain(cf, *t, e, 0),
                     _ => false,
                 };
@@ -5596,6 +5676,24 @@ impl<'g, 'a> Eval<'g, 'a> {
                 }
                 N::Std(..) => false,
                 N::Fn(..) | N::Over(..) => {
+                    if let (N::Fn(af, ax, _), N::Fn(pf, px, penv)) = (*a.0, *p.0)
+                        && !self.py
+                        && !self.go
+                    {
+                        let (have, want) = (&self.facts(af).funcs[ax as usize], &self.facts(pf).funcs[px as usize]);
+                        // `x => ..` cannot stand for a `() => ..`.
+                        if !want.rest && have.required as usize > want.params.len() {
+                            return Some(false);
+                        }
+                        // `async () => ..` does not give a string.
+                        if have.is_async
+                            && !have.is_gen
+                            && let Some(t) = want.ret
+                            && matches!(self.ty(pf, t, penv).0, N::Str | N::Lit(_) | N::Std(Std::Array, _))
+                        {
+                            return Some(false);
+                        }
+                    }
                     // `() => ({ ... })` fits if what it returns does.
                     if let N::Fn(cf, fx, _) = *a.0
                         && let [r] = self.facts(cf).funcs[fx as usize].rets[..]
@@ -6239,10 +6337,18 @@ impl<'g, 'a> Eval<'g, 'a> {
                 None
             }
             Ty::Global(G_PROMISE | G_PROMISE_LIKE, a) => {
+                let whole = v;
                 let v = self.awaited(v);
+                // `use<T>(x: Promise<T> | Context<T>)`, given a context.
+                if v == whole && !self.py && matches!(v.0, N::Inst(..)) {
+                    return None;
+                }
                 self.unify(f, *a.first()?, tp, v, d + 1)
             }
-            Ty::Global(G_ITERABLE | G_READONLY_ARRAY | G_ARRAY | G_SET | G_READONLY_SET, a) => {
+            Ty::Global(
+                G_ITERABLE | G_READONLY_ARRAY | G_ARRAY | G_SET | G_READONLY_SET | G_ASYNC_ITERABLE | G_GENERATOR | G_ASYNC_GENERATOR,
+                a,
+            ) => {
                 let v = self.elem(v);
                 self.unify(f, *a.first()?, tp, v, d + 1)
             }
@@ -6272,7 +6378,10 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let bare = |t: &&TyId| matches!(facts.tys[**t as usize], Ty::Sym(s, _) if s == tp);
                 let made = |t: &&TyId| match facts.tys[**t as usize] {
                     Ty::Global(G_PROMISE | G_PROMISE_LIKE, _) => matches!(v.0, N::Std(Std::Promise, _)),
-                    Ty::Array(_) => matches!(v.0, N::Std(Std::Array | Std::Tuple, _)),
+                    // What a generator gives is seen as a list too.
+                    Ty::Array(_) | Ty::Global(G_ASYNC_ITERABLE | G_ITERABLE | G_GENERATOR | G_ASYNC_GENERATOR, _) => {
+                        matches!(v.0, N::Std(Std::Array | Std::Tuple, _))
+                    }
                     _ => false,
                 };
                 if matches!(facts.tys[t as usize], Ty::Union(_))
@@ -6280,6 +6389,11 @@ impl<'g, 'a> Eval<'g, 'a> {
                     && self.mentions(f, *t, tp, 0)
                 {
                     return self.unify(f, *t, tp, v, d + 1);
+                }
+                // `(draft: T) => void | T`, given one that returns nothing, says nothing.
+                let nothing = |t: &TyId| matches!(facts.tys[*t as usize], Ty::Prim);
+                if !self.py && v == self.prim && matches!(facts.tys[t as usize], Ty::Union(_)) && ts.iter().any(nothing) {
+                    return None;
                 }
                 let spelled = ts.iter().filter(|t| !bare(t)).chain(ts.iter().filter(bare));
                 {

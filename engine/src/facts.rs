@@ -535,6 +535,12 @@ pub struct FileFacts {
     pub parts: Vec<(Name, DefIx)>,
     /// Go: `type A = B`.
     pub aliases: Vec<DefIx>,
+    /// `this instanceof Foo`: where `this` may be more than its class says.
+    pub narrowed_this: Vec<ThisCtx>,
+    /// Object literals that are one way of several, `a ? b : {..}`, and all of those.
+    pub either: rustc_hash::FxHashMap<ShapeIx, ExId>,
+    /// `f.on = ..`: names of members given to something later.
+    pub assigned: rustc_hash::FxHashSet<Name>,
     /// Python: attributes with computed names are set on something here.
     pub dynamic: bool,
     /// Classes that are also tuples of their fields.

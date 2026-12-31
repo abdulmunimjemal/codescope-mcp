@@ -332,11 +332,43 @@ fn configured(text: &str) -> Vec<String> {
     list.split('"').skip(1).step_by(2).map(|s| s.to_string()).collect()
 }
 
+/// `"typesVersions": { ">=4.1": { "lib/old.d.ts": ["lib/new.d.ts"] } }`: what a recent
+/// compiler reads in place of `file`.
+fn for_this_version(json: &Path, file: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(json).ok()?;
+    if !text.contains("typesVersions") {
+        return None;
+    }
+    let all: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let dir = json.parent()?;
+    let here = std::fs::canonicalize(dir).ok()?;
+    let at = file.strip_prefix(dir).or(file.strip_prefix(&here)).ok()?.to_str()?;
+    let recent = |range: &str| {
+        let r = range.trim();
+        r == "*"
+            || r.starts_with('>')
+                && r.trim_start_matches(['>', '=', ' ']).split('.').next().and_then(|n| n.parse().ok()).is_some_and(|n: u32| n < 6)
+    };
+    let (_, paths) = all.get("typesVersions")?.as_object()?.iter().find(|(r, _)| recent(r))?;
+    for (from, to) in paths.as_object()? {
+        let to = to.as_array()?.first()?.as_str()?;
+        let p = match from.split_once('*') {
+            None if from.trim_start_matches("./") == at => to.to_string(),
+            Some((a, b)) if at.len() >= a.len() + b.len() && at.starts_with(a) && at.ends_with(b) => {
+                to.replacen('*', &at[a.len()..at.len() - b.len()], 1)
+            }
+            _ => continue,
+        };
+        return Some(dir.join(p.trim_start_matches("./"))).filter(|p| p.is_file());
+    }
+    None
+}
+
 impl Default for Node {
     fn default() -> Self {
         let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let resolver = Resolver::new(ResolveOptions {
-            extensions: own(&[".d.ts", ".d.mts", ".d.cts", ".ts", ".tsx", ".mts", ".cts"]),
+            extensions: own(&[".ts", ".tsx", ".d.ts", ".mts", ".cts", ".d.mts", ".d.cts"]),
             extension_alias: vec![
                 (".js".into(), own(&[".d.ts", ".ts", ".tsx"])),
                 (".jsx".into(), own(&[".d.ts", ".tsx"])),
@@ -355,16 +387,21 @@ impl Node {
     fn find(&self, from: &Path, spec: &str) -> Option<PathBuf> {
         let typed = |p: &Path| {
             let s = p.to_string_lossy();
-            if [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| s.ends_with(e)) {
+            if [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| s.ends_with(e)) {
                 return Some(p.to_path_buf());
             }
             let pairs = [(".js", ".d.ts"), (".mjs", ".d.mts"), (".cjs", ".d.cts"), (".js", ".d.mts")];
             pairs.iter().filter_map(|(js, ts)| Some(PathBuf::from(format!("{}{ts}", s.strip_suffix(js)?)))).find(|p| p.is_file())
         };
-        if is_node(spec) {
+        // `./logo.svg?raw` is what a bundler makes of a file.
+        if is_node(spec) || spec.contains('?') {
             return None;
         }
-        let look = |spec: &str| self.resolver.resolve_file(from, spec).ok().and_then(|r| typed(r.path()));
+        let look = |spec: &str| {
+            let r = self.resolver.resolve_file(from, spec).ok()?;
+            let p = typed(r.path())?;
+            Some(r.package_json().and_then(|j| for_this_version(j.path(), &p)).unwrap_or(p))
+        };
         if let Some(name) = spec.strip_prefix("types:") {
             return look(&format!("@types/{name}")).or_else(|| look(name));
         }

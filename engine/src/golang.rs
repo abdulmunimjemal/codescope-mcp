@@ -19,6 +19,8 @@ struct G<'s> {
     cur: Option<DefIx>,
     /// Types declared at the top of this file.
     types: FxHashMap<&'s str, DefIx>,
+    /// `type A = B`
+    alias_of: FxHashMap<&'s str, &'s str>,
     /// Stand-ins for types declared in other files, to hang methods on.
     parts: FxHashMap<&'s str, DefIx>,
     /// The one value that is never of a project type.
@@ -143,6 +145,7 @@ fn lower(is_test: bool, text: &str, mut file: goparse::File) -> FileFacts {
         scopes: vec![FxHashMap::default()],
         cur: None,
         types: FxHashMap::default(),
+        alias_of: FxHashMap::default(),
         parts: FxHashMap::default(),
         none: 0,
         makes: false,
@@ -155,6 +158,15 @@ fn lower(is_test: bool, text: &str, mut file: goparse::File) -> FileFacts {
     g.f.quiet = std::mem::take(&mut file.comments);
     g.f.package = file.package.map_or("", |p| p.s).into();
     g.declare(&file.decls);
+    for d in &file.decls {
+        if let Decl::Type(ts) = d {
+            let named = ts.iter().filter(|t| t.alias).filter_map(|t| match plain(&t.ty) {
+                E::Name(n) => Some((t.name.s, n.s)),
+                _ => None,
+            });
+            g.alias_of.extend(named.filter(|(a, b)| a != b));
+        }
+    }
     // Types first: methods hang on them, wherever they are written.
     let (types, rest): (Vec<_>, Vec<_>) = file.decls.iter().partition(|d| matches!(d, Decl::Type(_)));
     for d in types.into_iter().chain(rest) {
@@ -718,6 +730,13 @@ impl<'s> G<'s> {
 
     /// What the methods of `t` hang on: its declaration, or a stand-in.
     fn owner(&mut self, t: &Id<'s>, x: &FuncDecl<'s>) -> DefIx {
+        // `type A = B`: a method of `A` is one of `B`.
+        let mut t = *t;
+        for _ in 0..4 {
+            let Some(s) = self.alias_of.get(t.s) else { break };
+            t.s = s;
+        }
+        let t = &t;
         let d = match (self.types.get(t.s), self.parts.get(t.s)) {
             (Some(d), _) | (None, Some(d)) => *d,
             _ => {

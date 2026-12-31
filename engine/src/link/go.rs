@@ -35,13 +35,30 @@ pub(super) fn packages(files: &[File], adds: &mut FxHashMap<Gid, Vec<Gid>>) -> P
     for built in [true, false] {
         for (i, f) in files.iter().enumerate().filter(|(_, f)| f.facts.go && f.facts.built == built) {
             for (n, def) in &f.facts.parts {
-                for t in p.names.get(&(p.of[i], *n)).into_iter().flatten() {
+                // `type Config = Base` in one file, `func (Config) Check()` in another.
+                let mut n = *n;
+                for _ in 0..4 {
+                    let alias =
+                        p.names.get(&(p.of[i], n)).into_iter().flatten().find(|g| files[g.file as usize].facts.aliases.contains(&g.def));
+                    let Some(to) = alias.and_then(|g| aliased(&files[g.file as usize].facts, g.def)) else { break };
+                    n = to;
+                }
+                for t in p.names.get(&(p.of[i], n)).into_iter().flatten() {
                     adds.entry(*t).or_default().push(Gid { file: i as u32, def: *def });
                 }
             }
         }
     }
     p
+}
+
+/// `B` of `type A = B`, if that is a name in the same package.
+fn aliased(facts: &FileFacts, d: DefIx) -> Option<Name> {
+    match &facts.tys[facts.defs[d as usize].ty? as usize] {
+        Ty::Sym(s, _) => Some(nm(&facts.syms[*s as usize].name)),
+        Ty::GoName(n, false, _) => Some(*n),
+        _ => None,
+    }
 }
 
 impl<'g, 'a> Eval<'g, 'a> {
@@ -332,7 +349,12 @@ impl<'g, 'a> Eval<'g, 'a> {
         };
         let (n, need) = (argc, fun.required as usize + on_type as usize);
         let wrong = n < need || n > need && !fun.rest;
-        let elsewhere = !facts.built && g.file as usize >= self.amb.own;
+        // What another build calls may be another variant of it.
+        let variants = |x: &Self| {
+            let named = x.amb.go.names.get(&(x.amb.go.of[g.file as usize], nm(&x.def(g).name)));
+            named.is_some_and(|v| v.iter().filter(|o| o.file != g.file).count() > 0)
+        };
+        let elsewhere = !facts.built && (g.file as usize >= self.amb.own || variants(self));
         (wrong && !elsewhere).then(|| (g, (format!("passes {n}{called}, takes {need}{}", if fun.rest { " or more" } else { "" }), None)))
     }
 }
