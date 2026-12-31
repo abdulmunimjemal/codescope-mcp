@@ -2126,3 +2126,18 @@ fn python_objects_that_come_from_outside() {
     assert!(section(&a, "CANNOT TELL").contains("1 use of `.variant_axes` on untyped values may be Item.variant_axes: use.py:4"), "{a}");
     assert!(!a.contains("use.py:5") && !a.contains("BROKEN"), "{a}");
 }
+
+#[test]
+fn django_writes_some_methods_by_itself() {
+    let r = Repo::with(&[
+        (
+            "shop/models.py",
+            "from django.db import models\n\n\nclass Order(models.Model):\n    kind = models.CharField(max_length=9, choices=[('a', 'A')])\n\n    def get_kind_display(self):\n        return 'x'\n\n    def total(self):\n        return 1\n\n\ndef show(pk):\n    order = Order.objects.get(pk=pk)\n    order.get_kind_display()\n    order.total()\n",
+        ),
+        ("shop/__init__.py", ""),
+    ]);
+    r.edit("shop/models.py", "    def get_kind_display(self):\n        return 'x'\n\n    def total(self):\n        return 1\n\n", "");
+    let a = r.check();
+    let b = section(&a, "BROKEN");
+    assert!(b.contains("BROKEN: 1 place") && b.contains("order.total()"), "{a}");
+}

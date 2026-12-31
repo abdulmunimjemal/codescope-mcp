@@ -4428,6 +4428,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                     }
                     _ => self.builtin_lacks(*v, name) == Some(false),
                 }) && !self.on_py_object.contains(&name)
+                    && !self.django_makes(v, name)
             }
             N::Inst(g, _) | N::Static(g) if self.facts(g.file).go => false,
             N::Inst(g, _) | N::Static(g) => self.def(g).kind == Kind::Class && !self.amb.outside.contains(&g),

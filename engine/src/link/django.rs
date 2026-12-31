@@ -17,6 +17,8 @@ pub struct Django {
     back: FxHashMap<(Gid, Name), (Gid, bool)>,
     /// Class of a manager -> the only model that has one.
     manages: FxHashMap<Gid, Gid>,
+    /// What Django writes for some field: `get_status_display`, `owner_id`.
+    made: FxHashSet<Name>,
 }
 
 const OBJECTS: Name = nm("objects");
@@ -56,8 +58,9 @@ pub fn find(files: &[File], own: usize, amb: &mut Ambient) {
         }
     }
     let (back, manages) = (FxHashMap::default(), FxHashMap::default());
-    amb.django = Some(Django { model, queries: [query, base], manager, user: None, named, back, manages });
+    amb.django = Some(Django { model, queries: [query, base], manager, user: None, named, back, manages, made: FxHashSet::default() });
 
+    let mut made: FxHashSet<Name> = [nm("id"), nm("pk")].into_iter().collect();
     let (mut manages, mut models, mut users) = (FxHashMap::<Gid, Vec<Gid>>::default(), vec![], vec![]);
     {
         let arena = Bump::new();
@@ -77,6 +80,13 @@ pub fn find(files: &[File], own: usize, amb: &mut Ambient) {
                     users.push(me);
                 }
                 let shape = d.shape.map_or(&[][..], |s| &f.facts.shapes[s as usize].members[..]);
+                for x in shape.iter().filter(|m| m.ex.is_some()).filter_map(|m| m.def) {
+                    let n = &f.facts.defs[x as usize].name;
+                    made.extend(
+                        [format!("get_{n}_display"), format!("get_next_by_{n}"), format!("get_previous_by_{n}"), format!("{n}_id")]
+                            .map(|n| nm(&n)),
+                    );
+                }
                 for e in shape.iter().filter_map(|m| m.ex) {
                     ev.start();
                     let v = ev.ex(i as u32, e);
@@ -95,6 +105,7 @@ pub fn find(files: &[File], own: usize, amb: &mut Ambient) {
     }
     let theirs = module("django/contrib/auth/models.pyi").and_then(|f| class(f, "User"));
     let dj = amb.django.as_mut().expect("just set");
+    dj.made = made;
     dj.user = match users[..] {
         [one] => Some(one),
         [] => theirs,
@@ -199,6 +210,11 @@ impl<'g, 'a> Eval<'g, 'a> {
         let class = self.v(N::Static(from));
         let v = self.member_value(class, OBJECTS);
         Some(if self.comes_from(v, &dj.queries) { v } else { self.inst(dj.manager, &[me]) })
+    }
+
+    /// Does Django give every model something like this by itself, once a field asks for it?
+    pub(super) fn django_makes(&mut self, v: V<'a>, name: Name) -> bool {
+        self.amb.django.as_ref().is_some_and(|dj| dj.made.contains(&name) && self.comes_from(v, &[dj.model]))
     }
 
     /// The model a query or a manager is about.
