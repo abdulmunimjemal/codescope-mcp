@@ -1012,3 +1012,32 @@ fn go_named_types_and_methods() {
     let t = r.check();
     assert!(t.contains("b.go:3"), "{t}");
 }
+
+/// A library's function with several signatures: only what is wrong under all of them is wrong.
+#[test]
+fn typescript_weighs_every_signature_that_may_apply() {
+    let r = Repo::with(&[
+        ("tsconfig.json", "{\"compilerOptions\":{\"strict\":true}}"),
+        ("package.json", "{\"name\":\"x\",\"dependencies\":{\"lib\":\"1\"}}"),
+        (".gitignore", "node_modules\n"),
+        ("node_modules/lib/package.json", "{\"name\":\"lib\",\"version\":\"1.0.0\",\"types\":\"i.d.ts\"}"),
+        (
+            "node_modules/lib/i.d.ts",
+            "export interface Once { body: string }\nexport interface Stream { each: number }\nexport declare class Later<T> extends Promise<T> { asText(): string }\nexport declare function send(o: { size: number; stream?: false }): Later<Once>;\nexport declare function send(o: { size: number; stream: true }): Later<Stream>;\nexport interface Ref<T> { current: T }\nexport declare function ref<T>(v: T): Ref<T>;\nexport declare function ref<T>(v: T | null): Ref<T | null>;\n",
+        ),
+        (
+            "src/a.ts",
+            "import { ref, send } from 'lib';\n\ninterface Page { size: number; title: string }\n\ninterface Options {\n  deep: boolean;\n}\n\nexport function wants(p: { page?: Page }, o: Options) {\n  return [p, o.deep];\n}\n\nexport async function run(size: number, page: Page | undefined) {\n  const r = await send({ size });\n  const seen = ref<Page>({ size, title: '' });\n  wants({ page: page && { size: page.size, title: '' } }, { deep: true });\n  return [r.body, seen.current.title, /a/.test(r.body)];\n}\n",
+        ),
+    ]);
+    r.edit("src/a.ts", "return [r", "return [size, r");
+    quiet(&r.check());
+    r.edit("src/a.ts", "r.body, seen.current.title", "r.boddy, seen.current.titel");
+    r.edit("src/a.ts", "/a/.test", "/a/.tset");
+    r.edit("src/a.ts", "  deep: boolean;\n", "");
+    let t = r.check();
+    let s = section(&t, "NO SUCH MEMBER");
+    for n in ["boddy", "titel", "tset", "deep"] {
+        assert!(t.contains(n), "{n}: {s} {t}");
+    }
+}

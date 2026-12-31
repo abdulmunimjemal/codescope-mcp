@@ -857,8 +857,12 @@ impl<'s> X<'s> {
             Expression::NullLiteral(_) => EX_NIL,
             Expression::BinaryExpression(b) if b.operator == BinaryOperator::Addition => EX_SUM,
             Expression::BinaryExpression(_) | Expression::UpdateExpression(_) => EX_NUM,
-            Expression::RegExpLiteral(_)
-            | Expression::UnaryExpression(_)
+            Expression::RegExpLiteral(_) => {
+                let t = self.ty(Ty::Global(nm("RegExp"), Box::new([])));
+                self.ex(Ex::As(t))
+            }
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::Typeof => self.ex(Ex::Str),
+            Expression::UnaryExpression(_)
             | Expression::PrivateInExpression(_)
             | Expression::JSXElement(_)
             | Expression::JSXFragment(_) => EX_PRIM,
@@ -911,7 +915,10 @@ impl<'s> X<'s> {
                 self.ex(Ex::OneOf(v))
             }
             Expression::LogicalExpression(l) => {
-                let v = Box::new([self.lower(&l.left), self.lower(&l.right)]);
+                let mut v = Box::new([self.lower(&l.left), self.lower(&l.right)]);
+                if l.operator.is_and() {
+                    v[0] = self.ex(Ex::Falsy(v[0]));
+                }
                 // `x ?? {}` is an `x` if there always is one.
                 if !l.operator.is_and()
                     && let Ex::Obj(s) = self.f.exs[v[1] as usize]

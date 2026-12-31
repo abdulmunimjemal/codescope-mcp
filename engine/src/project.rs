@@ -311,6 +311,11 @@ pub fn build(root: &Path, files: Vec<Parsed>, skipped: Vec<String>, mut times: T
     let t = Instant::now();
     let links = link(&files, own, complete);
     times.link = t.elapsed();
+    let mut skipped = skipped;
+    let mut failed: Vec<String> = links.failed.iter().map(|f| files[*f as usize].path.clone()).collect();
+    failed.sort_unstable();
+    failed.dedup();
+    skipped.extend(failed);
     Project { root: root.to_path_buf(), files, own, links, skipped, times }
 }
 

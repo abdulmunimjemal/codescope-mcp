@@ -80,6 +80,8 @@ pub struct Links {
     pub parts: FxHashMap<Gid, Gid>,
     /// References whose evaluation hit a safety limit.
     pub limited: u32,
+    /// Files this engine broke down on, a bug of its own.
+    pub failed: Vec<u32>,
 }
 
 /// Declarations that reach code without an import, and merged interfaces.
@@ -437,7 +439,12 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
             let mut ev = Eval::new(files, amb, &arena);
             let mut out = Links::default();
             while let Some(&(f, part)) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
-                ev.link_part(f, part, &mut out);
+                // A mistake in here must cost one file, not the answer.
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ev.link_part(f, part, &mut out)));
+                if done.is_err() {
+                    out.failed.push(f);
+                    ev = Eval::new(files, amb, &arena);
+                }
             }
             out
         };
@@ -464,6 +471,7 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
         out.lacking.extend(p.lacking);
         out.overrides.extend(p.overrides.into_iter().filter(|o| (o.1.file as usize) < own));
         out.limited += p.limited;
+        out.failed.extend(p.failed);
     }
     out.overrides.extend(go::implementations(files, own, amb));
     for (t, ps) in amb.adds.iter().filter(|(t, _)| (t.file as usize) < own && files[t.file as usize].facts.go) {
@@ -529,6 +537,12 @@ pub fn explain(files: &[File], own: usize, path: &str, line: u32) -> String {
             let _ = write!(out, "\n    on {:?}\n    = {}", facts.exs[o as usize], s.chars().take(700).collect::<String>());
             if let Some(w) = ev.not_closed(v, 0) {
                 let _ = write!(out, "\n    open: {w}");
+            }
+            if unknown {
+                ev.start();
+                let absent = ev.is_absent(f as u32, r);
+                let (l, t, n) = (ev.limited, ev.tainted, ev.is_narrowed(f as u32, o));
+                let _ = write!(out, "\n    absent={absent} limited={l} tainted={t} narrowed={n} unchecked={}", facts.unchecked);
             }
         }
         out.push('\n');
@@ -2387,6 +2401,15 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let vs = self.exs(f, xs);
                 self.union(vs)
             }
+            Ex::Falsy(o) => {
+                let v = self.ex(f, *o);
+                let object = |v: &V| !matches!(v.0, N::Unknown | N::Ext | N::Prim | N::Str | N::Lit(_));
+                match *v.0 {
+                    N::Union(u) => self.union(u.iter().copied().filter(|v| !object(v)).collect()),
+                    _ if object(&v) => self.prim,
+                    _ => v,
+                }
+            }
             Ex::Module(spec) => match self.dest(f, spec) {
                 Dest::File(d) => {
                     let e = self.required_module(d, &mut vec![]);
@@ -3780,6 +3803,18 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
     }
 
+    /// `interface Options {}`
+    fn is_empty_type(&self, v: V<'a>) -> bool {
+        let N::Inst(g, _) = *v.0 else { return false };
+        let d = self.def(g);
+        d.kind == Kind::Interface && (g.file as usize) < self.amb.own && d.bases.is_empty() && d.extends.is_none() && d.tparams.is_empty()
+            // One that can be called is a function, which has members.
+            && d.shape.is_none_or(|s| {
+                let s = &self.facts(g.file).shapes[s as usize];
+                s.calls.is_empty() && s.news.is_empty()
+            })
+    }
+
     fn has_not(&mut self, v: V<'a>, name: Name) -> bool {
         match *v.0 {
             N::Union(u) => u.iter().all(|v| self.has_not(*v, name)),
@@ -3788,7 +3823,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             N::Module(f) => matches!(self.export(f, name), Exported::Missing) && !matches!(name, THEN | CATCH | FINALLY),
             N::Inst(g, _) if self.amb.outside.contains(&g) => false,
             N::Shape(..) | N::Inst(..) | N::Inter(..) | N::Omit(..) => {
-                self.keys(v, 0).is_some_and(|k| !k.is_empty() && k.binary_search(&name).is_err())
+                self.keys(v, 0).is_some_and(|k| (!k.is_empty() || self.is_empty_type(v)) && k.binary_search(&name).is_err())
             }
             N::GoError => name != GO_ERROR_METHOD,
             N::Std(..) | N::Str | N::Lit(_) if self.go => false,
@@ -4087,7 +4122,16 @@ impl<'g, 'a> Eval<'g, 'a> {
     fn bases(&mut self, g: Gid, env: Env<'a>) -> Vec<V<'a>> {
         let d = self.def(g);
         let mut out = vec![];
-        if let Some(e) = d.extends {
+        if let Some(e) = d.extends
+            && let Ex::Global(n @ (G_PROMISE | G_ARRAY | G_MAP | G_SET)) = self.facts(g.file).exs[e as usize]
+            && !self.facts(g.file).py
+            && !self.facts(g.file).go
+            && !self.amb.globals.contains_key(&n)
+            && !d.extends_args.is_empty()
+        {
+            let args = self.tys(g.file, &d.extends_args, env);
+            out.push(self.global_ty(n, &args));
+        } else if let Some(e) = d.extends {
             let v = self.ex(g.file, e);
             let v = self.class_in(v);
             out.push(match *v.0 {
@@ -4879,6 +4923,25 @@ impl<'g, 'a> Eval<'g, 'a> {
     /// The signature a call uses: the first whose parameters could take the
     /// arguments. `typing` is an argument whose own type is being worked out.
     fn pick(&mut self, cf: u32, fs: &'g [FnIx], env: Env<'a>, f: u32, args: &'g [ExId], typing: Option<usize>) -> Option<FnIx> {
+        let mut split = vec![];
+        let fx = self.pick_among(cf, fs, env, f, args, typing, &mut split);
+        self.tainted |= !split.is_empty();
+        fx
+    }
+
+    /// As [`Self::pick`]; `split` gets the signatures of a library's function that may each
+    /// be the one meant.
+    #[allow(clippy::too_many_arguments)]
+    fn pick_among(
+        &mut self,
+        cf: u32,
+        fs: &'g [FnIx],
+        env: Env<'a>,
+        f: u32,
+        args: &'g [ExId],
+        typing: Option<usize>,
+        split: &mut Vec<FnIx>,
+    ) -> Option<FnIx> {
         if fs.len() < 2 {
             return fs.first().copied();
         }
@@ -4893,6 +4956,9 @@ impl<'g, 'a> Eval<'g, 'a> {
         let mut sure = true;
         // What is not known fits the first of them and perhaps the others as well.
         let mut blank = false;
+        let result = outside && typing.is_none();
+        let mut fit: Vec<FnIx> = vec![];
+        let mut chosen = None;
         for fx in fs.iter().filter(arity) {
             let fun = &funcs[*fx as usize];
             let fixed = fun.params.len() - fun.rest as usize;
@@ -4943,18 +5009,35 @@ impl<'g, 'a> Eval<'g, 'a> {
                     if blank && !outside && maybe.is_none() && fs.iter().filter(arity).count() > 1 {
                         self.tainted |= !(typing.is_none() && self.same_result(cf, fs, env, args.len()));
                     }
-                    if !self.go && maybe.is_some() || outside && !sure {
-                        self.tainted |= !(outside && typing.is_none() && self.same_result(cf, fs, env, args.len()));
+                    if result && !self.go && (maybe.is_some() || !sure) {
+                        fit.push(*fx);
+                        chosen = chosen.or(Some(*fx));
+                        continue;
                     }
+                    if result && !fit.is_empty() {
+                        fit.push(*fx);
+                        chosen = chosen.or(Some(*fx));
+                        break;
+                    }
+                    self.tainted |= !self.go && maybe.is_some() || outside && !sure;
                     return Some(*fx);
                 }
                 None => {
                     // Which of them it is decides what comes out.
-                    self.tainted |= !self.go && maybe.is_some();
+                    if result {
+                        fit.push(*fx);
+                    }
+                    self.tainted |= !self.go && !result && maybe.is_some();
                     maybe = maybe.or(Some(*fx))
                 }
                 Some(false) => {}
             }
+        }
+        if result && !fit.is_empty() {
+            if fit.len() > 1 && !self.same_result(cf, fs, env, args.len()) {
+                *split = fit;
+            }
+            return chosen.or(maybe);
         }
         if outside && (maybe.is_some() || fs.iter().filter(arity).count() != 1) {
             self.tainted |= !(typing.is_none() && self.same_result(cf, fs, env, args.len()));
@@ -5222,22 +5305,15 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     fn call_new(&mut self, callee: V<'a>, f: u32, args: &'g [ExId], targs: &'g [TyId]) -> V<'a> {
         match *callee.0 {
-            N::Over(g, env) => match self.pick(g.file, &self.def(g).funcs, env, f, args, None) {
+            N::Over(g, env) => {
                 // A decorator may make it give something else.
-                Some(fx) if self.facts(g.file).py && self.facts(g.file).loose.contains(&g.def) => {
-                    self.tainted = true;
-                    self.call_fn(g.file, fx, env, f, args, targs)
-                }
-                Some(fx) => self.call_fn(g.file, fx, env, f, args, targs),
-                None => self.unknown,
-            },
+                self.tainted |= self.facts(g.file).py && self.facts(g.file).loose.contains(&g.def);
+                self.call_any(g.file, &self.def(g).funcs, env, f, args, targs).unwrap_or(self.unknown)
+            }
             N::Fn(cf, fx, env) => self.call_fn(cf, fx, env, f, args, targs),
             N::Shape(sf, s, env) => {
                 let fs = &self.facts(sf).shapes[s as usize].calls;
-                match self.pick(sf, fs, env, f, args, None) {
-                    Some(fx) => self.call_fn(sf, fx, env, f, args, targs),
-                    None => self.unknown,
-                }
+                self.call_any(sf, fs, env, f, args, targs).unwrap_or(self.unknown)
             }
             N::Static(g) if self.facts(g.file).go => self.named(&[g], &[]),
             N::Inst(g, _) if self.facts(g.file).go => {
@@ -5256,9 +5332,9 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let d = self.def(g);
                 let env = self.bind(g.file, &d.tparams, a);
                 if let Some(s) = d.shape
-                    && let Some(fx) = self.pick(g.file, &self.facts(g.file).shapes[s as usize].calls, env, f, args, None)
+                    && let Some(v) = self.call_any(g.file, &self.facts(g.file).shapes[s as usize].calls, env, f, args, targs)
                 {
-                    return self.call_fn(g.file, fx, env, f, args, targs);
+                    return v;
                 }
                 let vs: Vec<_> = self.bases(g, env).into_iter().map(|b| self.call(b, f, args, targs)).collect();
                 self.known(vs)
@@ -5279,6 +5355,27 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             _ => self.unknown,
         }
+    }
+
+    /// What a call gives, by whichever signatures it may mean.
+    fn call_any(&mut self, cf: u32, fs: &'g [FnIx], env: Env<'a>, f: u32, args: &'g [ExId], targs: &'g [TyId]) -> Option<V<'a>> {
+        let mut split = vec![];
+        let fx = self.pick_among(cf, fs, env, f, args, None, &mut split)?;
+        let one = self.call_fn(cf, fx, env, f, args, targs);
+        if split.is_empty() || one == self.unknown || one == self.ext {
+            self.tainted |= !split.is_empty();
+            return Some(one);
+        }
+        let mut all = vec![one];
+        for x in split.iter().filter(|x| **x != fx).take(8) {
+            let v = self.call_fn(cf, *x, env, f, args, targs);
+            if v == self.unknown || v == self.ext || split.len() > 9 {
+                self.tainted = true;
+                return Some(one);
+            }
+            all.push(v);
+        }
+        Some(self.union(all))
     }
 
     fn call_fn(&mut self, cf: u32, fx: FnIx, env: Env<'a>, f: u32, args: &'g [ExId], targs: &'g [TyId]) -> V<'a> {

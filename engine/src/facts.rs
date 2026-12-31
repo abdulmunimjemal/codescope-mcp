@@ -97,6 +97,8 @@ pub enum Ex {
     Fn(FnIx),
     Class(DefIx),
     OneOf(Box<[ExId]>),
+    /// What `x` is where `x && y` gives `x`.
+    Falsy(ExId),
     As(TyId),
     /// `import("x")` or `require("x")`.
     Module(Str),
