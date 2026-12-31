@@ -797,3 +797,34 @@ public class Lower : Low { }
     r.edit("Base.cs", "public Base() { }", "public Base(int n = 1) { }");
     assert!(!r.check().contains("FIT"));
 }
+
+/// What little is known of a package does not hide what was sure before the edit.
+#[test]
+fn what_was_ours_before() {
+    let own = r#"using System;
+using Parts;
+namespace App;
+static class Adds
+{
+    public static Gear Mine(this Gear g) => g;
+    static void Do(Gear g) => g.Mine();
+}
+"#;
+    // One is not there at all: it may add a `Mine` too, but until now it was this one.
+    let asks = format!(r#"{PARTS}<PackageReference Include="Maker" Version="1.0.0" />"#);
+    let r = packaged(&asks, &[("Adds.cs", own)]);
+    r.edit("Adds.cs", "this Gear g)", "this Gear g, int by)");
+    assert!(section(&r.check(), "CALLS THAT DO NOT FIT").contains("Adds.cs:7"), "{}", r.check());
+
+    // And of one that was read in another version, the spaces it has are known.
+    let more = "using System;\nclass Outer\n{\n    object Do() => new Inner();\n    class Inner { }\n}\n";
+    let asks = r#"<PackageReference Include="System.Parts" Version="1.3.0" />"#;
+    let spec = "<package><metadata><id>System.Parts</id></metadata></package>";
+    let r = packaged(asks, &[("App.cs", ""), ("Outer.cs", more), (".packages/system.parts/1.2.0/system.parts.nuspec", spec)]);
+    let to = r.0.join(".packages/system.parts/1.2.0/lib/netstandard2.0");
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::copy(r.0.join(".packages/parts/1.2.0/lib/netstandard2.0/Parts.dll"), to.join("System.Parts.dll")).unwrap();
+    r.edit("Outer.cs", "class Inner", "class Within");
+    let t = r.check();
+    assert!(t.contains("BROKEN: 1 place") && t.contains("Outer.cs:4"), "{t}");
+}

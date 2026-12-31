@@ -325,6 +325,8 @@ struct Eval<'w, 'g> {
     strict: bool,
     /// Only what it is counts, not what it could be made into: `this Foo x`.
     as_it_is: bool,
+    /// What is said is only a doubt: nothing that may take the call after all is asked for.
+    doubting: bool,
     none: Env,
     views: FxHashMap<Id, Rc<more::View>>,
 }
@@ -351,6 +353,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             shy: None,
             strict: false,
             as_it_is: false,
+            doubting: false,
             none: Rc::new([]),
             views: FxHashMap::default(),
         }
@@ -638,7 +641,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             && let E::Member(o, name) = n.exs[*c as usize]
         {
             let v = self.ex(f, o);
-            if self.may_take(f, name, &v) {
+            if !self.doubting && self.may_take(f, name, &v) {
                 return;
             }
         }

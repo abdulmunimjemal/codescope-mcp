@@ -460,8 +460,9 @@ impl Store<'_> {
                 if !a.hidden {
                     got.libs.extend(p.dlls.iter().map(|d| stem(d)));
                     dlls.extend(p.dlls.iter().map(|d| Seen { path: d.clone(), id: said.clone(), version: v.clone(), sure }));
-                    if !sure && !p.dlls.is_empty() {
-                        got.lost.push(said);
+                    // What another version has in its spaces is a good guess, and no more.
+                    if !sure {
+                        got.other.extend(p.dlls.iter().map(|d| stem(d)));
                     }
                     level.extend(p.deps.iter().map(|d| (d.clone(), sure)));
                 }

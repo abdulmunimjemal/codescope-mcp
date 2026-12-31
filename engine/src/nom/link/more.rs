@@ -474,7 +474,9 @@ impl<'w, 'g> Eval<'w, 'g> {
             let hits: Vec<Hit> =
                 self.ways(f, e).0.into_iter().map(|((file, i), env)| Hit { file, what: What::Fun(i), env, private: false }).collect();
             let mut said = Links::default();
+            self.doubting = true;
             self.misfit(f, i, e, &Found { hits, ..Default::default() }, &mut said);
+            self.doubting = false;
             out.doubts.extend(said.misfits);
         }
     }
