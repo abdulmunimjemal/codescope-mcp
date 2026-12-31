@@ -551,8 +551,14 @@ fn a_parameter_whose_uses_stay() {
     let all = r.check();
     assert!(all.lines().any(|l| l.contains("src/helpers.php") && l.contains("$digits")), "{all}");
     r.undo();
+    r.edit("src/helpers.php", "number_format($m->cents / 100, $digits)", "$m->x()->show($digits, [1][$digits] ?? 0)");
+    r.commit();
+    r.edit("src/helpers.php", ", int $digits = 2)", ")");
+    let all = r.check();
+    assert!(all.lines().any(|l| l.contains("src/helpers.php") && l.contains("$digits")), "{all}");
+    r.undo();
     // It may come from anywhere here.
-    r.edit("src/helpers.php", "return number_format", "extract($_GET);\n    echo $other;\n    return number_format");
+    r.edit("src/helpers.php", "return $m", "extract($_GET);\n    echo $other;\n    return $m");
     quiet(&r.check());
 }
 

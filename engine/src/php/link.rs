@@ -84,6 +84,8 @@ struct World<'g> {
     renames: bool,
     /// Names of all methods there are.
     methods: FxHashSet<Name>,
+    /// Of methods that write to what they are given.
+    givers: FxHashSet<Name>,
     /// And those in a package of which not all was read, by the file that is asked about.
     near: std::sync::Mutex<FxHashMap<u32, std::sync::Arc<FxHashSet<Name>>>>,
     /// The project lives in something bigger that is not here, such as WordPress: names from
@@ -137,6 +139,10 @@ impl<'g> World<'g> {
             renames: false,
             methods: FxHashSet::default(),
             near: Default::default(),
+            givers: ["scan", "sscan", "hscan", "zscan", "bind", "exec", "match", "matchall", "fetch", "read"]
+                .iter()
+                .map(|n| name(n))
+                .collect(),
             strange: [false; 3],
         };
         let all = || files.iter().enumerate().filter_map(|(i, f)| Some((i as u32, php(f)?)));
@@ -158,6 +164,8 @@ impl<'g> World<'g> {
             }
             w.open |= n.open;
             w.renames |= n.renames;
+            let writes = |m: &&Method| n.funs[m.fun as usize].params.iter().any(|p| p.by_ref);
+            w.givers.extend(n.classes.iter().flat_map(|c| &c.methods).filter(writes).map(|m| m.name));
             w.methods.extend(n.classes.iter().flat_map(|c| &c.methods).map(|m| m.name));
             w.unit = w.unit.or(n.unit.as_ref());
         }
@@ -661,7 +669,15 @@ impl<'w, 'g> Eval<'w, 'g> {
             R::Var(from, to) => {
                 for (call, i) in &w.nom(f).passed[from as usize..to as usize] {
                     let Some(r) = callees.get(call) else { return };
-                    let Some(g) = self.callee(f, *r) else { return };
+                    let Some(g) = self.callee(f, *r) else {
+                        // Hardly any method does, and those that do have names of their own.
+                        if let R::Method(_, m, _) | R::SMethod(_, m, _) = r
+                            && !w.givers.contains(m)
+                        {
+                            continue;
+                        }
+                        return;
+                    };
                     let g = w.fun_at(g);
                     let p = match i.checked_sub(NAMED) {
                         Some(i) => {

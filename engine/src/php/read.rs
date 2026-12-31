@@ -1892,7 +1892,10 @@ impl<'a> Rd<'a> {
             }
             Expression::ArrayAccess(a) => {
                 let o = self.asked_for(a.array);
+                // By what it is looked up has to be there.
+                let quiet = std::mem::take(&mut self.quiet_vars);
                 self.expr(a.index);
+                self.quiet_vars = quiet;
                 let known = self.path(e).and_then(|(_, p)| self.get(p));
                 known.unwrap_or_else(|| self.ex(E::At(o)))
             }
