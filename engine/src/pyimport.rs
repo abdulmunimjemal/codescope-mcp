@@ -191,6 +191,14 @@ impl<'f> Modules<'f> {
     pub fn submodules(files: &[File]) -> FxHashMap<(u32, crate::facts::Name), u32> {
         let ix: FxHashMap<&str, u32> =
             files.iter().enumerate().filter(|(_, f)| f.facts.py).map(|(i, f)| (f.path.as_str(), i as u32)).collect();
+        // What is told of an installed package in a few words is still a part of it.
+        let sketched = ix.iter().filter(|(p, _)| crate::outside::is_sketch(p)).filter_map(|(p, i)| {
+            let me = p.strip_prefix(crate::outside::TYPESHED)?.trim_end_matches('i').strip_suffix(".py")?;
+            let (up, name) = me.strip_suffix("/__init__").unwrap_or(me).rsplit_once('/')?;
+            let real =
+                ix.iter().find(|(p, _)| p.strip_suffix("/__init__.py").is_some_and(|p| p.ends_with(&format!("site-packages/{up}"))))?;
+            Some(((*real.1, crate::facts::name(name)), *i))
+        });
         ix.iter()
             .filter_map(|(p, i)| {
                 let me = p.trim_end_matches('i').strip_suffix(".py")?;
@@ -198,6 +206,7 @@ impl<'f> Modules<'f> {
                 let up = ["__init__.py", "__init__.pyi"].iter().find_map(|n| ix.get(join(parent(me), n).as_str()).copied())?;
                 (up != *i).then(|| ((up, crate::facts::name(me.rsplit('/').next().unwrap_or(me))), *i))
             })
+            .chain(sketched)
             .collect()
     }
 }

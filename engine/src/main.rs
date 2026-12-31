@@ -13,6 +13,7 @@ codescope: what does a change to this code really affect?
   codescope check [--base BRANCH]   what your edits broke, what they affect, which tests to run
   codescope uses NAME               everything that uses a function, type, field or constant
   codescope show NAME|FILE ...      source, what it uses, who uses it; or a file's outline
+  codescope find WORDS ...           where something is, when you do not know its name
   codescope tests [NAME]            the tests that reach NAME, or that can notice your edits
 
   codescope install AGENT           set up claude, codex, cursor or vscode in this project
@@ -24,6 +25,7 @@ NAME can be `name`, `Owner.name`, `file:name` or `file:line`.
   --all        never shorten a list
   --json       with check: the same answer for programs
   --exit-code  with check: end with 1 if something is broken, for CI
+               (uses, show and tests end with 1 if there is nothing of that name)
   --root DIR   project to read (default: the git repository around the current directory)
 ";
 
@@ -39,8 +41,14 @@ struct Args {
 fn args() -> Result<Args, String> {
     let mut a = Args { words: vec![], root: None, base: None, all: false, json: false, exit_code: false };
     let mut it = std::env::args().skip(1);
-    while let Some(x) = it.next() {
-        let mut value = |n: &str| it.next().ok_or(format!("{n} needs a value"));
+    while let Some(mut x) = it.next() {
+        // `--base=main` and `--base main`
+        let mut given = None;
+        if let Some((k, v)) = x.split_once('=').filter(|(k, _)| matches!(*k, "--root" | "--base")) {
+            given = Some(v.to_string());
+            x = k.to_string();
+        }
+        let mut value = |n: &str| given.take().or_else(|| it.next()).filter(|v| !v.is_empty()).ok_or(format!("{n} needs a value"));
         match x.as_str() {
             "--root" => a.root = Some(value("--root")?.into()),
             "--base" => a.base = Some(value("--base")?),
@@ -63,11 +71,24 @@ fn root(given: &Option<PathBuf>) -> PathBuf {
     if given.is_some() { dir } else { git::toplevel(&dir).unwrap_or(dir) }
 }
 
+/// Is there a `codescope` on the PATH that is this version of this program?
+fn on_path(dirs: &[PathBuf]) -> bool {
+    // npx puts its own there, for as long as it runs.
+    let mut dirs = dirs.iter().filter(|d| !d.components().any(|c| c.as_os_str() == "_npx"));
+    let Some(p) = dirs.find_map(|d| ["codescope", "codescope.exe", "codescope.cmd"].map(|n| d.join(n)).into_iter().find(|p| p.is_file()))
+    else {
+        return false;
+    };
+    let said = std::process::Command::new(p).arg("--version").stdin(std::process::Stdio::null()).output();
+    said.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == concat!("codescope ", env!("CARGO_PKG_VERSION")))
+}
+
 /// What to print, and what to end with.
 fn run() -> Result<(String, i32), String> {
     let a = args()?;
     let root = root(&a.root);
-    let rest = a.words.get(1..).unwrap_or(&[]).join(" ");
+    let here = a.root.clone().or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| ".".into());
+    let rest = project::from_here(&root, &here, &a.words.get(1..).unwrap_or(&[]).join(" "));
     let need = |s: &str| {
         if rest.is_empty() { Err(format!("{s} what? Try `codescope {s} NAME`")) } else { Ok(()) }
     };
@@ -96,14 +117,24 @@ fn run() -> Result<(String, i32), String> {
             let me = std::env::current_exe().map_err(|e| e.to_string())?;
             let launcher = std::env::var_os("CODESCOPE_LAUNCHER").map(PathBuf::from);
             let dirs: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
-            let command = install::command(&me, launcher.as_deref(), &dirs);
-            let mut out = String::new();
+            let mut command = install::command(&me, launcher.as_deref(), &dirs);
+            if command != ["codescope"] && w == "install" && on_path(&dirs) {
+                command = vec!["codescope".into()];
+            }
+            let (mut out, mut undone) = (String::new(), false);
             for agent in &a.words[1..] {
                 for l in install::set(&root, agent, &command, w == "install")? {
-                    out += &format!("{l}\n");
+                    undone |= l.is_err();
+                    out += &format!("{}\n", l.unwrap_or_else(|e| format!("NOT DONE: {e}")));
                 }
             }
-            Ok(out)
+            if w == "install" && Path::new(&command[0]).is_absolute() {
+                out += &format!(
+                    "These settings name {}, which is only on this computer. To share them, put `codescope` on the PATH and install again.\n",
+                    command[0]
+                );
+            }
+            return Ok((out, undone.into()));
         }
         "tests" => {
             let c = change::check(&root, a.base.as_deref(), None)?;
@@ -111,13 +142,18 @@ fn run() -> Result<(String, i32), String> {
             Ok(if t.is_empty() { "Nothing changed, so there is nothing to test.\n".into() } else { t.trim_start().into() })
         }
         "uses" => need("uses").map(|_| answer::uses_of(&project::load(&root, None), &rest, a.all)),
+        "find" => need("find").map(|_| answer::find(&project::load(&root, None), &rest, a.all)),
         "show" => need("show").map(|_| answer::show(&project::load(&root, None), &rest, a.all)),
         "version" => Ok(format!("codescope {}\n", env!("CARGO_PKG_VERSION"))),
         "help" => Ok(HELP.into()),
         "debug" => debug(&a.words[1..]),
         w => Err(format!("unknown command `{w}`\n\n{HELP}")),
     };
-    said.map(|s| (s, 0))
+    // As grep does: 1 when there is nothing of that name.
+    said.map(|s| {
+        let code = answer::is_missing(&s).into();
+        (s, code)
+    })
 }
 
 fn main() {
@@ -136,6 +172,44 @@ fn main() {
 }
 
 /// `debug ROOT`, `debug ROOT --dump FILE`, `debug ROOT --explain FILE:LINE`
+/// Where in the list the right answer stands, over many questions: `[{"q", "file", "name"}]`.
+fn find_debug(p: &Project, file: &str, set: &[String]) -> Result<String, String> {
+    let all: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(file).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let (g, mut by) = (Graph::new(p), codescope::find::WEIGHTS);
+    for s in set {
+        let (k, v) = s.split_once('=').ok_or("NAME=NUMBER")?;
+        let v: f32 = v.parse().map_err(|_| "NAME=NUMBER")?;
+        *match k {
+            "name" => &mut by.name,
+            "around" => &mut by.around,
+            "above" => &mut by.above,
+            "body" => &mut by.body,
+            "enough" => &mut by.enough,
+            "met" => &mut by.met,
+            "apt" => &mut by.apt,
+            "used" => &mut by.used,
+            "long" => &mut by.long,
+            "class" => &mut by.class,
+            "value" => &mut by.value,
+            "short" => &mut by.short,
+            _ => return Err(format!("no weight `{k}`")),
+        } = v;
+    }
+    let (mut sum, mut one, mut ten) = (0.0, 0, 0);
+    for q in &all {
+        let (found, _) = codescope::find::find(&g, q["q"].as_str().unwrap_or(""), 10, &by);
+        let at = found.iter().position(|(d, _)| Some(&*g.def(*d).name) == q["name"].as_str() && Some(g.path(d.file)) == q["file"].as_str());
+        if let Some(at) = at {
+            sum += 1.0 / (at + 1) as f64;
+            one += usize::from(at == 0);
+            ten += 1;
+        }
+    }
+    let n = all.len() as f64;
+    Ok(format!("{} mrr {:.3} first {:.1}% in ten {:.1}%\n", all.len(), sum / n, 100.0 * one as f64 / n, 100.0 * ten as f64 / n))
+}
+
 fn debug(a: &[String]) -> Result<String, String> {
     let root = a.first().ok_or("debug what?")?;
     if a.get(1).is_some_and(|w| w == "--parses") {
@@ -154,6 +228,25 @@ fn debug(a: &[String]) -> Result<String, String> {
         }
         (Some("--audit"), _) => {
             return Ok(change::audit(&p).iter().map(|l| format!("{l}\n")).collect());
+        }
+        (Some("--find"), Some(file)) => return find_debug(&p, file, &a[3..]),
+        (Some("--units"), _) => {
+            // What each C# unit is compiled with, and what is not known of that.
+            let all = p.files.iter().filter_map(|f| Some((&f.path, f.facts.nom.as_ref()?.unit.as_ref()?)));
+            let line = |(path, u): (&String, &codescope::nom::Unit)| {
+                format!(
+                    "{path} known={} old={} loose={} libs={} blind={} sees: {} lost: {} adds: {}\n",
+                    u.known,
+                    u.old,
+                    u.loose,
+                    u.libs.len(),
+                    u.blind,
+                    u.sees.as_ref().map_or("?".into(), |s| s.join(" ")),
+                    u.lost.join(" "),
+                    u.adds.join(" ")
+                )
+            };
+            return Ok(all.map(line).collect());
         }
         (Some("--known"), _) => {
             let all = codescope::rust::link::known(&p.files, p.own);

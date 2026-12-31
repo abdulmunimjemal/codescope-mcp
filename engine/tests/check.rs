@@ -1374,6 +1374,300 @@ fn the_hook_knows_what_was_broken_before() {
     let _ = std::fs::remove_file(std::env::temp_dir().join(format!("codescope-{session}.json")));
 }
 
+/// One session of an agent, as Claude Code tells the hook of it.
+struct Talk<'r>(&'r Repo, String);
+
+impl Drop for Talk<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(std::env::temp_dir().join(format!("codescope-{}.json", self.1)));
+    }
+}
+
+impl Talk<'_> {
+    fn new<'r>(r: &'r Repo, name: &str) -> Talk<'r> {
+        Talk(r, format!("{name}-{}", std::process::id()))
+    }
+
+    fn say(&self, mut v: serde_json::Value) -> Option<String> {
+        v["session_id"] = self.1.as_str().into();
+        v["cwd"] = self.0.0.to_str().unwrap().into();
+        hook::run(&v.to_string())
+    }
+
+    fn start(&self, source: &str) {
+        assert_eq!(self.say(serde_json::json!({ "hook_event_name": "SessionStart", "source": source })), None);
+    }
+
+    fn prompt(&self) {
+        assert_eq!(self.say(serde_json::json!({ "hook_event_name": "UserPromptSubmit", "prompt": "go on" })), None);
+    }
+
+    fn shell(&self) -> Option<String> {
+        self.say(serde_json::json!({ "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": { "command": "sed" }, "tool_response": { "stdout": "" } }))
+    }
+
+    fn edited(&self, file: &str) -> Option<String> {
+        let input = serde_json::json!({ "file_path": self.0.0.join(file) });
+        self.say(serde_json::json!({ "hook_event_name": "PostToolUse", "tool_name": "Edit", "tool_input": input }))
+    }
+
+    fn stop(&self) -> Option<String> {
+        self.say(serde_json::json!({ "hook_event_name": "Stop", "stop_hook_active": false, "background_tasks": [] }))
+    }
+}
+
+#[test]
+fn the_hook_sees_what_a_command_broke() {
+    let r = Repo::new();
+    let t = Talk::new(&r, "shell");
+    t.start("startup");
+    assert_eq!(t.shell(), None);
+    r.edit("src/store.ts", "save(id", "store(id");
+    let said = t.shell().unwrap();
+    assert!(said.contains("src/app.ts:4") && said.contains("after this command"), "{said}");
+    assert_eq!(t.shell(), None, "already said");
+    assert!(t.stop().unwrap().contains("\"block\""));
+    r.undo();
+    assert_eq!(t.stop(), None);
+    // A command that failed, one that ran in the background, and one that also made a commit.
+    r.edit("src/store.ts", "save(id", "store(id");
+    let failed = serde_json::json!({ "hook_event_name": "PostToolUseFailure", "tool_name": "Bash", "tool_input": { "command": "x" }, "error": "Exit code 1" });
+    assert!(t.say(failed).unwrap().contains("\"PostToolUseFailure\""));
+    r.undo();
+    r.edit("src/store.ts", "save(id", "store(id");
+    assert!(t.stop().unwrap().contains("src/app.ts:4"));
+    r.commit();
+    assert!(t.stop().unwrap().contains("src/app.ts:4"), "a commit mends nothing");
+    // What it was asked after that starts from what is there.
+    t.prompt();
+    assert_eq!(t.stop(), None);
+}
+
+#[test]
+fn the_hook_blames_nobody_for_what_others_broke() {
+    let r = Repo::new();
+    let t = Talk::new(&r, "resume");
+    t.start("startup");
+    r.edit("src/store.ts", "save(id", "store(id");
+    t.start("resume");
+    r.edit("src/index.ts", "export * from './store'\n", "export * from './store'\nexport const more = 1\n");
+    assert_eq!(t.edited("src/index.ts"), None);
+    assert_eq!(t.stop(), None);
+    // Its own stays its own when the session goes on, and so does the user's.
+    r.edit("src/app.ts", "helper(3)", "helperr(3)");
+    assert!(t.edited("src/app.ts").unwrap().contains("helperr"));
+    t.start("resume");
+    let said = t.stop().unwrap();
+    assert!(said.contains("helperr") && !said.contains("store.save"), "{said}");
+    r.undo();
+    t.prompt();
+    // By hand between two turns, of which the second does nothing.
+    r.edit("src/store.ts", "save(id", "store(id");
+    t.prompt();
+    assert_eq!(t.stop(), None);
+    // While the conversation is made shorter the work goes on.
+    r.undo();
+    t.prompt();
+    r.edit("src/store.ts", "save(id", "store(id");
+    t.start("compact");
+    assert!(t.stop().is_some());
+}
+
+#[test]
+fn a_hook_put_in_during_the_work_starts_from_what_is_there() {
+    let r = Repo::new();
+    r.edit("src/store.ts", "save(id", "store(id");
+    r.edit("src/index.ts", "export * from './store'\n", "export * from './store'\nexport const more = 1\n");
+    let t = Talk::new(&r, "late");
+    assert_eq!(t.edited("src/index.ts"), None, "somebody else's");
+    assert_eq!(t.stop(), None);
+    let own = Talk::new(&r, "own");
+    assert!(own.edited("src/store.ts").unwrap().contains("src/app.ts:4"), "the edited file did it");
+    let shell = Talk::new(&r, "late-shell");
+    assert_eq!(shell.shell(), None);
+    // Claude Code may say which files a command changed.
+    let told = Talk::new(&r, "told");
+    let diff = serde_json::json!({ "bashEditDiff": { "changedFiles": [r.0.join("src/store.ts")] } });
+    let v = serde_json::json!({ "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": { "command": "x" }, "tool_response": diff });
+    assert!(told.say(v).is_some());
+}
+
+#[test]
+fn the_hook_waits_for_agents_still_at_work() {
+    let r = Repo::new();
+    let t = Talk::new(&r, "busy");
+    t.start("startup");
+    r.edit("src/store.ts", "save(id", "store(id");
+    let stop = |kind: &str| {
+        let tasks = serde_json::json!([{ "id": "1", "type": kind, "status": "running" }]);
+        t.say(serde_json::json!({ "hook_event_name": "Stop", "background_tasks": tasks }))
+    };
+    assert_eq!(stop("subagent"), None);
+    assert!(stop("shell").is_some(), "a server may run for ever");
+}
+
+#[test]
+fn a_file_that_was_not_read_is_named() {
+    let big = format!("export function f() {{ return 1 }}\n//{}\n", "x".repeat(2_100_000));
+    let r =
+        Repo::with(&[("big.ts", &big), ("b.ts", "import { f } from './big'\nexport const x = f()\n"), ("dist/out.js", "exports.a = 1\n")]);
+    r.edit("big.ts", "function f", "function g");
+    let t = r.check();
+    assert!(t.lines().next().unwrap().contains("NOT READ, though changed: big.ts (over 2 MB)"), "{t}");
+    assert!(!t.contains("Nothing changed") && !t.contains("Nothing broken"), "{t}");
+    r.edit("dist/out.js", "a = 1", "b = 1");
+    assert!(r.check().contains("dist/out.js (in a folder for built or installed code)"), "{}", r.check());
+}
+
+#[test]
+fn a_staged_version_that_differs_is_named() {
+    let r = Repo::new();
+    r.edit("src/store.ts", "save(id", "store(id");
+    r.git(&["add", "."]);
+    r.edit("src/store.ts", "store(id", "save(id");
+    let t = r.check();
+    assert!(t.contains("Staged with other contents than on disk: src/store.ts"), "{t}");
+}
+
+#[test]
+fn certain_things_are_not_doubted_and_the_program_comes_before_its_tests() {
+    let r = Repo::new();
+    r.write(
+        "atest/early.test.ts",
+        "import { test } from 'vitest'\nimport { helper } from '../src/store'\ntest('x', () => { helper(1) })\n",
+    );
+    r.commit();
+    r.edit("src/store.ts", "function helper", "function helped");
+    r.edit("src/store.ts", "helper(this", "helped(this");
+    let t = section(&r.check(), "BROKEN");
+    assert!(t.find("src/app.ts").unwrap() < t.find("atest/early").unwrap(), "{t}");
+
+    let r = Repo::with(&[
+        ("a.py", "class A:\n    def save(self):\n        return 1\n"),
+        ("b.py", "from a import A\n\ndef both(x):\n    return A().save() + x.save()\n\ndef one(x):\n    return x.save()\n"),
+    ]);
+    r.edit("a.py", "def save", "def store");
+    let t = r.check();
+    assert!(section(&t, "BROKEN").contains("b.py:4"), "{t}");
+    let open = section(&t, "NEEDS A LOOK");
+    assert!(open.contains("b.py:7") && !open.contains("b.py:4"), "{t}");
+}
+
+#[test]
+fn the_likeliest_tests_are_few_and_come_with_a_command() {
+    let mut files: Vec<(String, String)> = vec![
+        ("package.json".into(), r#"{ "devDependencies": { "vitest": "1" } }"#.into()),
+        (
+            "src/core.ts".into(),
+            "export function parseUrl(a: string) { return a }\nexport function other(a: string) { return parseUrl(a) }\n".into(),
+        ),
+        (
+            "test/zz-parse-url.test.ts".into(),
+            "import { test } from 'vitest'\nimport { other } from '../src/core'\ntest('one', () => { other('a') })\n".into(),
+        ),
+    ];
+    for i in 0..20 {
+        let t =
+            format!("import {{ test }} from 'vitest'\nimport {{ parseUrl }} from '../src/core'\ntest('t{i}', () => {{ parseUrl('a') }})\n");
+        files.push((format!("test/a{i}.test.ts"), t));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    let r = Repo::with(&files);
+    r.edit("src/core.ts", "{ return a }", "{ return a + a }");
+    let t = section(&r.check(), "TESTS TO RUN: 21 files");
+    let lines: Vec<&str> = t.lines().collect();
+    assert!(lines[1].contains("zz-parse-url"), "named after what changed\n{t}");
+    assert!(lines[9].starts_with("  and 13 more"), "{t}");
+    assert!(
+        lines.last().unwrap().starts_with("  npx vitest run test/zz-parse-url.test.ts test/a")
+            && lines.last().unwrap().matches(".test.ts").count() == 8,
+        "{t}"
+    );
+}
+
+#[test]
+fn a_python_project_without_pytest_gets_unittest() {
+    let r = Repo::with(&[
+        ("lib.py", "def go():\n    return 1\n"),
+        ("tests/test_lib.py", "import unittest\nfrom lib import go\n\nclass T(unittest.TestCase):\n    def test_go(self):\n        go()\n"),
+    ]);
+    r.edit("lib.py", "return 1", "return 2");
+    assert!(r.check().contains("python -m unittest tests/test_lib.py"), "{}", r.check());
+    r.write("requirements-dev.txt", "pytest\n");
+    assert!(r.check().contains("python -m pytest tests/test_lib.py"), "{}", r.check());
+}
+
+/// Many keep their home folder in git and ignore everything in it.
+#[test]
+fn ignore_rules_above_the_repository_do_not_count() {
+    let r = Repo::new();
+    r.write(".gitignore", "*\n");
+    let inner = Repo(r.0.join("inner"));
+    inner.write("a.ts", "export const a = 1\n");
+    inner.git(&["init", "-q"]);
+    assert_eq!(project::load(&inner.0, None).own().len(), 1);
+}
+
+#[test]
+fn names_mean_what_people_mean() {
+    let r = Repo::with(&[
+        (
+            "J.java",
+            "class Service {\n  Service() {}\n  Service(int a) {}\n  Service(int a, int b) {}\n  Service(int a, int b, int c) {}\n  Service(long a, int b, int c, int d) {}\n}\nclass U {\n  Object o = new Service(1);\n}\n",
+        ),
+        ("lib.py", "def go():\n    return 1\n"),
+        ("test_lib.py", "from lib import go\n\ndef test_goes():\n    go()\n"),
+        ("res.js", "var res = module.exports = {}\nres.sendIt = function sendIt() {\n  return 1\n}\n"),
+        ("sub/in.ts", "export const one = 1\n"),
+    ]);
+    let p = project::load(&r.0, None);
+    let uses = |n: &str| answer::uses_of(&p, n, false);
+    assert!(uses("Service").starts_with("J.java:1 Service (class): 1 use"), "{}", uses("Service"));
+    assert!(uses("go").contains("go()  in test_goes"), "{}", uses("go"));
+    assert!(uses("sendIt").contains(": 0 uses"), "{}", uses("sendIt"));
+    assert!(answer::is_missing(&uses("nothing_of_that_name")) && !answer::is_missing(&uses("go")));
+    let here = |w: &str| project::from_here(&r.0, &r.0.join("sub"), w);
+    assert_eq!(here("../lib.py:go"), "lib.py:go");
+    assert_eq!(here("in.ts:1,go"), "sub/in.ts:1,go");
+    assert_eq!(here("lib.py Service.x"), "lib.py Service.x");
+}
+
+#[test]
+fn a_base_that_is_not_there_says_how_to_get_it() {
+    let r = Repo::new();
+    r.git(&["checkout", "-qb", "feat"]);
+    r.edit("src/store.ts", "n * 2", "n * 3");
+    r.commit();
+    // The full path as Windows says it is nothing git can clone from or to.
+    let plain = |p: PathBuf| p.to_str().unwrap().trim_start_matches(r"\\?\").replace('\\', "/");
+    let to = PathBuf::from(plain(r.0.join("shallow")));
+    let from = format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, plain(r.0.clone()));
+    r.git(&["clone", "-q", "--depth", "1", "--branch", "feat", &from, to.to_str().unwrap()]);
+    let r2 = Repo(to.clone());
+    let why = change::check(&to, Some("origin/main"), None).err().unwrap();
+    assert!(why.contains("fetch-depth: 0") && why.contains("git fetch --unshallow"), "{why}");
+    // Its tip alone would show the work of others as undone.
+    r2.git(&["fetch", "-q", "--depth", "1", "origin", "+main:refs/remotes/origin/main"]);
+    assert!(change::check(&to, Some("origin/main"), None).is_err());
+    r2.git(&["fetch", "-q", "--unshallow", "origin", "+refs/heads/main:refs/remotes/origin/main"]);
+    assert!(answer::check(&change::check(&to, Some("origin/main"), None).unwrap(), false).contains("helper"));
+    // A merge names what it merged, as in what GitHub makes of a pull request.
+    r.git(&["checkout", "-q", "main"]);
+    r.write("later.ts", "export const later = 1\n");
+    r.commit();
+    r.git(&["checkout", "-qb", "pr"]);
+    r.git(&["merge", "-q", "--no-ff", "-m", "m", "feat"]);
+    let pr = Repo(PathBuf::from(plain(r.0.join("pr"))));
+    r.git(&["clone", "-q", "--depth", "1", "--branch", "pr", &from, pr.0.to_str().unwrap()]);
+    pr.git(&["fetch", "-q", "--depth", "1", "origin", "+main:refs/remotes/origin/main"]);
+    let t = answer::check(&change::check(&pr.0, Some("origin/main"), None).unwrap(), false);
+    assert!(t.contains("helper") && !t.contains("later"), "{t}");
+    let empty = Repo(std::env::temp_dir().join(format!("codescope-empty-{}", std::process::id())));
+    std::fs::create_dir_all(&empty.0).unwrap();
+    empty.git(&["init", "-q"]);
+    assert!(change::check(&empty.0, None, None).err().unwrap().contains("no commit here yet"));
+}
+
 const PARTS: &[(&str, &str)] = &[
     ("package.json", r#"{ "devDependencies": { "vitest": "1", "vue": "3" } }"#),
     ("src/format.ts", "export function money(n: number, unit: string) {\n  return unit + n\n}\nexport function unused() {}\n"),
@@ -1747,6 +2041,45 @@ fn java_contracts() {
 }
 
 #[test]
+fn java_functions_for_an_interface_of_two() {
+    let r = Repo::with(JAVA);
+    let use_ = "package shop;\n\nclass Uses {\n  interface Rate {\n    int of(int n);\n  }\n\n  interface Half extends Rate {\n    default int of(int n) {\n      return n / 2;\n    }\n\n    int less();\n  }\n\n  static int twice(int n) {\n    return n * 2;\n  }\n\n  static int with(Rate r) {\n    return r.of(1);\n  }\n\n  int all(int a, int b) {\n    Rate one = n -> n;\n    Rate two = Uses::twice;\n    Half three = () -> 1;\n    int total = with(n -> 3);\n    return total + one.of(a) + two.of(3) +\n        three.less() + b;\n  }\n}\n";
+    r.write("core/src/main/java/shop/Uses.java", use_);
+    r.commit();
+    let mut after = |from: &str, to: &str| {
+        assert!(use_.contains(from));
+        r.write("core/src/main/java/shop/Uses.java", &use_.replace(from, to));
+        r.check()
+    };
+    let t = after("    int of(int n);\n", "    int of(int n);    int to(int n);\n");
+    let said = section(&t, "MISSING A MEMBER");
+    assert!([25, 26, 27, 28].iter().all(|l| said.contains(&format!("Uses.java:{l}:"))), "{t}");
+    // One with a body asks nothing of anybody, nor does one that every object has.
+    let t = after("    int of(int n);\n", "    int of(int n);    default int to(int n) { return n; }    String toString();\n");
+    assert!(!t.contains("MISSING") && !t.contains("FIT"), "{t}");
+    // What a local or a parameter was is missed where it was used.
+    let t = after("int total = with", "int sum = with");
+    assert!(section(&t, "UNDECLARED").contains("Uses.java:29:"), "{t}");
+    let t = after("int all(int a, int b)", "int all(int a)");
+    assert!(section(&t, "UNDECLARED").contains("Uses.java:30:"), "{t}");
+}
+
+/// A class that says nothing of what it is based on passes nothing to it.
+#[test]
+fn java_what_a_base_class_takes() {
+    let r = Repo::with(JAVA);
+    let text = "package shop;\n\nclass Base {\n  Base() {}\n\n  static class Low extends Base {}\n\n  static class Mid extends Base {\n    Mid(int a) {\n      a++;\n    }\n\n    Mid() {\n      this(1);\n    }\n\n    Mid(String s) {\n      var n = s.length();\n      super(n);\n    }\n  }\n\n  static class Lower extends Low {}\n}\n";
+    r.write("core/src/main/java/shop/Base.java", text);
+    r.commit();
+    r.write("core/src/main/java/shop/Base.java", &text.replace("  Base() {}", "  Base(int n) {}"));
+    let t = r.check();
+    let said = section(&t, "CALLS THAT DO NOT FIT");
+    assert!(["2 places", "Base.java:6:", "Base.java:9:", "`super()` is implied"].iter().all(|w| said.contains(w)), "{t}");
+    r.write("core/src/main/java/shop/Base.java", &text.replace("  Base() {}", "  Base() {}\n\n  Base(int n) {}"));
+    assert!(!r.check().contains("FIT"));
+}
+
+#[test]
 fn java_functions_that_never_end() {
     let text = "package shop;\n\nimport java.util.function.Supplier;\n\nclass Tries {\n  static int of(Supplier<Integer> s) {\n    return 1;\n  }\n\n  static int of(Runnable a, int b) {\n    return 2;\n  }\n\n  int run(int i) {\n    return of(() -> {\n      switch (i) {\n        case 0:\n          throw new IllegalStateException();\n        default:\n          throw new IllegalArgumentException();\n      }\n    });\n  }\n}\n";
     let r = Repo::with(JAVA);
@@ -1925,4 +2258,463 @@ fn typescript_knows_what_a_check_found() {
     }
     assert!(!t.contains("a.ts:11:"), "{t}");
     assert!(section(&t, "MISSING A MEMBER").contains("a.ts:4"), "{t}");
+}
+
+/// One of several shapes, told apart by a field: what is true on each path is known, and where it is not nothing is said.
+#[test]
+fn typescript_tells_the_shapes_of_a_union_apart() {
+    let types = "export type A = { kind: 'a'; a: number; both: number }\nexport type B = { kind: 'b'; b: number; both: number }\nexport type C = { kind: 'c'; c: number }\nexport type U = A | B | C\nexport type R = { ok: true; value: number } | { ok: false; error: string }\nexport declare function isA(u: U): u is A\nexport declare function fail(m: string): never\n";
+    let uses = "import { U, R, isA, fail } from './types'\nexport function f1(u: U) { if (u.kind === 'a') {\n  return u.a }\n  return 0 }\nexport function f2(u: U) { if (u.kind !== 'a') return 0\n  return u.a }\nexport function f3(u: U) { switch (u.kind) {\n  case 'a': return u.a\n  case 'b': return u.b\n  default: return u.c } }\nexport function f4(u: U) { if (isA(u))\n  return u.a\n  return 0 }\nexport function f5(u: U) { if (u.kind !== 'a') fail('no')\n  return u.a }\nexport function f6(u: U) { return u.kind === 'a'\n  ? u.a : 0 }\nexport function f7(us: U[]) { return us.filter(u => u.kind === 'b')\n  .map(u => u.b) }\nexport function f8(r: R) { if (!r.ok) return r.error\n  return r.value }\nexport function f9(u: U) { const is = u.kind === 'a'\n  return is ? u.a : 0 }\n";
+    let r = Repo::with(&[("tsconfig.json", "{\"compilerOptions\":{\"strict\":true}}"), ("types.ts", types), ("uses.ts", uses)]);
+    let sure = |t: &str| -> Vec<u32> {
+        let s = section(t, "BROKEN");
+        (1..=30).filter(|n| s.contains(&format!("uses.ts:{n}:"))).collect()
+    };
+    r.edit("types.ts", " a: number;", "");
+    let t = r.check();
+    assert_eq!(sure(&t), [3, 6, 8, 12, 15, 17, 23], "{t}");
+    r.undo();
+    r.edit("types.ts", " b: number;", "");
+    let t = r.check();
+    assert_eq!(sure(&t), [9, 19], "{t}");
+    r.undo();
+    r.edit("types.ts", " value: number ", " ");
+    let t = r.check();
+    assert_eq!(sure(&t), [21], "{t}");
+}
+
+/// What a class is made with decides its type, also when the class says it by default or gets it from above.
+#[test]
+fn typescript_classes_made_without_saying_their_type() {
+    let r = Repo::with(&[
+        ("tsconfig.json", "{\"compilerOptions\":{\"strict\":true}}"),
+        (
+            "lib.ts",
+            "export interface Item { name: string; size: number }\nexport class Queue<T = Item> {\n  all: T[] = []\n  constructor(readonly limit = 10) {}\n  first(): T { return this.all[0] }\n}\nexport class Named extends Queue {}\nexport interface Options { retry?: number; wait?: number }\nexport function open(o: Options) { return o }\n",
+        ),
+        (
+            "use.ts",
+            "import { Named, Queue, open } from './lib'\nconst q = new Queue()\nexport const a = q.first().size\nexport const b = new Named().first().size\nexport const c = open({ retry: 1 })\n",
+        ),
+    ]);
+    r.edit("lib.ts", "; size: number", "");
+    r.edit("lib.ts", "retry?: number; ", "");
+    let t = r.check();
+    for at in ["use.ts:3", "use.ts:4", "use.ts:5"] {
+        assert!(t.contains(&format!("{at}:")), "{at}: {t}");
+    }
+}
+
+/// A line whose error is expected stays one, whatever the error is.
+#[test]
+fn typescript_errors_that_are_expected() {
+    let r = Repo::with(&[
+        ("tsconfig.json", "{\"compilerOptions\":{\"strict\":true}}"),
+        ("lib.ts", "export function make(n: number) { return n }\n"),
+        (
+            "use.ts",
+            "import { make } from './lib'\n// @ts-expect-error only numbers\n// prettier-ignore\nexport const a = make('x')\nexport const b = make(1)\n",
+        ),
+    ]);
+    r.edit("use.ts", "import { make } from './lib'\n", "import './lib'\n");
+    let t = r.check();
+    assert!(t.contains("use.ts:5:") && !t.contains("use.ts:4:"), "{t}");
+}
+
+/// Plain JavaScript: a name or a member counts as missing when nothing in the project makes it.
+#[test]
+fn javascript_names_and_members_nothing_makes() {
+    let r = Repo::with(&[
+        ("package.json", "{}"),
+        (
+            "cart.js",
+            "class Cart {\n  constructor() { this.rows = [] }\n  total() { return this.rows.length }\n}\nfunction sum(a) { return a }\nmodule.exports = { Cart, sum }\n",
+        ),
+        ("late.js", "const { Cart } = require('./cart')\nCart.prototype.late = function () { return 1 }\nglobal.helper = () => 1\n"),
+        (
+            "use.js",
+            "const { Cart, sum } = require('./cart')\nmodule.exports = (x) => {\n  const c = new Cart()\n  x.total()\n  return sum(c.total())\n}\n",
+        ),
+    ]);
+    r.edit(
+        "use.js",
+        "return sum(c.total())",
+        "c.late()\n  helper()\n  if (typeof extra === 'function') extra()\n  c.grandTotal()\n  summ(1)\n  return sum(c.total())",
+    );
+    let t = r.check();
+    assert!(section(&t, "NO SUCH MEMBER").contains("use.js:8:") && section(&t, "UNDECLARED").contains("use.js:9:"), "{t}");
+    assert!(["use.js:5:", "use.js:6:", "use.js:7:"].iter().all(|l| !t.contains(l)), "{t}");
+    r.undo();
+    r.edit("cart.js", "  total()", "  sumUp()");
+    let t = r.check();
+    assert!(section(&t, "NEEDS A LOOK").contains("`.total`, which was Cart.total"), "{t}");
+    assert!(section(&t, "BROKEN").contains("use.js:5:"), "{t}");
+}
+
+/// CommonJS: what a module gives, said in each of the usual ways, and the types comments say.
+#[test]
+fn javascript_modules_and_comments() {
+    let r = Repo::with(&[
+        ("package.json", "{}"),
+        ("list.js", "function load() {}\nfunction save() {}\nmodule.exports = { load, save }\n"),
+        ("make.js", "exports = module.exports = make\nfunction make() {}\nexports.json = () => 1\n"),
+        ("util.cjs", "exports.clean = (s) => s\n"),
+        ("only.mjs", "export function only() {}\n"),
+        ("cart.js", "/** One. */\nclass Cart {\n  total() { return 1 }\n}\nmodule.exports = { Cart }\n"),
+        ("a.js", "const { load, save } = require('./list')\nconst make = require('./make')\nload(save)\nmake.json()\n"),
+        ("b.mjs", "import util from './util.cjs'\nimport { only } from './only.mjs'\nonly(util.clean('x'))\n"),
+        (
+            "c.js",
+            "const { Cart } = require('./cart')\n/**\n * @param {Cart} cart\n * @param {?Cart[]} [more]\n */\nmodule.exports = function (cart, more) {\n  cart.total()\n  return more.map((c) => c.total())\n}\nclass Box {\n  constructor() {\n    /** @type {Cart} */\n    this.cart = null\n  }\n  get() { return this.cart.total() }\n}\nnew Box().get()\n",
+        ),
+    ]);
+    let after = |path: &str, from: &str, to: &str, lines: &[&str]| {
+        r.edit(path, from, to);
+        let t = r.check();
+        let s = section(&t, "BROKEN");
+        assert!(lines.iter().all(|l| s.contains(l)), "{path}: {t}");
+        r.undo();
+    };
+    after("list.js", "{ load, save }", "{ load, store: save }", &["a.js:1:"]);
+    after("make.js", "exports.json", "exports.text", &["a.js:4:"]);
+    after("util.cjs", "exports.clean", "exports.wash", &["b.mjs:3:"]);
+    after("only.mjs", "export function", "function", &["b.mjs:2:"]);
+    after("cart.js", "total()", "sum()", &["c.js:7:", "c.js:8:", "c.js:15:"]);
+}
+
+/// Members that TypeScript keeps from others, and classes that must have what they are based on asks for.
+#[test]
+fn typescript_private_abstract_and_too_early() {
+    let r = Repo::with(&[
+        (
+            "a.ts",
+            "export abstract class Store { abstract get(): number; close() {} }\n\
+             export abstract class Mid extends Store { more() {} }\n\
+             export class Disk extends Store { get() { return 1 } }\n\
+             export class Deep extends Mid { get() { return 1 } }\n\
+             export class S { get() { return 1 } static of() { return new S() } both(o: S) { return o.get() } }\n\
+             export class Sub extends S { x() { return this.get() } }\n\
+             export function makeId(s: string) { return s }\n",
+        ),
+        (
+            "b.ts",
+            "import { S, makeId } from './a'\nnew S().get()\nnew S()[\"get\"]()\nconst { get } = new S()\nexport function f() { const id = makeId('a'); return id }\n",
+        ),
+    ]);
+    let lines = |t: &str, title: &str| -> Vec<String> {
+        let s = section(t, title);
+        s.lines().filter_map(|l| l.trim().split_once(": ")).filter(|(at, _)| at.contains(".ts:")).map(|(at, _)| at.to_string()).collect()
+    };
+    let after = |from: &str, to: &str, title: &str, want: &[&str]| {
+        r.edit("a.ts", from, to);
+        let t = r.check();
+        assert_eq!(lines(&t, title), want, "{t}");
+        r.undo();
+    };
+    after("abstract get(): number;", "abstract get(): number; abstract put(): void;", "MISSING A MEMBER", &["a.ts:3", "a.ts:4"]);
+    after("class S { get()", "class S { private get()", "NOT ALLOWED HERE", &["a.ts:6", "b.ts:2", "b.ts:4"]);
+    after("class S { get()", "class S { protected get()", "NOT ALLOWED HERE", &["b.ts:2", "b.ts:4"]);
+    after("class S { get()", "class S { private constructor() {} get()", "NOT ALLOWED HERE", &["b.ts:2", "b.ts:3", "b.ts:4"]);
+    after("class S {", "abstract class S {", "NOT ALLOWED HERE", &["a.ts:5", "b.ts:2", "b.ts:3", "b.ts:4"]);
+    r.edit("a.ts", "makeId", "id");
+    r.edit("b.ts", "import { S, makeId }", "import { S, id }");
+    r.edit("b.ts", "= makeId(", "= id(");
+    let t = r.check();
+    assert_eq!(lines(&t, "USED TOO EARLY"), ["b.ts:5"], "{t}");
+}
+
+/// Go: a call that passes too few is one line, not two.
+#[test]
+fn go_says_each_call_once() {
+    let r = Repo::with(&[
+        ("go.mod", "module x\n\ngo 1.22\n"),
+        ("m/a.go", "package m\n\nfunc Throttle(n int) int { return n }\n\nfunc With() int { return Throttle(1) }\n"),
+        ("b.go", "package main\n\nimport \"x/m\"\n\nfunc main() { m.Throttle(2) }\n"),
+    ]);
+    r.edit("m/a.go", "n int)", "k int, n int)");
+    let t = r.check();
+    assert!(t.contains("CALLS THAT DO NOT FIT: 2 places"), "{t}");
+}
+
+/// tRPC, Zustand and the like: a library gives back what it was handed, under the same names.
+#[test]
+fn keys_handed_to_a_library() {
+    let r = Repo::with(&[
+        ("package.json", "{\"dependencies\":{\"@trpc/server\":\"11\",\"@trpc/react-query\":\"11\"}}"),
+        (
+            "server/trpc.ts",
+            "import { initTRPC } from '@trpc/server'\nconst t = initTRPC.create()\nexport const router = t.router\nexport const open = t.procedure\n",
+        ),
+        (
+            "server/user.ts",
+            "import { router, open } from './trpc'\nexport const userRouter = router({\n  byId: open.query(() => ({ id: 1 })),\n  list: open.query(() => []),\n})\n",
+        ),
+        (
+            "server/app.ts",
+            "import { router } from './trpc'\nimport { userRouter } from './user'\nexport const appRouter = router({ user: userRouter })\nexport type AppRouter = typeof appRouter\n",
+        ),
+        (
+            "api.ts",
+            "import { createTRPCReact } from '@trpc/react-query'\nimport type { AppRouter } from './server/app'\nexport const trpc = createTRPCReact<AppRouter>()\n",
+        ),
+        (
+            "page.ts",
+            "import { trpc } from './api'\nexport const q = trpc.user.byId.useQuery()\nexport const l = trpc.user.list.useQuery()\n",
+        ),
+    ]);
+    r.edit("server/user.ts", "byId:", "find:");
+    let t = r.check();
+    let s = section(&t, "NEEDS A LOOK");
+    assert!(s.contains("byId of userRouter") && s.contains("page.ts:2") && !s.contains("page.ts:3"), "{t}");
+    r.undo();
+    r.edit("server/app.ts", "user: userRouter", "people: userRouter");
+    let t = r.check();
+    assert!(section(&t, "NEEDS A LOOK").contains("page.ts:2, page.ts:3"), "{t}");
+    // One that is added takes nothing away.
+    r.undo();
+    r.edit("server/user.ts", "  list:", "  all: open.query(() => []),\n  list:");
+    assert!(!r.check().contains("NEEDS A LOOK"));
+}
+
+const SHOP: &[(&str, &str)] = &[
+    ("manage.py", "import django\n"),
+    ("shop/__init__.py", ""),
+    (
+        "shop/models.py",
+        "from django.db import models\n\nclass Check(models.Model):\n    n_pings = models.IntegerField(default=0)\n    desc = models.TextField()\n\n    def get_status(self):\n        return self.desc\n\n    @property\n    def icon_path(self):\n        return 1\n\n    def ping(self):\n        self.n_pings = 1\n",
+    ),
+    (
+        "shop/views.py",
+        "from django.shortcuts import get_object_or_404\nfrom shop.models import Check\n\ndef a():\n    for c in Check.objects.filter(desc='x'):\n        print(c.get_status())\n\ndef b(code):\n    return get_object_or_404(Check, code=code).get_status()\n\ndef c():\n    return Check.objects.first().n_pings + Check.objects.filter(n_pings__gt=1).count()\n\ndef d(check):\n    check.n_pings = 2\n    return Check(desc='y')\n",
+    ),
+    ("shop/templates/a.html", "<p>icon_path</p>\n{% if ch.icon_path %}\n{{ ch.icon_path|safe }}\n{% endif %}\n{% url 'x.icon_path' %}\n"),
+    (
+        "shop/tests/test_views.py",
+        "from django.test import TestCase\nfrom shop.views import a\n\nclass ViewTest(TestCase):\n    def test_a(self):\n        a()\n    def test_b(self):\n        pass\n",
+    ),
+];
+
+#[test]
+fn django_objects_of_a_query() {
+    let r = Repo::with(SHOP);
+    r.edit("shop/models.py", "def get_status", "def status_now");
+    let t = r.check();
+    let b = section(&t, "BROKEN");
+    assert!(b.contains("BROKEN: 2 places") && b.contains("shop/views.py:6:") && b.contains("shop/views.py:9:"), "{t}");
+    assert!(t.contains("  python manage.py test shop.tests.test_views.ViewTest.test_a\n"), "{t}");
+    r.undo();
+    // Fields a query or the class is asked for by name.
+    r.edit("shop/models.py", "    desc = models", "    text = models");
+    let b = section(&r.check(), "BROKEN");
+    assert!(b.contains("BROKEN: 3 places") && b.contains("views.py:5:") && b.contains("views.py:16:") && b.contains("models.py:8:"), "{b}");
+    r.undo();
+    r.write("requirements-dev.txt", "pytest-django\n");
+    r.commit();
+    r.edit("shop/models.py", "def get_status", "def status_now");
+    assert!(r.check().contains("  python -m pytest shop/tests/test_views.py::ViewTest::test_a\n"), "{}", r.check());
+}
+
+#[test]
+fn django_field_that_a_method_still_sets() {
+    let r = Repo::with(SHOP);
+    r.edit("shop/models.py", "    n_pings = models", "    pings = models");
+    let t = r.check();
+    let b = section(&t, "BROKEN");
+    assert!(b.contains("BROKEN: 1 place") && b.contains("shop/views.py:12:"), "{t}");
+    r.undo();
+    // Set for every object at once: nothing is lost.
+    let r = Repo::with(&[
+        (
+            "a.py",
+            "class A:\n    size = 0\n    big = 0\n    def __init__(self):\n        self.size = 1\n    def grow(self):\n        self.big = 2\n",
+        ),
+        ("b.py", "from a import A\nprint(A().size, A().big)\n"),
+    ]);
+    r.edit("a.py", "    size = 0\n", "");
+    let t = r.check();
+    quiet(&t);
+    assert!(!t.contains("CANNOT TELL") && !t.contains("NEEDS A LOOK"), "{t}");
+    r.undo();
+    r.edit("a.py", "    big = 0\n", "");
+    let t = r.check();
+    quiet(&t);
+    assert!(section(&t, "NEEDS A LOOK").contains("b.py:2:"), "{t}");
+}
+
+#[test]
+fn templates_that_say_a_lost_name() {
+    let r = Repo::with(SHOP);
+    r.edit("shop/models.py", "def icon_path", "def icon_file");
+    let t = section(&r.check(), "CANNOT TELL");
+    assert!(t.contains("may be Check.icon_path: 2 lines") && t.contains("a.html:2:") && t.contains("a.html:3:"), "{t}");
+}
+
+#[test]
+fn python_calls_through_a_base_that_lost_the_member() {
+    let r = Repo::with(&[(
+        "p.py",
+        "class Fmt:\n    def body(self): return 1\n    def head(self): return self.body()\n\nclass Json(Fmt):\n    def body(self): return 2\n\ndef run(p: Fmt):\n    return p.body()\n\nmade = Fmt()\nmade.body()\n",
+    )]);
+    r.edit("p.py", "class Fmt:\n    def body", "class Fmt:\n    def text");
+    let t = r.check();
+    let b = section(&t, "BROKEN");
+    assert!(b.contains("BROKEN: 1 place") && b.contains("p.py:12:"), "{t}");
+    let c = section(&t, "NEEDS A LOOK");
+    assert!(c.contains("p.py:3:") && c.contains("p.py:9:") && c.contains("some of those made from it"), "{t}");
+}
+
+#[test]
+fn python_class_that_lacks_what_its_base_asks_for() {
+    let r = Repo::with(&[
+        (
+            "shapes.py",
+            "from abc import ABC, abstractmethod\n\n\nclass Shape(ABC):\n    @abstractmethod\n    def area(self):\n        ...\n\n    def double(self):\n        return self.area() * 2\n\n\nclass Plain(ABC):\n    def run(self):\n        ...\n",
+        ),
+        (
+            "kinds.py",
+            "from outside import Mixin\nfrom shapes import Plain, Shape\n\n\nclass Circle(Shape):\n    def area(self):\n        return 3\n\n\nclass Square(Shape):\n    def area(self):\n        return 4\n\n\nclass Round(Shape):\n    pass\n\n\nclass Oval(Round):\n    def area(self):\n        return 5\n\n    def name(self):\n        return 'oval'\n\n\nclass Mixed(Mixin, Shape):\n    def area(self):\n        return 6\n\n\nclass Base(Plain):\n    pass\n\n\nclass Job(Plain):\n    pass\n",
+        ),
+        ("main.py", "from kinds import Circle, Job, Mixed, Oval\n\nprint(Circle().double(), Oval().double(), Mixed(), Job())\n"),
+    ]);
+    assert!(!r.check().contains("MISSING A MEMBER"));
+
+    // Python looks once: what is given to the class later does not help.
+    r.edit("kinds.py", "class Circle(Shape):\n    def area", "class Circle(Shape):\n    def size");
+    r.edit("main.py", "print(", "Circle.area = None\nprint(");
+    let b = r.check();
+    assert!(section(&b, "MISSING A MEMBER").contains("Circle has none"), "{b}");
+    r.edit("kinds.py", "def size", "def area");
+
+    r.edit("shapes.py", "    def double", "    @abstractmethod\n    def name(self):\n        ...\n\n    def double");
+    r.edit("shapes.py", "    def run", "    @abstractmethod\n    def stop(self):\n        ...\n\n    def run");
+    let a = r.check();
+    let m = section(&a, "MISSING A MEMBER");
+    // One is made, the other had all that was asked for and has no classes of its own.
+    assert!(m.contains("kinds.py:5") && m.contains("Circle has none, and is made at main.py:4"), "{a}");
+    assert!(m.contains("kinds.py:10") && m.contains("Square has none"), "{a}");
+    assert!(m.contains("Job has none, and is made at main.py:4"), "{a}");
+    r.undo();
+    // It is made to be finished elsewhere now.
+    r.edit("kinds.py", "        return 4\n", "        return 4\n\n    @abstractmethod\n    def side(self):\n        ...\n");
+    r.edit("kinds.py", "from outside", "from abc import abstractmethod\nfrom outside");
+    assert!(!r.check().contains("MISSING A MEMBER"), "{}", r.check());
+    // Others finish it, have it, get it from who knows where, or never asked to be used.
+    for other in ["Round", "Oval", "Mixed", "Base"] {
+        assert!(!m.contains(other), "{other}: {a}");
+    }
+}
+
+#[test]
+fn python_objects_that_come_from_outside() {
+    let r = Repo::with(&[
+        ("shop.py", "class Item:\n    def variant_axes(self): ...\n    def get(self): ...\n\nclass Box:\n    def get(self): ...\n"),
+        (
+            "use.py",
+            "import outside\nfrom outside import Thing\n\noutside.make('Item').variant_axes()\noutside.make('Item').get()\nThing.variant_axes()\noutside.variant_axes()\n",
+        ),
+    ]);
+    r.edit("shop.py", "    def variant_axes(self): ...\n    def get(self): ...\n", "    size = 1\n");
+    let a = r.check();
+    // Only this project had such a name. `get` is what anything may have.
+    assert!(
+        section(&a, "NEEDS A LOOK")
+            .contains("1 use of `.variant_axes`, which was Item.variant_axes, and nothing here has that name now: use.py:4"),
+        "{a}"
+    );
+    assert!(!a.contains("use.py:5") && !a.contains("BROKEN"), "{a}");
+}
+
+#[test]
+fn django_writes_some_methods_by_itself() {
+    let r = Repo::with(&[
+        (
+            "shop/models.py",
+            "from django.db import models\n\n\nclass Order(models.Model):\n    kind = models.CharField(max_length=9, choices=[('a', 'A')])\n\n    def get_kind_display(self):\n        return 'x'\n\n    def total(self):\n        return 1\n\n\ndef show(pk):\n    order = Order.objects.get(pk=pk)\n    order.get_kind_display()\n    order.total()\n",
+        ),
+        ("shop/__init__.py", ""),
+    ]);
+    r.edit("shop/models.py", "    def get_kind_display(self):\n        return 'x'\n\n    def total(self):\n        return 1\n\n", "");
+    let a = r.check();
+    let b = section(&a, "BROKEN");
+    assert!(b.contains("BROKEN: 1 place") && b.contains("order.total()"), "{a}");
+}
+
+#[test]
+fn python_mixin_beside_a_class_from_outside() {
+    let r = Repo::with(&[("checks.py", "from outside import Case\n\n\nclass Own:\n    pass\n")]);
+    let mixin = "from outside import Case\n\n\nclass Own:\n    pass\n\n\nclass Checks:\n    def look(self):\n        self.same(1, 2)\n\n\nclass Test(Checks, Case):\n    pass\n";
+    r.write("checks.py", mixin);
+    let a = r.check();
+    assert!(!a.contains("NO SUCH MEMBER"), "{a}");
+    // All of these are known.
+    r.write("checks.py", &mixin.replace("(Checks, Case)", "(Checks, Own)"));
+    assert!(section(&r.check(), "NO SUCH MEMBER").contains("checks.py:10"), "{}", r.check());
+}
+
+#[test]
+fn django_that_is_installed() {
+    let r = Repo::with(&[
+        (".gitignore", ".venv\n"),
+        (
+            "a.py",
+            "import django.core\nfrom django.db import models\n\n\nclass Order(models.Model):\n    def total(self): ...\n\n\nOrder.objects.first().total()\n",
+        ),
+    ]);
+    r.write(".venv/pyvenv.cfg", "home = /usr/bin\n");
+    for m in ["__init__", "core/__init__", "db/__init__", "db/models/__init__"] {
+        r.write(&format!(".venv/lib/python3.12/site-packages/django/{m}.py"), "");
+    }
+    r.edit("a.py", "def total", "def sum");
+    r.edit("a.py", "\nOrder.obj", "\nprint(django.db)\nOrder.obj");
+    let a = r.check();
+    assert!(section(&a, "BROKEN").contains("a.py:10") && !a.contains("NO SUCH MEMBER"), "{a}");
+}
+
+#[test]
+fn finds_a_place_by_a_question() {
+    let r = Repo::with(&[
+        (
+            "cart.ts",
+            "/** Money back for what was returned. */\nexport function refund(n: number) { return -n }\nexport class Cart { total() { return 1 } }\n",
+        ),
+        ("mail.ts", "import { refund } from './cart'\nexport function sendInvoice(to: string) { return to + refund(1) }\n"),
+        ("mail.test.ts", "import { sendInvoice } from './mail'\ntest('sends the invoice', () => { sendInvoice('a') })\n"),
+    ]);
+    let p = project::load(&r.0, None);
+    let first = |q: &str| answer::find(&p, q, false).lines().nth(1).unwrap_or("").to_string();
+    assert!(first("how are invoices sent?").contains("mail.ts:2 sendInvoice"), "{}", first("how are invoices sent?"));
+    assert!(first("where is money given back").contains("cart.ts:2 refund"));
+    assert!(first("Cart total").contains("Cart.total"));
+    assert!(answer::uses_of(&p, "Cart total", false).starts_with("cart.ts:3 Cart.total"));
+    assert!(answer::is_missing(&answer::find(&p, "kubernetes", false)));
+}
+
+#[test]
+fn show_names_calls_that_leave_the_project() {
+    let r = Repo::with(&[(
+        "app.js",
+        "const mixin = require('merge-descriptors')\nfunction make() {\n  const app = {}\n  mixin(app, {})\n  app.init()\n  return own(app)\n}\nfunction own(a) { return a }\nmodule.exports = make\n",
+    )]);
+    let t = answer::show(&project::load(&r.0, None), "make", false);
+    assert!(t.contains("not followed: mixin, app.init\n") && t.contains("Uses 1 definition"), "{t}");
+}
+
+#[test]
+fn a_call_on_one_of_two_classes_fits_both() {
+    let r = Repo::with(&[
+        ("tsconfig.json", r#"{ "compilerOptions": { "strict": true } }"#),
+        (
+            "a.ts",
+            "export class Ok { isOk() { return true } both() {} }\nexport class Err { isOk() { return false } both() {} }\nexport type Result = Ok | Err\n",
+        ),
+        ("b.ts", "import { Result, Ok } from './a'\nexport const f = (r: Result) => r.isOk()\nexport const g = (r: Result) => r.both()\n"),
+    ]);
+    r.edit("a.ts", "class Ok { isOk() {", "class Ok { isOk(strict: boolean) {");
+    let t = r.check();
+    let s = section(&t, "CALLS THAT DO NOT FIT");
+    assert!(s.contains("b.ts:2:") && !s.contains("b.ts:3:"), "{t}");
+    r.undo();
+    r.edit("a.ts", "class Ok { isOk() {", "class Ok { isOk(strict?: boolean) {");
+    let t = r.check();
+    assert!(!t.contains("DO NOT FIT"), "{t}");
 }

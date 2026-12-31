@@ -146,6 +146,23 @@ Two settings go before all that:
 - `CODESCOPE_JDK`: the folder of the JDK. Empty: use none, only a short list of common classes.
 - `CODESCOPE_JARS`: folders of jars to use instead of the ones the build files name.
 
+## What it knows of PHP
+
+Classes are found as `composer.json` says (PSR-4, PSR-0, classmap, files), read as text: no
+autoloader, script or plugin is run. Of the packages in `vendor` only what other code can see
+is read, and only of the classes your code leads to. PHP's own functions and classes come from
+a list made of the stubs in php-src.
+
+- What a comment says (`@var`, `@param`, `@return`, `@property`, `@method`, `@template`) is
+  used, and trusted less than a declared type: a member that is missing there is told under
+  "cannot tell", unless it was there before your edit.
+- `__call`, `__get`, `$object->$name`, facades and containers hide what is meant. It is silent there,
+  and lists texts such as `[$this, 'save']` as possible uses.
+- An argument too many is told where the call was right before: PHP itself passes over it.
+- When packages are not installed, a class that may be theirs is not said to be missing.
+- A function whose name stands in a text, such as a WordPress hook, is listed as a possible use.
+  Services, routes and events that a framework finds by other names are not followed.
+
 ## What it knows of Rust
 
 `Cargo.toml` (read as text) says which crates there are, what each may use and which
@@ -183,5 +200,6 @@ cargo build --release     # in engine/
 cargo test
 ```
 
-MIT. The types and names of the standard libraries come from TypeScript, typeshed
-(Apache 2.0) and Rust (MIT), see [`licenses/`](./licenses).
+MIT. The types and names of the standard libraries come from TypeScript and
+typeshed (Apache 2.0), those of PHP from php-src (PHP licence) and phpstorm-stubs
+(Apache 2.0), those of Rust from Rust (MIT), see [`licenses/`](./licenses).

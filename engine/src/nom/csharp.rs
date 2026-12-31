@@ -20,6 +20,7 @@ pub fn read(path: &str, text: &str) -> FileFacts {
     c.r.n.broken = tree.root_node().has_error();
     c.file(tree.root_node(), text.lines().any(|l| l.starts_with("#:")));
     c.r.n.aims.sort_unstable_by_key(|a| a.0);
+    c.r.n.values.sort_unstable();
     c.r.done()
 }
 
@@ -129,13 +130,18 @@ fn holds(cond: &str) -> bool {
     any(&mut At(parts, 0))
 }
 
+/// What follows the `#` that a line starts with.
+fn hash(l: &str) -> Option<&str> {
+    l.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}').strip_prefix('#')
+}
+
 /// The lines around which an `#if` asks for something only the project can say.
 fn dim(text: &str) -> Vec<(u32, u32, Name, bool)> {
     const PLAIN: [&str; 8] = ["NET", "DEBUG", "TRACE", "RELEASE", "true", "false", "__", "WINDOWS"];
     let (mut out, mut around): (Vec<(u32, u32, Name, bool)>, Vec<Vec<usize>>) = Default::default();
     let mut here: Vec<&str> = vec![];
-    for (i, l) in text.lines().enumerate().filter(|l| l.1.trim_start().starts_with('#')) {
-        let rest = l.trim_start()[1..].trim();
+    for (i, l) in text.lines().enumerate().filter_map(|(i, l)| Some((i, hash(l)?))) {
+        let rest = l.trim();
         let (w, cond) = rest.split_at(rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len()));
         match w {
             "define" => here.push(cond.trim()),
@@ -168,7 +174,7 @@ fn shown(text: &str) -> Cow<'_, str> {
 }
 
 fn branches(text: &str) -> Cow<'_, str> {
-    if !text.lines().any(|l| l.trim_start().starts_with('#')) {
+    if !text.lines().any(|l| hash(l).is_some()) {
         return Cow::Borrowed(text);
     }
     let mut out = Vec::with_capacity(text.len());
@@ -176,7 +182,7 @@ fn branches(text: &str) -> Cow<'_, str> {
     let mut around: Vec<(bool, bool)> = vec![];
     for l in text.split_inclusive('\n') {
         let mut hide = !around.iter().all(|a| a.0);
-        if let Some(rest) = l.trim_start().strip_prefix('#') {
+        if let Some(rest) = hash(l) {
             let rest = rest.trim();
             // `#:package Foo`, `#!/usr/bin/env dotnet`: a program of one file.
             hide |= rest.starts_with([':', '!']);
@@ -715,8 +721,11 @@ impl<'s> CSharp<'s> {
         for ((p, name), v) in nodes.zip(params) {
             let (word, ty) = (self.word_of(name), self.r.n.vars[v as usize].ty);
             // One that is written out as well is that.
-            let written =
-                |m: &Node| m.kind() == "property_declaration" && field(*m, "name").is_some_and(|x| self.r.say(x) == self.r.say(name));
+            let written = |m: &Node| {
+                m.kind() == "property_declaration"
+                    && child(*m, "explicit_interface_specifier").is_none()
+                    && field(*m, "name").is_some_and(|x| self.r.say(x) == self.r.say(name))
+            };
             if is_record && field(n, "body").map(children).into_iter().flatten().any(|m| written(&m)) {
                 continue;
             }
@@ -1409,6 +1418,10 @@ impl<'s> CSharp<'s> {
         for v in children(vd).into_iter().filter(|c| c.kind() == "variable_declarator") {
             let Some(name) = field(v, "name") else { continue };
             let value = kids(v).into_iter().rfind(|c| c.id() != name.id());
+            // `const string X = nameof(X);`
+            if value.is_some_and(|x| self.r.say(x).strip_prefix("nameof(").is_some_and(|r| r.strip_suffix(')') == Some(self.r.say(name)))) {
+                self.local(name, ty, None);
+            }
             let init = value.map(|x| match ty {
                 Some(t) => self.value(x, Wanted::Ty(t)),
                 None => self.expr(x),
@@ -1444,6 +1457,7 @@ impl<'s> CSharp<'s> {
             "foreach_statement" => self.block(|c| {
                 let over = field(n, "right").map(|x| c.expr(x));
                 let each = c.r.ex(E::Each(over.unwrap_or(0)));
+                c.used(over.unwrap_or(0));
                 if let Some(l) = field(n, "left") {
                     let ty = field(n, "type").filter(|t| t.kind() != "implicit_type").map(|t| c.type_(t));
                     match l.kind() {
@@ -1511,7 +1525,15 @@ impl<'s> CSharp<'s> {
             "labeled_statement" => kids(n).into_iter().skip(1).for_each(|c| self.stmt(c)),
             "break_statement" | "continue_statement" | "empty_statement" | "preproc_region" | "preproc_endregion" => {}
             k if k.ends_with("_statement") || matches!(k, "finally_clause" | "when_clause" | "catch_filter_clause") => {
-                kids(n).into_iter().for_each(|c| self.stmt(c))
+                let asks = field(n, "condition").map(|c| c.id());
+                for c in kids(n) {
+                    if Some(c.id()) == asks {
+                        let c = self.expr(c);
+                        self.used(c);
+                    } else {
+                        self.stmt(c);
+                    }
+                }
             }
             _ => _ = self.expr(n),
         }
@@ -1683,10 +1705,25 @@ impl<'s> CSharp<'s> {
         (xs, names, outs)
     }
 
+    /// The value of this is used right there.
+    fn used(&mut self, e: Ix) {
+        if let E::Name(..) | E::Member(..) = self.r.n.exs[e as usize] {
+            self.r.n.values.push(e);
+        }
+    }
+
     fn wants(&mut self, e: Ix, w: Wanted) {
         match self.r.n.exs[e as usize].clone() {
             E::Lambda(f) => self.r.n.funs[f as usize].wanted = Some(w),
-            E::Any(xs) => xs.iter().for_each(|x| self.wants(*x, w)),
+            // `a ? b : new(..)` makes one of what `b` is.
+            E::Any(xs) => {
+                let n = &self.r.n;
+                let made = |x: Ix| matches!(n.exs[x as usize], E::New(t, _) if matches!(n.tys[t as usize], T::Goal(_)));
+                let says = |x: &Ix| !made(*x) && !matches!(n.exs[*x as usize], E::Lambda(_) | E::Prim(P::Nil) | E::As(0)) && *x != 0;
+                let like = xs.iter().copied().find(says).map(Wanted::Like);
+                let all: Vec<Wanted> = xs.iter().map(|x| like.filter(|_| made(*x)).unwrap_or(w)).collect();
+                xs.iter().zip(all).for_each(|(x, w)| self.wants(*x, w));
+            }
             E::Or(a, b) if b != 0 => {
                 self.wants(a, w);
                 self.wants(b, w);
@@ -1818,7 +1855,11 @@ impl<'s> CSharp<'s> {
                     let r = field(x, "right").or_else(|| kids(x).into_iter().rfind(|c| Some(c.id()) != l.map(|l| l.id())));
                     let (Some(l), Some(r)) = (l, r) else { continue };
                     let e = match l.kind() {
-                        "identifier" => self.member(on, l, RefKind::Use),
+                        "identifier" => {
+                            let e = self.member(on, l, RefKind::Use);
+                            self.used(e);
+                            e
+                        }
                         "element_binding_expression" | "bracketed_argument_list" => {
                             let (xs, ..) = self.args(l);
                             self.r.ex(E::Index(on, xs.into()))
@@ -2101,7 +2142,8 @@ impl<'s> CSharp<'s> {
             }
             "conditional_expression" => {
                 if let Some(c) = field(n, "condition") {
-                    self.expr(c);
+                    let c = self.expr(c);
+                    self.used(c);
                 }
                 let xs: Vec<Ix> = ["consequence", "alternative"].iter().filter_map(|f| field(n, f)).map(|c| self.expr(c)).collect();
                 self.r.ex(E::Any(xs.into()))
@@ -2136,12 +2178,16 @@ impl<'s> CSharp<'s> {
                     return v;
                 }
                 let l = self.expr(l);
+                self.used(l);
                 self.value(r, Wanted::Like(l));
                 if has(n, "??=") { self.r.ex(E::Or(l, 0)) } else { l }
             }
             "prefix_unary_expression" | "postfix_unary_expression" => {
                 let x = kids(n).into_iter().last().map_or(0, |c| self.expr(c));
                 let s = self.r.say(n);
+                if !s.starts_with('&') && !s.ends_with('!') {
+                    self.used(x);
+                }
                 match n.kind() {
                     "prefix_unary_expression" if s.starts_with('!') => self.r.ex(E::Prim(P::Bool)),
                     "prefix_unary_expression" if s.starts_with(['*', '&', '^']) => 0,
@@ -2155,6 +2201,15 @@ impl<'s> CSharp<'s> {
                 let l = field(n, "left").map_or(0, |c| self.expr(c));
                 let r = field(n, "right").map_or(0, |c| self.expr(c));
                 let op = field(n, "operator").map_or("", |o| self.r.say(o));
+                // Functions can be compared with one another and added up.
+                let number = |c: &Self, e: Ix| matches!(c.r.n.exs[e as usize], E::Prim(p) if p != P::Nil);
+                let all = !matches!(op, "==" | "!=" | "+" | "-" | "??");
+                if op != "??" && (all || number(self, r)) {
+                    self.used(l);
+                }
+                if op != "??" && (all || number(self, l)) {
+                    self.used(r);
+                }
                 match op {
                     "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||" => self.r.ex(E::Prim(P::Bool)),
                     "<<" | ">>" | ">>>" => self.r.ex(E::Sum(l, l)),

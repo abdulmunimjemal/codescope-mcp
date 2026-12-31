@@ -6,7 +6,7 @@ use crate::facts::*;
 use crate::graph::{Graph, Node};
 use crate::link::Gid;
 use crate::project::Project;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::path::Path;
@@ -14,6 +14,8 @@ use std::rc::Rc;
 
 /// Lines per list before the rest is only counted.
 const SHORT: usize = 25;
+/// Test files that are named. They are also what the command runs.
+const FEW: usize = 8;
 
 /// Source text, read when a line has to be shown.
 pub struct Texts<'p> {
@@ -66,7 +68,10 @@ struct Uses {
 
 /// Proven uses, without imports and re-exports, one per line of code.
 fn uses(g: &Graph, d: Gid) -> Uses {
-    let mut all: Vec<_> = g.uses(d).filter(|u| !matches!(g.rf(*u).kind, RefKind::Import | RefKind::Export)).collect();
+    // `res.send = function () {}` makes it, and is no use of it.
+    let itself = |u: &(u32, u32)| u.0 == d.file && g.rf(*u).pos == g.def(d).name_pos;
+    let mut all: Vec<_> =
+        g.uses(g.meant(d)).filter(|u| !matches!(g.rf(*u).kind, RefKind::Import | RefKind::Export) && !itself(u)).collect();
     all.sort_by_key(|u| (g.is_test(u.0), u.0, g.rf(*u).pos));
     all.dedup_by_key(|u| (u.0, g.rf(*u).line));
     let mut files: Vec<u32> = all.iter().map(|u| u.0).collect();
@@ -85,7 +90,8 @@ fn list(out: &mut String, g: &Graph, t: &Texts, refs: &[(u32, u32)], limit: usiz
         }
         let rf = g.rf((f, r));
         let inside = match g.user((f, r)) {
-            Node::Def(d) if g.def(d).kind != Kind::Test => format!("  in {}", g.title(d)),
+            // A test that is a function has a name; the others have a sentence.
+            Node::Def(d) if g.def(d).kind != Kind::Test || !g.def(d).funcs.is_empty() || g.facts(f).py => format!("  in {}", g.title(d)),
             _ => String::new(),
         };
         let _ = writeln!(out, "    {}: {}{inside}", rf.line, t.line(f, rf.line, 110));
@@ -111,20 +117,20 @@ fn list(out: &mut String, g: &Graph, t: &Texts, refs: &[(u32, u32)], limit: usiz
 }
 
 /// What could make an answer incomplete, in one line, or nothing.
-fn blind_spots(p: &Project) -> String {
+fn blind_spots(p: &Project, told: &[(String, &str)]) -> String {
     let bad: Vec<&str> = p.own().iter().filter(|f| f.facts.panicked).map(|f| f.path.as_str()).collect();
     let mut s = String::new();
     if !bad.is_empty() {
         let _ = writeln!(s, "Not read, syntax errors: {}", some(&bad, 5));
     }
-    if !p.left.skipped.is_empty() {
-        let v: Vec<&str> = p.left.skipped.iter().map(|s| s.as_str()).collect();
+    let v: Vec<&str> = p.left.skipped.iter().map(|s| s.as_str()).filter(|s| !told.iter().any(|t| t.0 == **s)).collect();
+    if !v.is_empty() {
         let _ = writeln!(s, "Not read, too large or unreadable: {}", some(&v, 5));
     }
     s
 }
 
-/// `38 Rust and 4 Vue files`
+/// `38 Rust, 4 Ruby`
 fn foreign(p: &Project) -> String {
     let mut by: Vec<(usize, &str)> = vec![];
     for (_, l) in &p.left.foreign {
@@ -134,13 +140,7 @@ fn foreign(p: &Project) -> String {
         }
     }
     by.sort_unstable_by(|a, b| b.cmp(a));
-    let parts: Vec<String> = by.iter().map(|(n, l)| format!("{n} {l}")).collect();
-    let files = if p.left.foreign.len() == 1 { "file" } else { "files" };
-    match parts.split_last() {
-        Some((last, [])) => format!("{last} {files}"),
-        Some((last, rest)) => format!("{} and {last} {files}", rest.join(", ")),
-        None => String::new(),
-    }
+    by.iter().map(|(n, l)| format!("{n} {l}")).collect::<Vec<_>>().join(", ")
 }
 
 /// What files in other languages say about these names. They are searched, not understood.
@@ -166,12 +166,12 @@ fn unseen(p: &Project, names: &[&str], about: &str, limit: usize) -> String {
             out
         })
         .collect();
-    let mut s = format!("Not read: {}, ", foreign(p));
+    let mut s = format!("Files this tool cannot read ({}) were searched as plain text: ", foreign(p));
     if hits.is_empty() {
-        let _ = writeln!(s, "and {about} is not named in them.");
+        let _ = writeln!(s, "no mention of {about}.");
         return s;
     }
-    let _ = writeln!(s, "which name {about} here:");
+    let _ = writeln!(s, "mentions of {about}:");
     hits.iter().take(limit).for_each(|h| s += &format!("{h}\n"));
     if hits.len() > limit {
         let _ = writeln!(s, "  … {} more lines", hits.len() - limit);
@@ -187,9 +187,16 @@ fn some(v: &[&str], n: usize) -> String {
     s
 }
 
+const NOTHING: &str = "Nothing named `";
+
+/// Did this answer find nothing of a name it was asked for?
+pub fn is_missing(answer: &str) -> bool {
+    answer.lines().any(|l| l.starts_with(NOTHING))
+}
+
 fn not_found(g: &Graph, what: &str) -> String {
     let near = g.similar(what);
-    let mut s = format!("Nothing named `{what}` is defined in the {} read.", plural(g.p.own().len(), "file"));
+    let mut s = format!("{NOTHING}{what}` is defined in the {} read.", plural(g.p.own().len(), "file"));
     if !near.is_empty() {
         let _ = write!(s, " Close: {}.", near.join(", "));
     }
@@ -209,7 +216,7 @@ fn mentions(p: &Project, word: &str, skip: Option<(&str, u32)>) -> Vec<String> {
     let mut out = vec![];
     let walk = ignore::WalkBuilder::new(&p.root)
         .hidden(false)
-        .require_git(false)
+        .require_git(crate::project::in_git(&p.root))
         .filter_entry(|e| !crate::project::is_noise(&e.file_name().to_string_lossy()))
         .build();
     for e in walk.flatten() {
@@ -244,7 +251,14 @@ fn mentions(p: &Project, word: &str, skip: Option<(&str, u32)>) -> Vec<String> {
 /// Who uses this, and how sure is that?
 pub fn uses_of(p: &Project, what: &str, all: bool) -> String {
     let g = Graph::new(p);
-    let found = g.find(what);
+    let mut found = g.find(what);
+    // `Cart total` for `Cart.total`, and a question where a name belongs.
+    if found.is_empty() && what.contains(' ') {
+        found = g.find(&what.split_whitespace().collect::<Vec<_>>().join("."));
+        if found.is_empty() {
+            return find_in(&g, what, all);
+        }
+    }
     if found.is_empty() {
         return not_found(&g, what);
     }
@@ -280,8 +294,12 @@ pub fn uses_of(p: &Project, what: &str, all: bool) -> String {
         let maybe = g.possible(*d);
         if !maybe.is_empty() && !maybe_shown {
             maybe_shown = true;
-            let _ =
-                writeln!(out, "Possible: {} of `.{}` on a value whose type could not be worked out", plural(maybe.len(), "use"), def.name);
+            let what = if g.by_text(*d) {
+                format!("the text '{}'", def.name)
+            } else {
+                format!("`.{}` on a value whose type could not be worked out", def.name)
+            };
+            let _ = writeln!(out, "Possible: {} of {what}", plural(maybe.len(), "use"));
             let mut m = maybe.to_vec();
             m.sort_by_key(|u| (g.is_test(u.0), u.0, g.rf(*u).pos));
             list(&mut out, &g, &t, &m, if all { usize::MAX } else { 10 });
@@ -292,7 +310,26 @@ pub fn uses_of(p: &Project, what: &str, all: bool) -> String {
     }
     let names: Vec<&str> = found.iter().map(|d| &*g.def(*d).name).take(1).collect();
     out += &unseen(p, &names, &format!("`{}`", names[0]), if all { usize::MAX } else { 6 });
-    out + &blind_spots(p)
+    out + &blind_spots(p, &[])
+}
+
+/// Where in this project is that? By the words in names, comments and code.
+pub fn find(p: &Project, question: &str, all: bool) -> String {
+    let g = Graph::new(p);
+    find_in(&g, question, all)
+}
+
+fn find_in(g: &Graph, question: &str, all: bool) -> String {
+    let (found, asked) = crate::find::find(g, question, if all { 40 } else { 12 }, &crate::find::WEIGHTS);
+    if found.is_empty() {
+        return format!("{NOTHING}{question}`, and none of its words are in the {} read.\n", plural(g.p.own().len(), "file"));
+    }
+    let mut out = String::from("Likeliest places, by the words in names, comments and code:\n");
+    for (d, n) in &found {
+        let some = if asked > 2 { format!(", {n} of {asked} words") } else { String::new() };
+        let _ = writeln!(out, "  {}: {}{some}", describe(g, *d), plural(uses(g, *d).all.len(), "use"));
+    }
+    out + "`show` gives the source of one, with what it uses and who uses it.\n"
 }
 
 /// "No uses" is three different answers. Say which.
@@ -402,10 +439,40 @@ fn source(out: &mut String, g: &Graph, t: &Texts, d: Gid, all: bool) {
             let _ = writeln!(out, "  … {} more", to.len() - n);
         }
     }
+    let others = calls_outside(g, d);
+    if !others.is_empty() {
+        let v: Vec<&str> = others.iter().map(String::as_str).collect();
+        let _ = writeln!(out, "Also calls, from outside or not followed: {}", some(&v, if all { usize::MAX } else { 12 }));
+    }
     if !u.all.is_empty() {
         let _ = writeln!(out, "Used by:");
         list(out, g, t, &u.all, if all { usize::MAX } else { 10 });
     }
+}
+
+/// What a definition calls that is not in this project, or that nobody can tell: `mixin`, `app.init`.
+fn calls_outside(g: &Graph, d: Gid) -> Vec<String> {
+    let (def, facts) = (g.def(d), g.facts(d.file));
+    let mut out: Vec<String> = vec![];
+    if def.kind == Kind::Class {
+        return out;
+    }
+    let path = g.path(d.file);
+    let text = std::fs::read_to_string(g.p.root.join(path)).unwrap_or_default();
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    for (i, r) in facts.refs.iter().enumerate() {
+        if r.pos < def.start || r.pos >= def.end || !r.kind.is_call() || g.targets(d.file, i as u32).next().is_some() {
+            continue;
+        }
+        let (Some(before), Some(after)) = (text.get(..r.pos as usize), text.get(r.pos as usize..)) else { continue };
+        let name = &after[..after.find(|c| !part(c)).unwrap_or(after.len())];
+        let from = before.rfind(|c| !part(c) && c != '.').map_or(0, |at| at + before[at..].chars().next().map_or(1, char::len_utf8));
+        let said = format!("{}{name}", before[from..].trim_start_matches('.'));
+        if !name.is_empty() && !out.contains(&said) {
+            out.push(said);
+        }
+    }
+    out
 }
 
 fn member_line(g: &Graph, t: &Texts, m: Gid) -> String {
@@ -469,10 +536,17 @@ impl Section<'_, '_> {
         self.groups.iter().map(|g| g.1.len()).sum()
     }
 
-    fn write(self, out: &mut String, title: &str) {
+    /// The program before its tests, and each line once under its heading.
+    fn write(mut self, out: &mut String, title: &str) {
         if self.groups.is_empty() {
             return;
         }
+        for (_, at) in &mut self.groups {
+            let mut seen = FxHashSet::default();
+            at.retain(|(at, note)| seen.insert((*at, note.clone())));
+            at.sort_by_key(|((f, _), _)| self.g.is_test(*f));
+        }
+        self.groups.sort_by_key(|(_, at)| at.iter().all(|((f, _), _)| self.g.is_test(*f)));
         let total = self.len();
         let _ = writeln!(out, "\n{title}: {}", plural(total, "place"));
         // Every group gets its share before any gets more.
@@ -561,12 +635,21 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
     for l in &c.lacks {
         let what = match l.by {
             Some(t) if l.differs => format!("  {} has it with other parameters or results", g.title(t)),
-            Some(t) => format!("  {} has none", g.title(t)),
+            Some(t) => match l.made {
+                Some(at) => format!("  {} has none, and is made at {}:{}", g.title(t), g.path(at.0), at.1),
+                None => format!("  {} has none", g.title(t)),
+            },
             None => String::new(),
         };
-        lacks.add_line(format!("`{}` is required ({})", g.title(l.member), g.at(l.member)), l.at, what);
+        let why = match g.def(l.member).kind {
+            // Said of a function that stands for it.
+            Kind::Interface => format!("`{}` has more than one method to write ({})", g.title(l.member), g.at(l.member)),
+            _ => format!("`{}` is required ({})", g.title(l.member), g.at(l.member)),
+        };
+        lacks.add_line(why, l.at, what);
     }
-    let (mut twice, mut counts, mut uneven, mut unused, mut stray) = (section(), section(), section(), section(), section());
+    let [mut twice, mut counts, mut uneven, mut unused, mut stray, mut closed, mut early, mut placed, mut odd, mut bare] =
+        std::array::from_fn(|_| section());
     for f in &c.faults {
         let to = match f.kind {
             FaultKind::Twice => &mut twice,
@@ -574,6 +657,11 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
             FaultKind::Uneven => &mut uneven,
             FaultKind::Unused => &mut unused,
             FaultKind::Stray => &mut stray,
+            FaultKind::Closed => &mut closed,
+            FaultKind::Early => &mut early,
+            FaultKind::Misplaced => &mut placed,
+            FaultKind::Odd => &mut odd,
+            FaultKind::Undefined => &mut bare,
         };
         to.add_line(f.what.clone(), f.at, String::new());
     }
@@ -582,6 +670,11 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
         ("WRONG NUMBER OF VALUES", counts),
         ("EXPORTED IN PART", uneven),
         ("OVERRIDES NOTHING", stray),
+        ("NOT ALLOWED HERE", closed),
+        ("USED TOO EARLY", early),
+        ("COMPOSER WILL NOT FIND IT", placed),
+        ("DECLARED ANOTHER WAY", odd),
+        ("DECLARED, NOT DEFINED", bare),
         (UNUSED, unused),
         ("BROKEN", gone),
         ("BROKEN IMPORTS", imports),
@@ -592,14 +685,114 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
     ]
 }
 
+type Lines = FxHashSet<(u32, u32)>;
+
+/// What is broken for certain is not in doubt as well.
+fn open(g: &Graph, told: &Lines, u: (u32, u32)) -> bool {
+    !told.contains(&(u.0, g.rf(u).line))
+}
+
+/// Uses of a changed name on values nobody can tell the type of. `alone`: of names that nothing here has any more.
+fn untyped(c: &Check, g: &Graph, told: &Lines, alone: bool) -> String {
+    let mut out = String::new();
+    let some = c.unsure.iter().filter(|u| u.alone == alone).map(|u| (u, u.at.iter().filter(|a| open(g, told, **a)).collect::<Vec<_>>()));
+    let some: Vec<_> = some.filter(|u| !u.1.is_empty()).collect();
+    for (u, at) in some.iter().take(8) {
+        let v: Vec<String> = at.iter().take(4).map(|u| format!("{}:{}", g.path(u.0), g.rf(**u).line)).collect();
+        let (n, title) = (plural(at.len(), "use"), &u.title);
+        let said = if u.text { format!("the text '{}'", u.name) } else { format!("`.{}`", u.name) };
+        let on = if u.text { "" } else { " on untyped values" };
+        let places = format!("{}{}", v.join(", "), if at.len() > 4 { ", …" } else { "" });
+        let _ = match alone {
+            true => writeln!(out, "  {n} of {said}, which was {title}, and nothing here has that name now: {places}"),
+            false => writeln!(out, "  {n} of {said}{on} may be {title}: {places}"),
+        };
+    }
+    if some.len() > 8 {
+        let _ = writeln!(out, "  … and the same for {} more", plural(some.len() - 8, "changed member"));
+    }
+    out
+}
+
+/// What may be broken, but cannot be told by reading.
+fn doubts(c: &Check, g: &Graph, og: &Graph, t: &Texts, told: &Lines) -> String {
+    let mut out = String::new();
+    let v: Vec<_> = c.broken.iter().filter(|b| b.unsure && open(g, told, b.at)).collect();
+    let doubtful: Vec<_> = c.doubtful.iter().filter(|d| open(g, told, d.0)).collect();
+    let alone = c.unsure.iter().filter(|u| u.alone).flat_map(|u| &u.at).filter(|a| open(g, told, **a)).count();
+    let n = doubtful.len() + v.len() + alone;
+    if n == 0 {
+        return out;
+    }
+    let _ = writeln!(out, "\nNEEDS A LOOK, may be broken: {}", plural(n, "place"));
+    for (u, n) in doubtful.iter().take(8) {
+        let line = g.rf(*u).line;
+        let _ = writeln!(
+            out,
+            "  {}:{line}: {}  nothing here declares `{n}`, but {}",
+            g.path(u.0),
+            t.line(u.0, line, 80),
+            match g.facts(u.0).php.is_some() {
+                true if crate::php::is_global(g.facts(u.0), u.1) => "it may be of a package, or a version of one, that is not installed",
+                true => "what it is asked of is not certain",
+                false => "the class also sets attributes while it runs",
+            }
+        );
+    }
+    if doubtful.len() > 8 {
+        let _ = writeln!(out, "  … {} more like these", doubtful.len() - 8);
+    }
+    for b in v.iter().take(8) {
+        let line = g.rf(b.at).line;
+        let _ = writeln!(
+            out,
+            "  {}:{line}: {}  was {}; {}",
+            g.path(b.at.0),
+            t.line(b.at.0, line, 80),
+            og.title(b.was),
+            if !b.note.is_empty() {
+                b.note
+            } else if g.facts(b.at.0).is_script() && crate::change::is_global(g, b.at) {
+                "it is no longer imported, and the platform has one of that name"
+            } else if g.rf(b.at).kind == RefKind::Key {
+                "the object no longer matches that type"
+            } else {
+                "its type can no longer be worked out"
+            }
+        );
+    }
+    if v.len() > 8 {
+        let _ = writeln!(out, "  … {} more like these", v.len() - 8);
+    }
+    out += &untyped(c, g, told, true);
+    out
+}
+
 pub fn check(c: &Check, all: bool) -> String {
     let (g, og) = (Graph::new(&c.now), Graph::new(&c.old));
     let (t, limit) = (Texts::new(&c.now), if all { usize::MAX } else { SHORT });
     let mut out = String::new();
-    if c.files_changed == 0 && c.unread.is_empty() {
-        return format!("Nothing changed since {}.\n", c.base);
+    let staged: Vec<&str> = c.staged.iter().map(String::as_str).collect();
+    if !staged.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nStaged with other contents than on disk: {}. What is on disk was checked, and a commit takes what is staged: `git add` first.",
+            some(&staged, 8)
+        );
     }
-    let _ = writeln!(out, "Compared with {}: {} changed.", c.base, plural(c.files_changed, "source file"));
+    if c.files_changed == 0 && c.unread.is_empty() && c.skipped.is_empty() {
+        return format!("Nothing changed since {}.\n{out}", c.base);
+    }
+    let mut unread: Vec<String> = c.skipped.iter().take(8).map(|(p, why)| format!("{p} ({why})")).collect();
+    if c.skipped.len() > 8 {
+        unread.push(format!("{} more", c.skipped.len() - 8));
+    }
+    // It is said at the top, as nothing after it covers these files.
+    let unread = match unread.len() {
+        0 => String::new(),
+        _ => format!(" NOT READ, though changed: {}. What that breaks is not known.", unread.join(", ")),
+    };
+    out.insert_str(0, &format!("Compared with {}: {} changed.{unread}\n", c.base, plural(c.files_changed, "source file")));
     let more = |out: &mut String, n: usize| {
         if n > limit {
             let _ = writeln!(out, "  … {} more", n - limit);
@@ -615,6 +808,7 @@ pub fn check(c: &Check, all: bool) -> String {
     }
     let problems = problems(c, &g, &og, &t, limit);
     let count: usize = problems.iter().map(|p| p.1.len()).sum();
+    let told: Lines = problems.iter().flat_map(|p| &p.1.groups).flat_map(|g| g.1.iter().map(|x| x.0)).collect();
     for (title, s) in problems {
         s.write(&mut out, title);
     }
@@ -623,18 +817,25 @@ pub fn check(c: &Check, all: bool) -> String {
         other.add(format!("{}, was {} ({})", describe(&g, r.now), og.title(r.was), og.at(r.was)), r.at, String::new());
     }
     other.write(&mut out, "SAME CODE, NEW MEANING: these lines were not edited but now point at");
+    let doubts = doubts(c, &g, &og, &t, &told);
     let edited = !c.changed.is_empty() || !c.moved_files.is_empty() || !c.top_level.is_empty();
     if count == 0 && c.syntax.is_empty() && c.files_changed > 0 {
         let _ = writeln!(
             out,
             "\n{}",
-            if edited {
+            if !doubts.is_empty() {
+                "Nothing is broken for certain, but these may be. (Types and behaviour: not checked.)"
+            } else if edited && c.unsure.is_empty() {
                 "Nothing broken in names, members, imports or argument counts. (Types and behaviour: not checked.)"
+            } else if edited {
+                "Nothing broken in names, members, imports or argument counts, as far as types are known: see CANNOT TELL. (Types and behaviour: not checked.)"
             } else {
                 "Only comments, formatting or imports changed. Nothing broken, nothing to test."
             }
         );
     }
+
+    out += &doubts;
 
     if !c.changed.is_empty() || !c.moved_files.is_empty() {
         let _ = writeln!(out, "\nCHANGED");
@@ -691,56 +892,24 @@ pub fn check(c: &Check, all: bool) -> String {
 
     out += &tests(c, &g, all);
 
-    if !c.unsure.is_empty() || !c.doubtful.is_empty() || c.broken.iter().any(|b| b.unsure) {
-        let _ = writeln!(out, "\nCANNOT TELL");
-        for (u, n) in c.doubtful.iter().take(8) {
-            let line = g.rf(*u).line;
-            let _ = writeln!(
-                out,
-                "  {}:{line}: {}  nothing here declares `{n}`, but the class also sets attributes while it runs",
-                g.path(u.0),
-                t.line(u.0, line, 80)
-            );
+    let more_uses = untyped(c, &g, &told, false);
+    if !more_uses.is_empty() || !c.in_templates.is_empty() {
+        let _ = write!(out, "\nCANNOT TELL\n{more_uses}");
+    }
+    for (d, at) in c.in_templates.iter().take(8) {
+        let (name, whose) = (&og.def(*d).name, og.title(*d));
+        let _ = writeln!(out, "  `{name}` in templates may be {whose}: {}", plural(at.len(), "line"));
+        for (path, line) in at.iter().take(if all { usize::MAX } else { 6 }) {
+            let text = std::fs::read_to_string(c.now.root.join(path)).unwrap_or_default();
+            let said: String = text.lines().nth(*line as usize - 1).unwrap_or("").trim().chars().take(100).collect();
+            let _ = writeln!(out, "    {path}:{line}: {said}");
         }
-        if c.doubtful.len() > 8 {
-            let _ = writeln!(out, "  … {} more like these", c.doubtful.len() - 8);
+        if at.len() > 6 && !all {
+            let _ = writeln!(out, "    … {} more", at.len() - 6);
         }
-        let v: Vec<_> = c.broken.iter().filter(|b| b.unsure).collect();
-        for b in v.iter().take(8) {
-            let line = g.rf(b.at).line;
-            let _ = writeln!(
-                out,
-                "  {}:{line}: {}  was {}; {}",
-                g.path(b.at.0),
-                t.line(b.at.0, line, 80),
-                og.title(b.was),
-                if g.rf(b.at).kind == RefKind::Key {
-                    "the object no longer matches that type"
-                } else {
-                    "its type can no longer be worked out"
-                }
-            );
-        }
-        if v.len() > 8 {
-            let _ = writeln!(out, "  … {} more like these", v.len() - 8);
-        }
-        for (d, at) in c.unsure.iter().take(8) {
-            let gone = c.changed.iter().any(|x| x.what == What::Removed && x.def == *d);
-            let graph = if gone { &og } else { &g };
-            let v: Vec<String> = at.iter().take(4).map(|u| format!("{}:{}", g.path(u.0), g.rf(*u).line)).collect();
-            let _ = writeln!(
-                out,
-                "  {} of `.{}` on untyped values may be {}: {}{}",
-                plural(at.len(), "use"),
-                graph.def(*d).name,
-                graph.title(*d),
-                v.join(", "),
-                if at.len() > 4 { ", …" } else { "" }
-            );
-        }
-        if c.unsure.len() > 8 {
-            let _ = writeln!(out, "  … and the same for {} more", plural(c.unsure.len() - 8, "changed member"));
-        }
+    }
+    if c.in_templates.len() > 8 {
+        let _ = writeln!(out, "  … and the same for {} more", plural(c.in_templates.len() - 8, "name"));
     }
     if !c.unread.is_empty() {
         let v: Vec<&str> = c.unread.iter().map(|s| s.as_str()).collect();
@@ -750,11 +919,11 @@ pub fn check(c: &Check, all: bool) -> String {
     let mut names: Vec<&str> = gone.map(|x| &*if x.what == What::Removed { &og } else { &g }.def(x.def).name).collect();
     names.sort_unstable();
     names.dedup();
-    let other = unseen(&c.now, &names, "something this changes or removes", if all { usize::MAX } else { 6 });
+    let other = unseen(&c.now, &names, "what changed", if all { usize::MAX } else { 6 });
     if !other.is_empty() {
         let _ = write!(out, "\n{other}");
     }
-    out + &blind_spots(&c.now)
+    out + &blind_spots(&c.now, &c.skipped)
 }
 
 /// The tests that can notice this change.
@@ -776,16 +945,16 @@ pub fn tests(c: &Check, g: &Graph, all: bool) -> String {
         } else {
             "none reaches this change through calls this tool can follow"
         };
-        return format!("\nTESTS: {why}\n") + &loading(g, &c.loading_tests, all);
+        return format!("\nTESTS: {why}\n") + &loading(g, &c.loading_tests, c.tests.len(), all);
     }
     format!("\nTESTS TO RUN: {}, likeliest first\n", plural(c.tests.len(), "file"))
         + &test_list(g, &c.tests, all)
-        + &loading(g, &c.loading_tests, all)
+        + &loading(g, &c.loading_tests, c.tests.len(), all)
 }
 
 fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
     let mut out = String::new();
-    let limit = if all { usize::MAX } else { SHORT };
+    let limit = if all { usize::MAX } else { FEW };
     let (direct, around): (Vec<_>, Vec<_>) = tests.iter().partition(|h| h.silent.is_none());
     for h in direct.iter().take(limit) {
         let how = match (h.distance, h.via) {
@@ -803,7 +972,7 @@ fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
         out.push('\n');
     }
     if direct.len() > limit {
-        let _ = writeln!(out, "  … {} more", direct.len() - limit);
+        let _ = writeln!(out, "  and {} more, less likely (`all` lists them)", direct.len() - limit);
     }
     let mut ways: Vec<crate::change::Silent> = vec![];
     for w in around.iter().filter_map(|h| h.silent) {
@@ -823,32 +992,50 @@ fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
         };
         let _ = writeln!(out, "  {n} {how}: {}", some(&of, if all { usize::MAX } else { 3 }));
     }
-    if tests.len() <= 12 && !tests.is_empty() {
-        let (classes, rest): (Vec<_>, Vec<_>) = tests.iter().partition(|h| g.facts(h.file).nom.is_some());
+    let first = if direct.is_empty() { &around } else { &direct };
+    let first: Vec<&crate::change::TestHit> = first.iter().copied().take(FEW).collect();
+    if !first.is_empty() {
+        if first.len() < tests.len() {
+            let _ = writeln!(out, "  Run {} first:", if first.len() == 1 { "this" } else { "these" });
+        }
+        let (classes, rest): (Vec<_>, Vec<_>) = first.iter().copied().partition(|h| g.facts(h.file).nom.is_some());
         let (java, dotnet): (Vec<_>, Vec<_>) = classes.into_iter().partition(|h| g.path(h.file).ends_with(".java"));
+        let (php, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).php.is_some());
+        let (c, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).c.is_some());
         let (go, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).go);
         let (rust, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).rust.is_some());
         let (py, js): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).py);
-        let js: Vec<&str> = js.iter().map(|h| g.path(h.file)).collect();
-        let cmds = [command(&g.p.root, &js), (!py.is_empty()).then(|| pytest(g, &py))];
+        let (django, py) = if has_pytest(g) { (vec![], py) } else { django_test(g, &py) };
+        let cmds = crate::runner::javascript(g, &js).into_iter().chain(django).chain((!py.is_empty()).then(|| pytest(g, &py)));
         let classes = java_test(g, &java).into_iter().chain(dotnet_test(g, &dotnet));
-        cmds.into_iter().flatten().chain(go_test(g, &go)).chain(cargo_test(g, &rust)).chain(classes).for_each(|c| {
+        let own = go_test(g, &go).into_iter().chain(cargo_test(g, &rust)).chain(php_test(g, &php));
+        cmds.chain(own).chain(classes).chain(c_test(g, &c)).for_each(|c| {
             let _ = writeln!(out, "  {c}");
         });
     }
     out
 }
 
-fn loading(g: &Graph, files: &[u32], all: bool) -> String {
+/// `sure`: how many tests are known to run it. With enough of them the rest is only counted.
+fn loading(g: &Graph, files: &[u32], sure: usize, all: bool) -> String {
     if files.is_empty() {
         return String::new();
+    }
+    if sure > FEW && !all {
+        return format!(
+            "  {} it without a call into it that was found\n",
+            match files.len() {
+                1 => "1 other test file loads".to_string(),
+                n => format!("{n} other test files load"),
+            }
+        );
     }
     let v: Vec<&str> = files.iter().map(|f| g.path(*f)).collect();
     format!(
         "  {} {} this code, but no call into it was found: {}\n",
         plural(v.len(), "other test file"),
         if v.len() == 1 { "loads" } else { "load" },
-        some(&v, if all { usize::MAX } else { 6 })
+        some(&v, if all { usize::MAX } else { 3 })
     )
 }
 
@@ -869,12 +1056,64 @@ pub fn tests_of(p: &Project, what: &str, all: bool) -> String {
         };
         let _ = writeln!(out, "{}: {n}", describe(&g, *d));
         out += &test_list(&g, &tests, all);
-        out += &loading(&g, &loaded, all);
+        out += &loading(&g, &loaded, tests.len(), all);
     }
     if found.len() > 5 {
         let _ = writeln!(out, "… {} more definitions match `{what}`: use file:name", found.len() - 5);
     }
-    out + &blind_spots(p)
+    out + &blind_spots(p, &[])
+}
+
+/// Does anything in this Python project say that it uses pytest?
+fn has_pytest(g: &Graph) -> bool {
+    let py = || g.p.own().iter().filter(|f| f.facts.py);
+    if py().any(|f| f.facts.specs.iter().any(|s| **s == *"pytest") || f.path.rsplit('/').next() == Some("conftest.py")) {
+        return true;
+    }
+    let mut dirs: Vec<std::path::PathBuf> = vec![g.p.root.clone(), g.p.root.join("requirements")];
+    dirs.extend(py().filter(|f| f.path.ends_with("/manage.py")).filter_map(|f| Some(g.p.root.join(&f.path).parent()?.to_path_buf())));
+    dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().any(|e| {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let says =
+            matches!(&*n, "pyproject.toml" | "setup.cfg" | "setup.py" | "tox.ini" | "Pipfile" | "uv.lock" | "poetry.lock" | "pdm.lock")
+                || n.ends_with(".txt") && (n.contains("require") || e.path().parent().is_some_and(|d| d.ends_with("requirements")));
+        if n == "pytest.ini" || n == ".pytest.ini" {
+            return true;
+        }
+        let text = if says { std::fs::read_to_string(e.path()).unwrap_or_default() } else { String::new() };
+        // Not the `.pytest_cache` that a formatter leaves out.
+        text.match_indices("pytest").any(|(at, w)| {
+            let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.');
+            !text[..at].ends_with(part) && !text[at + w.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        })
+    })
+}
+
+/// `python manage.py test shop.tests.test_cart` for each `manage.py` above a test, and the tests below none.
+fn django_test<'a>(g: &Graph, tests: &[&'a crate::change::TestHit]) -> (Vec<String>, Vec<&'a crate::change::TestHit>) {
+    let (mut out, mut rest) = (vec![], vec![]);
+    let run = if g.p.root.join("uv.lock").exists() { "uv run python manage.py test" } else { "python manage.py test" };
+    for (dir, tests) in by_module(g, tests, &["manage.py"]) {
+        if !g.p.root.join(&dir).join("manage.py").exists() {
+            rest.extend(tests);
+            continue;
+        }
+        let mut c = if dir.is_empty() { run.to_string() } else { format!("cd {dir} && {run}") };
+        for h in tests {
+            let path = g.path(h.file).strip_prefix(dir.as_str()).unwrap_or("").trim_start_matches('/');
+            let module = path.trim_end_matches(".py").trim_end_matches("/__init__").replace('/', ".");
+            let total = g.facts(h.file).defs.iter().filter(|d| d.kind == Kind::Test).count();
+            if h.names.is_empty() || h.names.len() > 6 || h.names.len() == total {
+                let _ = write!(c, " {module}");
+            } else {
+                h.names.iter().for_each(|n| {
+                    let _ = write!(c, " {module}.{}", n.replace("::", "."));
+                });
+            }
+        }
+        out.push(c);
+    }
+    (out, rest)
 }
 
 /// The tests by name when they are few, else their files.
@@ -886,10 +1125,15 @@ fn pytest(g: &Graph, tests: &[&crate::change::TestHit]) -> String {
         _ if has("pdm.lock") => "pdm run pytest",
         _ => "python -m pytest",
     };
+    if crate::runner::is_unittest(g, tests) {
+        let files: Vec<&str> = tests.iter().map(|h| g.path(h.file)).collect();
+        return format!("python -m unittest {}", files.join(" "));
+    }
     let mut out = run.to_string();
+    let many = tests.iter().map(|h| h.names.len()).sum::<usize>() > 12;
     for h in tests {
         let total = g.facts(h.file).defs.iter().filter(|d| d.kind == Kind::Test).count();
-        if h.names.is_empty() || h.names.len() > 6 || h.names.len() == total {
+        if many || h.names.is_empty() || h.names.len() > 6 || h.names.len() == total {
             let _ = write!(out, " {}", g.path(h.file));
         } else {
             h.names.iter().for_each(|n| {
@@ -953,6 +1197,51 @@ fn java_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
         format!("{run} {at}{}", hs.iter().map(of).collect::<String>())
     });
     each.collect()
+}
+
+/// One run of PHPUnit or Pest for each folder that has its settings, by test name when they are few.
+fn php_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
+    let mut out = vec![];
+    for (module, hs) in by_module(g, tests, &["phpunit.xml", "phpunit.xml.dist", "phpunit.dist.xml"]) {
+        let dir = g.p.root.join(&module);
+        let has = |n: &str| dir.join(n).exists();
+        let pest =
+            has("vendor/bin/pest") || std::fs::read_to_string(dir.join("composer.json")).is_ok_and(|t| t.contains("\"pestphp/pest\""));
+        let run = match () {
+            _ if pest => "vendor/bin/pest",
+            _ if has("vendor/bin/phpunit") => "vendor/bin/phpunit",
+            _ if has("bin/phpunit") => "bin/phpunit",
+            _ => "vendor/bin/phpunit",
+        };
+        // `--filter` takes a pattern, and names of Pest's tests are sentences.
+        let plain = |n: &str| -> String {
+            n.chars()
+                .flat_map(|c| [Some('\\').filter(|_| "\\.+*?()[]{}|^$/'".contains(c)), Some(if c == '\'' { '.' } else { c })])
+                .flatten()
+                .collect()
+        };
+        let names =
+            |h: &crate::change::TestHit| h.names.iter().map(|n| plain(n.rsplit(" > ").next().unwrap_or(n))).collect::<Vec<_>>().join("|");
+        let few = |h: &crate::change::TestHit| !h.names.is_empty() && h.names.len() <= 4;
+        let file = |h: &crate::change::TestHit| {
+            g.path(h.file).strip_prefix(module.as_str()).unwrap_or(g.path(h.file)).trim_start_matches('/').to_string()
+        };
+        let what = match &hs[..] {
+            [h] if few(h) => format!("--filter '{}' {}", names(h), file(h)),
+            [h] => file(h),
+            // Before version 11 it takes one path only.
+            _ => {
+                let one = |h: &&crate::change::TestHit| {
+                    let f = file(h);
+                    let class = f.rsplit('/').next().unwrap_or(&f).trim_end_matches(".php").to_string();
+                    if few(h) { format!("{class}::.*({})", names(h)) } else { class }
+                };
+                format!("--filter '{}'", hs.iter().map(one).collect::<Vec<_>>().join("|"))
+            }
+        };
+        out.push(format!("{}{run} {what}", if module.is_empty() { String::new() } else { format!("cd {module} && ") }));
+    }
+    out
 }
 
 /// One `cargo test` for each package, by test name when they are few.
@@ -1045,8 +1334,12 @@ fn dotnet_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
     for (project, mut names) in by_project {
         names.sort_unstable();
         names.dedup();
+        if names.len() > FEW {
+            names.iter_mut().for_each(|n| *n = n.split('.').next().unwrap_or(n).to_string());
+            names.dedup();
+        }
         let mut cmd = format!("dotnet test {project}");
-        if (1..=8).contains(&names.len()) {
+        if (1..=2 * FEW).contains(&names.len()) {
             let _ = write!(cmd, " --filter \"{}\"", names.iter().map(|c| format!("FullyQualifiedName~{c}")).collect::<Vec<_>>().join("|"));
         }
         out.push(cmd);
@@ -1054,42 +1347,21 @@ fn dotnet_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
     out
 }
 
-/// How this project runs single test files, when package.json makes it plain.
-fn command(root: &Path, files: &[&str]) -> Option<String> {
-    let first = root.join(files.first()?);
-    let mut dir = first.parent()?;
-    loop {
-        if let Ok(b) = std::fs::read(dir.join("package.json"))
-            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b)
-        {
-            let has = |n: &str| ["dependencies", "devDependencies"].iter().any(|k| v[*k].get(n).is_some());
-            let run = if has("vitest") {
-                "npx vitest run"
-            } else if has("jest") {
-                "npx jest"
-            } else if has("mocha") {
-                "npx mocha"
-            } else if has("ava") {
-                "npx ava"
-            } else {
-                ""
-            };
-            if !run.is_empty() {
-                let here = dir.strip_prefix(root).ok()?.to_string_lossy().to_string();
-                let rel: Vec<&str> =
-                    files.iter().filter_map(|f| f.strip_prefix(here.as_str())).map(|f| f.trim_start_matches('/')).collect();
-                if rel.len() != files.len() {
-                    return None;
-                }
-                let cd = if here.is_empty() { String::new() } else { format!("cd {here} && ") };
-                return Some(format!("{cd}{run} {}", rel.join(" ")));
-            }
-        }
-        if dir == root {
-            return None;
-        }
-        dir = dir.parent()?;
+/// `ctest` by name where a `CMakeLists.txt` says which test a file belongs to.
+fn c_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Option<String> {
+    let mut names: Vec<String> = vec![];
+    for h in tests {
+        let p = g.path(h.file);
+        let file = p.rsplit('/').next().unwrap_or(p);
+        let said = Path::new(p).ancestors().skip(1).find_map(|d| {
+            let text = std::fs::read_to_string(g.p.root.join(d).join("CMakeLists.txt")).ok()?;
+            crate::c::paths::ctest(&text, file, &h.names)
+        });
+        names.extend(said?);
     }
+    names.sort_unstable();
+    names.dedup();
+    (1..=12).contains(&names.len()).then(|| format!("ctest --test-dir build -R '^({})$'", names.join("|")))
 }
 
 /// Each problem as a line that stays the same while other lines move.
@@ -1105,10 +1377,23 @@ fn keys_of(s: &Section) -> Vec<String> {
         .collect()
 }
 
+const LOOK: &str = "NEEDS A LOOK, may be broken";
+
+/// Uses of a name that nothing here has any more, on values of unknown type.
+fn to_look_at<'a, 'p>(c: &Check, g: &'a Graph<'p>, t: &'a Texts<'p>) -> Section<'a, 'p> {
+    let mut s = Section { g, t, limit: 10, groups: vec![] };
+    for u in c.unsure.iter().filter(|u| u.alone) {
+        u.at.iter()
+            .for_each(|at| s.add(format!("{} ({}) went away, and nothing here has that name now", u.title, u.place), *at, String::new()));
+    }
+    s
+}
+
 pub fn problem_keys(c: &Check) -> std::collections::BTreeSet<String> {
     let (g, og, t) = (Graph::new(&c.now), Graph::new(&c.old), Texts::new(&c.now));
     let syntax = c.syntax.iter().map(syntax_key);
-    problems(c, &g, &og, &t, 10).iter().flat_map(|(_, s)| keys_of(s)).chain(syntax).collect()
+    let look = keys_of(&to_look_at(c, &g, &t));
+    problems(c, &g, &og, &t, 10).iter().flat_map(|(_, s)| keys_of(s)).chain(syntax).chain(look).collect()
 }
 
 fn syntax_key((f, _, what): &(String, u32, crate::facts::Str)) -> String {
@@ -1123,7 +1408,12 @@ pub fn urgent(c: &Check, told: &std::collections::BTreeSet<String>, done: bool) 
     for e in c.syntax.iter().filter(|e| !told.contains(&syntax_key(e))) {
         let _ = writeln!(out, "Syntax error at {}:{}  {}", e.0, e.1, e.2);
     }
-    for (title, mut s) in problems(c, &g, &og, &t, 10) {
+    let mut all = problems(c, &g, &og, &t, 10);
+    // Not certain enough to keep anybody from finishing.
+    if !done {
+        all.push((LOOK, to_look_at(c, &g, &t)));
+    }
+    for (title, mut s) in all {
         // An import often comes one edit before its first use.
         if title == UNUSED && !done {
             continue;
@@ -1169,6 +1459,11 @@ pub fn check_json(c: &Check) -> String {
             FaultKind::Uneven => "exported in part",
             FaultKind::Unused => "unused",
             FaultKind::Stray => "overrides nothing",
+            FaultKind::Closed => "not allowed here",
+            FaultKind::Early => "used too early",
+            FaultKind::Misplaced => "composer will not find it",
+            FaultKind::Odd => "declared another way",
+            FaultKind::Undefined => "not defined",
         };
         json!({"file": g.path(f.at.0), "line": f.at.1, "problem": problem, "about": f.what})
     }));
@@ -1193,11 +1488,14 @@ pub fn check_json(c: &Check) -> String {
         "base": c.base,
         "problems": problems,
         "changed": changed,
-        "unsure": c.broken.iter().filter(|b| b.unsure).map(|b| at(b.at)).chain(c.doubtful.iter().map(|d| at(d.0))).collect::<Vec<_>>(),
+        "unsure": c.broken.iter().filter(|b| b.unsure).map(|b| at(b.at)).chain(c.doubtful.iter().map(|d| at(d.0))).chain(c.unsure.iter().filter(|u| u.alone).flat_map(|u| u.at.iter().map(|a| at(*a)))).collect::<Vec<_>>(),
         "tests": tests,
         "loading_tests": c.loading_tests.iter().map(|f| g.path(*f)).collect::<Vec<_>>(),
         "syntax_errors": c.syntax.iter().map(|(f, l, w)| json!({ "file": f, "line": l, "message": **w })).collect::<Vec<_>>(),
         "not_analysed": c.unread,
+        "not_read": c.skipped.iter().map(|(p, why)| json!({ "file": p, "why": why })).collect::<Vec<_>>(),
+        "staged_differs": c.staged,
+        "in_templates": c.in_templates.iter().flat_map(|t| &t.1).map(|(f, l)| json!({ "file": f, "line": l })).collect::<Vec<_>>(),
     })
     .to_string()
         + "\n"

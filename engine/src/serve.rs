@@ -12,27 +12,28 @@ const LEGACY: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"
 const MODERN: &str = "2026-07-28";
 
 const INSTRUCTIONS: &str = "Answers come from the files as they are now; there is no index to build or refresh. \
-After editing TypeScript, JavaScript, Python, Go, Java or C#, call codescope with do=check: it says what the edits broke and which tests to run. \
+After editing TypeScript, JavaScript, Python, Go, Java, C# or PHP, call codescope with do=check: it says what the edits broke and which tests to run. \
 Before changing something shared, do=uses says who depends on it.";
 
 fn tool() -> Value {
     json!({
         "name": "codescope",
         "title": "CodeScope",
-        "description": "Follows code by meaning, not text: real imports, scopes and types (TypeScript, JavaScript, Python, Go, Java, C#). \
+        "description": "Follows code by meaning, not text: real imports, scopes and types (TypeScript, JavaScript, Python, Go, Java, C#, PHP). \
     Always reads the current files.\n\
     - check: compare the working tree with git and report what your edits broke (renamed or removed things still in use, \
     wrong imports, members that do not exist, wrong numbers of arguments or values, names declared twice, missing returns), what they affect, and which tests to run. Use after editing.\n\
     - uses: everything that uses a function, method, type, field or constant, with the code of each line. \
     Use before changing it, instead of grep.\n\
+    - find: the likeliest definitions for a question in words, when you do not know the name.\n\
     - show: source of one or more definitions with what they use and who uses them; or the outline of a file.\n\
     - tests: the test files that run a definition, likeliest first.\n\
     Answers say when something could not be determined.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "do": { "type": "string", "enum": ["check", "uses", "show", "tests"] },
-                "what": { "type": "string", "description": "For uses, show, tests: `name`, `Owner.name`, `file:name` or `file:line`. For show also a file, or several names separated by commas." },
+                "do": { "type": "string", "enum": ["check", "uses", "find", "show", "tests"] },
+                "what": { "type": "string", "description": "For find: the words to look for. For uses, show, tests: `name`, `Owner.name`, `file:name` or `file:line`. For show also a file, or several names separated by commas." },
                 "base": { "type": "string", "description": "For check: branch or commit to compare with. Default: the last commit, or the branch point if nothing is uncommitted." },
                 "all": { "type": "boolean", "description": "Do not shorten long lists." },
                 "root": { "type": "string", "description": "Project directory, if it is not the one this server was started in (for example another worktree)." }
@@ -51,14 +52,18 @@ pub fn ask(args: &Value, dir: &Path, cache: &Cache) -> Result<String, String> {
     if !dir.is_dir() {
         return Err(format!("no such directory: {}", dir.display()));
     }
-    let root = git::toplevel(&dir).unwrap_or(dir);
+    let root = git::toplevel(&dir).unwrap_or(dir.clone());
     let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
-    let what = || text("what").ok_or("`what` is needed: a name, Owner.name, file:name or file:line".to_string());
+    let what = || match text("what") {
+        Some(w) => Ok(crate::project::from_here(&root, &dir, w)),
+        None => Err("`what` is needed: a name, Owner.name, file:name or file:line".to_string()),
+    };
     match text("do") {
         Some("check") => Ok(answer::check(&change::check(&root, text("base"), Some(cache))?, all)),
-        Some("uses") => what().map(|w| answer::uses_of(&load(&root, Some(cache)), w, all)),
-        Some("show") => what().map(|w| answer::show(&load(&root, Some(cache)), w, all)),
-        Some("tests") => what().map(|w| answer::tests_of(&load(&root, Some(cache)), w, all)),
+        Some("find") => what().map(|w| answer::find(&load(&root, Some(cache)), &w, all)),
+        Some("uses") => what().map(|w| answer::uses_of(&load(&root, Some(cache)), &w, all)),
+        Some("show") => what().map(|w| answer::show(&load(&root, Some(cache)), &w, all)),
+        Some("tests") => what().map(|w| answer::tests_of(&load(&root, Some(cache)), &w, all)),
         Some(o) => Err(format!("`do` is check, uses, show or tests, not `{o}`")),
         None => Err("`do` is needed: check, uses, show or tests".into()),
     }
@@ -119,6 +124,24 @@ fn answer_to(msg: &Value, dir: &Path, cache: &Cache) -> Value {
     json!({ "result": result })
 }
 
+/// What a message gets back, if anything.
+fn reply(line: &[u8], dir: &Path, cache: &Cache) -> Option<Value> {
+    let (mut r, id) = match serde_json::from_slice::<Value>(line) {
+        Err(e) => (error(-32700, &format!("Parse error: {e}")), Value::Null),
+        // An answer to something we never asked.
+        Ok(m) if m.get("result").is_some() || m.get("error").is_some() => return None,
+        Ok(m) if !m["method"].is_string() => {
+            let id = m.get("id").filter(|i| i.is_string() || i.is_number());
+            (error(-32600, "Invalid Request: a message is an object with a `method`"), id.cloned().unwrap_or_default())
+        }
+        // Without an id it is a notification, which gets no reply.
+        Ok(m) => (answer_to(&m, dir, cache), m.get("id").is_some().then(|| m["id"].clone())?),
+    };
+    r["id"] = id;
+    r["jsonrpc"] = "2.0".into();
+    Some(r)
+}
+
 pub fn serve(dir: PathBuf) {
     let cache = Cache::default();
     let (stdin, mut stdout) = (std::io::stdin().lock(), std::io::stdout());
@@ -127,26 +150,25 @@ pub fn serve(dir: PathBuf) {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let reply = match serde_json::from_slice::<Value>(&line) {
-            Err(e) => {
-                let mut r = error(-32700, &format!("Parse error: {e}"));
-                r["id"] = Value::Null;
-                r
-            }
-            Ok(msg) => {
-                // No id: a notification, which gets no reply. No method: a reply to us.
-                let Some(id) = msg.get("id").filter(|_| msg.get("method").is_some()) else {
-                    continue;
-                };
-                let mut r = answer_to(&msg, &dir, &cache);
-                r["id"] = id.clone();
-                r
-            }
-        };
-        let mut r = reply;
-        r["jsonrpc"] = "2.0".into();
+        let Some(r) = reply(&line, &dir, &cache) else { continue };
         if writeln!(stdout, "{r}").and_then(|_| stdout.flush()).is_err() {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_request_gets_an_answer_and_nothing_else_does() {
+        let of = |m: Value| reply(m.to_string().as_bytes(), Path::new("."), &Cache::default());
+        let none = of(json!({"jsonrpc": "2.0", "id": 1})).unwrap();
+        assert_eq!((&none["error"]["code"], &none["id"]), (&json!(-32600), &json!(1)));
+        assert_eq!(of(json!([1])).unwrap()["id"], Value::Null);
+        assert_eq!(of(json!({"id": 2, "method": "ping"})).unwrap(), json!({"result": {}, "id": 2, "jsonrpc": "2.0"}));
+        assert_eq!(of(json!({"method": "notifications/initialized"})), None);
+        assert_eq!(of(json!({"id": 3, "result": {}})), None);
     }
 }

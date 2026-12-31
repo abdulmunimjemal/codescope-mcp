@@ -18,7 +18,11 @@ import javax.lang.model.element.Modifier;
 import javax.tools.*;
 
 public class Mutate {
-    record Edit(String kind, String name, String file, String after, int line, int added) {}
+    record Edit(String kind, String name, String file, int from, int to, String by) {
+        String after() { String t = text.get(file); return t.substring(0, from) + by + t.substring(to); }
+        int line() { return lines(text.get(file).substring(0, from)) + 1; }
+        int added() { return lines(by) - lines(text.get(file).substring(from, to)); }
+    }
     record Err(String code, String message) {}
     interface Put { void at(String kind, String name, int from, int to, String by); }
 
@@ -108,7 +112,7 @@ public class Mutate {
         }
         // The compiler is asked about several edits at once, codescope about one after the other.
         var pool = Executors.newFixedThreadPool(Integer.getInteger("threads", 3));
-        List<Future<Map<String, List<Err>>>> truth = picked.stream().map(e -> pool.submit(() -> errors(e.file, e.after))).toList();
+        List<Future<Map<String, List<Err>>>> truth = picked.stream().map(e -> pool.submit(() -> errors(e.file, e.after()))).toList();
         Map<String, int[]> score = new TreeMap<>();
         List<String> detail = new ArrayList<>();
         double ms = 0;
@@ -121,7 +125,7 @@ public class Mutate {
                 int c = x.getKey().lastIndexOf(':');
                 String f = x.getKey().substring(0, c);
                 int l = Integer.parseInt(x.getKey().substring(c + 1));
-                String was = f.equals(e.file) && l > e.line ? f + ":" + (l - e.added) : x.getKey();
+                String was = f.equals(e.file) && l > e.line() ? f + ":" + (l - e.added()) : x.getKey();
                 Set<String> before = base.getOrDefault(was, List.of()).stream().map(Err::message).collect(Collectors.toSet());
                 var fresh = x.getValue().stream().filter(m -> !before.contains(m.message)).toList();
                 if (!fresh.isEmpty()) all.put(x.getKey(), fresh.stream().filter(m -> OURS.contains(m.code)).findFirst().orElse(fresh.get(0)));
@@ -129,7 +133,7 @@ public class Mutate {
             Set<String> want = new TreeSet<>();
             all.forEach((k, v) -> { if (OURS.contains(v.code)) want.add(k); });
             Path at = root.resolve(e.file);
-            Files.writeString(at, e.after);
+            Files.writeString(at, e.after());
             long n0 = System.nanoTime();
             var p = new ProcessBuilder(bin, "check", "--json", "--root", root.toString()).redirectError(ProcessBuilder.Redirect.DISCARD).start();
             String json = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
@@ -149,7 +153,7 @@ public class Mutate {
             for (var x : alone.entrySet()) {
                 String f = x.getKey() + ":";
                 if (base.keySet().stream().anyMatch(b -> b.startsWith(f))) { x.getValue().forEach(l -> unjudged.add(f + l)); continue; }
-                String src = x.getKey().equals(e.file) ? e.after : text.get(x.getKey());
+                String src = x.getKey().equals(e.file) ? e.after() : text.get(x.getKey());
                 if (src == null) continue;
                 var errs = all.keySet().stream().filter(k -> k.startsWith(f)).map(k -> Integer.parseInt(k.substring(f.length()))).collect(Collectors.toSet());
                 hidden(x.getKey(), src, x.getValue(), errs).forEach(l -> unjudged.add(f + l));
@@ -162,7 +166,7 @@ public class Mutate {
             s[3] += want.size(); s[4] += hits.size(); s[5] += (int) want.stream().filter(soft::contains).count();
             s[6] += got.size(); s[7] += (int) got.stream().filter(all::containsKey).count();
             if (!want.isEmpty()) { s[1]++; if (!hits.isEmpty()) s[2]++; } else if (all.isEmpty()) { s[8]++; if (!got.isEmpty()) s[9]++; }
-            String what = e.kind + " " + e.file + ":" + e.line + " " + e.name + ": ";
+            String what = e.kind + " " + e.file + ":" + e.line() + " " + e.name + ": ";
             if (!want.isEmpty() && hits.isEmpty()) { String k = want.iterator().next(); detail.add("UNNOTICED " + what + k + " " + brief(all.get(k))); }
             for (String k : want) if (!soft.contains(k)) detail.add("MISS  " + what + k + " " + brief(all.get(k)));
             for (String k : got) if (!all.containsKey(k)) detail.add("FALSE " + what + k + " " + how.get(k));
@@ -209,7 +213,7 @@ public class Mutate {
         String t = text.get(f);
         Put put = (kind, name, from, to, by) -> {
             if (from < 0 || to < from || !kind.matches(KINDS)) return;
-            kinds.computeIfAbsent(kind, k -> new ArrayList<>()).add(new Edit(kind, name, f, t.substring(0, from) + by + t.substring(to), lines(t.substring(0, from)) + 1, lines(by) - lines(t.substring(from, to))));
+            kinds.computeIfAbsent(kind, k -> new ArrayList<>()).add(new Edit(kind, name, f, from, to, by));
         };
         for (var i : u.getImports()) {
             String s = i.getQualifiedIdentifier().toString();

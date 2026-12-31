@@ -184,7 +184,7 @@ fn keep(w: &World, to: &mut Found, f: u32, o: Out) {
     let bad = o.misfits.into_iter().filter(|m| sure(&m.0));
     l.misfits.extend(bad.map(|(rf, to, why)| Misfit { at: (f, rf), to, why, line: None }));
     let lacks = o.lacks.into_iter().filter(|l| !quiet(l.0));
-    l.lacking.extend(lacks.map(|(line, member, by, differs)| Lack { file: f, line, member, by, differs }));
+    l.lacking.extend(lacks.map(|(line, member, by, differs)| Lack { file: f, line, member, by, differs, made: None }));
     l.limited += o.limited;
 }
 

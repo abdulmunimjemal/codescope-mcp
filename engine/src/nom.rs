@@ -12,11 +12,13 @@ use std::sync::Arc;
 use tree_sitter::Node;
 
 pub mod class;
+pub mod clr;
 pub mod csharp;
 pub mod depends;
 pub mod java;
 pub mod link;
 pub mod outside;
+pub mod packages;
 pub mod store;
 pub mod units;
 
@@ -63,9 +65,9 @@ impl Lang {
     /// What its files use and the project did not write: from where it is installed, or
     /// else what is written down of the standard library.
     pub fn outside(self, root: &Path, files: &[File], disk: &Disk, kept: &outside::Kept) -> Vec<(String, Arc<FileFacts>)> {
+        let ours: Vec<(&str, &Arc<FileFacts>)> = files.iter().map(|f| (&f.path[..], &f.facts)).collect();
         match self {
             Lang::Java => {
-                let ours: Vec<(&str, &Arc<FileFacts>)> = files.iter().map(|f| (&f.path[..], &f.facts)).collect();
                 let (known, whole) = outside::java(root, &ours, disk, kept);
                 let mut out = known.to_vec();
                 if !whole {
@@ -73,7 +75,7 @@ impl Lang {
                 }
                 out
             }
-            Lang::CSharp => units::read(root, files, disk).into_iter().chain(library(self)).collect(),
+            Lang::CSharp => outside::csharp(root, &ours, disk, kept),
         }
     }
 
@@ -288,6 +290,16 @@ pub fn library(lang: Lang) -> Vec<(String, Arc<FileFacts>)> {
     let mut all = READ.lock().expect("library");
     let all = all.get_or_insert_with(FxHashMap::default);
     all.entry(lang).or_insert_with(|| lang.library().iter().flat_map(|(p, t)| read_all(lang, p, t)).collect()).clone()
+}
+
+/// The part of it that is nowhere else: what the language itself makes.
+pub fn built_in(lang: Lang) -> Vec<(String, Arc<FileFacts>)> {
+    static READ: std::sync::OnceLock<Vec<(String, Arc<FileFacts>)>> = std::sync::OnceLock::new();
+    let first = |(p, t): &(&'static str, &'static str)| {
+        let end = t[1..].find("\nnamespace ").map_or(t.len(), |e| e + 2);
+        read_all(lang, p, &t[..end])
+    };
+    READ.get_or_init(|| lang.library().iter().flat_map(first).collect()).clone()
 }
 
 /// A library file holds a part for each space, one after the other.
@@ -517,6 +529,8 @@ pub struct Fun {
     pub instead: u32,
     /// Types declared inside it.
     pub types: Vec<Ix>,
+    /// Of a lambda: the line it starts on.
+    pub line: u32,
     /// Of a lambda: the call it is given to and its place there, or the type wanted.
     pub wanted: Option<Wanted>,
     /// It is called as if a member of this type: `x.foo()` for `foo(x)`.
@@ -586,6 +600,8 @@ pub struct Nom {
     pub refs: Vec<R>,
     /// Where functions passed on by name (`Foo::bar`) go, in order of the expression.
     pub aims: Vec<(Ix, Wanted)>,
+    /// Names and members of which the value is used right there, so that they are no functions.
+    pub values: Vec<Ix>,
     /// The types and other names on their own in it, in full.
     pub words: FxHashMap<Name, Str>,
     /// Imports that every file of the same unit sees.
@@ -638,12 +654,26 @@ pub struct Unit {
     pub packages: Vec<Str>,
     /// It is for the old .NET Framework alone, which has more than .NET has now.
     pub old: bool,
+    /// It is for that too.
+    pub also: bool,
     /// Something besides its packages adds to it: another SDK, or code written while it is built.
     pub loose: bool,
     /// Files and folders of its own that it leaves out.
     pub drops: Vec<Str>,
     /// The symbols it sets.
     pub sets: Vec<Name>,
+    /// What it is compiled with was read from what is installed, and that has all of .NET.
+    pub read: bool,
+    pub known: bool,
+    /// The assemblies it sees besides that, by name.
+    pub libs: Vec<Name>,
+    /// Of the packages, those of which not all is known, and those that add code to it.
+    pub lost: Vec<Str>,
+    /// Spaces that may have more here than was read, as another version was, each with its first name.
+    pub vague: Vec<(u64, Name)>,
+    /// Of some of them not even what else they bring.
+    pub blind: bool,
+    pub adds: Vec<Str>,
 }
 
 /// What the readers of all these languages share.
@@ -724,6 +754,7 @@ impl<'s> Reader<'s> {
     /// Room for a function that is filled in later.
     pub fn fun(&mut self, n: Name, def: Option<DefIx>) -> Ix {
         self.n.funs.push(Fun {
+            line: 0,
             name: n,
             def,
             scope: self.scope,
