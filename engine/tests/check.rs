@@ -1133,6 +1133,22 @@ fn go_methods_on_an_alias() {
     assert!(t.contains("use.go:7") && t.contains("Check"), "{t}");
 }
 
+/// A file for a later Go than the one in use is not part of the build.
+#[test]
+fn go_files_for_a_later_go() {
+    let r = Repo::with(&[
+        ("go.mod", "module x\n\ngo 1.24\n"),
+        ("new.go", "//go:build go1.999\n\npackage x\n\nfunc pick() (int, error) { return 0, nil }\n"),
+        ("old.go", "//go:build !go1.999\n\npackage x\n\nfunc pick() int { return 0 }\n"),
+        ("use.go", "package x\n\nfunc one() int {\n\tn := pick()\n\treturn n\n}\n"),
+        ("new_use.go", "//go:build go1.999\n\npackage x\n\nfunc two() int {\n\tn, _ := pick()\n\treturn n\n}\n"),
+    ]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    r.edit("old.go", "() int { return 0 }", "() (int, int) { return 0, 0 }");
+    let t = r.check();
+    assert!(t.contains("DO NOT FIT: 1 place\n") && t.contains("    use.go:4"), "{t}");
+}
+
 /// A library's function with several signatures: only what is wrong under all of them is wrong.
 #[test]
 fn typescript_weighs_every_signature_that_may_apply() {

@@ -42,6 +42,7 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
     let mut f = lower(is_test_path(path), text, goparse::parse(text));
     f.built = gobuild::is_built(path, text);
     f.may_be_built = f.built || gobuild::may_be_built(path, text);
+    f.by_version = gobuild::by_version(text).map(Str::from);
     f
 }
 

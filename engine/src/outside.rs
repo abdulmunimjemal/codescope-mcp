@@ -131,6 +131,8 @@ fn directives(text: &str) -> Vec<Vec<&str>> {
 pub struct Go {
     /// `GOROOT/src`, if it is as new as the project asks for.
     std: Option<PathBuf>,
+    /// Which Go 1.x that is, or the one the project asks for.
+    go: u32,
     cache: Option<PathBuf>,
     /// Folder of each `go.mod` in the project, deepest first.
     mods: Vec<(String, Requires)>,
@@ -205,7 +207,11 @@ impl Go {
         }
         mods.sort_by_key(|m| (std::cmp::Reverse(m.0.len()), m.0.clone()));
         let cache = module_cache();
-        Go { std: goroot(&wanted, cache.as_deref()), cache, mods }
+        let std = goroot(&wanted, cache.as_deref());
+        let found = std.as_ref().and_then(|s| std::fs::read_to_string(s.with_file_name("VERSION")).ok());
+        let go = version(found.as_deref().and_then(|v| v.split_whitespace().next()).unwrap_or(&wanted)).0[1];
+        // Nothing says which: new enough for everything.
+        Go { std, go: if go == 0 { u32::MAX } else { go as u32 }, cache, mods }
     }
 
     /// The `go.mod` a project file is under.
@@ -242,6 +248,14 @@ impl Go {
     /// points the imports at them.
     pub fn add(&self, files: &mut Vec<File>, installed: &Installed) {
         let own = files.len();
+        for f in files.iter_mut() {
+            let Some(line) = f.facts.by_version.clone() else { continue };
+            let (built, may) = crate::gobuild::by_go(&f.path, &line, self.go);
+            if (built, may) != (f.facts.built, f.facts.may_be_built) {
+                let facts = Arc::make_mut(&mut f.facts);
+                (facts.built, facts.may_be_built) = (built, may);
+            }
+        }
         let mut at: FxHashMap<PathBuf, Option<u32>> = FxHashMap::default();
         let mut scopes: Vec<Scope> = files.iter().map(|f| self.scope(&f.path)).collect();
         let mut from = 0;

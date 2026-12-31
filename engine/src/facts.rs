@@ -578,6 +578,8 @@ pub struct FileFacts {
     /// Go: part of a plain build on this machine, and of one with some tags.
     pub built: bool,
     pub may_be_built: bool,
+    /// Go: its `//go:build` line, where that asks for a version of Go.
+    pub by_version: Option<Str>,
     /// Go: `f(g())`, by position of `f`: the one argument, which may give several values.
     pub handed_on: rustc_hash::FxHashMap<u32, ExId>,
     /// Go: `a, b := f()`, by position of `f`: how many values there is room for.
