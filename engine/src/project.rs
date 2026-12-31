@@ -170,6 +170,8 @@ fn rel(root: &Path, p: &Path) -> String {
     p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
+const CONDITIONS: [&str; 7] = ["source", "types", "import", "module", "node", "default", "require"];
+
 fn resolver() -> Resolver {
     let ext = |s: &str| s.to_string();
     Resolver::new(ResolveOptions {
@@ -181,7 +183,7 @@ fn resolver() -> Resolver {
             (".mjs".into(), [".mts", ".mjs"].map(ext).to_vec()),
             (".cjs".into(), [".cts", ".cjs"].map(ext).to_vec()),
         ],
-        condition_names: ["source", "types", "import", "module", "node", "default", "require"].map(ext).to_vec(),
+        condition_names: CONDITIONS.map(ext).to_vec(),
         main_fields: ["source", "types", "module", "main"].map(ext).to_vec(),
         ..Default::default()
     })
@@ -327,7 +329,7 @@ pub fn load(root: &Path, cache: Option<&Cache>) -> Project {
 }
 
 /// Workspace packages by name, so `@scope/pkg` works before `npm install` ran.
-fn workspace_packages(root: &Path, files: &[File]) -> FxHashMap<String, PathBuf> {
+fn workspace_packages(root: &Path, files: &[File]) -> FxHashMap<String, Package> {
     let mut dirs: Vec<PathBuf> =
         files.iter().flat_map(|f| Path::new(&f.path).ancestors().skip(1).map(|a| root.join(a)).collect::<Vec<_>>()).collect();
     dirs.sort_unstable();
@@ -336,9 +338,73 @@ fn workspace_packages(root: &Path, files: &[File]) -> FxHashMap<String, PathBuf>
         .filter_map(|d| {
             let b = std::fs::read(d.join("package.json")).ok()?;
             let v: serde_json::Value = serde_json::from_slice(&b).ok()?;
-            Some((v.get("name")?.as_str()?.to_string(), d.clone()))
+            let mut entries = vec![];
+            match v.get("exports") {
+                Some(serde_json::Value::Object(o)) if o.keys().any(|k| k.starts_with('.')) => {
+                    for (k, t) in o {
+                        targets(t, &mut |t| entries.push((k.trim_start_matches("./").trim_start_matches('.').to_string(), t.to_string())));
+                    }
+                }
+                Some(t) => targets(t, &mut |t| entries.push((String::new(), t.to_string()))),
+                None => {}
+            }
+            let main = ["source", "types", "module", "main"].iter().filter_map(|k| v.get(*k)?.as_str());
+            entries.extend(main.map(|t| (String::new(), t.to_string())));
+            Some((v.get("name")?.as_str()?.to_string(), Package { dir: d.clone(), entries }))
         })
         .collect()
+}
+
+/// A package of this repository: its folder, and what `exports` says for each entry.
+struct Package {
+    dir: PathBuf,
+    entries: Vec<(String, String)>,
+}
+
+fn targets(v: &serde_json::Value, out: &mut dyn FnMut(&str)) {
+    match v {
+        serde_json::Value::String(s) => out(s),
+        serde_json::Value::Array(a) => a.iter().for_each(|v| targets(v, out)),
+        serde_json::Value::Object(o) => {
+            // What most code gets, before what a `react-server` or a `worker` does.
+            let known = |k: &str| CONDITIONS.contains(&k);
+            o.iter().filter(|(k, _)| known(k)).chain(o.iter().filter(|(k, _)| !known(k))).for_each(|(_, v)| targets(v, out))
+        }
+        _ => {}
+    }
+}
+
+impl Package {
+    /// The source behind entry `sub`, whether or not it was built.
+    fn source(&self, sub: &str, index: &FxHashMap<PathBuf, u32>) -> Option<u32> {
+        for (k, t) in &self.entries {
+            let t = match k.split_once('*') {
+                Some((a, b)) => match sub.strip_prefix(a).and_then(|s| s.strip_suffix(b)) {
+                    Some(star) => t.replace('*', star),
+                    None => continue,
+                },
+                None if k == sub => t.clone(),
+                None => continue,
+            };
+            let t = t.trim_start_matches("./");
+            if let Some(&i) = index.get(&self.dir.join(t)) {
+                return Some(i);
+            }
+            // `dist/react/index.d.mts` was made from `src/react/index.ts`.
+            let ends = [".d.ts", ".d.mts", ".d.cts", ".mjs", ".cjs", ".js", ".jsx"];
+            let Some(stem) = ends.iter().find_map(|e| t.strip_suffix(e)) else { continue };
+            let mut rest = stem;
+            while let Some((_, r)) = rest.split_once('/') {
+                rest = r;
+                if let Some(i) = ["src", "source", "lib", ""].iter().find_map(|s| probe(&self.dir.join(s).join(rest), index)) {
+                    return Some(i);
+                }
+            }
+        }
+        let sub = Path::new(sub);
+        let bases = [Path::new("src").join(sub), Path::new("source").join(sub), Path::new("lib").join(sub), sub.to_path_buf()];
+        bases.iter().find_map(|b| probe(&self.dir.join(b), index))
+    }
 }
 
 fn probe(base: &Path, index: &FxHashMap<PathBuf, u32>) -> Option<u32> {
@@ -415,7 +481,7 @@ fn resolve_one(
     from: &Path,
     spec: &str,
     index: &FxHashMap<PathBuf, u32>,
-    packages: &FxHashMap<String, PathBuf>,
+    packages: &FxHashMap<String, Package>,
 ) -> Dest {
     // Relative imports resolve against the files of this snapshot, so a version
     // from git resolves correctly even where the disk has moved on.
@@ -434,16 +500,11 @@ fn resolve_one(
             return Dest::External;
         }
     }
-    if let Some((name, dir)) =
+    if let Some((name, package)) =
         packages.iter().find(|(n, _)| spec.strip_prefix(n.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('/')))
     {
         let sub = spec[name.len()..].trim_start_matches('/');
-        for base in [dir.join("src").join(sub), dir.join("source").join(sub), dir.join("lib").join(sub), dir.join(sub)] {
-            if let Some(i) = probe(&base, index) {
-                return Dest::File(i);
-            }
-        }
-        return Dest::Missing;
+        return package.source(sub, index).map_or(Dest::Missing, Dest::File);
     }
     if spec.starts_with('.') || spec.starts_with('/') || spec.starts_with('#') { Dest::Missing } else { Dest::External }
 }

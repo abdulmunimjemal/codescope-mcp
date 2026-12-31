@@ -1076,3 +1076,28 @@ fn python_tests_behind_fixtures_and_defaults() {
         r.edit("app/cli.py", to, from);
     }
 }
+
+/// A package of the repository that was never built is still its source.
+#[test]
+fn typescript_finds_the_source_behind_an_unbuilt_package() {
+    let r = Repo::with(&[
+        ("package.json", "{\"name\":\"root\",\"private\":true,\"workspaces\":[\"packages/*\"]}"),
+        (
+            "packages/kit/package.json",
+            "{\"name\":\"@x/kit\",\"exports\":{\".\":{\"react-server\":\"./dist/main/server.mjs\",\"import\":{\"types\":\"./dist/main/index.d.mts\",\"default\":\"./dist/main/index.mjs\"}},\"./parts/*\":\"./dist/bits/*.js\"}}",
+        ),
+        ("packages/kit/src/main/index.ts", "export function open(a: string) {\n  return a;\n}\n"),
+        ("packages/kit/src/main/server.ts", "export const only = 1;\n"),
+        ("packages/kit/src/bits/one.ts", "export function part(a: string) {\n  return a;\n}\n"),
+        ("packages/app/package.json", "{\"name\":\"@x/app\"}"),
+        (
+            "packages/app/src/a.ts",
+            "import { open } from '@x/kit';\nimport { part } from '@x/kit/parts/one';\n\nexport const a = open(part('x'));\n",
+        ),
+    ]);
+    r.edit("packages/kit/src/main/index.ts", "a: string", "a: string, b: string");
+    r.edit("packages/kit/src/bits/one.ts", "part", "piece");
+    let t = r.check();
+    assert!(section(&t, "WRONG ARGUMENTS").contains("packages/app/src/a.ts") || t.matches("packages/app/src/a.ts").count() > 1, "{t}");
+    assert!(t.contains("part"), "{t}");
+}

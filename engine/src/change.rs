@@ -74,8 +74,17 @@ pub struct TestHit {
     pub names: Vec<String>,
     /// The definition the path enters through.
     pub via: Option<Gid>,
-    /// It runs `via` because every test beside that does: a fixture nobody names.
-    pub around: bool,
+    /// It never names what leads to the change.
+    pub silent: Option<Silent>,
+}
+
+/// How a test runs code without a call to it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Silent {
+    /// A fixture that runs for every test beside it.
+    Fixture(Gid),
+    /// Loading this file runs it.
+    Load(u32),
 }
 
 pub struct Check {
@@ -1162,7 +1171,7 @@ fn tests_to_run(g: &Graph, og: &Graph, changed: &[Changed], broken: &[Broken], t
 pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestHit>, Vec<u32>) {
     let seen = g.reach(start);
     let mut hits: FxHashMap<u32, Vec<(u32, Option<String>, Node)>> = FxHashMap::default();
-    let mut ran: FxHashSet<u32> = top_level.iter().copied().collect();
+    let mut ran: FxHashMap<u32, u32> = top_level.iter().map(|f| (*f, 0)).collect();
     for (n, (d, prev)) in &seen {
         let (f, name) = match n {
             Node::Def(x) => {
@@ -1177,12 +1186,14 @@ pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestH
                     _ => false,
                 };
                 if y.parent.is_none() && *d > 0 && at_load() {
-                    ran.insert(x.file);
+                    let at = ran.entry(x.file).or_insert(*d);
+                    *at = (*at).min(*d);
                 }
                 (x.file, (y.kind == Kind::Test).then(|| g.title(*x)))
             }
             Node::File(f) => {
-                ran.insert(*f);
+                let at = ran.entry(*f).or_insert(*d);
+                *at = (*at).min(*d);
                 (*f, None)
             }
         };
@@ -1209,7 +1220,7 @@ pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestH
             let all = names.clone();
             names.retain(|n| !all.iter().any(|m| m.len() > n.len() && m.starts_with(n.as_str()) && m[n.len()..].starts_with(" > ")));
             names.dedup();
-            TestHit { file, distance, names, via: if let Node::Def(d) = via { Some(d) } else { None }, around: false }
+            TestHit { file, distance, names, via: if let Node::Def(d) = via { Some(d) } else { None }, silent: None }
         })
         .collect();
     // `test_parser.py` for a change to `parser.py`, then the nearest, then those with most to say.
@@ -1241,12 +1252,21 @@ pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestH
     };
     for file in (0..g.p.own().len() as u32).filter(|f| !around.is_empty() && !sure.contains(f) && g.is_test(*f) && has_tests(g, *f)) {
         if let Some((d, x)) = around.iter().find(|(_, x)| beside(file, *x)) {
-            out.push(TestHit { file, distance: d + 1, names: vec![], via: Some(*x), around: true });
+            out.push(TestHit { file, distance: d + 1, names: vec![], via: Some(*x), silent: Some(Silent::Fixture(*x)) });
         }
     }
-    let sure: FxHashSet<u32> = out.iter().map(|t| t.file).collect();
+    let mut sure: FxHashSet<u32> = out.iter().map(|t| t.file).collect();
+    let mut at_load: Vec<(u32, u32)> = ran.iter().map(|(f, d)| (*d, *f)).collect();
+    at_load.sort_unstable();
+    // More of them than this, and which one it was says little.
+    for (d, f) in at_load.into_iter().take(12) {
+        let mut by: Vec<u32> = g.loaders(&[f]).into_iter().filter(|t| g.is_test(*t) && has_tests(g, *t) && !sure.contains(t)).collect();
+        by.sort_unstable();
+        sure.extend(&by);
+        out.extend(by.into_iter().map(|file| TestHit { file, distance: d + 1, names: vec![], via: None, silent: Some(Silent::Load(f)) }));
+    }
     // Loading a Go package runs only its variables and `init`, which are in `ran`.
-    let mut from: Vec<u32> = start.iter().map(|d| d.file).filter(|f| !g.facts(*f).go).chain(ran).collect();
+    let mut from: Vec<u32> = start.iter().map(|d| d.file).filter(|f| !g.facts(*f).go).chain(ran.into_keys()).collect();
     from.sort_unstable();
     from.dedup();
     let mut loading: Vec<u32> = g.loaders(&from).into_iter().collect();

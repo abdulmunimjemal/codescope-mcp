@@ -682,7 +682,7 @@ pub fn tests(c: &Check, g: &Graph, all: bool) -> String {
         };
         return format!("\nTESTS: {why}\n") + &loading(g, &c.loading_tests, all);
     }
-    format!("\nTESTS TO RUN: {}, nearest first\n", plural(c.tests.len(), "file"))
+    format!("\nTESTS TO RUN: {}, likeliest first\n", plural(c.tests.len(), "file"))
         + &test_list(g, &c.tests, all)
         + &loading(g, &c.loading_tests, all)
 }
@@ -690,7 +690,7 @@ pub fn tests(c: &Check, g: &Graph, all: bool) -> String {
 fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
     let mut out = String::new();
     let limit = if all { usize::MAX } else { SHORT };
-    let (direct, around): (Vec<_>, Vec<_>) = tests.iter().partition(|h| !h.around);
+    let (direct, around): (Vec<_>, Vec<_>) = tests.iter().partition(|h| h.silent.is_none());
     for h in direct.iter().take(limit) {
         let how = match (h.distance, h.via) {
             (0, _) => "changed, or uses something broken".to_string(),
@@ -709,20 +709,23 @@ fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
     if direct.len() > limit {
         let _ = writeln!(out, "  … {} more", direct.len() - limit);
     }
-    let mut fixtures: Vec<Gid> = around.iter().filter_map(|h| h.via).collect();
-    fixtures.dedup();
-    fixtures.sort_unstable();
-    fixtures.dedup();
-    for x in fixtures {
-        let of: Vec<&str> = around.iter().filter(|h| h.via == Some(x)).map(|h| g.path(h.file)).collect();
-        let _ = writeln!(
-            out,
-            "  and {} through {} in {}, which runs for every test beside it: {}",
-            plural(of.len(), "more file"),
-            g.title(x),
-            g.path(x.file),
-            some(&of, if all { usize::MAX } else { 3 })
-        );
+    let mut ways: Vec<crate::change::Silent> = vec![];
+    for w in around.iter().filter_map(|h| h.silent) {
+        if !ways.contains(&w) {
+            ways.push(w);
+        }
+    }
+    for w in ways {
+        let of: Vec<&str> = around.iter().filter(|h| h.silent == Some(w)).map(|h| g.path(h.file)).collect();
+        let n = plural(of.len(), if direct.is_empty() { "file" } else { "more file" });
+        let how = match w {
+            crate::change::Silent::Fixture(x) => {
+                format!("through {} in {}, which runs for every test beside it", g.title(x), g.path(x.file))
+            }
+            crate::change::Silent::Load(f) if of.len() == 1 => format!("as it loads {}, which runs this", g.path(f)),
+            crate::change::Silent::Load(f) => format!("as they load {}, which runs this", g.path(f)),
+        };
+        let _ = writeln!(out, "  {n} {how}: {}", some(&of, if all { usize::MAX } else { 3 }));
     }
     if tests.len() <= 12 && !tests.is_empty() {
         let (go, rest): (Vec<_>, Vec<_>) = tests.iter().partition(|h| g.facts(h.file).go);
