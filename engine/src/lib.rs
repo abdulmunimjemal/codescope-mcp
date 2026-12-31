@@ -21,6 +21,7 @@ pub mod link;
 pub mod markup;
 pub mod nom;
 pub mod outside;
+pub mod php;
 pub mod project;
 pub mod pyimport;
 pub mod python;

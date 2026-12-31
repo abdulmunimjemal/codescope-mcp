@@ -121,6 +121,9 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
     if path.ends_with(".go") {
         return crate::golang::extract(path, text);
     }
+    if crate::php::is_php(path) {
+        return crate::php::read::read(path, text, false);
+    }
     if let Some(lang) = crate::nom::Lang::of(path) {
         return lang.read(path, text);
     }
@@ -2306,6 +2309,7 @@ pub fn is_test_path(p: &str) -> bool {
         || file == "conftest.py"
         || dirs.split('/').any(|d| matches!(d, "test" | "tests" | "__tests__" | "e2e" | "spec" | "testing"))
         || file.ends_with(".cs") && (file.ends_with("Tests.cs") || dirs.split('/').any(|d| d.ends_with("Tests") || d.ends_with(".Test")))
+        || crate::php::is_php(file) && (file.ends_with("Test.php") || dirs.split('/').any(|d| d == "Tests"))
 }
 
 /// `it`, `test.only`, `describe.each(...)`: the name everything hangs off.

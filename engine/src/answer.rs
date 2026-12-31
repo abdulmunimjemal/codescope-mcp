@@ -293,8 +293,12 @@ pub fn uses_of(p: &Project, what: &str, all: bool) -> String {
         let maybe = g.possible(*d);
         if !maybe.is_empty() && !maybe_shown {
             maybe_shown = true;
-            let _ =
-                writeln!(out, "Possible: {} of `.{}` on a value whose type could not be worked out", plural(maybe.len(), "use"), def.name);
+            let what = if g.by_text(*d) {
+                format!("the text '{}'", def.name)
+            } else {
+                format!("`.{}` on a value whose type could not be worked out", def.name)
+            };
+            let _ = writeln!(out, "Possible: {} of {what}", plural(maybe.len(), "use"));
             let mut m = maybe.to_vec();
             m.sort_by_key(|u| (g.is_test(u.0), u.0, g.rf(*u).pos));
             list(&mut out, &g, &t, &m, if all { usize::MAX } else { 10 });
@@ -643,7 +647,7 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
         };
         lacks.add_line(why, l.at, what);
     }
-    let [mut twice, mut counts, mut uneven, mut unused, mut stray, mut closed, mut early] = std::array::from_fn(|_| section());
+    let [mut twice, mut counts, mut uneven, mut unused, mut stray, mut closed, mut early, mut placed] = std::array::from_fn(|_| section());
     for f in &c.faults {
         let to = match f.kind {
             FaultKind::Twice => &mut twice,
@@ -653,6 +657,7 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
             FaultKind::Stray => &mut stray,
             FaultKind::Closed => &mut closed,
             FaultKind::Early => &mut early,
+            FaultKind::Misplaced => &mut placed,
         };
         to.add_line(f.what.clone(), f.at, String::new());
     }
@@ -663,6 +668,7 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
         ("OVERRIDES NOTHING", stray),
         ("NOT ALLOWED HERE", closed),
         ("USED TOO EARLY", early),
+        ("COMPOSER WILL NOT FIND IT", placed),
         (UNUSED, unused),
         ("BROKEN", gone),
         ("BROKEN IMPORTS", imports),
@@ -687,11 +693,13 @@ fn untyped(c: &Check, g: &Graph, told: &Lines, alone: bool) -> String {
     let some: Vec<_> = some.filter(|u| !u.1.is_empty()).collect();
     for (u, at) in some.iter().take(8) {
         let v: Vec<String> = at.iter().take(4).map(|u| format!("{}:{}", g.path(u.0), g.rf(**u).line)).collect();
-        let (n, name, title) = (plural(at.len(), "use"), &u.name, &u.title);
+        let (n, title) = (plural(at.len(), "use"), &u.title);
+        let said = if u.text { format!("the text '{}'", u.name) } else { format!("`.{}`", u.name) };
+        let on = if u.text { "" } else { " on untyped values" };
         let places = format!("{}{}", v.join(", "), if at.len() > 4 { ", …" } else { "" });
         let _ = match alone {
-            true => writeln!(out, "  {n} of `.{name}`, which was {title}, and nothing here has that name now: {places}"),
-            false => writeln!(out, "  {n} of `.{name}` on untyped values may be {title}: {places}"),
+            true => writeln!(out, "  {n} of {said}, which was {title}, and nothing here has that name now: {places}"),
+            false => writeln!(out, "  {n} of {said}{on} may be {title}: {places}"),
         };
     }
     if some.len() > 8 {
@@ -715,9 +723,14 @@ fn doubts(c: &Check, g: &Graph, og: &Graph, t: &Texts, told: &Lines) -> String {
         let line = g.rf(*u).line;
         let _ = writeln!(
             out,
-            "  {}:{line}: {}  nothing here declares `{n}`, but the class also sets attributes while it runs",
+            "  {}:{line}: {}  nothing here declares `{n}`, but {}",
             g.path(u.0),
-            t.line(u.0, line, 80)
+            t.line(u.0, line, 80),
+            match g.facts(u.0).php.is_some() {
+                true if crate::php::is_global(g.facts(u.0), u.1) => "it may be of a package, or a version of one, that is not installed",
+                true => "what it is asked of is not certain",
+                false => "the class also sets attributes while it runs",
+            }
         );
     }
     if doubtful.len() > 8 {
@@ -981,12 +994,13 @@ fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
         }
         let (classes, rest): (Vec<_>, Vec<_>) = first.iter().copied().partition(|h| g.facts(h.file).nom.is_some());
         let (java, dotnet): (Vec<_>, Vec<_>) = classes.into_iter().partition(|h| g.path(h.file).ends_with(".java"));
+        let (php, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).php.is_some());
         let (go, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).go);
         let (py, js): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).py);
         let (django, py) = if has_pytest(g) { (vec![], py) } else { django_test(g, &py) };
         let cmds = crate::runner::javascript(g, &js).into_iter().chain(django).chain((!py.is_empty()).then(|| pytest(g, &py)));
         let classes = java_test(g, &java).into_iter().chain(dotnet_test(g, &dotnet));
-        cmds.chain(go_test(g, &go)).chain(classes).for_each(|c| {
+        cmds.chain(go_test(g, &go)).chain(php_test(g, &php)).chain(classes).for_each(|c| {
             let _ = writeln!(out, "  {c}");
         });
     }
@@ -1176,6 +1190,51 @@ fn java_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
     each.collect()
 }
 
+/// One run of PHPUnit or Pest for each folder that has its settings, by test name when they are few.
+fn php_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
+    let mut out = vec![];
+    for (module, hs) in by_module(g, tests, &["phpunit.xml", "phpunit.xml.dist", "phpunit.dist.xml"]) {
+        let dir = g.p.root.join(&module);
+        let has = |n: &str| dir.join(n).exists();
+        let pest =
+            has("vendor/bin/pest") || std::fs::read_to_string(dir.join("composer.json")).is_ok_and(|t| t.contains("\"pestphp/pest\""));
+        let run = match () {
+            _ if pest => "vendor/bin/pest",
+            _ if has("vendor/bin/phpunit") => "vendor/bin/phpunit",
+            _ if has("bin/phpunit") => "bin/phpunit",
+            _ => "vendor/bin/phpunit",
+        };
+        // `--filter` takes a pattern, and names of Pest's tests are sentences.
+        let plain = |n: &str| -> String {
+            n.chars()
+                .flat_map(|c| [Some('\\').filter(|_| "\\.+*?()[]{}|^$/'".contains(c)), Some(if c == '\'' { '.' } else { c })])
+                .flatten()
+                .collect()
+        };
+        let names =
+            |h: &crate::change::TestHit| h.names.iter().map(|n| plain(n.rsplit(" > ").next().unwrap_or(n))).collect::<Vec<_>>().join("|");
+        let few = |h: &crate::change::TestHit| !h.names.is_empty() && h.names.len() <= 4;
+        let file = |h: &crate::change::TestHit| {
+            g.path(h.file).strip_prefix(module.as_str()).unwrap_or(g.path(h.file)).trim_start_matches('/').to_string()
+        };
+        let what = match &hs[..] {
+            [h] if few(h) => format!("--filter '{}' {}", names(h), file(h)),
+            [h] => file(h),
+            // Before version 11 it takes one path only.
+            _ => {
+                let one = |h: &&crate::change::TestHit| {
+                    let f = file(h);
+                    let class = f.rsplit('/').next().unwrap_or(&f).trim_end_matches(".php").to_string();
+                    if few(h) { format!("{class}::.*({})", names(h)) } else { class }
+                };
+                format!("--filter '{}'", hs.iter().map(one).collect::<Vec<_>>().join("|"))
+            }
+        };
+        out.push(format!("{}{run} {what}", if module.is_empty() { String::new() } else { format!("cd {module} && ") }));
+    }
+    out
+}
+
 /// One `go test` for each module, by test name when they are few.
 fn go_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
     let mut out = vec![];
@@ -1339,6 +1398,7 @@ pub fn check_json(c: &Check) -> String {
             FaultKind::Stray => "overrides nothing",
             FaultKind::Closed => "not allowed here",
             FaultKind::Early => "used too early",
+            FaultKind::Misplaced => "composer will not find it",
         };
         json!({"file": g.path(f.at.0), "line": f.at.1, "problem": problem, "about": f.what})
     }));

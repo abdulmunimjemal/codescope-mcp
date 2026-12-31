@@ -126,6 +126,8 @@ pub enum FaultKind {
     Early,
     /// Declared or imported and not used. While work goes on this is no mistake.
     Unused,
+    /// PHP: a class whose file has another name than Composer will look for.
+    Misplaced,
 }
 
 /// Uses that may be of something that changed: what they are used on is not known.
@@ -135,6 +137,8 @@ pub struct Unsure {
     pub title: String,
     pub place: String,
     pub at: Vec<(u32, u32)>,
+    /// PHP: a function that may be called by its name in a text.
+    pub text: bool,
     /// It went away, and nothing else in the project has that name.
     pub alone: bool,
 }
@@ -483,11 +487,9 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         .iter()
         .filter(|c| c.what != What::Added)
         .filter_map(|c| {
-            let graph = if c.what == What::Removed { &og } else { &g };
             // For something removed, only what the current code still says matters.
-            let name = &graph.def(c.def).name;
             let at: Vec<(u32, u32)> = if c.what == What::Removed {
-                let mut at = if og.possible(c.def).is_empty() { vec![] } else { g.possible_named(name) };
+                let mut at = if og.possible(c.def).is_empty() { vec![] } else { g.possible_named((&og, c.def)) };
                 at.extend(on_outsiders(&g, &og, c.def));
                 at.sort_unstable();
                 at.dedup();
@@ -497,8 +499,16 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
             };
             // Those that are told of already need no second line.
             let at: Vec<(u32, u32)> = at.into_iter().filter(|u| !broken.iter().any(|b| b.at == *u)).collect();
-            let (title, place) = (graph.title(c.def), graph.at(c.def));
-            (!at.is_empty()).then_some(Unsure { name: name.to_string(), title, place, at, alone: c.what == What::Removed })
+            let graph = if c.what == What::Removed { &og } else { &g };
+            let (name, title, place) = (&graph.def(c.def).name, graph.title(c.def), graph.at(c.def));
+            (!at.is_empty()).then_some(Unsure {
+                name: name.to_string(),
+                title,
+                place,
+                at,
+                text: graph.by_text(c.def),
+                alone: c.what == What::Removed,
+            })
         })
         .collect();
     keys_gone(&g, &og, &pairs, &mut unsure);
@@ -1263,7 +1273,8 @@ fn python_calls(g: &Graph, og: &Graph, pairs: &[Pair]) -> Vec<BadCall> {
     let now_ix: FxHashMap<&str, u32> = g.p.own().iter().enumerate().map(|(i, f)| (f.path.as_str(), i as u32)).collect();
     let mut before: FxHashSet<(u32, u32, String)> = FxHashSet::default();
     let mut often: FxHashMap<String, (usize, usize)> = FxHashMap::default();
-    for m in &og.p.links.misfits {
+    let php = |m: &&Misfit| og.facts(m.at.0).php.is_some();
+    for m in og.p.links.misfits.iter().chain(og.p.links.doubts.iter().filter(php)) {
         let line = m.line.unwrap_or(og.rf(m.at).line);
         let now = match by_old.get(&m.at.0) {
             Some(p) => p.new.and_then(|n| Some((n.0, moved(&p.change.hunks, line)?))),
@@ -1285,9 +1296,16 @@ fn python_calls(g: &Graph, og: &Graph, pairs: &[Pair]) -> Vec<BadCall> {
         let Some(of) = olds else { return false };
         let same = |r: &Ref| nom_word(r).is_some() && nom_word(r) == nom_word(g.rf(m.at));
         let at = pairs.iter().find(|p| p.new.is_some_and(|n| n.0 == m.at.0));
+        // PHP: that something of a library was meant before is not written down.
+        let php = g.facts(m.at.0).php.is_some();
+        let theirs = php && m.to.file as usize >= g.p.own().len();
+        // Nor what a line was that is written anew.
+        let anew = php && at.is_some_and(|p| fresh(p.change, line));
         og.facts(of).refs.iter().enumerate().any(|(i, r)| {
             let there = at.map_or(Some(r.line), |p| moved(&p.change.hunks, r.line));
-            same(r) && there == Some(line) && og.targets(of, i as u32).any(|t| og.title(t) == g.title(m.to))
+            same(r)
+                && (there == Some(line) || anew && there.is_none())
+                && (theirs || og.targets(of, i as u32).any(|t| og.title(t) == g.title(m.to)))
         })
     };
     let ours = g.p.links.misfits.iter().chain(g.p.links.doubts.iter().filter(was_ours)).filter(|m| {
@@ -1446,13 +1464,13 @@ fn keys_gone(g: &Graph, og: &Graph, pairs: &[Pair], unsure: &mut Vec<Unsure>) {
                 }
                 // `(e) => e.currentTarget` is the browser's, whatever went away here.
                 let known = include_str!("tslib.txt").split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == word);
-                let (mut at, l) = (if known { vec![] } else { g.possible_named(word) }, i as u32 + 1);
+                let (mut at, l) = (if known { vec![] } else { g.possible_word(word) }, i as u32 + 1);
                 at.extend(read_through(g, crate::facts::name(word)));
                 let around = |d: &&Def| d.line <= l && l <= d.end_line;
                 let of = facts.defs.iter().filter(around).min_by_key(|d| d.end_line - d.line);
                 let title = of.map_or(word.to_string(), |d| format!("{word} of {}", d.name));
                 if !at.is_empty() {
-                    unsure.push(Unsure { name: word.into(), title, place: format!("{}:{l}", og.path(o)), at, alone: true });
+                    unsure.push(Unsure { name: word.into(), title, place: format!("{}:{l}", og.path(o)), at, text: false, alone: true });
                 }
             }
         }
@@ -1789,9 +1807,22 @@ fn faults(g: &Graph, og: Option<&Graph>, pairs: &[Pair]) -> Vec<Fault> {
             out.push(Fault { at: (*f, r.line), what: format!("`{}` {what} ({})", g.title(*d), g.at(*d)), kind: FaultKind::Closed });
         }
     }
+    let unit = |g: &Graph| -> Option<usize> { g.p.files.iter().rposition(|f| f.facts.php.as_ref().is_some_and(|n| n.unit.is_some())) };
+    let units = og.and_then(|og| Some((unit(g)?, unit(og)?)));
     for p in pairs {
         let Some((f, _)) = p.new else { continue };
         let (facts, was) = (g.facts(f), p.old.and_then(|o| Some(og?.facts(o.0))));
+        if let (Some((a, b)), Some(og), Some(o), Some(n)) = (units, og, p.old, &facts.php)
+            && !crate::extract::is_test_path(g.path(f))
+        {
+            let of = |g: &Graph, u: usize, f: u32, n: &crate::php::Php| {
+                crate::php::placed(g.p.files[u].facts.php.as_ref()?.unit.as_ref()?, g.path(f), n)
+            };
+            let was = og.facts(o.0).php.as_ref().and_then(|n| of(og, b, o.0, n));
+            if let (Some(Ok(())), Some(Err((l, what)))) = (was, of(g, a, f, n)) {
+                out.push(Fault { at: (f, l), what, kind: FaultKind::Misplaced });
+            }
+        }
         let ok = |l: u32| !facts.unchecked && !facts.excused.contains(&l);
         for (l, what) in facts.twice.iter().filter(|(l, w)| ok(*l) && !was.is_some_and(|o| o.twice.iter().any(|t| t.1 == *w))) {
             out.push(Fault { at: (f, *l), what: what.clone(), kind: FaultKind::Twice });
@@ -1949,7 +1980,22 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
         let all = &g.p.links.undeclared;
         for &at in all[all.partition_point(|u| u.0 < f)..].iter().take_while(|u| u.0 == f) {
             let r = g.rf(at);
-            if told.contains(&at) || nom_word(r).is_none_or(|n| usual.contains(&n)) {
+            let is_variable = crate::php::is_variable(g.facts(f), at.1);
+            let Some(n) = nom_word(r).filter(|n| !told.contains(&at) && (is_variable || !usual.contains(n))) else { continue };
+            // PHP: a variable that lost what gave it a value, wherever it is used.
+            if is_variable {
+                let old = &og.p.links.undeclared;
+                let before = p.old.is_some_and(|o| {
+                    let mine = old[old.partition_point(|u| u.0 < o.0)..].iter().take_while(|u| u.0 == o.0);
+                    mine.into_iter().any(|u| nom_word(og.rf(*u)) == Some(n))
+                });
+                if !before {
+                    names.push((at, word_at(text, r.pos).to_string(), None));
+                }
+                continue;
+            }
+            let had = || p.old.is_some_and(|o| og.facts(o.0).refs.iter().any(|r| nom_word(r) == Some(n)));
+            if g.facts(f).php.is_some() && !fresh(p.change, r.line) && !had() {
                 continue;
             }
             // On a line nobody touched it had a meaning before, if only as a local.
