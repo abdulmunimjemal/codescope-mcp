@@ -1738,3 +1738,28 @@ fn java_functions_that_never_end() {
     let t = r.check();
     assert!(!t.contains("DO NOT FIT"), "{t}");
 }
+
+/// `from p import identify`, where `p` takes everything from a module that makes names when asked.
+#[test]
+fn python_names_made_when_asked_for() {
+    let made = "__all__ = [\"identify\", \"b\"]\nb = 1\n\n\ndef __getattr__(name):\n    if name in __all__:\n        return 1\n    raise AttributeError\n";
+    let owner = "class Owner:\n    @property\n    def size(self) -> int:\n        return 1\n";
+    let r = Repo::with(&[("p/__init__.py", "from .c import *\n"), ("p/c.py", made), ("p/q.py", owner), ("use.py", "")]);
+    r.write(
+        "use.py",
+        "from p import identify\nfrom p.c import identify as same\nfrom p.q import Owner\nprint(Owner.size.fget, identify, same)\n",
+    );
+    assert!(r.check().contains("Nothing broken"), "{}", r.check());
+}
+
+#[test]
+fn python_mixins_and_paths_that_move() {
+    let fields = "class Mixin:\n    def prep(self, v):\n        return v\n\n    def save(self, v):\n        return self.prep(v)\n\n\nclass Field:\n    def prep(self, v):\n        return int(v)\n\n\nclass Auto(Mixin, Field):\n    pass\n\n\nclass Alone:\n    def prep(self, v):\n        return v\n\n    def save(self, v):\n        return self.prep(v)\n";
+    let load = "from tools import extend_sys_path\n\n\ndef load(d):\n    with extend_sys_path(d):\n        from settings import DEBUG\n    return DEBUG\n";
+    let r = Repo::with(&[("fields.py", fields), ("app/load.py", load)]);
+    r.write("fields.py", &fields.replacen("    def prep(self, v):\n        return v\n\n", "", 1));
+    r.write("settings.py", "NAME = 1\n");
+    assert!(!r.check().contains("BROKEN"), "{}", r.check());
+    r.write("fields.py", &fields.replace("class Alone:\n    def prep(self, v):\n        return v\n\n", "class Alone:\n"));
+    assert!(section(&r.check(), "BROKEN").contains("fields.py:19"), "{}", r.check());
+}

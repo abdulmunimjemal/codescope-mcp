@@ -132,6 +132,8 @@ struct Ambient {
     /// Python: class -> the members of every class that is a kind of it, and of what
     /// else those are based on.
     kin: FxHashMap<Gid, FxHashSet<Name>>,
+    /// Python: class -> what some class made from it and others has from those others.
+    beside: FxHashMap<Gid, FxHashSet<Name>>,
     /// Every member name of every type and object here.
     members: FxHashSet<Name>,
     go: go::Packages,
@@ -390,15 +392,17 @@ fn ambient(files: &[File], own: usize, complete: bool) -> Ambient {
         out.members.extend(f.facts.shapes.iter().flat_map(|s| s.members.iter().map(|m| m.name)));
     }
     if files[..own].iter().any(|f| f.facts.py) {
-        out.kin = kin(files, own, &out);
+        (out.kin, out.beside) = kin(files, own, &out);
     }
     out
 }
 
-fn kin(files: &[File], own: usize, amb: &Ambient) -> FxHashMap<Gid, FxHashSet<Name>> {
+type Names = FxHashMap<Gid, FxHashSet<Name>>;
+
+fn kin(files: &[File], own: usize, amb: &Ambient) -> (Names, Names) {
     let arena = Bump::new();
     let mut ev = Eval::new(files, amb, &arena);
-    let mut out: FxHashMap<Gid, FxHashSet<Name>> = FxHashMap::default();
+    let (mut out, mut beside) = (Names::default(), Names::default());
     for (i, f) in files[..own].iter().enumerate().filter(|(_, f)| f.facts.py) {
         for (def, d) in f.facts.defs.iter().enumerate() {
             if d.kind != Kind::Class || d.bases.is_empty() {
@@ -407,17 +411,19 @@ fn kin(files: &[File], own: usize, amb: &Ambient) -> FxHashMap<Gid, FxHashSet<Na
             ev.start();
             let v = ev.inst(Gid { file: i as u32, def: def as u32 }, &[]);
             let line: Vec<Gid> = ev.order(v, 0).iter().filter_map(|v| if let N::Inst(g, _) = *v.0 { Some(g) } else { None }).collect();
-            let names: Vec<Name> = line
-                .iter()
-                .filter_map(|g| ev.def(*g).shape.map(|s| &files[g.file as usize].facts.shapes[s as usize]))
-                .flat_map(|s| s.members.iter().map(|m| m.name))
-                .collect();
-            for g in &line[1.min(line.len())..] {
-                out.entry(*g).or_default().extend(&names);
+            let shape = |g: &Gid| ev.def(*g).shape.map(|s| &files[g.file as usize].facts.shapes[s as usize]);
+            let of = |g: &Gid| shape(g).into_iter().flat_map(|s| s.members.iter().map(|m| m.name)).collect::<Vec<Name>>();
+            let names: Vec<Vec<Name>> = line.iter().map(of).collect();
+            let mixed = line.iter().any(|g| ev.def(*g).bases.len() > 1);
+            for (k, g) in line.iter().enumerate().skip(1) {
+                out.entry(*g).or_default().extend(names.iter().flatten());
+                if mixed {
+                    beside.entry(*g).or_default().extend(names[k + 1..].iter().flatten());
+                }
             }
         }
     }
-    out
+    (out, beside)
 }
 
 /// Bytes of values that a thread remembers before it starts afresh.
@@ -848,6 +854,12 @@ pub fn closed(files: &[File], f: u32, d: u32) -> bool {
         && !file.facts.panicked
         && file.facts.parse_errors == 0
         && file.facts.stars.iter().all(|s| matches!(file.dests.get(s), Some(Dest::File(t)) if closed(files, *t, d + 1)))
+}
+
+/// Python: does this module, or one it takes everything from, make names as they are asked for?
+pub fn makes_names(files: &[File], f: u32, d: u32) -> bool {
+    let stars = || files[f as usize].facts.stars.iter().filter_map(|s| files[f as usize].dests.get(s));
+    d < 8 && (exports(files, f, GETATTR) || stars().any(|t| matches!(t, Dest::File(t) if makes_names(files, *t, d + 1))))
 }
 
 /// Is this value the object a method was called on, or in a class method a new one
@@ -1282,7 +1294,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                 }
                 if absent && !self.opened {
                     out.absent.push((f, i as u32));
-                } else if !unknown && self.is_inherited(f, r) || facts.py && self.is_only_assigned(f, r) {
+                } else if (!unknown && self.is_inherited(f, r) || facts.py && self.is_only_assigned(f, r)) && !self.is_beside(f, r) {
                     out.inherited.push((f, i as u32));
                 }
             } else if self.is_partial(f, r) {
@@ -3763,7 +3775,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         let std = crate::outside::std_name(&self.files[f as usize].path);
         matches!(self.export(f, name), Exported::Missing)
             && std.is_none_or(|s| std_lacks(&s, name))
-            && matches!(self.export(f, GETATTR), Exported::Missing)
+            && !makes_names(self.files, f, 0)
             && !self.amb.submodules.contains_key(&(f, name))
             && !facts.open
             && closed(self.files, f, 0)
@@ -4192,6 +4204,14 @@ impl<'g, 'a> Eval<'g, 'a> {
         let yes = self.is_absent(f, r);
         self.any_stored = false;
         yes && !self.limited && !self.tainted
+    }
+
+    /// Python: a mixin counts on what the classes it is mixed with have.
+    fn is_beside(&mut self, f: u32, r: &Ref) -> bool {
+        let Target::Ex(e) = r.target else { return false };
+        let Ex::Member(o, name) = self.facts(f).exs[e as usize] else { return false };
+        let (N::Inst(g, _) | N::Static(g)) = *self.ex(f, o).0 else { return false };
+        self.amb.beside.get(&g).is_some_and(|b| b.contains(&name))
     }
 
     fn is_inherited(&mut self, f: u32, r: &Ref) -> bool {
@@ -5344,7 +5364,10 @@ impl<'g, 'a> Eval<'g, 'a> {
                     } else {
                         env
                     };
-                    let got = if let Some(t) = m.ty {
+                    let got = if facts.py && m.accessor && matches!(*v.0, N::Static(_)) {
+                        // `Owner.name` is the property and not what it gives.
+                        self.unknown
+                    } else if let Some(t) = m.ty {
                         self.ty(f, t, env)
                     } else if let Some(def) = m.def.filter(|d| {
                         let d = &facts.defs[*d as usize];

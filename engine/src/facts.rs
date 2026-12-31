@@ -518,6 +518,8 @@ pub struct FileFacts {
     pub stored: Vec<Name>,
     /// `globals()[..] = ..`: names appear while it runs.
     pub open: bool,
+    /// Python: `sys.path.insert(..)`, `with extend_sys_path(..)`. Where a module comes from changes while it runs.
+    pub moves_path: bool,
     /// Fixtures every test nearby uses without naming them, and pytest hooks.
     pub autouse: Vec<DefIx>,
     /// Where a `#name` is used that no class around it declares.

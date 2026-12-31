@@ -2434,6 +2434,14 @@ impl<'t> P<'t> {
                 stars: keys.iter().any(|k| k.arg.is_none()),
             },
         );
+        self.f.moves_path |= match &*c.func {
+            Expr::Name(f) => f.id.contains("sys_path") || f.id.contains("syspath"),
+            Expr::Attribute(a) => {
+                let on_path = matches!(&*a.value, Expr::Attribute(p) if p.attr.as_str() == "path" && matches!(&*p.value, Expr::Name(s) if s.id == "sys"));
+                on_path || a.attr.contains("sys_path") || a.attr.contains("syspath")
+            }
+            _ => false,
+        };
         // Attributes that come and go while it runs.
         let Expr::Name(f) = &*c.func else {
             if let Expr::Attribute(a) = &*c.func

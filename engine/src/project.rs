@@ -84,6 +84,10 @@ impl Project {
             return matches!(file.dests.get(spec), Some(Dest::Missing));
         }
         if file.facts.py {
+            // `from settings import X`, where the folder it is in was only just added.
+            if file.facts.moves_path && !spec.contains('.') {
+                return false;
+            }
             let sub = file.facts.subs.get(&(spec.clone(), *name)).and_then(|s| file.dests.get(s));
             return match file.dests.get(spec) {
                 _ if matches!(sub, Some(Dest::File(_))) => false,
@@ -93,7 +97,7 @@ impl Project {
                         && (*d < self.own as u32 || crate::link::closed(&self.files, *d, 0))
                         && (!self.files[*d as usize].path.starts_with(crate::outside::TYPESHED) || crate::link::std_lacks(spec, *name))
                         && !crate::link::exports(&self.files, *d, *name)
-                        && !crate::link::exports(&self.files, *d, crate::facts::name("__getattr__"))
+                        && !crate::link::makes_names(&self.files, *d, 0)
                 }
                 Some(Dest::Missing) => *name == crate::facts::WHOLE,
                 Some(Dest::External) => crate::link::std_lacks(spec, *name) && !(*name == crate::facts::WHOLE && spec.is_empty()),
