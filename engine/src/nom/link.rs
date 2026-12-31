@@ -119,7 +119,10 @@ impl<'g> World<'g> {
             if let Some(m) = &n.made {
                 // What an assembly speaks of is in one, whatever the project declares by that name.
                 if lang.extends() {
-                    w.classes.insert(m.key, (i, 0));
+                    if let Some(t) = w.classes.insert(m.key, (i, 0)).filter(|t| nom(&files[t.0 as usize]).is_some_and(|n| n.made.is_some()))
+                    {
+                        w.more.doubles.entry(m.key).or_default().push(t);
+                    }
                 } else {
                     w.classes.entry(m.key).or_insert((i, 0));
                 }
@@ -1221,7 +1224,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 None => path.last().map_or(V::Unknown, |n| V::Out(*n)),
             },
             T::Class(k, n, args) => match self.w.classes.get(k) {
-                Some(t) if self.w.lang.extends() => self.given(f, *t, args),
+                Some(t) if self.w.lang.extends() => self.given(f, self.w.more.beside(f, *k, *t), args),
                 Some(t) => self.of(f, *t, args),
                 None => V::Out(*n),
             },
@@ -2114,7 +2117,9 @@ impl<'w, 'g> Eval<'w, 'g> {
     }
 
     fn name_is(&self, t: Id, names: &[&str]) -> bool {
-        self.typ(t).def.is_some_and(|d| names.contains(&&*self.w.files[t.0 as usize].facts.defs[d as usize].name))
+        // In C# it is always one of .NET that is asked for.
+        !(self.w.lang.extends() && (t.0 as usize) < self.w.own)
+            && self.typ(t).def.is_some_and(|d| names.contains(&&*self.w.files[t.0 as usize].facts.defs[d as usize].name))
     }
 
     /// Library class `n` that every file sees.
@@ -2382,6 +2387,16 @@ impl<'w, 'g> Eval<'w, 'g> {
                     return;
                 }
                 let gives = &self.fun((*f, *l)).gives;
+                let lam = self.fun((*f, *l));
+                // `async () => { .. }` that gives nothing still gives something to wait for.
+                if lam.is_async
+                    && lam.has_body
+                    && gives.is_empty()
+                    && self.w.lang.extends()
+                    && let Some(t) = self.known("Task")
+                {
+                    return self.bind(&ret, &V::Inst(t, Rc::from([])), own, slots);
+                }
                 let vs: Vec<V> = gives.iter().map(|g| self.ex(*f, *g)).collect();
                 let r = any(vs);
                 let r = if self.fun((*f, *l)).is_async { self.awaitable(&ret, r) } else { r };

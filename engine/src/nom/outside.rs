@@ -11,6 +11,7 @@ use super::*;
 use crate::disk::Disk;
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
+use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -34,6 +35,11 @@ pub struct Kept {
 trait Source: Sync + Send {
     /// The class that goes by this number, and by this name if there is one.
     fn class(&self, key: u64, name: &str, asked: &Asks) -> Option<(String, Class)>;
+
+    /// The numbers of others by the same name.
+    fn twins(&self, _: u64) -> &[u64] {
+        &[]
+    }
 }
 
 /// The JDK and the jars of one project.
@@ -400,6 +406,9 @@ fn load<S: Source>(shelf: Arc<S>, asks: Asks, own: FxHashSet<u64>, seen: FxHashM
             if was == *now {
                 continue;
             }
+            for t in shelf.twins(h) {
+                want(*t, &Str::default(), *now);
+            }
             for m in &c.mentions {
                 want(m.key, &m.class, if *now == Depth::All { m.kin.max(m.all) } else { m.kin });
             }
@@ -426,6 +435,8 @@ struct Rack {
     core: usize,
     /// Type -> assembly and row; of two assemblies with it, the first.
     index: FxHashMap<u64, (u32, u32)>,
+    /// Those that the others have go by numbers of their own.
+    twins: FxHashMap<u64, Vec<u64>>,
     /// Functions added to types elsewhere: the types they are in, with the spaces of those.
     adds: FxHashMap<Name, Vec<(u64, u64)>>,
     spaces: FxHashSet<u64>,
@@ -443,6 +454,10 @@ impl Source for Rack {
         let who = Asker { names: &asked.names, near: false, open: !lib.sure, whole: false };
         let c = dll.class(row, from, &who)?;
         Some((format!("{}/{row}", lib.path.file_name()?.to_string_lossy()), c))
+    }
+
+    fn twins(&self, key: u64) -> &[u64] {
+        self.twins.get(&key).map_or(&[], |t| t)
     }
 }
 
@@ -470,10 +485,22 @@ impl Rack {
         }
         let (mut index, mut adds) = (FxHashMap::default(), FxHashMap::<Name, Vec<(u64, u64)>>::default());
         index.reserve(dlls.iter().flatten().map(|d| d.types.len()).sum());
+        let (mut twins, mut more) = (FxHashMap::<u64, Vec<u64>>::default(), vec![]);
         let mut map = Reader::new(Lang::CSharp, "");
         let (mut spaces, mut ways) = (FxHashSet::default(), FxHashSet::default());
         for (i, d) in dlls.iter().enumerate().filter_map(|(i, d)| Some((i as u32, d.as_ref()?))) {
-            d.types.iter().for_each(|(k, row)| _ = index.entry(*k).or_insert((i, *row)));
+            for (k, row) in &d.types {
+                match index.entry(*k) {
+                    Entry::Vacant(at) => _ = at.insert((i, *row)),
+                    // One that gives its assembly twice has its own there.
+                    Entry::Occupied(at) if at.get().0 == i => {}
+                    Entry::Occupied(_) => {
+                        let own = step(*k, i as Name);
+                        twins.entry(*k).or_default().push(own);
+                        more.push((own, (i, *row)));
+                    }
+                }
+            }
             for (n, t, s) in &d.adds {
                 let to = adds.entry(*n).or_default();
                 if to.last() != Some(&(*t, *s)) {
@@ -488,8 +515,9 @@ impl Rack {
                 }
             }
         }
+        index.extend(more);
         let map = ("library/spaces.cs".to_string(), Arc::new(map.done().fit()));
-        let r = Arc::new(Rack { libs: found.libs.clone(), dlls, core: found.core, index, adds, spaces, ways, map });
+        let r = Arc::new(Rack { libs: found.libs.clone(), dlls, core: found.core, index, twins, adds, spaces, ways, map });
         *kept.rack.lock().expect("assemblies") = Some(r.clone());
         r
     }

@@ -620,3 +620,33 @@ fn where_packages_are_found() {
     // Another version may have what this one has not, and of one that is not there nothing is known.
     assert!(!wrong(&packaged(r#"<PackageReference Include="Parts" Version="1.3.0" />"#, &[])));
 }
+
+#[test]
+fn what_compiles_is_not_doubted() {
+    let own = "namespace Own\n{\n    public class Span { public int Name; }\n    public class Pick { public T One<T>(T[] all) => all[0]; public int Of(Span[] all) => One(all).Name; }\n}\n";
+    let r = packaged(
+        PARTS,
+        &[
+            // An editor's mark comes before the `#`.
+            ("Old.cs", "\u{feff}#if NET4X\nclass Old { void A(Parts.Gear g) { g.Gone(); } }\n#endif\n"),
+            ("Static.cs", "using static Parts.More.GearExtensions;\nclass Static { Parts.Gear A(Parts.Gear g) => g.Oiled(); }\n"),
+            ("Self.cs", "class Self { const string Me = nameof(Me); }\n"),
+            ("Span.cs", own),
+            // A type of a unit that is not seen does not hide the one that is meant.
+            ("Far/Far.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />"),
+            ("Far/Gear.cs", "namespace App.Far { class Gear { } }\nclass Gear { }\n"),
+        ],
+    );
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    let ways = r#"using System;
+using System.Threading.Tasks;
+class Ways
+{
+    static int Do(Func<Task> f) => 1;
+    static T Do<T>(Func<Task<T>> f) => default;
+    static async Task<int> All() { await Task.Delay(1); return Do(async () => { await Task.Delay(1); }) + Do(async () => { await Task.Delay(1); return "a"; }).Length; }
+}
+"#;
+    let r = one("", &[("Ways.cs", ways)]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+}

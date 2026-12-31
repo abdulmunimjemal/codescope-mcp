@@ -274,7 +274,14 @@ impl Said<'_> {
                     up.iter().for_each(|p| s.take_in(p, depth + 1));
                     return;
                 }
-                let to = s.fill(p).replace('\\', "/");
+                // `$([MSBuild]::GetDirectoryNameOfFileAbove($(MSBuildProjectDirectory), 'All.slnx'))\props\Common.props`
+                let above = || {
+                    let (call, rest) = p.split_once("GetDirectoryNameOfFileAbove(")?.1.split_once("))")?;
+                    let name = call.rsplit_once(',')?.1.trim().trim_matches('\'');
+                    let dir = path.ancestors().skip(1).find(|d| d.join(name).is_file())?;
+                    Some(dir.to_string_lossy().into_owned() + rest)
+                };
+                let to = above().unwrap_or_else(|| s.fill(p)).replace('\\', "/");
                 if to.contains("$(") || t.get("Sdk").is_some() {
                     return;
                 }
@@ -390,12 +397,13 @@ impl Said<'_> {
         let said = |p: &str| self.props.get(p).map_or("", |v| v);
         let targets = [said("targetframeworks"), said("targetframework")].into_iter().find(|t| !t.is_empty()).unwrap_or("");
         let is_old = |t: &str| t.trim().strip_prefix("net").is_some_and(|v| v.chars().all(|c| c.is_ascii_digit()));
+        let also = targets.split(';').any(is_old);
         let old = targets.split(';').filter(|t| !t.trim().is_empty()).all(is_old)
             || targets == NEWEST && (said("targetframeworkversion").starts_with('v') || by_hand);
         let sets = said("defineconstants").split([';', ',']).map(|s| name(s.trim())).collect();
         needs.target = For::best_with(targets, most);
         needs.targets = targets.into();
-        let unit = Unit { dir: dir.into(), name: name_of.into(), sees, packages, old, loose, drops, sets, ..Default::default() };
+        let unit = Unit { dir: dir.into(), name: name_of.into(), sees, packages, old, also, loose, drops, sets, ..Default::default() };
         r.n.unit = Some(unit);
         (r.done(), needs)
     }

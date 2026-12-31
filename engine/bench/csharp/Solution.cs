@@ -163,7 +163,7 @@ class Solution {
         // The project's own code counts, not its package.
         foreach (var u in units) dlls.Remove(u.Name + ".dll");
         dlls.Remove("System.Runtime.Serialization.Formatters.dll");
-        refs = [.. dlls.Values.Select(p => MetadataReference.CreateFromFile(p))];
+        refs = [.. dlls.Values.Where(File.Exists).Select(p => MetadataReference.CreateFromFile(p))];
         Parallel.ForEach(Text, new ParallelOptions { MaxDegreeOfParallelism = 4 }, t => { var tree = Parse(t.Key, t.Value); lock (trees) trees[t.Key] = tree; });
         foreach (var u in units) made[u.Path] = null;
         foreach (var u in units) Make(u);

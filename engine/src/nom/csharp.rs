@@ -129,13 +129,18 @@ fn holds(cond: &str) -> bool {
     any(&mut At(parts, 0))
 }
 
+/// What follows the `#` that a line starts with.
+fn hash(l: &str) -> Option<&str> {
+    l.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}').strip_prefix('#')
+}
+
 /// The lines around which an `#if` asks for something only the project can say.
 fn dim(text: &str) -> Vec<(u32, u32, Name, bool)> {
     const PLAIN: [&str; 8] = ["NET", "DEBUG", "TRACE", "RELEASE", "true", "false", "__", "WINDOWS"];
     let (mut out, mut around): (Vec<(u32, u32, Name, bool)>, Vec<Vec<usize>>) = Default::default();
     let mut here: Vec<&str> = vec![];
-    for (i, l) in text.lines().enumerate().filter(|l| l.1.trim_start().starts_with('#')) {
-        let rest = l.trim_start()[1..].trim();
+    for (i, l) in text.lines().enumerate().filter_map(|(i, l)| Some((i, hash(l)?))) {
+        let rest = l.trim();
         let (w, cond) = rest.split_at(rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len()));
         match w {
             "define" => here.push(cond.trim()),
@@ -168,7 +173,7 @@ fn shown(text: &str) -> Cow<'_, str> {
 }
 
 fn branches(text: &str) -> Cow<'_, str> {
-    if !text.lines().any(|l| l.trim_start().starts_with('#')) {
+    if !text.lines().any(|l| hash(l).is_some()) {
         return Cow::Borrowed(text);
     }
     let mut out = Vec::with_capacity(text.len());
@@ -176,7 +181,7 @@ fn branches(text: &str) -> Cow<'_, str> {
     let mut around: Vec<(bool, bool)> = vec![];
     for l in text.split_inclusive('\n') {
         let mut hide = !around.iter().all(|a| a.0);
-        if let Some(rest) = l.trim_start().strip_prefix('#') {
+        if let Some(rest) = hash(l) {
             let rest = rest.trim();
             // `#:package Foo`, `#!/usr/bin/env dotnet`: a program of one file.
             hide |= rest.starts_with([':', '!']);
@@ -1409,6 +1414,10 @@ impl<'s> CSharp<'s> {
         for v in children(vd).into_iter().filter(|c| c.kind() == "variable_declarator") {
             let Some(name) = field(v, "name") else { continue };
             let value = kids(v).into_iter().rfind(|c| c.id() != name.id());
+            // `const string X = nameof(X);`
+            if value.is_some_and(|x| self.r.say(x).strip_prefix("nameof(").is_some_and(|r| r.strip_suffix(')') == Some(self.r.say(name)))) {
+                self.local(name, ty, None);
+            }
             let init = value.map(|x| match ty {
                 Some(t) => self.value(x, Wanted::Ty(t)),
                 None => self.expr(x),

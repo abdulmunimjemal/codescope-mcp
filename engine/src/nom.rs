@@ -650,6 +650,8 @@ pub struct Unit {
     pub packages: Vec<Str>,
     /// It is for the old .NET Framework alone, which has more than .NET has now.
     pub old: bool,
+    /// It is for that too.
+    pub also: bool,
     /// Something besides its packages adds to it: another SDK, or code written while it is built.
     pub loose: bool,
     /// Files and folders of its own that it leaves out.

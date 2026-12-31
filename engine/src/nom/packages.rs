@@ -319,46 +319,60 @@ pub fn find(root: &Path, units: &[Needs], kept: &Kept) -> Found {
     let web = units.iter().any(|u| u.web);
     let web = if web && !core.is_empty() { frame("Microsoft.AspNetCore.App.Ref", version, root, &store).map(|w| w.1) } else { None };
     let web_stems: Vec<Name> = web.iter().flatten().map(|p| stem(p)).collect();
-    let s = Store { root: store, kept };
-    let all: Vec<(Vec<Seen>, Got)> = units.par_iter().map(|u| s.unit(root, u, &web_stems)).collect();
+    let frame = Frame { version, core: core.iter().map(|p| stem(p)).collect(), web: web_stems };
+    let s = Store { root: store, kept, frame };
+    let all: Vec<(Vec<Seen>, Got)> = units.par_iter().map(|u| s.unit(root, u)).collect();
     let mut out = Found { core: core.len(), ..Default::default() };
     let own = |p: PathBuf| Lib { stem: stem(&p), path: p, sure: true };
     out.libs = core.into_iter().chain(web.into_iter().flatten()).map(own).collect();
-    let taken: FxHashSet<Name> = out.libs.iter().map(|l| l.stem).collect();
+    let taken: FxHashMap<Name, usize> = out.libs.iter().enumerate().map(|(i, l)| (l.stem, i)).collect();
     let mut best: FxHashMap<Name, (Version, Lib, bool)> = FxHashMap::default();
-    for Seen { path, version, sure, .. } in all.iter().flat_map(|a| &a.0) {
+    for Seen { path, version: v, sure, id } in all.iter().flat_map(|a| &a.0) {
         let stem = stem(path);
-        if taken.contains(&stem) {
+        // Newer than the .NET that has it as well.
+        if taken.contains_key(&stem) && !(*sure && v.parts[0] * 100 > version) {
             continue;
         }
         let new = Lib { path: path.clone(), stem, sure: *sure };
         match best.get_mut(&stem) {
-            None => _ = best.insert(stem, (version.clone(), new, false)),
+            None => _ = best.insert(stem, (v.clone(), new, false)),
             Some((_, l, mixed)) if l.path == new.path => {
                 *mixed |= l.sure != *sure;
                 l.sure |= sure;
             }
             // Of one asked for by its number and one that may be meant, the former.
             Some(b) => {
-                if b.1.sure == *sure && version.rank() > b.0.rank() || !b.1.sure && *sure {
-                    (b.0, b.1) = (version.clone(), new);
+                b.2 |= b.1.sure != *sure || !b.1.sure || !is_alike(id, &b.0, v);
+                if b.1.sure == *sure && v.rank() > b.0.rank() || !b.1.sure && *sure {
+                    (b.0, b.1) = (v.clone(), new);
                 }
-                b.2 = true;
             }
         }
     }
-    let mut rest: Vec<Lib> = best.into_values().map(|(_, l, mixed)| Lib { sure: l.sure && !mixed, ..l }).collect();
+    let chosen: FxHashMap<Name, (Version, PathBuf)> = best.iter().map(|(s, b)| (*s, (b.0.clone(), b.1.path.clone()))).collect();
+    let (within, rest): (Vec<_>, Vec<_>) = best.into_iter().partition(|(s, _)| taken.contains_key(s));
+    within.into_iter().for_each(|(s, (_, l, _))| out.libs[taken[&s]].path = l.path);
+    let mut rest: Vec<Lib> = rest.into_iter().map(|(_, (_, l, mixed))| Lib { sure: l.sure && !mixed, ..l }).collect();
     rest.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    let chosen: FxHashMap<Name, &PathBuf> = rest.iter().map(|l| (l.stem, &l.path)).collect();
     for ((seen, mut got), u) in all.into_iter().zip(units) {
         got.known = version > 0 && For::least(&u.targets).is_some_and(|v| v <= version);
         // What is read of another version may not be all there is in this one.
-        let other = |s: &&Seen| chosen.get(&stem(&s.path)).is_some_and(|p| **p != s.path);
+        let other = |s: &&Seen| match chosen.get(&stem(&s.path)) {
+            Some((v, p)) => *p != s.path && !is_alike(&s.id, v, &s.version),
+            None => s.version.parts[0] * 100 > version,
+        };
         got.lost.extend(seen.iter().filter(other).map(|s| s.id.clone()));
         out.units.push(got);
     }
     out.libs.extend(rest);
     out
+}
+
+/// Does the newer of two versions have what the older has?
+fn is_alike(id: &str, a: &Version, b: &Version) -> bool {
+    const KEPT: [&str; 3] = ["system.", "microsoft.extensions.", "microsoft.bcl."];
+    a.parts[0] == b.parts[0]
+        || KEPT.iter().any(|k| id.len() > k.len() && id.is_char_boundary(k.len()) && id[..k.len()].eq_ignore_ascii_case(k))
 }
 
 /// An assembly that a unit sees, and the package it is from.
@@ -369,13 +383,21 @@ struct Seen {
     sure: bool,
 }
 
+/// The .NET that was found, and what is in it.
+struct Frame {
+    version: u32,
+    core: FxHashSet<Name>,
+    web: Vec<Name>,
+}
+
 struct Store<'k> {
     root: PathBuf,
+    frame: Frame,
     kept: &'k Kept,
 }
 
 impl Store<'_> {
-    fn unit(&self, root: &Path, u: &Needs, web: &[Name]) -> (Vec<Seen>, Got) {
+    fn unit(&self, root: &Path, u: &Needs) -> (Vec<Seen>, Got) {
         let mut got = Got::default();
         let mut dlls = vec![];
         let target = u.target.unwrap_or(For::Core(1000));
@@ -403,6 +425,12 @@ impl Store<'_> {
                 done.insert(a.id.clone());
                 let said: Str = if a.name.is_empty() { a.id.as_str().into() } else { a.name.as_str().into() };
                 let version = restored.as_ref().and_then(|r| r.get(&a.id));
+                // Many are part of .NET by now.
+                let old = |v: &Version| v.parts[0] * 100 <= self.frame.version;
+                let within = self.frame.core.contains(&stem_of(&a.id)) || see_web && self.frame.web.contains(&stem_of(&a.id));
+                if within && least(&a.version).0.or_else(|| least(u.central.get(&a.id)?).0).is_none_or(|v| old(&v)) {
+                    continue;
+                }
                 let Some((v, sure)) = self.version(&a, version, u.central.get(&a.id)) else {
                     if !is_tool(&a.id) {
                         got.lost.push(said);
@@ -442,7 +470,7 @@ impl Store<'_> {
             first = false;
         }
         if see_web {
-            got.libs.extend(web);
+            got.libs.extend(&self.frame.web);
         }
         got.libs.sort_unstable();
         got.libs.dedup();
