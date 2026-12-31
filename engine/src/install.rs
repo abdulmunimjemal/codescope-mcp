@@ -340,6 +340,47 @@ mod tests {
     }
 
     #[test]
+    fn an_older_hook_is_replaced_wherever_it_is() {
+        let d = dir("older");
+        let p = d.join(".claude/settings.json");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        // One of ours beside one of theirs, one alone, and one for an event no longer used.
+        let text = r#"{"hooks": {
+  "PostToolUse": [
+    {"matcher": "Edit", "hooks": [{"type": "command", "command": "/old/codescope hook"}]},
+    {"matcher": "Write", "hooks": [{"type":"command","command":"mine"}, {"type": "command", "command": "npx -y codescope-mcp hook"}]}
+  ],
+  "PreToolUse": [{"hooks": [{"type": "command", "command": "codescope hook"}]}]
+}}"#;
+        std::fs::write(&p, text).unwrap();
+        set(&d, "claude", &by_name(), true).unwrap();
+        let t = std::fs::read_to_string(&p).unwrap();
+        let v: Value = serde_json::from_str(&t).unwrap();
+        assert_eq!(v["hooks"]["PostToolUse"][0]["matcher"], "Edit|Write|MultiEdit|Bash|PowerShell");
+        assert_eq!(v["hooks"]["PostToolUse"][1]["hooks"], json!([{"type": "command", "command": "mine"}]));
+        assert!(v["hooks"].get("PreToolUse").is_none() && t.matches("codescope hook").count() == 5, "{t}");
+        assert!(!t.contains("/old/") && !t.contains("npx") && t.contains("{\"type\":\"command\",\"command\":\"mine\"}"), "{t}");
+        // Through npx it is too slow to run after every command.
+        set(&d, "claude", &["npx", "-y", "codescope-mcp"].map(String::from), true).unwrap();
+        let t = std::fs::read_to_string(&p).unwrap();
+        assert!(!t.contains("Bash") && !t.contains("PostToolUseFailure") && t.contains("UserPromptSubmit"), "{t}");
+        set(&d, "claude", &by_name(), false).unwrap();
+        let t = std::fs::read_to_string(&p).unwrap();
+        assert!(t.contains("mine") && !t.contains("codescope"), "{t}");
+    }
+
+    #[test]
+    fn what_was_added_to_our_entry_stays() {
+        let d = dir("env");
+        let p = d.join(".mcp.json");
+        std::fs::write(&p, "{\"mcpServers\":{\"codescope\":{\"command\":\"/x/codescope\",\"args\":[\"serve\"],\"env\":{\"A\":\"1\"}}}}")
+            .unwrap();
+        set(&d, "claude", &by_name(), true).unwrap();
+        let t = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(t, "{\"mcpServers\":{\"codescope\":{\"command\":\"codescope\",\"args\":[\"serve\"],\"env\":{\"A\":\"1\"}}}}");
+    }
+
+    #[test]
     fn leaves_files_with_comments_alone() {
         let d = dir("comments");
         let p = d.join(".vscode/mcp.json");
@@ -348,7 +389,9 @@ mod tests {
         std::fs::write(&p, text).unwrap();
         let said = set(&d, "vscode", &by_name(), true).unwrap();
         assert!(said[0].as_ref().unwrap_err().contains("left as it is"));
+        assert!(said[0].as_ref().unwrap_err().contains("\"codescope\""), "it says what to add");
         assert_eq!(text, std::fs::read_to_string(&p).unwrap());
+        assert!(set(&d, "vscode", &by_name(), false).unwrap()[0].is_ok(), "nothing of ours is in it");
     }
 
     #[test]

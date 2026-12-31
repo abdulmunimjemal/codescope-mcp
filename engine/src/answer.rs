@@ -613,7 +613,7 @@ pub fn check(c: &Check, all: bool) -> String {
     if !staged.is_empty() {
         let _ = writeln!(
             out,
-            "\nSTAGED IS NOT WHAT WAS CHECKED: {}. The files as they are now were read; a commit takes the staged version. `git add` them first.",
+            "\nStaged with other contents than on disk: {}. What is on disk was checked, and a commit takes what is staged: `git add` first.",
             some(&staged, 8)
         );
     }

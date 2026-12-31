@@ -119,8 +119,12 @@ pub fn run(input: &str) -> Option<String> {
             |p: &Path| p.metadata().and_then(|m| m.modified()).is_ok_and(|t| SystemTime::now().duration_since(t).is_ok_and(|d| d > FORGET));
         forget(old);
     }
-    let root = git::toplevel(&dir)?;
-    let root = crate::disk::canonical(&root).unwrap_or(root);
+    // Without asking git, which takes as long as all the rest when nothing changed.
+    let dir = crate::disk::canonical(&dir).unwrap_or(dir);
+    let root = match dir.ancestors().find(|d| d.join(".git").exists()) {
+        Some(d) => d.to_path_buf(),
+        None => git::toplevel(&dir)?,
+    };
     let name = crate::disk::slashed(&root).into_owned();
     let file = file_of(v["session_id"].as_str().unwrap_or(""));
     let was = file.as_deref().and_then(recall).and_then(|mut s| s.remove(&name));
@@ -133,6 +137,7 @@ pub fn run(input: &str) -> Option<String> {
     if let Some(w) = &was
         && w.mark == state.mark
         && (!stop || w.now.is_empty())
+        && (!theirs || w.from == state.head)
     {
         return None;
     }
