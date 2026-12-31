@@ -36,7 +36,8 @@ pub fn says(name: &str) -> bool {
 
 /// Holds code of others.
 pub fn is_vendored(p: &Path) -> bool {
-    const DIRS: [&str; 13] = [
+    const DIRS: [&str; 14] = [
+        "extlibs",
         "vendor",
         "vendored",
         "third_party",

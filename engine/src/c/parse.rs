@@ -701,6 +701,15 @@ impl<'s> Px<'s> {
             self.soft = soft;
             return true;
         }
+        // `TAILQ_HEAD(foo, bar) (name);`
+        if !self.cpp && after == OPEN && self.at(end + 2) == k::ID && self.at(end + 3) == CLOSE && self.at(end + 4) == SEMI && self.loud(self.i) {
+            self.word_ref();
+            self.soup(self.i + 1, end);
+            let d = self.blank(name(self.say(end + 2)), if matches!(at, At::Rec(_)) { Sort::Field } else { Sort::Var }, self.t[end + 2].line);
+            self.put(d, at);
+            self.i = end + 5;
+            return true;
+        }
         if self.cpp && after == OPEN && self.at(self.end_of(end + 1) + 1) == CURL && self.loud(self.i) && at == At::File {
             return self.made(at, end);
         }
@@ -1062,6 +1071,12 @@ impl<'s> Px<'s> {
     }
 
     /// The end of the name that starts at `i`: `a::b<c>::d`.
+    /// `(Foo::*name)`.
+    fn is_to_member(&self, i: usize) -> bool {
+        let end = self.path_end(i);
+        self.at(i) == k::ID && (self.at(end) == k::SCOPE && self.at(end + 1) == STAR || self.at(end) == STAR && self.at(end - 1) == k::SCOPE)
+    }
+
     fn path_end(&self, mut i: usize) -> usize {
         if !self.cpp {
             return i + 1;
@@ -1467,11 +1482,13 @@ impl<'s> Px<'s> {
             }
             x if starts(x) && single => Lead::Word,
             // `Foo(Foo &&) NOEXCEPT`
-            OPEN if self.cpp && single && self.owner_rec().is_some_and(|r| self.c.recs[r as usize].name == name(self.say(i))) => Lead::Name,
+            OPEN if self.cpp && single && !self.is_to_member(end + 1) && self.owner_rec().is_some_and(|r| self.c.recs[r as usize].name == name(self.say(i))) => Lead::Name,
             OPEN if single => {
                 let m = self.end_of(end);
                 let next = self.at(m + 1);
-                if matches!(self.at(end + 1), STAR | 94) || self.at(end + 1) == k::ID && self.at(end + 2) == STAR && self.at(m + 1) == OPEN {
+                let part = self.path_end(end + 1);
+                let member = self.cpp && part > end + 1 && self.at(part) == k::SCOPE && self.at(part + 1) == STAR;
+                if member || matches!(self.at(end + 1), STAR | 94) || self.at(end + 1) == k::ID && self.at(end + 2) == STAR && self.at(m + 1) == OPEN {
                     return Lead::Type;
                 }
                 let on = starts(next) || matches!(next, k::ID | k::QUAL | STAR | k::SCOPE);
@@ -1564,12 +1581,12 @@ impl<'s> Px<'s> {
         let rec = self.rec(named.map_or(0, |i| name(self.say(if special { called } else { i }))));
         self.c.recs[rec as usize].union = union;
         self.c.recs[rec as usize].body = true;
-        let mut of = None;
+        let (mut of, mut whose) = (None, None);
         if special {
             // `struct Foo<int> {`: another version of it. `struct Foo::Bar {`: said to be in there.
             if self.at(end - 1) == GT {
                 self.c.recs[rec as usize].open = true;
-                self.type_path(true);
+                whose = Some(self.type_path(true));
             } else {
                 of = Some(self.type_path(true));
                 named = Some(end - 1);
@@ -1606,7 +1623,7 @@ impl<'s> Px<'s> {
             }
         }
         let (scope, owner, from) = (self.scope, self.owner, self.from);
-        if let Some(T::Path { segs, .. }) = of.map(|t| &self.c.tys[t as usize]) {
+        if let Some(T::Path { segs, .. }) = of.or(whose).map(|t| &self.c.tys[t as usize]).filter(|t| matches!(t, T::Path { segs, .. } if segs.len() > 1)) {
             // `struct Foo::Bar {` is in `Foo`.
             let segs = segs[..segs.len() - 1].into();
             let up = self.ty(T::Path { segs, args: [].into(), scope: self.scope, tag: false, global: false });
@@ -1917,9 +1934,19 @@ impl<'s> Px<'s> {
             (v.ty, v.fun, v.of, v.cond) = (d.ty, d.fun, d.of, soft);
             (v.is_static, v.is_extern) = (s.is_static, s.is_extern);
             // `int foo(a, b) int a; char *b; {`
+            let shut = self.i.wrapping_sub(1);
             let old = sort == Sort::Fun && !self.cpp && !matches!(self.k(0), SEMI | COMMA | CURL | IS | k::EOF) && self.old_style();
             if let (true, Some(f)) = (old, d.fun) {
                 self.c.funs[f as usize].vague = true;
+                // The names between the parentheses are of no types.
+                if self.at(shut) == CLOSE {
+                    let (a, b) = (self.t[self.mate[shut] as usize].s, self.t[shut].s);
+                    for (r, p) in self.f.refs.iter().zip(&mut self.c.refs).filter(|(r, _)| a < r.pos && r.pos < b) {
+                        if r.kind == RefKind::Type {
+                            p.r = R::Local;
+                        }
+                    }
+                }
             }
             let body = sort == Sort::Fun && matches!(self.k(0), CURL | COLON | k::TRY);
             v.body = body;
@@ -3360,6 +3387,10 @@ impl<'s> Px<'s> {
                 self.i += 1;
                 let s = self.say(i);
                 let real = !s.starts_with("0x") && !s.starts_with("0X") && s.contains(['.', 'e', 'E', 'f']);
+                // `64 KB`
+                while self.k(0) == k::ID && self.loud(self.i) && !self.nl(self.i) && self.k(1) != OPEN {
+                    self.word_ref();
+                }
                 E::Prim(if real { P::Float } else { P::Int })
             }
             k::CHR => {

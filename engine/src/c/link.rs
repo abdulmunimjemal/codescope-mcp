@@ -39,6 +39,8 @@ struct Found {
     absent: bool,
     /// Not in every build, or the system may have one that has it.
     weak: bool,
+    /// Of a base, where the class may well have its own that is not seen.
+    far: bool,
 }
 
 /// The files seen from one place.
@@ -93,7 +95,7 @@ struct World<'g> {
     common: FxHashSet<Name>,
     /// Asked about in some `#if`.
     asked: FxHashSet<Name>,
-    spaces: std::sync::OnceLock<FxHashSet<u64>>,
+    spaces: std::sync::OnceLock<FxHashMap<u64, Vec<u32>>>,
     called: std::sync::OnceLock<FxHashMap<Name, Vec<Id>>>,
     said: std::sync::OnceLock<FxHashSet<Name>>,
     in_macros: std::sync::OnceLock<FxHashMap<Name, FxHashSet<Name>>>,
@@ -550,7 +552,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 // `#define Freq fc.freq`
                 let to: Vec<Gid> = self.look(0, n).iter().filter_map(|h| self.w.gid(*h)).filter(|g| g.file < own).collect();
                 out.edges.extend(to.into_iter().map(|to| Edge { file: f, rf: i, to }));
-            } else if found.absent && (!place.soft || place.cond != 0) && !found.weak && self.steps < MAX_STEPS && !super::libc::may_have(word) && !(self.cpp && !self.is_of_value(place.r) && self.is_made_up(n, word)) {
+            } else if found.absent && (!place.soft || place.cond != 0) && !found.weak && !self.is_given(&place) && self.steps < MAX_STEPS && !super::libc::may_have(word) && !(self.cpp && !self.is_of_value(place.r) && self.is_made_up(n, word)) {
                 out.absent.push((f, i));
             } else if found.absent {
                 out.inherited.push((f, i));
@@ -1115,7 +1117,7 @@ impl<'w, 'g> Eval<'w, 'g> {
     }
 
     fn is_space(&self, k: u64) -> bool {
-        self.w.spaces().contains(&k)
+        self.w.spaces().contains_key(&k)
     }
 
     /// The key of `n` in space `up`. An inline one is the same as that around it.
@@ -1173,8 +1175,14 @@ impl<'w, 'g> Eval<'w, 'g> {
                 }
             }
         }
+        // One that nothing included here has a part in is not meant, if there is another.
+        let sees = |me: &Self, k: u64| me.w.spaces().get(&k).is_some_and(|all| all.iter().any(|f| me.near.has(*f) || me.wide.as_ref().is_some_and(|w| w.has(*f))));
+        let any = ups.iter().any(|up| sees(self, self.inner(*up, segs[0])));
         for up in ups {
             let first = self.inner(up, segs[0]);
+            if any && self.is_space(first) && !sees(self, first) {
+                continue;
+            }
             let mut k = if self.is_space(first) {
                 first
             } else {
@@ -1274,7 +1282,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
             // A space of ours that has no such thing, unless there is one inside it.
             let absent = hits.is_empty() && !self.is_space(self.inner(k, *last)) && self.near.whole && !self.is_std(k) && self.is_closed(k);
-            return Found { unknown: hits.is_empty() && !absent, hits, absent, weak: false };
+            return Found { unknown: hits.is_empty() && !absent, hits, absent, ..Found::default() };
         }
         let mut on = self.part_of(f, up, scope, false, global);
         on.hits.retain(|h| self.has_parts(*h));
@@ -1508,7 +1516,7 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     fn member_of(&mut self, v: &V, n: Name) -> Found {
         match v {
-            V::Rec(r, _) => {
+            V::Rec(r, args) => {
                 let x = self.w.rec(*r);
                 let me = self.w.c(r.0);
                 let mut out = Found::default();
@@ -1558,15 +1566,19 @@ impl<'w, 'g> Eval<'w, 'g> {
                         out.weak |= up.weak;
                         out.hits.extend(up.hits);
                     }
+                    out.far = x.open;
+                    out.weak |= x.open;
                 }
                 out.unknown = out.hits.is_empty() && unknown;
                 out.absent = out.hits.is_empty() && !unknown;
                 let place = |t: Id, r: &Rec| (space_of(self.w.c(t.0), r.scope), self.outer(t).map(|o| self.w.rec(o).name));
+                // Another version of a template may be the one.
+                out.weak |= !args.is_empty() && self.w.tags.get(&x.name).is_some_and(|t| t.len() > 1);
                 let others = x.name != 0 && self.w.tags.get(&x.name).is_some_and(|t| t.iter().filter(|t| {
                     self.w.decl(**t).rec.is_some_and(|i| (t.0, i) != *r && place((t.0, i), self.w.rec((t.0, i))) == place(*r, x))
                 }).count() > 0);
                 let firm = !others || self.near.is_firm(r.0) || self.wide.as_ref().is_some_and(|w| w.is_firm(r.0));
-                out.weak |= !firm || (others || x.name == 0 && r.0 != self.f) && self.is_doubtful() || others && x.decl.is_some_and(|d| me.decls[d as usize].cond) || me.words.get(&x.name).is_some_and(|w| super::libc::may_have(w));
+                out.weak |= !firm || (others || x.name == 0 && r.0 != self.f) && self.is_doubtful() || others && x.decl.is_some_and(|d| me.decls[d as usize].cond) || super::libc::sources(x.name).is_some() || me.words.get(&x.name).is_some_and(|w| super::libc::may_have(w));
                 out
             }
             V::Ptr(x) => self.member(x, n),
@@ -1638,6 +1650,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                                 E::Member(..) | E::Arrow(..) if self.cpp => self.std_part(f, callee),
                                 _ => V::Unknown,
                             },
+                            false if found.far => return V::Unknown,
                             false => return self.gives(&found.hits),
                         }
                     }
@@ -2115,7 +2128,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         let own = is_source(&self.w.files[self.f as usize].path) && self.w.c(self.f).includes.iter().any(|i| i.cond == 0);
         self.near.whole && (nowhere && own || (nowhere || !self.near.doubt) && self.by.iter().any(|s| {
             let v = self.w.seen(*s);
-            v.whole && (nowhere || !v.doubt && v.is_firm(self.f))
+            v.whole && (nowhere && (v.miss.is_empty() || v.is_firm(self.f)) || !v.doubt && v.is_firm(self.f))
         }))
     }
 
@@ -2518,11 +2531,21 @@ impl World<'_> {
         })
     }
 
-    /// The keys of every namespace.
-    fn spaces(&self) -> &FxHashSet<u64> {
+    /// The keys of every namespace, and the files that have something in it.
+    fn spaces(&self) -> &FxHashMap<u64, Vec<u32>> {
         self.spaces.get_or_init(|| {
-            let all = self.files.iter().filter_map(c).flat_map(|c| &c.scopes);
-            all.filter_map(|s| if let Around::Space(k) = s.around { Some(k) } else { None }).collect()
+            let mut out: FxHashMap<u64, Vec<u32>> = FxHashMap::default();
+            for (i, c) in self.files.iter().enumerate().filter_map(|(i, f)| Some((i as u32, c(f)?))) {
+                for s in &c.scopes {
+                    if let Around::Space(k) = s.around {
+                        let all = out.entry(k).or_default();
+                        if all.last() != Some(&i) {
+                            all.push(i);
+                        }
+                    }
+                }
+            }
+            out
         })
     }
 }
