@@ -105,6 +105,8 @@ pub struct Fault {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FaultKind {
     Twice,
+    /// More or fewer values than there is room for.
+    Miscount,
     /// Overloads of which only some are exported.
     Uneven,
     /// Said to replace something that is not there.
@@ -1290,6 +1292,9 @@ fn faults(g: &Graph, og: Option<&Graph>, pairs: &[Pair]) -> Vec<Fault> {
         for (l, what) in facts.twice.iter().filter(|(l, w)| ok(*l) && !was.is_some_and(|o| o.twice.iter().any(|t| t.1 == *w))) {
             out.push(Fault { at: (f, *l), what: what.clone(), kind: FaultKind::Twice });
         }
+        for (l, what) in facts.miscounts.iter().filter(|(l, w)| ok(*l) && !was.is_some_and(|o| o.miscounts.iter().any(|t| t.1 == *w))) {
+            out.push(Fault { at: (f, *l), what: what.clone(), kind: FaultKind::Miscount });
+        }
         for (l, what) in facts.uneven.iter().filter(|(l, w)| ok(*l) && !was.is_some_and(|o| o.uneven.iter().any(|t| t.1 == *w))) {
             out.push(Fault { at: (f, *l), what: what.clone(), kind: FaultKind::Uneven });
         }
@@ -1299,22 +1304,60 @@ fn faults(g: &Graph, og: Option<&Graph>, pairs: &[Pair]) -> Vec<Fault> {
         for (l, what) in facts.unused.iter().filter(|(_, w)| !was.is_some_and(|o| o.unused.iter().any(|t| t.1 == *w))) {
             out.push(Fault { at: (f, *l), what: what.clone(), kind: FaultKind::Unused });
         }
-        for (l, spec, name, said) in &facts.idle_imports {
+        let mut names: FxHashMap<Str, &str> = FxHashMap::default();
+        for (l, spec, name, said) in &facts.alike {
             let real = match g.p.files[f as usize].dests.get(spec) {
+                _ if *said => name.clone(),
                 Some(crate::link::Dest::File(d)) => g.facts(*d).package.clone(),
-                // Of the standard library, whose paths end in the package's name.
-                _ if *said || !spec.split('/').next().unwrap_or("").contains('.') => name.clone(),
+                _ if !spec.split('/').next().unwrap_or("").contains('.') => name.clone(),
                 _ => continue,
             };
-            let real = if *said { name.clone() } else { real };
-            let used = facts.refs.iter().any(|r| global(facts, r).is_some_and(|n| n == crate::facts::name(&real)));
-            if !used && !was.is_some_and(|o| o.idle_imports.iter().any(|t| t.1 == *spec)) {
-                out.push(Fault { at: (f, *l), what: format!("\"{spec}\" is imported and not used"), kind: FaultKind::Unused });
+            if let Some(other) = names.insert(real.clone(), spec)
+                && other != &**spec
+            {
+                let what = format!("`{real}` is the name of two imports, \"{other}\" and \"{spec}\"");
+                if !was.is_some_and(|o| [other, spec].iter().all(|s| o.alike.iter().any(|t| *t.1 == **s))) {
+                    out.push(Fault { at: (f, *l), what, kind: FaultKind::Twice });
+                }
             }
+        }
+        let before: FxHashSet<&str> = match (og, p.old) {
+            (Some(og), Some(o)) => idle_imports(og, o.0).iter().map(|x| x.1).collect(),
+            _ => FxHashSet::default(),
+        };
+        for (l, spec) in idle_imports(g, f).into_iter().filter(|x| !before.contains(x.1)) {
+            out.push(Fault { at: (f, l), what: format!("\"{spec}\" is imported and not used"), kind: FaultKind::Unused });
         }
     }
     out.sort_by_key(|f| f.at);
     out
+}
+
+/// Go: the imports of `f` that nothing in it uses, with their lines.
+fn idle_imports<'g>(g: &'g Graph, f: u32) -> Vec<(u32, &'g str)> {
+    let facts = g.facts(f);
+    if facts.idle_imports.is_empty() {
+        return vec![];
+    }
+    // Names something is asked of and nothing declares: one may be the true name of a package.
+    let asked = crate::link::go_qualifiers(facts);
+    let odd = facts
+        .refs
+        .iter()
+        .enumerate()
+        .any(|(i, r)| global(facts, r).is_some_and(|n| asked.contains(&n)) && g.targets(f, i as u32).next().is_none());
+    let idle = facts.idle_imports.iter().filter_map(|(l, spec, name, said)| {
+        let real = match g.p.files[f as usize].dests.get(spec) {
+            _ if *said => name,
+            Some(crate::link::Dest::File(d)) => &g.facts(*d).package,
+            // Of the standard library, whose paths end in the package's name.
+            _ if !odd || !spec.split('/').next().unwrap_or("").contains('.') => name,
+            _ => return None,
+        };
+        let used = facts.refs.iter().any(|r| global(facts, r).is_some_and(|n| n == crate::facts::name(real)));
+        (!used).then_some((*l, &**spec))
+    });
+    idle.collect()
 }
 
 pub type Undeclared = ((u32, u32), String, Option<Gid>);

@@ -1105,7 +1105,7 @@ names! {
 }
 
 mod go;
-pub use go::undeclared as go_undeclared;
+pub use go::{qualifiers as go_qualifiers, undeclared as go_undeclared};
 
 impl<'g, 'a> Eval<'g, 'a> {
     fn new(files: &'g [File], amb: &'g Ambient, arena: &'a Bump) -> Self {
@@ -1310,7 +1310,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             if facts.go
                 && r.kind == RefKind::Call
                 && let Target::Ex(e) = r.target
-                && (r.argc.is_some() || facts.handed_on.contains_key(&r.pos))
+                && (r.argc.is_some() || facts.handed_on.contains_key(&r.pos) || facts.fills.contains_key(&r.pos))
             {
                 self.start();
                 if let Some((to, (why, line))) = self.go_misfit(f, e, r)

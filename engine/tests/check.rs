@@ -1801,3 +1801,49 @@ fn python_mixins_and_paths_that_move() {
     r.write("fields.py", &fields.replace("class Alone:\n    def prep(self, v):\n        return v\n\n", "class Alone:\n"));
     assert!(section(&r.check(), "BROKEN").contains("fields.py:19"), "{}", r.check());
 }
+
+/// What Go's compiler refuses in a file by itself: found in changes agents made.
+#[test]
+fn go_refuses_these_by_themselves() {
+    let r = Repo::with(&[
+        ("go.mod", "module x\n\ngo 1.24\n\nrequire example.com/go-yaml v1.0.0\n"),
+        (
+            "a.go",
+            "package x\n\nimport (\n\t\"example.com/go-yaml\"\n\t\"strings\"\n)\n\ntype T struct {\n\tA int\n\tB int\n}\n\nfunc f(n int) string {\n\tif n > 0 {\n\t\treturn strings.ToUpper(\"a\")\n\t}\n\treturn \"\"\n}\n\nfunc g() { yaml.Do() }\n",
+        ),
+    ]);
+    // Every one of these ends as it should.
+    r.write(
+        "ends.go",
+        "package x\n\nfunc a(n int) int {\n\tswitch {\n\tcase n > 1:\n\t\tfallthrough\n\tcase n > 0:\n\t\treturn 1\n\tdefault:\n\t\tpanic(\"no\")\n\t}\n}\n\nfunc b(c chan int) int {\nouter:\n\tfor {\n\t\tselect {\n\t\tcase v := <-c:\n\t\t\tif v > 0 {\n\t\t\t\treturn v\n\t\t\t}\n\t\t\tbreak\n\t\tdefault:\n\t\t\tcontinue outer\n\t\t}\n\t}\n}\n\nfunc c(n any) (s string) {\n\tif n == nil {\n\t\treturn\n\t} else if n == 1 {\n\t\tgoto end\n\t} else {\n\t\treturn \"b\"\n\t}\nend:\n\treturn \"a\"\n}\n\nfunc d(c chan int) func() int {\n\treturn func() int {\n\t\tselect {\n\t\tcase <-c:\n\t\t\treturn 1\n\t\t}\n\t}\n}\n\nfunc e() int {\n\t{\n\t\tfor {\n\t\t}\n\t}\n}\n",
+    );
+    quiet(&r.check());
+    r.edit("a.go", "\treturn \"\"\n", "");
+    r.edit("a.go", "\tB int\n", "\tB int\n\tA string\n");
+    r.edit("a.go", "\t\"strings\"\n", "\t\"strings\"\n\t\"strings\"\n");
+    r.edit("a.go", "yaml.Do()", "Extract()");
+    r.write(
+        "c.go",
+        "package x\n\nimport (\n\t\"encoding/json\"\n\tjson \"strings\"\n)\n\nfunc two() (int, error) { return 1, nil }\n\nfunc one(m map[int]int) (n int, err error) {\n\ta, b := m[1]\n\tc := two()\n\tc, d := two()\n\te, k := one\n\tif b {\n\t\treturn a\n\t}\n\tif json.Valid(nil) {\n\t\treturn two()\n\t}\n\tvar x, y, z = two()\n\t_, _, _, _, _, _, _ = c, d, e, k, x, y, z\n\treturn\n}\n",
+    );
+    r.write("b.go", "package x\n\nfunc h(n int) int {\nouter:\n\tfor {\n\t\tfor n < 3 {\n\t\t\tbreak outer\n\t\t}\n\t}\n}\n\nfunc i(n int) func() int {\n\treturn func() int {\n\t\tswitch n {\n\t\tcase 1:\n\t\t\treturn 2\n\t\t}\n\t}\n}\n");
+    let t = r.check();
+    let ends = section(&t, "WRONG NUMBER OF VALUES");
+    for at in ["a.go:19", "b.go:10", "b.go:18"] {
+        assert!(ends.contains(at), "{at}: {t}");
+    }
+    let twice = section(&t, "DECLARED TWICE");
+    assert!(twice.contains("a.go:12") && twice.contains("`A`") && twice.contains("a.go:6"), "{t}");
+    assert!(twice.contains("`json` is the name of two imports") && twice.contains("c.go:5"), "{t}");
+    for at in ["c.go:14", "c.go:16"] {
+        assert!(ends.contains(at), "{at}: {t}");
+    }
+    for at in ["c.go:11", "c.go:13", "c.go:19", "c.go:23"] {
+        assert!(!t.contains(&format!("{at}:")), "{at}: {t}");
+    }
+    let calls = section(&t, "CALLS THAT DO NOT FIT");
+    assert!(calls.contains("c.go:12") && calls.contains("c.go:21") && calls.contains("gives 2 values, and 1 is expected"), "{t}");
+    assert!(section(&t, "UNDECLARED NAMES").contains("Extract"), "{t}");
+    assert!(t.contains("\"example.com/go-yaml\" is imported and not used"), "{t}");
+    assert!(!t.contains("\"strings\" is imported and not used"), "{t}");
+}

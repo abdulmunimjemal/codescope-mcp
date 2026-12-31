@@ -566,10 +566,11 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
         };
         lacks.add_line(format!("`{}` is required ({})", g.title(l.member), g.at(l.member)), l.at, what);
     }
-    let (mut twice, mut uneven, mut unused, mut stray) = (section(), section(), section(), section());
+    let (mut twice, mut counts, mut uneven, mut unused, mut stray) = (section(), section(), section(), section(), section());
     for f in &c.faults {
         let to = match f.kind {
             FaultKind::Twice => &mut twice,
+            FaultKind::Miscount => &mut counts,
             FaultKind::Uneven => &mut uneven,
             FaultKind::Unused => &mut unused,
             FaultKind::Stray => &mut stray,
@@ -578,6 +579,7 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
     }
     vec![
         ("DECLARED TWICE", twice),
+        ("WRONG NUMBER OF VALUES", counts),
         ("EXPORTED IN PART", uneven),
         ("OVERRIDES NOTHING", stray),
         (UNUSED, unused),
@@ -1088,6 +1090,7 @@ pub fn check_json(c: &Check) -> String {
     problems.extend(c.faults.iter().map(|f| {
         let problem = match f.kind {
             FaultKind::Twice => "twice",
+            FaultKind::Miscount => "number of values",
             FaultKind::Uneven => "exported in part",
             FaultKind::Unused => "unused",
             FaultKind::Stray => "overrides nothing",

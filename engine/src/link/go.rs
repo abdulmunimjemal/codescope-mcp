@@ -313,16 +313,16 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// Is this call given the right number of arguments? Go allows no other.
     pub(super) fn go_misfit(&mut self, f: u32, e: ExId, r: &Ref) -> Option<(Gid, Why)> {
-        let argc = match (r.argc, self.facts(f).handed_on.get(&r.pos)) {
-            (Some(n), _) => n as usize,
-            (None, Some(x)) => match *self.ex(f, *x).0 {
-                N::Std(Std::Tuple, vs) => vs.len(),
-                N::Unknown | N::Ext => return None,
-                _ => 1,
-            },
-            _ => return None,
-        };
         let facts = self.facts(f);
+        let argc = match (r.argc, facts.handed_on.get(&r.pos)) {
+            (Some(n), _) => Some(n as usize),
+            (None, Some(x)) => match *self.ex(f, *x).0 {
+                N::Std(Std::Tuple, vs) => Some(vs.len()),
+                N::Unknown | N::Ext => None,
+                _ => Some(1),
+            },
+            _ => None,
+        };
         let v = self.ex(f, e);
         let v = self.under(v);
         let mut called = String::new();
@@ -342,20 +342,39 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             _ => return None,
         };
-        // `T.Method(x, ..)` takes the receiver first.
-        let on_type = match self.facts(f).exs[e as usize] {
-            Ex::Member(o, _) => matches!(self.ex(f, o).0, N::Static(_)),
-            _ => false,
-        };
-        let (n, need) = (argc, fun.required as usize + on_type as usize);
-        let wrong = n < need || n > need && !fun.rest;
         // What another build calls may be another variant of it.
         let variants = |x: &Self| {
             let named = x.amb.go.names.get(&(x.amb.go.of[g.file as usize], nm(&x.def(g).name)));
             named.is_some_and(|v| v.iter().filter(|o| o.file != g.file).count() > 0)
         };
-        let elsewhere = !facts.built && (g.file as usize >= self.amb.own || variants(self));
-        (wrong && !elsewhere).then(|| (g, (format!("passes {n}{called}, takes {need}{}", if fun.rest { " or more" } else { "" }), None)))
+        let elsewhere = |x: &Self| !facts.built && (g.file as usize >= x.amb.own || variants(x));
+        if let Some(n) = argc {
+            // `T.Method(x, ..)` takes the receiver first.
+            let on_type = match facts.exs[e as usize] {
+                Ex::Member(o, _) => matches!(self.ex(f, o).0, N::Static(_)),
+                _ => false,
+            };
+            let need = fun.required as usize + on_type as usize;
+            if (n < need || n > need && !fun.rest) && !elsewhere(self) {
+                return Some((g, (format!("passes {n}{called}, takes {need}{}", if fun.rest { " or more" } else { "" }), None)));
+            }
+        }
+        let room = *facts.fills.get(&r.pos)?;
+        (room != fun.gives && !elsewhere(self)).then(|| {
+            let of = if called.is_empty() { String::new() } else { called.replace(" to ", "") + " " };
+            (
+                g,
+                (
+                    format!(
+                        "{of}gives {} value{}, and {room} {} expected",
+                        fun.gives,
+                        if fun.gives == 1 { "" } else { "s" },
+                        if room == 1 { "is" } else { "are" }
+                    ),
+                    None,
+                ),
+            )
+        })
     }
 }
 
@@ -363,12 +382,7 @@ impl<'g, 'a> Eval<'g, 'a> {
 fn takes(files: &[File], g: Gid) -> Option<(usize, bool, usize)> {
     let facts = &files[g.file as usize].facts;
     let f = &facts.funcs[*facts.defs[g.def as usize].funcs.first()? as usize];
-    let gives = f.ret.map_or(0, |t| match &facts.tys[t as usize] {
-        Ty::Prim => 0,
-        Ty::Tuple(ts) => ts.len(),
-        _ => 1,
-    });
-    Some((f.params.len(), f.rest, gives))
+    Some((f.params.len(), f.rest, f.gives as usize))
 }
 
 /// Method of a type -> the method it stands behind in every interface it satisfies.
@@ -426,6 +440,25 @@ pub(super) fn implementations(files: &[File], own: usize, amb: &Ambient, out: &m
     }
 }
 
+/// The names `x` of every `x.y` that no scope of the file declares.
+pub fn qualifiers(facts: &FileFacts) -> FxHashSet<Name> {
+    let of_ex = facts.exs.iter().filter_map(|e| match e {
+        Ex::Member(o, _) => match facts.exs[*o as usize] {
+            Ex::Global(n) => Some(n),
+            _ => None,
+        },
+        _ => None,
+    });
+    let of_ty = facts.tys.iter().filter_map(|t| match t {
+        Ty::Qual(q, ..) => match facts.tys[*q as usize] {
+            Ty::GoName(n, ..) => Some(n),
+            _ => None,
+        },
+        _ => None,
+    });
+    of_ex.chain(of_ty).collect()
+}
+
 /// Is a name that nothing here declares surely a mistake? Only when every way it
 /// could come into the file is known.
 pub fn undeclared(files: &[File], f: u32, r: &Ref) -> bool {
@@ -452,6 +485,10 @@ pub fn undeclared(files: &[File], f: u32, r: &Ref) -> bool {
         },
         _ => return false,
     };
+    // A name nothing is asked of is not a package's.
+    if !qualifiers(facts).contains(&name) {
+        return true;
+    }
     // The package at `example.com/go-yaml` may well call itself `yaml`: an import
     // whose expected name is never used has another one.
     let used = |s: SymIx| {

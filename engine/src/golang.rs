@@ -8,7 +8,7 @@ use crate::extract::is_test_path;
 use crate::facts::{name as nm, *};
 use crate::gobuild;
 use crate::goparse::{self, *};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 struct G<'s> {
     f: FileFacts,
@@ -29,8 +29,10 @@ struct G<'s> {
     makes: bool,
     /// Functions being read, innermost last.
     fns: Vec<FnIx>,
+    /// Those whose results have names: a bare `return` gives them.
+    named: FxHashSet<FnIx>,
     /// Names something here reads.
-    used: std::cell::RefCell<rustc_hash::FxHashSet<SymIx>>,
+    used: std::cell::RefCell<FxHashSet<SymIx>>,
     /// Variables of functions: Go wants each of them read.
     locals: Vec<(SymIx, u32)>,
     imports: Vec<(SymIx, u32, Str, bool)>,
@@ -150,6 +152,7 @@ fn lower(is_test: bool, text: &str, mut file: goparse::File) -> FileFacts {
         none: 0,
         makes: false,
         fns: vec![],
+        named: Default::default(),
         used: Default::default(),
         locals: vec![],
         imports: vec![],
@@ -175,8 +178,27 @@ fn lower(is_test: bool, text: &str, mut file: goparse::File) -> FileFacts {
     g.f.refs.sort_by_key(|r| r.pos);
     if g.f.parse_errors == 0 {
         g.unused();
+        for pos in std::mem::take(&mut file.open_ends) {
+            let line = g.line(pos);
+            // The function written last of those around it.
+            let of = g.f.defs.iter().filter(|d| d.body.is_some() && d.line <= line && line <= d.end_line).max_by_key(|d| d.line);
+            let what = of.map_or("a function".into(), |d| format!("`{}`", d.name));
+            g.f.miscounts.push((line, format!("{what} gives a value, and can get to its end without a return")));
+        }
     }
     g.f
+}
+
+/// Where an expression begins, as far as names tell.
+fn start(e: &E) -> Option<u32> {
+    match e {
+        E::Name(n) => Some(n.pos),
+        E::Sel(x, n) => start(x).or(Some(n.pos)),
+        E::Paren(x) | E::Star(x) | E::Same(x) | E::Recv(x) | E::Index(x, _) | E::Slice(x, _) | E::Assert(x, _) => start(x),
+        E::Lit(Some(x), _) => start(x),
+        E::Call(c) => start(&c.f),
+        _ => None,
+    }
 }
 
 /// Where the last path element says little about the package's name.
@@ -408,18 +430,33 @@ impl<'s> G<'s> {
     /// Makes everything at the top of the file known, whatever the order.
     fn declare(&mut self, decls: &[Decl<'s>]) {
         let mut guessed: FxHashMap<&str, u32> = FxHashMap::default();
+        let mut once: FxHashSet<(&str, &str)> = FxHashSet::default();
         for d in decls {
             if let Decl::Import(v) = d {
                 for (name, path, _) in v {
+                    let name_of = name.as_ref().map_or("", |n| n.s);
+                    if !once.insert((*path, name_of)) {
+                        continue;
+                    }
                     *guessed.entry(name.as_ref().map_or(package_name(path), |n| n.s)).or_default() += 1;
                 }
             }
         }
+        let mut told: FxHashSet<(&str, &str)> = FxHashSet::default();
         for d in decls {
             match d {
                 Decl::Import(v) => {
                     for (name, path, pos) in v {
                         let spec: Str = (*path).into();
+                        let name_of = name.as_ref().map_or("", |n| n.s);
+                        let known_as = name.as_ref().map_or(package_name(path), |n| n.s);
+                        if !matches!(name_of, "_" | ".") && guessed[known_as] > 1 {
+                            self.f.alike.push((self.line(*pos), spec.clone(), known_as.into(), name.is_some()));
+                        }
+                        if !matches!(name_of, "_" | ".") && !told.insert((*path, name_of)) {
+                            self.f.twice.push((self.line(*pos), format!("\"{path}\" is imported twice")));
+                            continue;
+                        }
                         if !self.f.specs.contains(&spec) {
                             self.f.specs.push(spec.clone());
                         }
@@ -513,6 +550,9 @@ impl<'s> G<'s> {
             self.cur = first.or(up);
             let mut ty = s.ty.as_ref().map(|t| self.t(t));
             let xs: Vec<ExId> = s.values.iter().map(|v| self.e(v)).collect();
+            if !s.values.is_empty() {
+                self.fill(s.names.len(), &s.values, Some(s.start));
+            }
             self.give_all(s, &xs, ty);
             self.cur = up;
             if is_const {
@@ -613,6 +653,12 @@ impl<'s> G<'s> {
 
     fn fields(&mut self, fs: &[Field<'s>], owner: Option<DefIx>) -> ShapeIx {
         let s = self.shape(owner, 0);
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
+        for n in fs.iter().flat_map(|f| f.names.iter().chain(f.names.is_empty().then(|| base(&f.ty)).flatten())) {
+            if n.s != "_" && !seen.insert(n.s) {
+                self.f.twice.push((self.line(n.pos), format!("the field `{}` is in this struct twice", n.s)));
+            }
+        }
         for f in fs {
             let ty = self.t(&f.ty);
             for n in f.names.iter().filter(|n| n.s != "_") {
@@ -781,6 +827,10 @@ impl<'s> G<'s> {
                 self.bind(n, SymSrc::Typed(*ty));
                 rets.push(*ty);
             }
+        }
+        f.gives = rets.len() as u32;
+        if s.results.iter().any(|p| !p.names.is_empty()) {
+            self.named.insert(self.f.funcs.len() as u32);
         }
         f.ret = Some(match rets.len() {
             0 => self.ty(Ty::Prim),
@@ -1162,16 +1212,6 @@ impl<'s> G<'s> {
 
     /// Notes that value `x`, written as `e`, goes where something else says its type.
     fn give(&mut self, e: &E<'s>, x: ExId, c: Ctx) {
-        fn start(e: &E) -> Option<u32> {
-            match e {
-                E::Name(n) => Some(n.pos),
-                E::Sel(x, n) => start(x).or(Some(n.pos)),
-                E::Paren(x) | E::Star(x) | E::Same(x) | E::Recv(x) | E::Index(x, _) | E::Slice(x, _) | E::Assert(x, _) => start(x),
-                E::Lit(Some(x), _) => start(x),
-                E::Call(c) => start(&c.f),
-                _ => None,
-            }
-        }
         if self.may_lack(x)
             && let Some(pos) = start(e)
         {
@@ -1198,6 +1238,38 @@ impl<'s> G<'s> {
             self.f.handed_on.insert(self.f.refs[at].pos, x);
         }
         self.f.refs[at].argc = if open { None } else { u8::try_from(c.args.len()).ok() };
+    }
+
+    /// Can these fill the room for `n` values? A call by itself may give any number:
+    /// the linker looks at what it calls.
+    fn room(&mut self, v: &[E<'s>], n: usize) -> bool {
+        if let [e] = v
+            && let E::Call(c) = plain(e)
+        {
+            let f = match plain(&c.f) {
+                E::Index(x, _) => plain(x),
+                f => f,
+            };
+            if let E::Name(at) | E::Sel(_, at) = f {
+                self.f.fills.insert(at.pos, n as u32);
+            }
+            return true;
+        }
+        v.len() == n
+    }
+
+    /// `a, b = x, y`
+    fn fill(&mut self, n: usize, v: &[E<'s>], at: Option<u32>) {
+        // `v, ok := m[k]`
+        let two = n == 2 && matches!(v, [e] if matches!(plain(e), E::Index(..) | E::Assert(..) | E::Recv(_) | E::Bad));
+        if !two
+            && !self.room(v, n)
+            && let Some(at) = at
+        {
+            let s = |n: usize| if n == 1 { "" } else { "s" };
+            let what = format!("{} value{} for {n} variable{}", v.len(), s(v.len()), s(n));
+            self.f.miscounts.push((self.line(at), what));
+        }
     }
 
     // ── Statements ────────────────────────────────────────────────────────
@@ -1231,15 +1303,24 @@ impl<'s> G<'s> {
 
     fn stmt(&mut self, s: &S<'s>) {
         match s {
-            S::Empty => {}
+            S::Empty | S::Jump(..) => {}
+            S::Label(_, s) => self.stmt(s),
             S::Expr(e) => {
                 self.e(e);
             }
             S::Exprs(v) => {
                 self.es(v);
             }
-            S::Return(v) => {
+            S::Return(v, at) => {
                 let xs = self.es(v);
+                if let Some(f) = self.fns.last().copied() {
+                    let gives = self.f.funcs[f as usize].gives as usize;
+                    if !(v.is_empty() && self.named.contains(&f)) && !self.room(v, gives) {
+                        let (line, n) = (self.line(*at), v.len());
+                        let s = |n: usize| if n == 1 { "" } else { "s" };
+                        self.f.miscounts.push((line, format!("returns {n} value{}, the function gives {gives}", s(n))));
+                    }
+                }
                 let ret = self.fns.last().and_then(|f| self.f.funcs[*f as usize].ret);
                 let ts: Vec<TyId> = match ret.map(|t| (t, &self.f.tys[t as usize])) {
                     Some((_, Ty::Tuple(ts))) => ts.to_vec(),
@@ -1254,6 +1335,7 @@ impl<'s> G<'s> {
             }
             S::Assign { lhs, rhs, define, op } => {
                 let xs = self.es(rhs);
+                self.fill(lhs.len(), rhs, lhs.first().and_then(start));
                 if !*define {
                     let to: Vec<ExId> = lhs.iter().map(|e| if *op { self.e(e) } else { self.assigned(e) }).collect();
                     if lhs.len() == rhs.len() {
@@ -1359,6 +1441,9 @@ impl<'s> G<'s> {
         for s in specs {
             let mut ty = s.ty.as_ref().map(|t| self.t(t));
             let xs = self.es(&s.values);
+            if !s.values.is_empty() {
+                self.fill(s.names.len(), &s.values, Some(s.start));
+            }
             self.give_all(s, &xs, ty);
             if is_const {
                 if s.ty.is_none() && s.values.is_empty() {

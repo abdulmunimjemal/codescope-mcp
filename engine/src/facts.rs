@@ -320,6 +320,8 @@ impl Shape {
 pub struct Func {
     pub params: Vec<(Option<SymIx>, Option<TyId>)>,
     pub ret: Option<TyId>,
+    /// Go: how many results.
+    pub gives: u32,
     pub rets: Vec<ExId>,
     pub is_async: bool,
     pub is_gen: bool,
@@ -574,6 +576,8 @@ pub struct FileFacts {
     pub may_be_built: bool,
     /// Go: `f(g())`, by position of `f`: the one argument, which may give several values.
     pub handed_on: rustc_hash::FxHashMap<u32, ExId>,
+    /// Go: `a, b := f()`, by position of `f`: how many values there is room for.
+    pub fills: rustc_hash::FxHashMap<u32, u32>,
     /// Go: `package x`.
     pub package: Str,
     /// Go: stand-ins for types of other files that this one declares methods on.
@@ -600,6 +604,11 @@ pub struct FileFacts {
     pub subs: rustc_hash::FxHashMap<(Str, Name), Str>,
     /// What parses and is wrong all the same, with its line: a name declared twice in one place.
     pub twice: Vec<(u32, String)>,
+    /// Go: a function with a result that can end without a return, `return a, b` where one is
+    /// given, `a, b := 1`.
+    pub miscounts: Vec<(u32, String)>,
+    /// Go: imports whose names look alike: line, path, name, and whether it was given one.
+    pub alike: Vec<(u32, Str, Str, bool)>,
     /// Overloads of which only some are exported.
     pub uneven: Vec<(u32, String)>,
     /// Go: locals and imports nothing uses, which its compiler refuses.
