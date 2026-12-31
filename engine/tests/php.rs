@@ -783,3 +783,66 @@ fn a_package_in_more_than_one_version() {
     r.edit("src/A.php", "\\Amp\\Futur", "\\Amp\\Futre");
     says(&r, "UNDECLARED", &["Futre"]);
 }
+
+#[test]
+fn a_list_that_is_filled_later() {
+    let r = Repo::with(&[(
+        "a.php",
+        r#"<?php
+class B { function b() {} }
+class C { function c() {} }
+function fill(array &$r) { $r[] = new C(); }
+function f(array $in) {
+    $items = [];
+    foreach ($in as $x) { $items[] = $x; }
+    $last = new B();
+    foreach ($items as $i) { $last = $i; }
+    $last->c();
+    $more = [];
+    fill($more);
+    $last = new B();
+    foreach ($more as $i) { $last = $i; }
+    $last->c();
+    $own = [];
+    array_push($own, new C());
+    $last = new B();
+    foreach ($own as $i) { $last = $i; }
+    $last->c();
+}
+"#,
+    )]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+}
+
+#[test]
+fn a_variable_that_others_change_too() {
+    let r = Repo::with(&[(
+        "a.php",
+        r#"<?php
+class B { function b() {} }
+class C { function c() {} }
+class H {
+    static $s;
+    private $v;
+    function go() { self::$s = new B(); $this->other(); self::$s->c(); }
+    function own() { $this->v = new B(); $this->other(); $this->v->c(); }
+    function other() { self::$s = new C(); $this->v = new C(); }
+    static function fill(&$x) { $x = new C(); }
+}
+function change(&$x) { $x = new C(); }
+function keep($x) {}
+function by_call() { $x = new B(); change($x); $x->c(); }
+function by_method() { $x = new B(); $ok = H::fill($x); $x->c(); }
+function by_check() { $x = new B(); if (!H::fill($x)) return; $x->c(); }
+function by_other_name() { $x = new B(); $y = &$x; $y = new C(); $x->c(); }
+function by_global() { global $x; $x = new B(); set(); $x->c(); }
+function set() { global $x; $x = new C(); }
+function by_text($k) { $x = new B(); $$k = new C(); $x->c(); }
+function by_extract() { $x = new B(); extract(['x' => new C()]); $x->c(); }
+function not_changed() { $x = new B(); keep($x); $x->c(); }
+"#,
+    )]);
+    let told = change::audit(&project::load(&r.0, None));
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("a.php:22"), "{told:?}");
+}

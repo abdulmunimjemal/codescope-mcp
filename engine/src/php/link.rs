@@ -1539,6 +1539,23 @@ impl<'w, 'g> Eval<'w, 'g> {
                 V::Never => V::Never,
                 _ => self.ex(f, *o),
             },
+            E::Handed(o, call, i) => {
+                let r = match n.exs[*call as usize] {
+                    E::Call(a, b, c) => Some(R::Fun(a, b, c)),
+                    E::Method(o, m, c) if w.givers.contains(&m) => Some(R::Method(o, m, c)),
+                    E::SMethod(o, m, c) if w.givers.contains(&m) => Some(R::SMethod(o, m, c)),
+                    _ => None,
+                };
+                let taken = r.is_some_and(|r| match self.callee(f, r) {
+                    Some(g) => {
+                        let ps = &w.fun_at(g).params;
+                        ps.get(*i as usize).or(ps.last().filter(|p| p.rest)).is_some_and(|p| p.by_ref)
+                    }
+                    // Of a method with such a name, not of a function nobody knows.
+                    None => !matches!(r, R::Fun(..)),
+                });
+                if taken { V::Unknown } else { self.ex(f, *o) }
+            }
             E::Known(a, b) => match self.ex(f, *a) {
                 V::Unknown | V::Plain => self.ex(f, *b),
                 v => v,
@@ -1832,6 +1849,8 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     fn each(&mut self, v: &V) -> V {
         match v {
+            // Nothing was in it, and something may have been put there.
+            V::Array(v) if **v == V::Never => V::Unknown,
             V::Array(v) => (**v).clone(),
             V::Any(vs) => {
                 let all = vs.iter().filter(|v| **v != V::Plain).map(|v| self.each(v)).collect();

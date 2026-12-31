@@ -82,6 +82,8 @@ pub enum E {
     Unless(Ix, Ix),
     /// `.0` if that says anything, else `.1`.
     Known(Ix, Ix),
+    /// `.0`, unless call `.1` takes its argument `.2` by reference.
+    Handed(Ix, Ix, Ix),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
