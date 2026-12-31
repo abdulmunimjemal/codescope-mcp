@@ -472,6 +472,28 @@ fn cpp_gone_from_hazy_places() {
     assert!(r.check().contains("test.cc:4"), "beside a test library:\n{}", r.check());
 }
 
+/// A copy of a part of a library, and the rest of it is somewhere else.
+#[test]
+fn cpp_part_of_a_library() {
+    let r = Repo::with(&[
+        ("own.h", "#pragma once\nnamespace own { inline int one() { return 1; } }\n"),
+        ("shim.h", "#pragma once\nnamespace folly { struct Unit {}; }\n"),
+        (
+            "a.cc",
+            "#include \"own.h\"\n#include \"shim.h\"\n#ifdef USE_FOLLY\n#include \"folly/Executor.h\"\n#endif\nint a() { return own::one(); }\n",
+        ),
+    ]);
+    r.edit(
+        "a.cc",
+        "int a() {",
+        "#ifdef USE_FOLLY\nstatic folly::Executor* run = nullptr;\nvoid go() { folly::start(run); }\n#endif\nint a() {",
+    );
+    quiet(&r.check());
+    r.undo();
+    r.edit("own.h", "int one()", "int first()");
+    assert!(r.check().contains("a.cc:6"), "{}", r.check());
+}
+
 /// Renames that only show once spaces, class macros and templates are followed.
 #[test]
 fn cpp_renames_far_from_their_uses() {

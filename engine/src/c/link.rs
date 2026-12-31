@@ -59,6 +59,8 @@ struct View {
     odd: FxHashSet<Name>,
     /// Those that are not known: the file and the branch they are asked for in.
     miss: Vec<(u32, u32)>,
+    /// The folders those are asked for in: `folly/Executor.h` is from a library that has a space `folly`.
+    outer: FxHashSet<Name>,
     /// One of them is only the likeliest of several.
     doubt: bool,
     /// One is made by the build, for macros.
@@ -286,6 +288,7 @@ impl<'g> World<'g> {
             let miss = |v: &mut View, i: &Include| {
                 v.odd.extend(c.about.get(i.cond as usize).into_iter().flatten());
                 v.miss.push((f, i.cond));
+                v.outer.extend(i.path.split_once('/').map(|(lib, _)| name(lib)));
             };
             for i in &c.includes {
                 let spec: Str = format!("{}{}", if i.quoted { '"' } else { '<' }, i.path).into();
@@ -1427,6 +1430,10 @@ impl<'w, 'g> Eval<'w, 'g> {
         let w = self.w;
         // What is in `std` is known by its name.
         let std = |(f, t): &Id| matches!(&w.c(*f).tys[*t as usize], T::Path { segs, .. } if segs[0] == STD);
+        // Only a part of it is here, the rest is in the library.
+        if self.near.outer.iter().any(|n| self.is_in(k, step(0, *n))) {
+            return false;
+        }
         w.usings.get(&k).into_iter().flatten().all(|u| std(u) || self.space(u.0, u.1).is_some_and(|k| !self.is_std(k)))
     }
 
