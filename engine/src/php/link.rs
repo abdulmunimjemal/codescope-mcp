@@ -712,8 +712,11 @@ impl<'w, 'g> Eval<'w, 'g> {
                     let Some(r) = callees.get(call) else { return };
                     let Some(g) = self.callee(f, *r) else {
                         // Hardly any method does, and those that do have names of their own.
+                        // Of a class that is not here, `Preg::isMatch($a, $b, $found)`, nothing is known.
+                        let lost = matches!(*r, R::SMethod(o, ..) if matches!(self.ex(f, o), V::Unknown));
                         if let R::Method(_, m, _) | R::SMethod(_, m, _) = r
                             && !w.givers.contains(m)
+                            && !lost
                         {
                             continue;
                         }

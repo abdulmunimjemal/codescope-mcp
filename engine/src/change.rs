@@ -1033,6 +1033,8 @@ fn broken(
         let kept = now.is_some_and(|n| g.def(n).name == og.def(e.to).name);
         let unsure = match lost(g, (nf, nr), &og.def(e.to).name) {
             Lost::No => continue,
+            // It is there as before, and what it is asked of is something else now, by an edit in this very file.
+            Lost::Maybe if kept && by_old.contains_key(&of) && now.is_some_and(|n| g.def(n).owner.is_some()) => continue,
             Lost::Maybe | Lost::Varies => true,
             Lost::Yes => false,
         };

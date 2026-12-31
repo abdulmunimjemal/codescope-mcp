@@ -891,3 +891,14 @@ fn a_key_that_exists_says_nothing_of_a_class() {
     r.edit("src/Routes.php", "const LEAST_VERSION", "const FIRST_VERSION");
     says(&r, "BROKEN", &["src/Routes.php:12"]);
 }
+
+#[test]
+fn a_variable_that_a_package_fills() {
+    let r = Repo::with(&[("src/Find.php", "<?php\nuse Acme\\Pcre\\Preg;\n\nfunction find(string $s): string\n{\n    return $s;\n}\n")]);
+    r.edit(
+        "src/Find.php",
+        "    return $s;",
+        "    if (Preg::isMatch('{a}', $s, $match)) {\n        return $match[0];\n    }\n    return $s;",
+    );
+    quiet(&r.check());
+}
