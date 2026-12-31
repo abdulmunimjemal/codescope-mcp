@@ -2074,3 +2074,39 @@ fn python_calls_through_a_base_that_lost_the_member() {
     let c = section(&t, "CANNOT TELL");
     assert!(c.contains("p.py:3:") && c.contains("p.py:9:") && c.contains("some of those made from it"), "{t}");
 }
+
+#[test]
+fn python_class_that_lacks_what_its_base_asks_for() {
+    let r = Repo::with(&[
+        (
+            "shapes.py",
+            "from abc import ABC, abstractmethod\n\n\nclass Shape(ABC):\n    @abstractmethod\n    def area(self):\n        ...\n\n    def double(self):\n        return self.area() * 2\n\n\nclass Plain(ABC):\n    def run(self):\n        ...\n",
+        ),
+        (
+            "kinds.py",
+            "from outside import Mixin\nfrom shapes import Plain, Shape\n\n\nclass Circle(Shape):\n    def area(self):\n        return 3\n\n\nclass Square(Shape):\n    def area(self):\n        return 4\n\n\nclass Round(Shape):\n    pass\n\n\nclass Oval(Round):\n    def area(self):\n        return 5\n\n    def name(self):\n        return 'oval'\n\n\nclass Mixed(Mixin, Shape):\n    def area(self):\n        return 6\n\n\nclass Base(Plain):\n    pass\n\n\nclass Job(Plain):\n    pass\n",
+        ),
+        ("main.py", "from kinds import Circle, Job, Mixed, Oval\n\nprint(Circle().double(), Oval().double(), Mixed(), Job())\n"),
+    ]);
+    assert!(!r.check().contains("MISSING A MEMBER"));
+
+    // Python looks once: what is given to the class later does not help.
+    r.edit("kinds.py", "class Circle(Shape):\n    def area", "class Circle(Shape):\n    def size");
+    r.edit("main.py", "print(", "Circle.area = None\nprint(");
+    let b = r.check();
+    assert!(section(&b, "MISSING A MEMBER").contains("Circle has none"), "{b}");
+    r.edit("kinds.py", "def size", "def area");
+
+    r.edit("shapes.py", "    def double", "    @abstractmethod\n    def name(self):\n        ...\n\n    def double");
+    r.edit("shapes.py", "    def run", "    @abstractmethod\n    def stop(self):\n        ...\n\n    def run");
+    let a = r.check();
+    let m = section(&a, "MISSING A MEMBER");
+    // One is made, the other had all that was asked for and has no classes of its own.
+    assert!(m.contains("kinds.py:5") && m.contains("Circle has none, and is made at main.py:4"), "{a}");
+    assert!(m.contains("kinds.py:10") && m.contains("Square has none"), "{a}");
+    assert!(m.contains("Job has none, and is made at main.py:4"), "{a}");
+    // Others finish it, have it, get it from who knows where, or never asked to be used.
+    for other in ["Round", "Oval", "Mixed", "Base"] {
+        assert!(!m.contains(other), "{other}: {a}");
+    }
+}

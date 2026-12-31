@@ -301,6 +301,8 @@ struct Marks {
     is_class: bool,
     overload: bool,
     setter: bool,
+    /// `@abstractmethod`
+    asked: bool,
     fixture: Option<String>,
     autouse: bool,
     /// Something here may change what the function takes.
@@ -1462,7 +1464,11 @@ impl<'t> P<'t> {
                 continue;
             };
             match (from.as_str(), n.as_str()) {
-                (_, "property" | "cached_property" | "abstractproperty") => m.property = true,
+                (from, n @ ("property" | "cached_property" | "abstractproperty")) => {
+                    m.property = true;
+                    m.asked |= (from, n) == ("abc", "abstractproperty");
+                }
+                ("abc", "abstractmethod") => m.asked = true,
                 ("builtins", "staticmethod") => m.is_static = true,
                 ("builtins", "classmethod") => m.is_class = true,
                 ("typing" | "typing_extensions", "overload") => m.overload = true,
@@ -1485,8 +1491,7 @@ impl<'t> P<'t> {
                 }
                 (
                     "abc" | "typing" | "typing_extensions" | "functools" | "contextlib" | "warnings",
-                    "abstractmethod"
-                    | "final"
+                    "final"
                     | "override"
                     | "cache"
                     | "lru_cache"
@@ -1537,6 +1542,9 @@ impl<'t> P<'t> {
                 let (d, i) = self.member(c, n, if test { Kind::Test } else { Kind::Method }, pos, f.range);
                 let shape = self.shape_of(c);
                 self.f.shapes[shape as usize].members[i].accessor |= marks.property;
+                if marks.asked {
+                    self.f.classes.entry(c).or_default().asks.push(nm(n));
+                }
                 if !self.f.syms[sym as usize].defs.contains(&d) {
                     self.f.syms[sym as usize].defs.push(d);
                 }
@@ -1684,7 +1692,7 @@ impl<'t> P<'t> {
                         }
                     }
                 }
-                Some(("typing" | "typing_extensions" | "warnings", _) | ("functools", "total_ordering")) => {}
+                Some(("typing" | "typing_extensions" | "mypy_extensions" | "warnings", _) | ("functools", "total_ordering")) => {}
                 _ => {
                     let deco = self.lower(&x.expression);
                     let me = self.ex(Ex::Class(d));
@@ -1694,7 +1702,9 @@ impl<'t> P<'t> {
         }
         for a in c.arguments.iter().flat_map(|a| &a.keywords) {
             match a.arg.as_ref().map(|a| a.as_str()) {
-                Some("metaclass") if self.origin_of(&a.value).is_some_and(|(m, n)| (m.as_str(), n.as_str()) == ("abc", "ABCMeta")) => {}
+                Some("metaclass") if self.origin_of(&a.value).is_some_and(|(m, n)| (m.as_str(), n.as_str()) == ("abc", "ABCMeta")) => {
+                    k.strict = true
+                }
                 Some("metaclass") => k.meta = Some(self.lower(&a.value)),
                 None => k.odd = true,
                 _ => {}
@@ -1852,11 +1862,13 @@ impl<'t> P<'t> {
             }
             // These add nothing anyone could look up.
             if self.origin_of(head).is_some_and(|(m, n)| matches!((m.as_str(), n.as_str()), ("builtins", "object") | ("abc", "ABC"))) {
+                self.f.classes.entry(d).or_default().strict |= self.origin_of(head).is_some_and(|(_, n)| n == "ABC");
                 self.mark(head, RefKind::Extends);
                 self.visit_expr(head);
                 continue;
             }
             if self.known(head).as_deref() == Some("Protocol") {
+                self.f.classes.entry(d).or_default().strict = true;
                 self.f.protocols.push(d);
             }
             if self.known(head).is_some_and(|n| matches!(n.as_str(), "Generic" | "Protocol")) {

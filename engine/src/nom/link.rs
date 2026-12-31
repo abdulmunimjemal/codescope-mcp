@@ -727,7 +727,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                     let by = ty.def.map(gid);
                     let line = by.map_or(ty.line, |g| self.w.files[t.0 as usize].facts.defs[g.def as usize].line);
                     if line > 0 {
-                        out.lacking.push(Lack { file: t.0, line, member: Gid { file: up.0, def: member }, by, differs: named });
+                        out.lacking.push(Lack { file: t.0, line, member: Gid { file: up.0, def: member }, by, differs: named, made: None });
                     }
                 }
             }

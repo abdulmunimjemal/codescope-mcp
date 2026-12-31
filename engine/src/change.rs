@@ -77,6 +77,8 @@ pub struct Lacks {
     pub by: Option<Gid>,
     /// It has one of that name with other parameters.
     pub differs: bool,
+    /// Python: where an object of the class is made.
+    pub made: Option<(u32, u32)>,
 }
 
 pub struct TestHit {
@@ -1240,11 +1242,26 @@ fn lacks(g: &Graph, og: &Graph, pairs: &[Pair], now_ix: &FxHashMap<String, u32>)
             let t = g.title(l.member);
             !usual.contains(&pair(g, l)) && !before.contains(&((l.file, l.line), t))
         })
-        .map(|l| Lacks { at: (l.file, l.line), member: l.member, by: l.by, differs: l.differs })
+        .chain(unfinished(g, og, &by_old, now_ix))
+        .map(|l| Lacks { at: (l.file, l.line), member: l.member, by: l.by, differs: l.differs, made: l.made })
         .collect();
     out.sort_by_key(|l| (l.at, l.member));
     out.dedup_by_key(|l| (l.at, l.member));
     out
+}
+
+/// Python: classes at the end of their line that had all that was asked of them, and so were
+/// meant to be used, and now lack something.
+fn unfinished<'g>(g: &'g Graph, og: &Graph, by_old: &FxHashMap<u32, &Pair>, now_ix: &FxHashMap<String, u32>) -> Vec<&'g crate::link::Lack> {
+    if g.p.links.unmade.is_empty() {
+        return vec![];
+    }
+    let now = |f: u32| match by_old.get(&f) {
+        Some(p) => p.new.map(|n| n.0),
+        None => now_ix.get(og.path(f)).copied(),
+    };
+    let whole: FxHashSet<(u32, String)> = og.p.links.complete.iter().filter_map(|c| Some((now(c.file)?, og.title(*c)))).collect();
+    g.p.links.unmade.iter().filter(|l| l.by.is_some_and(|c| whole.contains(&(c.file, g.title(c))))).collect()
 }
 
 /// The name a reference looks up outside the file, when nothing declares it.

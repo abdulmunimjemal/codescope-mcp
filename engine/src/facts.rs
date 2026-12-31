@@ -537,6 +537,10 @@ pub struct PyClass {
     pub odd: bool,
     /// Its metaclass, unless that is `ABCMeta`.
     pub meta: Option<ExId>,
+    /// Based on `ABC` or `Protocol` itself: Python makes no object of it while something is left out.
+    pub strict: bool,
+    /// Its `@abstractmethod`s.
+    pub asks: Vec<Name>,
     /// Decorators to look at, and the class as their argument.
     pub remade: Vec<(ExId, Box<[ExId]>)>,
     /// `__init__` is written by `@dataclass` or `NamedTuple` from the fields.

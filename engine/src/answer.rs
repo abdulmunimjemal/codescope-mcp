@@ -561,7 +561,10 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
     for l in &c.lacks {
         let what = match l.by {
             Some(t) if l.differs => format!("  {} has it with other parameters or results", g.title(t)),
-            Some(t) => format!("  {} has none", g.title(t)),
+            Some(t) => match l.made {
+                Some(at) => format!("  {} has none, and is made at {}:{}", g.title(t), g.path(at.0), at.1),
+                None => format!("  {} has none", g.title(t)),
+            },
             None => String::new(),
         };
         lacks.add_line(format!("`{}` is required ({})", g.title(l.member), g.at(l.member)), l.at, what);

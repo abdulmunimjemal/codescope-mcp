@@ -61,6 +61,8 @@ pub struct Lack {
     pub by: Option<Gid>,
     /// It has one of that name, called differently.
     pub differs: bool,
+    /// Python: where an object of the class is made, which fails. The place above is the class.
+    pub made: Option<(u32, u32)>,
 }
 
 #[derive(Default)]
@@ -99,6 +101,12 @@ pub struct Links {
     pub asked: Vec<(u32, u32)>,
     /// Values without a member that is required where they go.
     pub lacking: Vec<Lack>,
+    /// Python: the same of classes that nothing here makes an object of or a class from.
+    pub unmade: Vec<Lack>,
+    /// Python: classes that have all that the abstract classes they are based on ask for.
+    pub complete: FxHashSet<Gid>,
+    /// Python: classes that another one is based on.
+    based_on: FxHashSet<Gid>,
     /// member -> the same member on a base class or interface.
     pub overrides: Vec<(Gid, Gid)>,
     /// Members that code outside the project may call: they replace one of a library's class.
@@ -552,6 +560,9 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
         out.varied.extend(p.varied);
         out.asked.extend(p.asked);
         out.lacking.extend(p.lacking);
+        out.unmade.extend(p.unmade);
+        out.complete.extend(p.complete);
+        out.based_on.extend(p.based_on);
         out.outward.extend(p.outward);
         for o in p.overrides {
             if (o.1.file as usize) < own {
@@ -583,6 +594,7 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
     out.inherited.sort_unstable();
     out.varied.sort_unstable();
     out.asked.sort_unstable();
+    abstracts::sort_out(files, &mut out);
     out.lacking.sort_unstable();
     out.overrides.sort_unstable();
     out.overrides.dedup();
@@ -1136,6 +1148,7 @@ names! {
     GLOBAL_THIS = "globalThis"; WINDOW = "window"; SELF_ = "self"; GLOBAL = "global"; ERROR = "Error";
 }
 
+mod abstracts;
 mod django;
 mod go;
 pub use go::{qualifiers as go_qualifiers, undeclared as go_undeclared};
@@ -1303,6 +1316,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         (self.py, self.go) = (facts.py, facts.go);
         (self.steps, self.spent) = (0, 0);
         let Part::Refs(from, to) = part else {
+            self.link_abstract(f, out);
             return self.link_shapes(f, out);
         };
         for (i, r) in facts.refs.iter().enumerate().take(to).skip(from) {
@@ -1406,7 +1420,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             let any = &self.on_any_object;
             let missing = need.into_iter().filter(|(n, _)| have.binary_search(n).is_err() && (facts.go || facts.py || !any.contains(n)));
-            out.lacking.extend(missing.map(|(_, member)| Lack { file: f, line: sh.line, member, by: None, differs: false }));
+            out.lacking.extend(missing.map(|(_, member)| Lack { file: f, line: sh.line, member, by: None, differs: false, made: None }));
         }
         if !facts.py && !self.unchecked(f) {
             self.link_given(f, out);
@@ -1476,7 +1490,14 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let lacks = self.go_lacks(have, &need);
                 if !self.limited && !self.tainted {
                     let by = if let N::Inst(t, _) = *have.0 { Some(t) } else { None };
-                    out.lacking.extend(lacks.into_iter().map(|(member, differs)| Lack { file: f, line: g.line, member, by, differs }));
+                    out.lacking.extend(lacks.into_iter().map(|(member, differs)| Lack {
+                        file: f,
+                        line: g.line,
+                        member,
+                        by,
+                        differs,
+                        made: None,
+                    }));
                 }
                 continue;
             }
@@ -1527,7 +1548,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
         let any = &self.on_any_object;
         let missing = need.into_iter().filter(|(n, _)| keys.binary_search(n).is_err() && !any.contains(n));
-        out.lacking.extend(missing.map(|(_, member)| Lack { file, line, member, by, differs: false }));
+        out.lacking.extend(missing.map(|(_, member)| Lack { file, line, member, by, differs: false, made: None }));
     }
 
     /// What this project calls `n` where nothing declares it: a global, or one a tool imports.
