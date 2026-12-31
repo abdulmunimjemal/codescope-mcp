@@ -1041,3 +1041,38 @@ fn typescript_weighs_every_signature_that_may_apply() {
         assert!(t.contains(n), "{n}: {s} {t}");
     }
 }
+
+/// Fixtures asked for by an annotated parameter, those that run for every test, decorators and defaults.
+#[test]
+fn python_tests_behind_fixtures_and_defaults() {
+    let r = Repo::with(&[
+        ("app/__init__.py", ""),
+        ("app/store.py", "class Store:\n    def open(self):\n        return 1\n\n    def close(self):\n        return 2\n"),
+        (
+            "app/cli.py",
+            "def shout(x):\n    return x\n\n\ndef quiet(x):\n    return x\n\n\ndef option(callback):\n    return lambda f: f\n\n\n@option(callback=shout)\ndef main(how=quiet):\n    return how(1)\n",
+        ),
+        (
+            "tests/conftest.py",
+            "import pytest\nfrom app.store import Store\n\n\n@pytest.fixture\ndef store() -> Store:\n    s = Store()\n    s.open()\n    return s\n\n\n@pytest.fixture(autouse=True)\ndef tidy():\n    yield\n    Store().close()\n",
+        ),
+        ("tests/test_a.py", "from app.store import Store\n\n\ndef test_a(store: Store) -> None:\n    assert store\n"),
+        ("tests/test_b.py", "from app.cli import main\n\n\ndef test_b():\n    assert main()\n"),
+    ]);
+    r.edit("app/store.py", "return 1", "return 3");
+    let t = r.check();
+    assert!(section(&t, "TESTS TO RUN").contains("tests/test_a.py") && !section(&t, "TESTS TO RUN").contains("test_b"), "{t}");
+    r.edit("app/store.py", "return 2", "return 4");
+    let t = r.check();
+    assert!(t.contains("tidy") && t.contains("tests/test_b.py"), "{t}");
+    r.edit("app/store.py", "return 3", "return 1");
+    r.edit("app/store.py", "return 4", "return 2");
+    for (from, to) in
+        [("def shout(x):\n    return x", "def shout(x):\n    return -x"), ("def quiet(x):\n    return x", "def quiet(x):\n    return -x")]
+    {
+        r.edit("app/cli.py", from, to);
+        let t = r.check();
+        assert!(section(&t, "TESTS TO RUN").contains("tests/test_b.py"), "{t}");
+        r.edit("app/cli.py", to, from);
+    }
+}

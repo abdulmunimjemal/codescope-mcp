@@ -74,6 +74,8 @@ pub struct TestHit {
     pub names: Vec<String>,
     /// The definition the path enters through.
     pub via: Option<Gid>,
+    /// It runs `via` because every test beside that does: a fixture nobody names.
+    pub around: bool,
 }
 
 pub struct Check {
@@ -1161,9 +1163,24 @@ pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestH
     let seen = g.reach(start);
     let mut hits: FxHashMap<u32, Vec<(u32, Option<String>, Node)>> = FxHashMap::default();
     let mut ran: FxHashSet<u32> = top_level.iter().copied().collect();
-    for (n, (d, _)) in &seen {
+    for (n, (d, prev)) in &seen {
         let (f, name) = match n {
-            Node::Def(x) => (x.file, (g.def(*x).kind == Kind::Test).then(|| g.title(*x))),
+            Node::Def(x) => {
+                // `var std = New()` runs `New` when the file loads.
+                let y = g.def(*x);
+                let at_load = || match (y.kind, prev) {
+                    (Kind::Variable, _) => y.funcs.is_empty(),
+                    // `@register(build())`, `def f(x=build())`
+                    (_, Some(Node::Def(p))) if g.facts(x.file).py => {
+                        y.body.is_some_and(|b| g.uses(*p).any(|u| g.user(u) == *n && g.rf(u).pos < b))
+                    }
+                    _ => false,
+                };
+                if y.parent.is_none() && *d > 0 && at_load() {
+                    ran.insert(x.file);
+                }
+                (x.file, (y.kind == Kind::Test).then(|| g.title(*x)))
+            }
             Node::File(f) => {
                 ran.insert(*f);
                 (*f, None)
@@ -1192,32 +1209,47 @@ pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestH
             let all = names.clone();
             names.retain(|n| !all.iter().any(|m| m.len() > n.len() && m.starts_with(n.as_str()) && m[n.len()..].starts_with(" > ")));
             names.dedup();
-            TestHit { file, distance, names, via: if let Node::Def(d) = via { Some(d) } else { None } }
+            TestHit { file, distance, names, via: if let Node::Def(d) = via { Some(d) } else { None }, around: false }
         })
         .collect();
-    out.sort_by_key(|t| (t.distance, t.file));
+    // `test_parser.py` for a change to `parser.py`, then the nearest, then those with most to say.
+    let stem = |f: u32| {
+        let n = g.path(f).rsplit('/').next().unwrap_or_default();
+        let n = n.split('.').next().unwrap_or_default().to_lowercase();
+        let n = n.strip_prefix("test_").or(n.strip_suffix("_test")).unwrap_or(&n);
+        n.trim_matches('_').to_string()
+    };
+    let subjects: FxHashSet<String> = start.iter().map(|d| stem(d.file)).collect();
+    out.sort_by_key(|t| (t.distance > 0 && !subjects.contains(&stem(t.file)), t.distance, std::cmp::Reverse(t.names.len()), t.file));
     let sure: FxHashSet<u32> = out.iter().map(|t| t.file).collect();
     // Fixtures and hooks every test beside or below them runs without naming them.
-    let around: FxHashSet<&str> = seen
-        .keys()
-        .filter_map(|n| match n {
-            Node::Def(d) if g.facts(d.file).autouse.contains(&d.def) => Some(g.path(d.file)),
+    let mut around: Vec<(u32, Gid)> = seen
+        .iter()
+        .filter_map(|(n, (d, _))| match n {
+            Node::Def(x) if g.facts(x.file).autouse.contains(&x.def) => Some((*d, *x)),
             _ => None,
         })
         .collect();
-    let beside = |f: u32| {
-        around.iter().any(|a| match a.strip_suffix("conftest.py") {
+    around.sort_unstable();
+    let beside = |f: u32, x: Gid| {
+        let a = g.path(x.file);
+        match a.strip_suffix("conftest.py") {
             Some(dir) => g.facts(f).py && g.path(f).starts_with(dir),
             None if a.ends_with(".go") => a.rsplit_once('/').map(|p| p.0) == g.path(f).rsplit_once('/').map(|p| p.0),
-            None => *a == g.path(f),
-        })
+            None => x.file == f,
+        }
     };
+    for file in (0..g.p.own().len() as u32).filter(|f| !around.is_empty() && !sure.contains(f) && g.is_test(*f) && has_tests(g, *f)) {
+        if let Some((d, x)) = around.iter().find(|(_, x)| beside(file, *x)) {
+            out.push(TestHit { file, distance: d + 1, names: vec![], via: Some(*x), around: true });
+        }
+    }
+    let sure: FxHashSet<u32> = out.iter().map(|t| t.file).collect();
     // Loading a Go package runs only its variables and `init`, which are in `ran`.
     let mut from: Vec<u32> = start.iter().map(|d| d.file).filter(|f| !g.facts(*f).go).chain(ran).collect();
     from.sort_unstable();
     from.dedup();
     let mut loading: Vec<u32> = g.loaders(&from).into_iter().collect();
-    loading.extend((0..g.p.own().len() as u32).filter(|f| beside(*f)));
     loading.retain(|f| g.is_test(*f) && has_tests(g, *f) && !sure.contains(f));
     loading.sort_unstable();
     loading.dedup();

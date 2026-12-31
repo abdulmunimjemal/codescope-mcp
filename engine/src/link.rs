@@ -76,6 +76,8 @@ pub struct Links {
     pub lacking: Vec<Lack>,
     /// member -> the same member on a base class or interface.
     pub overrides: Vec<(Gid, Gid)>,
+    /// Members that code outside the project may call: they replace one of a library's class.
+    pub outward: FxHashSet<Gid>,
     /// Go: stand-in for a type -> the type.
     pub parts: FxHashMap<Gid, Gid>,
     /// References whose evaluation hit a safety limit.
@@ -469,11 +471,18 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
         out.partial.extend(p.partial);
         out.inherited.extend(p.inherited);
         out.lacking.extend(p.lacking);
-        out.overrides.extend(p.overrides.into_iter().filter(|o| (o.1.file as usize) < own));
+        out.outward.extend(p.outward);
+        for o in p.overrides {
+            if (o.1.file as usize) < own {
+                out.overrides.push(o);
+            } else {
+                out.outward.insert(o.0);
+            }
+        }
         out.limited += p.limited;
         out.failed.extend(p.failed);
     }
-    out.overrides.extend(go::implementations(files, own, amb));
+    go::implementations(files, own, amb, &mut out);
     for (t, ps) in amb.adds.iter().filter(|(t, _)| (t.file as usize) < own && files[t.file as usize].facts.go) {
         out.parts.extend(ps.iter().map(|p| (*p, *t)));
     }

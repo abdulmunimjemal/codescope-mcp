@@ -292,6 +292,22 @@ impl<'p> Graph<'p> {
             used = true;
             out.push(self.user(u));
         }
+        // A library calls it, or the language does, without naming it here.
+        let by_language = match () {
+            _ if facts.py => d.name.starts_with("__") && d.name.ends_with("__"),
+            _ if facts.go => matches!(&*d.name, "Error" | "String"),
+            _ => matches!(&*d.name, "toString" | "toJSON" | "valueOf" | "then"),
+        };
+        let outward = d.owner.is_some() && (by_language || self.p.links.outward.contains(&g));
+        used &= !outward;
+        // `sort.Sort(ns)`: a value of a type that is not a struct is made without naming the type.
+        if outward
+            && facts.go
+            && let Some(p) = d.parent.filter(|p| facts.defs[*p as usize].kind == Kind::Type)
+        {
+            let uses = self.uses(Gid { file: g.file, def: p });
+            out.extend(uses.filter(|u| self.rf(*u).kind == RefKind::Type).map(|u| self.user(u)));
+        }
         out.extend(self.bases(g).iter().map(|b| Node::Def(*b)));
         // What encloses a definition runs it, or hands it to whoever will.
         if let Some(p) = d.parent {

@@ -690,7 +690,8 @@ pub fn tests(c: &Check, g: &Graph, all: bool) -> String {
 fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
     let mut out = String::new();
     let limit = if all { usize::MAX } else { SHORT };
-    for h in tests.iter().take(limit) {
+    let (direct, around): (Vec<_>, Vec<_>) = tests.iter().partition(|h| !h.around);
+    for h in direct.iter().take(limit) {
         let how = match (h.distance, h.via) {
             (0, _) => "changed, or uses something broken".to_string(),
             (d, Some(v)) => format!("through {}, {}", g.title(v), plural(d as usize, "step")),
@@ -705,8 +706,23 @@ fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
         }
         out.push('\n');
     }
-    if tests.len() > limit {
-        let _ = writeln!(out, "  … {} more", tests.len() - limit);
+    if direct.len() > limit {
+        let _ = writeln!(out, "  … {} more", direct.len() - limit);
+    }
+    let mut fixtures: Vec<Gid> = around.iter().filter_map(|h| h.via).collect();
+    fixtures.dedup();
+    fixtures.sort_unstable();
+    fixtures.dedup();
+    for x in fixtures {
+        let of: Vec<&str> = around.iter().filter(|h| h.via == Some(x)).map(|h| g.path(h.file)).collect();
+        let _ = writeln!(
+            out,
+            "  and {} through {} in {}, which runs for every test beside it: {}",
+            plural(of.len(), "more file"),
+            g.title(x),
+            g.path(x.file),
+            some(&of, if all { usize::MAX } else { 3 })
+        );
     }
     if tests.len() <= 12 && !tests.is_empty() {
         let (go, rest): (Vec<_>, Vec<_>) = tests.iter().partition(|h| g.facts(h.file).go);

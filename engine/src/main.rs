@@ -137,6 +137,7 @@ fn debug(a: &[String]) -> Result<String, String> {
         (Some("--audit"), _) => {
             return Ok(change::audit(&p).iter().map(|l| format!("{l}\n")).collect());
         }
+        (Some("--reach"), _) => return Ok(reach(&p)),
         (Some("--dump"), Some(file)) => std::fs::write(file, dump(&p)).map_err(|e| e.to_string())?,
         _ => {}
     }
@@ -154,6 +155,28 @@ fn debug(a: &[String]) -> Result<String, String> {
         t.resolve,
         t.link
     ))
+}
+
+/// Which tests each function outside the tests would be answered with, a line of JSON each.
+fn reach(p: &Project) -> String {
+    use rayon::prelude::*;
+    let g = Graph::new(p);
+    let all: Vec<link::Gid> = (0..p.own().len() as u32)
+        .filter(|f| !g.is_test(*f))
+        .flat_map(|file| (0..g.facts(file).defs.len() as u32).map(move |def| link::Gid { file, def }))
+        .filter(|d| g.def(*d).body.is_some() || !g.def(*d).funcs.is_empty())
+        .collect();
+    let one = |d: &link::Gid| {
+        let (hits, loading) = change::tests_reaching(&g, &[*d], &[]);
+        let order: Vec<_> = hits.iter().map(|h| g.path(h.file)).collect();
+        let run: std::collections::BTreeMap<_, _> = hits.iter().map(|h| (g.path(h.file), &h.names)).collect();
+        let loading: Vec<_> = loading.iter().map(|f| g.path(*f)).collect();
+        let x = g.def(*d);
+        serde_json::json!({"file": g.path(d.file), "line": x.line, "end": x.end_line, "name": g.title(*d), "run": run, "order": order, "loading": loading})
+            .to_string()
+            + "\n"
+    };
+    all.par_iter().map(one).collect()
 }
 
 fn dump(p: &Project) -> String {

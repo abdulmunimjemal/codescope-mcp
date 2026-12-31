@@ -347,19 +347,20 @@ fn takes(files: &[File], g: Gid) -> Option<(usize, bool, usize)> {
 }
 
 /// Method of a type -> the method it stands behind in every interface it satisfies.
-pub(super) fn implementations(files: &[File], own: usize, amb: &Ambient) -> Vec<(Gid, Gid)> {
+pub(super) fn implementations(files: &[File], own: usize, amb: &Ambient, out: &mut Links) {
     if !files[..own].iter().any(|f| f.facts.go) {
-        return vec![];
+        return;
     }
     let arena = Bump::new();
     let mut ev = Eval::new(files, amb, &arena);
     let (mut faces, mut types) = (vec![], vec![]);
-    for (i, f) in files[..own].iter().enumerate().filter(|(_, f)| f.facts.go) {
+    for (i, f) in files.iter().enumerate().filter(|(_, f)| f.facts.go) {
+        let far = i >= own;
         let made_here = |d: &u32| !f.facts.parts.iter().any(|p| p.1 == *d) && !f.facts.aliases.contains(d);
         for def in (0..f.facts.defs.len() as u32).filter(made_here) {
             let g = Gid { file: i as u32, def };
             let kind = ev.def(g).kind;
-            if !matches!(kind, Kind::Interface | Kind::Class | Kind::Type) {
+            if !matches!(kind, Kind::Interface | Kind::Class | Kind::Type) || far && kind != Kind::Interface {
                 continue;
             }
             ev.start();
@@ -377,7 +378,6 @@ pub(super) fn implementations(files: &[File], own: usize, amb: &Ambient) -> Vec<
         ms.iter().for_each(|m| having.entry(m.0).or_default().push(i as u32));
     }
     let takes = |g: Gid| takes(files, g);
-    let mut out = vec![];
     for (face, want) in &faces {
         // An embedded interface from outside asks for more than is known here.
         ev.start();
@@ -391,11 +391,14 @@ pub(super) fn implementations(files: &[File], own: usize, amb: &Ambient) -> Vec<
             let pairs: Vec<(Gid, Gid)> =
                 want.iter().filter_map(|(n, w)| have.iter().find(|h| h.0 == *n && takes(h.1) == takes(*w)).map(|h| (h.1, *w))).collect();
             if pairs.len() == want.len() {
-                out.extend(pairs.into_iter().filter(|(a, b)| a != b && (a.file.max(b.file) as usize) < own));
+                if face.file as usize >= own {
+                    out.outward.extend(pairs.into_iter().map(|p| p.0).filter(|m| (m.file as usize) < own));
+                    continue;
+                }
+                out.overrides.extend(pairs.into_iter().filter(|(a, b)| a != b && (a.file.max(b.file) as usize) < own));
             }
         }
     }
-    out
 }
 
 /// Is a name that nothing here declares surely a mistake? Only when every way it

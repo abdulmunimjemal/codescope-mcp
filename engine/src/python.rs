@@ -1202,6 +1202,17 @@ impl<'t> P<'t> {
             let ty = p.parameter.annotation.as_ref().map(|a| self.outer_ty(a));
             let func = &self.f.funcs[fx as usize];
             let at = func.params.len() as u32;
+            // `def test_a(db: Database)` asks for the fixture `db` as well.
+            if ty.is_some()
+                && p.default.is_none()
+                && fixtures
+                && let Some(d) = self.cur
+                && self.f.defs[d as usize].funcs.contains(&fx)
+                && (self.f.defs[d as usize].kind == Kind::Test || self.f.fixtures.iter().any(|x| x.1 == d))
+            {
+                let v = self.ex(Ex::Fixture(nm(p.parameter.name.as_str())));
+                self.push_ref(Target::Ex(v), RefKind::Use, p.parameter.name.range.start().to_u32());
+            }
             let v = match (ty, &p.default) {
                 (Some(t), _) => self.ex(Ex::As(t)),
                 (None, Some(d)) if !d.is_none_literal_expr() => self.lower(d),
@@ -1375,9 +1386,11 @@ impl<'t> P<'t> {
             self.push_ref(Target::Ex(e), RefKind::Use, x.range.start().to_u32());
             return;
         }
+        let first = self.f.refs.len();
         for d in &f.decorator_list {
             self.visit_expr(&d.expression);
         }
+        let decorated = first..self.f.refs.len();
         let n = f.name.as_str();
         let pos = f.name.range.start().to_u32();
         let sym = self.bind(n);
@@ -1434,8 +1447,15 @@ impl<'t> P<'t> {
         }
 
         // Defaults and annotations belong to the scope around the function.
+        let defaults = self.f.refs.len();
         for p in f.parameters.iter_non_variadic_params() {
             p.default.iter().for_each(|e| self.visit_expr(e));
+        }
+        // But it is this function that works with them.
+        for i in decorated.chain(defaults..self.f.refs.len()) {
+            if self.f.refs[i].from == self.cur {
+                self.f.refs[i].from = Some(d);
+            }
         }
         let me = owner
             .filter(|_| !marks.is_static)
