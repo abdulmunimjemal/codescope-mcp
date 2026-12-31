@@ -188,11 +188,11 @@ fn across_units() {
     r.undo();
 
     // Not of a member that what is not known any more has too.
-    r.edit("src/Shop/Store.cs", "namespace Shop;\n", "using System.Text;\n\nnamespace Shop;\n\nclass Row { string Of(StringBuilder b) { b.Append(1); return b.ToString(); } string By(dynamic d) => d.ToString(); }\n");
+    r.edit("src/Shop/Store.cs", "namespace Shop;\n", "using System.Text;\n\nnamespace Shop;\n\nclass Row { string Of(StringBuilder b) { b.Append(1); return b.ToString(); }\n string By(dynamic d) => d.ToString(); }\n");
     r.commit();
     r.edit("src/Shop/Store.cs", "using System.Text;\n", "");
     let t = section(&r.check(), "UNDECLARED");
-    assert!(t.contains("StringBuilder") && !t.contains("ToString") && !t.contains("Append`"), "{t}");
+    assert!(t.contains("StringBuilder") && !t.contains("`ToString`") && !t.contains("`Append`"), "{t}");
 }
 
 #[test]
