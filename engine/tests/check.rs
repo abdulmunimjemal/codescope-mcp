@@ -1471,3 +1471,44 @@ fn typescript_7_keeps_its_library_elsewhere() {
     r.write("a.ts", "export const a = Date.nwo()\n");
     assert!(section(&r.check(), "NO SUCH MEMBER").contains("`nwo`"), "{}", r.check());
 }
+
+/// `export = React`: everything React has is in a namespace.
+#[test]
+fn members_of_a_library_namespace() {
+    let types = "export = UI;\nexport as namespace UI;\ndeclare namespace UI {\n  function useState(): number;\n  interface Props {}\n}\n";
+    let both = "export = make;\ndeclare function make(): void;\ndeclare namespace make {\n  function plain(): void;\n}\n";
+    let main = "import * as UI from 'ui'\nimport make, { plain } from 'both'\nimport { useMore } from 'ui'\nexport const a = UI.useState()\nUI.useMore()\nplain()\nmake.plain()\nmake.call(null)\nexport const c = cast.media.play\nexport type P = UI.Props\n";
+    let r = Repo::with(&[
+        ("tsconfig.json", "{}"),
+        (".gitignore", "node_modules\n"),
+        ("node_modules/ui/package.json", r#"{"name":"ui","types":"index.d.ts"}"#),
+        ("node_modules/ui/index.d.ts", types),
+        ("node_modules/both/package.json", r#"{"name":"both","types":"index.d.ts"}"#),
+        ("node_modules/both/index.d.ts", both),
+        ("more.d.ts", "import 'ui'\ndeclare module 'ui' {\n  function useMore(): void\n}\n"),
+        ("cast.d.ts", "declare namespace cast.media {\n  const play: number\n}\n"),
+        ("main.ts", main),
+    ]);
+    let quiet = change::audit(&project::load(&r.0, None));
+    assert_eq!(quiet, Vec::<String>::new());
+    for (from, to, title) in [
+        ("UI.useState()", "UI.useStat()", "NO SUCH MEMBER"),
+        ("make.plain()", "make.plane()", "NO SUCH MEMBER"),
+        ("{ useMore }", "{ useStat }", "BROKEN IMPORTS"),
+        ("{ plain }", "{ plane }", "BROKEN IMPORTS"),
+    ] {
+        r.write("main.ts", &main.replace(from, to));
+        let t = r.check();
+        assert!(section(&t, title).contains(to.trim_matches(['{', '}', ' '])), "{to}: {t}");
+    }
+}
+
+#[test]
+fn a_cast_and_a_compared_kind_are_no_mistakes() {
+    let kinds = "export interface A { kind: 'a'; name: string }\nexport interface B { kind: 'b'; name: string }\nexport type Any = A | B\nexport interface Patch { op: string }\n";
+    let main = "import type { Any, Patch } from './kinds'\nexport function f(x: Any) {\n  if (x.kind === 'a' && x.name) return x.name\n}\nexport const all = [{ op: 'x' }] as Patch[]\n";
+    let r = Repo::with(&[("tsconfig.json", "{}"), ("kinds.ts", kinds), ("main.ts", main)]);
+    r.write("kinds.ts", &kinds.replace("'b'; name", "'b'; title").replace("{ op: string", "{ path: string; op: string"));
+    let t = r.check();
+    assert!(section(&t, "BROKEN").is_empty() && section(&t, "MISSING A MEMBER").is_empty(), "{t}");
+}

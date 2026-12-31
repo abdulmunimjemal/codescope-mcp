@@ -34,7 +34,7 @@ const host = {
 };
 const svc = ts.createLanguageService(host);
 // Errors that say "this name, member, module, argument count or required member is wrong".
-const ours = new Set([2304, 2552, 2503, 2305, 2614, 2724, 2613, 2459, 2460, 2307, 2306, 2339, 2551, 2694, 2353, 2561, 2554, 2555, 2741, 2739, 2740, 2345]);
+const ours = new Set([2304, 2552, 2503, 2305, 2614, 2724, 2613, 2459, 2460, 2307, 2306, 2339, 2551, 2694, 2353, 2561, 2554, 2555, 2741, 2739, 2740, 2345, 2383]);
 const flat = (m) => typeof m === "string" ? m : ts.flattenDiagnosticMessageText(m, " ");
 const errors = () => {
   const program = svc.getProgram(), out = new Map();
@@ -118,7 +118,7 @@ for (let i = 0; i < Number(count); i++) {
   st.told += [...want].filter((k) => soft.has(k)).length;
   const good = [...got.keys()].filter((k) => all.has(k)); st.right += good.length;
   if (want.size && !hits.length) { const k = [...want][0]; detail.push(`UNNOTICED ${e.kind} ${e.f} ${e.name}: ${k} ${all.get(k)[1].replace(/\s+/g, " ").slice(0, 260)}`); }
-  if (want.size) { st.broke++; if (hits.length) st.noticed++; } else { st.quiet++; if (got.size) st.cried++; }
+  if (want.size) { st.broke++; if (hits.length) st.noticed++; } else { st.quiet++; if (got.size > good.length) st.cried++; }
   for (const k of want) if (!soft.has(k)) detail.push(`MISS  ${e.kind} ${e.f} ${e.name}: ${k} TS${all.get(k)[0]} ${all.get(k)[1].slice(0, 110)}`);
   for (const k of got.keys()) if (!all.has(k)) detail.push(`FALSE ${e.kind} ${e.f} ${e.name}: ${k} ${got.get(k).problem}`);
   text.set(file, before); version.set(file, version.get(file) + 1); fs.writeFileSync(file, before);

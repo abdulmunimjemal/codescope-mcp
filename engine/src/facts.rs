@@ -349,6 +349,8 @@ pub struct Sym {
     pub defs: Vec<DefIx>,
     /// Some check in this file narrows its type.
     pub narrowed: bool,
+    /// Some check compares a member of it: `x.kind === "a"` tells which half of a union it is.
+    pub sorted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

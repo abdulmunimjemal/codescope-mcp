@@ -177,7 +177,7 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
             panicked: program.is_empty() && !ret.diagnostics.is_empty(),
             syms: scoping
                 .symbol_ids()
-                .map(|s| Sym { name: scoping.symbol_name(s).into(), src: SymSrc::None, defs: vec![], narrowed: false })
+                .map(|s| Sym { name: scoping.symbol_name(s).into(), src: SymSrc::None, defs: vec![], narrowed: false, sorted: false })
                 .collect(),
             ..Default::default()
         },
@@ -203,6 +203,7 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
         markup: None,
         view: None,
         declared: vec![],
+        declared_fns: vec![],
     };
     x.f.exs.push(Ex::Unknown);
     x.f.exs.push(Ex::Prim);
@@ -340,6 +341,8 @@ struct X<'s> {
     view: Option<ExId>,
     /// Vue: objects that name props by what they accept: `{ size: Number }`.
     declared: Vec<ShapeIx>,
+    /// Function declarations: which one, its line, is it exported?
+    declared_fns: Vec<(DefIx, u32, bool)>,
 }
 
 impl<'s> X<'s> {
@@ -372,6 +375,34 @@ impl<'s> X<'s> {
             }
             Expression::BinaryExpression(b) if b.operator == BinaryOperator::Instanceof => self.narrow(&b.left),
             Expression::BinaryExpression(b) if b.operator == BinaryOperator::In => self.narrow(&b.right),
+            Expression::BinaryExpression(b) if b.operator.is_equality() => {
+                self.sort(&b.left);
+                self.sort(&b.right);
+            }
+            _ => {}
+        }
+    }
+
+    /// `x.kind` is compared with something.
+    fn sort(&mut self, e: &Expression) {
+        let mut e = strip(e);
+        let mut inside = false;
+        while let Some(m) = e.as_member_expression() {
+            (e, inside) = (strip(m.object()), true);
+        }
+        if let Expression::Identifier(i) = e
+            && inside
+            && let Some(s) = self.sym_of(i)
+        {
+            self.f.syms[s as usize].sorted = true;
+        }
+    }
+
+    /// An object under a cast may have more or less than the type says; so may those in a list.
+    fn cast(&mut self, v: ExId) {
+        match &self.f.exs[v as usize] {
+            Ex::Obj(s) => self.f.shapes[*s as usize].cast = true,
+            Ex::Array(vs) => vs.clone().iter().for_each(|v| self.cast(*v)),
             _ => {}
         }
     }
@@ -402,7 +433,7 @@ impl<'s> X<'s> {
         self.f.quiet.extend(&m.quiet);
         self.f.unchecked |= !m.typed;
         let sym = self.f.syms.len() as u32;
-        self.f.syms.push(Sym { name: stem.into(), src: SymSrc::Typed(TY_UNKNOWN), defs: vec![d], narrowed: false });
+        self.f.syms.push(Sym { name: stem.into(), src: SymSrc::Typed(TY_UNKNOWN), defs: vec![d], narrowed: false, sorted: false });
         self.f.exports.push((nm("default"), Export::Sym(sym)));
         self.kind_at.extend(m.tags.iter().map(|t| (*t, RefKind::Jsx)));
         if m.dialect == crate::markup::Dialect::Vue {
@@ -1308,18 +1339,14 @@ impl<'s> X<'s> {
                 let t = self.lower_ty(&a.type_annotation);
                 let v = self.lower(&a.expression);
                 self.give(v, Ctx::Ty(t), u32::MAX);
-                if let Ex::Obj(s) = self.f.exs[v as usize] {
-                    self.f.shapes[s as usize].cast = true;
-                }
+                self.cast(v);
                 self.ex(Ex::As(t))
             }
             Expression::TSTypeAssertion(a) => {
                 let t = self.lower_ty(&a.type_annotation);
                 let v = self.lower(&a.expression);
                 self.give(v, Ctx::Ty(t), u32::MAX);
-                if let Ex::Obj(s) = self.f.exs[v as usize] {
-                    self.f.shapes[s as usize].cast = true;
-                }
+                self.cast(v);
                 self.ex(Ex::As(t))
             }
             Expression::TSSatisfiesExpression(a) => {
@@ -1731,6 +1758,14 @@ impl<'s> X<'s> {
             // `Number` is what `size` accepts, not what it is.
             self.f.shapes[*s as usize].members.iter_mut().for_each(|m| m.ex = None);
         }
+        // The last of several overloads is the one with the body: that one decides.
+        let mut last: FxHashMap<DefIx, bool> = FxHashMap::default();
+        for (d, line, exported) in self.declared_fns.iter().rev() {
+            if last.entry(*d).or_insert(*exported) != exported {
+                let what = format!("`{}` is exported in some of its declarations and not in others", self.f.defs[*d as usize].name);
+                self.f.uneven.push((*line, what));
+            }
+        }
         // References to plain locals can never point at a definition.
         let syms = &self.f.syms;
         let exs = &self.f.exs;
@@ -1868,10 +1903,7 @@ impl<'a> Visit<'a> for X<'_> {
                 None => ("default", f.span.start, None),
             };
             let d = self.new_def(name, Kind::Function, pos, f.span, sym);
-            if self.f.defs[d as usize].exported != self.exported && self.f.uneven.iter().all(|(_, w)| !w.starts_with(&format!("`{name}`")))
-            {
-                self.f.uneven.push((self.line(pos), format!("`{name}` is exported in some of its declarations and not in others")));
-            }
+            self.declared_fns.push((d, self.line(pos), self.exported));
             // The first overload carries the public signature; the body wins otherwise.
             self.add_func(d, fx, f.body.is_some());
             if let Some(b) = &f.body {
@@ -2226,6 +2258,8 @@ impl<'a> Visit<'a> for X<'_> {
         self.f.defs[d as usize].shape = Some(shape);
         self.with_def(Some(d), |x| walk::walk_ts_namespace_declaration(x, n));
         let TSNamespaceDeclarationBody::TSModuleBlock(b) = &n.body else {
+            // `namespace a.b {}`
+            self.f.shapes[shape as usize].open = true;
             return;
         };
         // `namespace Emitter { export { internal as Emitter } }`
@@ -2241,6 +2275,21 @@ impl<'a> Visit<'a> for X<'_> {
                 self.f.shapes[shape as usize].members.push(m);
             }
         }
+        // `export import Mark = Text.Mark`, `export const { a } = b`: more than is listed here.
+        let vague = |s: &Statement| match s {
+            Statement::ExportDeclaration(e) => match &e.declaration {
+                Declaration::VariableDeclaration(v) => v.declarations.iter().any(|v| !matches!(v.id, BindingPattern::BindingIdentifier(_))),
+                Declaration::TSImportEqualsDeclaration(_) => true,
+                _ => false,
+            },
+            Statement::TSImportEqualsDeclaration(_) => n.declare || self.is_dts,
+            Statement::ExportAllDeclaration(_) | Statement::TSExportAssignment(_) => true,
+            Statement::ExportNamedDeclaration(e) => {
+                e.specifiers.iter().any(|s| !matches!(&s.local, ModuleExportName::IdentifierReference(r) if self.sym_of(r).is_some()))
+            }
+            _ => false,
+        };
+        self.f.shapes[shape as usize].open |= b.body.iter().any(vague);
         for (name, def) in self.block_defs(&b.body, n.declare || self.is_dts) {
             self.f.shapes[shape as usize].members.push(Member {
                 name,
@@ -2582,6 +2631,11 @@ impl<'a> Visit<'a> for X<'_> {
     }
 
     // ── References ────────────────────────────────────────────────────────
+
+    fn visit_switch_statement(&mut self, s: &SwitchStatement<'a>) {
+        self.sort(&s.discriminant);
+        walk::walk_switch_statement(self, s);
+    }
 
     fn visit_if_statement(&mut self, s: &IfStatement<'a>) {
         self.guards(&s.test);

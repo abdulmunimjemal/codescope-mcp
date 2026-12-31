@@ -331,7 +331,7 @@ impl<'t> P<'t> {
     }
 
     fn new_sym(&mut self, name: &str, src: SymSrc) -> SymIx {
-        self.f.syms.push(Sym { name: name.into(), src, defs: vec![], narrowed: false });
+        self.f.syms.push(Sym { name: name.into(), src, defs: vec![], narrowed: false, sorted: false });
         self.f.syms.len() as u32 - 1
     }
 

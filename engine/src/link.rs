@@ -522,9 +522,18 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
 /// Can `name` be imported from file `f`?
 pub fn exports(files: &[File], f: u32, name: Name) -> bool {
     let (empty, arena) = (Ambient::default(), Bump::new());
-    let ev = Eval::new(files, &empty, &arena);
+    let mut ev = Eval::new(files, &empty, &arena);
+    // `export = React`, a namespace: what is in it can be imported by name.
+    let whole = match ev.export(f, MODULE_EXPORTS) {
+        Exported::Missing => false,
+        Exported::Defs(ds) if name != DEFAULT && !ev.on_function(name) => {
+            let space = ds.iter().find(|g| ev.def(**g).kind == Kind::Namespace);
+            space.and_then(|g| ev.space_keys(*g)).is_none_or(|k| k.contains(&name))
+        }
+        _ => true,
+    };
     !matches!(ev.export(f, name), Exported::Missing)
-        || !matches!(ev.export(f, MODULE_EXPORTS), Exported::Missing)
+        || whole
         || is_script(&files[f as usize].path) && files[f as usize].facts.exports.is_empty() && files[f as usize].facts.stars.is_empty()
 }
 
@@ -3960,13 +3969,22 @@ impl<'g, 'a> Eval<'g, 'a> {
         };
         let v = self.ex(f, o);
         let N::Union(u) = *v.0 else { return false };
-        u.iter().any(|v| self.has_not(*v, name)) && !self.is_narrowed(f, o) && !self.limited && !self.tainted
+        u.iter().any(|v| self.has_not(*v, name)) && !self.is_narrowed(f, o) && !self.is_sorted(f, o) && !self.limited && !self.tainted
     }
 
     /// `const f = () => {}`
     fn is_fn_sym(&self, f: u32, s: SymIx) -> bool {
         let facts = self.facts(f);
         matches!(facts.syms[s as usize].src, SymSrc::Init(e) if matches!(facts.exs[e as usize], Ex::Fn(_)))
+    }
+
+    fn is_sorted(&self, f: u32, e: ExId) -> bool {
+        let facts = self.facts(f);
+        match &facts.exs[e as usize] {
+            Ex::Sym(s) => facts.syms[*s as usize].sorted,
+            Ex::Member(o, _) => self.is_sorted(f, *o),
+            _ => false,
+        }
     }
 
     fn is_narrowed(&self, f: u32, e: ExId) -> bool {
@@ -3992,6 +4010,10 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     fn has_not(&mut self, v: V<'a>, name: Name) -> bool {
         match *v.0 {
+            // A function and the namespace of its name are one thing.
+            N::Union(u) if u.iter().any(|v| matches!(*v.0, N::Static(g) if self.def(g).kind == Kind::Namespace)) => {
+                u.iter().all(|v| matches!(v.0, N::Over(g, _) if g.file as usize >= self.amb.own) || self.has_not(*v, name))
+            }
             N::Union(u) => u.iter().all(|v| self.has_not(*v, name)),
             N::Module(f) if self.facts(f).py => self.py_module_lacks(f, name),
             N::Inst(g, _) | N::Static(g) if self.facts(g.file).py => self.py_lacks(g, name),
@@ -4011,7 +4033,12 @@ impl<'g, 'a> Eval<'g, 'a> {
                 self.has_not(v, name)
             }
             N::Std(..) | N::Str | N::Lit(_) if self.py => self.builtin_lacks(v, name) == Some(true),
-            N::Static(g) => !self.on_function(name) && self.static_keys(g, 0).is_some_and(|k| !k.contains(&name)),
+            N::Static(g) => {
+                !self.on_function(name)
+                    && self.static_keys(g, 0).is_some_and(|k| !k.contains(&name))
+                    // `declare module "react" { function useMore(): void }`
+                    && (self.def(g).kind != Kind::Namespace || self.amb.modules.keys().all(|k| k.1 != name))
+            }
             N::Std(s, _) if s != Std::Record => {
                 !matches!(self.digits.get(&name), Some(_)) && self.lib.members.get(&s).is_some_and(|m| !m.contains(&name))
             }
@@ -4041,9 +4068,51 @@ impl<'g, 'a> Eval<'g, 'a> {
         matches!(name, N_NAME | PROTOTYPE | LENGTH | BIND | CALL | APPLY | TO_STRING) || name == nm("arguments") || name == nm("caller")
     }
 
+    /// Names in a namespace, with everything else that is declared under its name.
+    fn space_keys(&mut self, g: Gid) -> Option<Vec<Name>> {
+        let name = nm(&self.def(g).name);
+        let mut all: Vec<Gid> = self
+            .facts(g.file)
+            .syms
+            .iter()
+            .find(|s| s.defs.contains(&g.def))
+            .map_or(vec![g], |s| s.defs.iter().map(|d| Gid { file: g.file, def: *d }).collect());
+        for more in [self.amb.globals.get(&name), self.amb.lib.get(&name)].into_iter().flatten() {
+            if more.contains(&g) {
+                all.extend(more);
+            }
+        }
+        for g in all.clone() {
+            all.extend(self.amb.adds.get(&g).into_iter().flatten());
+        }
+        all.sort_unstable();
+        all.dedup();
+        let mut out = vec![];
+        for g in all {
+            let def = self.def(g);
+            match def.kind {
+                Kind::Interface | Kind::Type => {}
+                // One written here may be given members later: `f.on = ..`.
+                Kind::Function if g.file as usize >= self.amb.own => {}
+                Kind::Namespace | Kind::Enum => {
+                    let sh = &self.facts(g.file).shapes[def.shape? as usize];
+                    if sh.open || sh.index.is_some() || !sh.spreads.is_empty() {
+                        return None;
+                    }
+                    out.extend(sh.members.iter().map(|m| m.name));
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
     /// What a class or enum itself has, when all of it is known.
     fn static_keys(&mut self, g: Gid, d: u32) -> Option<Vec<Name>> {
         let def = self.def(g);
+        if def.kind == Kind::Namespace {
+            return self.space_keys(g);
+        }
         let facts = self.facts(g.file);
         // Together with a namespace or a function it is more than its own.
         let mixed = |s: &Sym| {
