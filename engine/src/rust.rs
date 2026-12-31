@@ -116,15 +116,33 @@ pub enum What {
     Struct(Fields),
     Union(Fields),
     Enum(Vec<Variant>),
-    Trait { supers: Box<[Bound]>, items: Vec<Ix> },
+    Trait {
+        supers: Box<[Bound]>,
+        items: Vec<Ix>,
+    },
     /// `type A = B;`; without `= B` in a trait, where it has bounds.
-    Alias { ty: Option<Ix>, bounds: Box<[Bound]> },
-    Const { ty: Ix, ex: Option<Ix>, is_static: bool },
+    Alias {
+        ty: Option<Ix>,
+        bounds: Box<[Bound]>,
+    },
+    Const {
+        ty: Ix,
+        ex: Option<Ix>,
+        is_static: bool,
+    },
     /// Written out here, or in a file of its own that `#[path]` may name.
-    Mod { inner: Option<Ix>, path: Option<Str> },
+    Mod {
+        inner: Option<Ix>,
+        path: Option<Str>,
+    },
     /// `macro_rules!`, and the words in it.
-    Macro { words: Vec<Name>, exported: bool },
-    Crate { name: Name },
+    Macro {
+        words: Vec<Name>,
+        exported: bool,
+    },
+    Crate {
+        name: Name,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -323,7 +341,12 @@ pub struct Mention {
 
 #[derive(Debug, Clone)]
 pub enum Stmt {
-    Let { pat: Ix, ty: Option<Ix>, init: Option<Ix>, or: Option<Ix> },
+    Let {
+        pat: Ix,
+        ty: Option<Ix>,
+        init: Option<Ix>,
+        or: Option<Ix>,
+    },
     /// An expression, and whether a `;` follows.
     Ex(Ix, bool),
 }

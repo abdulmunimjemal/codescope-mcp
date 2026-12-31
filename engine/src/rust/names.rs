@@ -106,6 +106,8 @@ pub struct World<'a> {
     /// Words that macros of a crate, or what is given to them, may turn into names.
     pub made: FxHashSet<Name>,
     pub pastes: bool,
+    /// The same words for each crate.
+    mades: Vec<OnceLock<FxHashSet<Name>>>,
     /// The `mod x` of a module.
     homes: FxHashMap<ModId, It>,
     /// Files that only some builds have.
@@ -146,6 +148,7 @@ impl<'a> World<'a> {
             macros: FxHashMap::default(),
             made: FxHashSet::default(),
             pastes: false,
+            mades: (0..crates.list.len()).map(|_| OnceLock::new()).collect(),
             homes: FxHashMap::default(),
             dim: FxHashSet::default(),
         };
@@ -325,7 +328,30 @@ impl<'a> World<'a> {
 
     /// Of the standard library?
     pub fn is_std(&self, f: u32) -> bool {
-        self.of_file[f as usize].first().and_then(|i| self.crates.get(self.insts[*i as usize].krate as usize)).is_some_and(|c| c.sort == Sort::Std)
+        self.of_file[f as usize]
+            .first()
+            .and_then(|i| self.crates.get(self.insts[*i as usize].krate as usize))
+            .is_some_and(|c| c.sort == Sort::Std)
+    }
+
+    /// May a macro in the crate of file `f` have declared `n`?
+    pub fn is_made_in(&self, f: u32, n: Name) -> bool {
+        let Some(c) = self.of_file[f as usize].first().map(|i| self.insts[*i as usize].krate).filter(|c| *c != NO) else { return true };
+        if self.is_std(f) {
+            return false;
+        }
+        let all = self.mades[c as usize].get_or_init(|| {
+            let files = self.insts.iter().filter(|i| i.krate == c).map(|i| self.rs(i.file));
+            let mut out = FxHashSet::default();
+            for r in files {
+                out.extend(
+                    r.items.iter().filter_map(|i| if let What::Macro { words, .. } = &i.what { Some(words) } else { None }).flatten(),
+                );
+                out.extend(r.makers.iter().flat_map(|m| &m.words));
+            }
+            out
+        });
+        all.contains(&n)
     }
 
     pub fn is_dim(&self, f: u32) -> bool {
@@ -369,12 +395,24 @@ pub struct Names<'w, 'a> {
     pub w: &'w World<'a>,
     memo: RefCell<FxHashMap<(ModId, Name, Ns), Rc<Got>>>,
     active: RefCell<Vec<(ModId, Name, Ns)>>,
-    /// The lowest place in `active` that something being worked out came back to.
+    /// The lowest place, among what is being worked out, that something came back to.
+    /// What was worked out above that place is not the whole answer.
     cut: Cell<usize>,
-    using: RefCell<Vec<(ModId, Ix)>>,
+    /// Imports being followed, and their place.
+    using: RefCell<Vec<(ModId, Ix, usize)>>,
+    globs: RefCell<FxHashMap<ModId, Rc<Globs>>>,
+    /// How much was looked up for one question.
+    spent: Cell<u32>,
     traits: RefCell<FxHashMap<ModId, Rc<Traits>>>,
     preludes: RefCell<FxHashMap<(u32, bool), Option<ModId>>>,
     in_mod: RefCell<FxHashMap<ModId, Rc<Traits>>>,
+}
+
+/// Where the `use x::*` of a module lead.
+#[derive(Default)]
+struct Globs {
+    to: Vec<(Res, See)>,
+    unknown: bool,
 }
 
 /// Traits whose methods can be called at some place.
@@ -386,13 +424,48 @@ pub struct Traits {
 }
 
 const STD_MACROS: [Name; 38] = [
-    name("pin"), name("ready"), name("join"), name("vec"), name("format"), name("print"), name("println"), name("eprint"), name("eprintln"),
-    name("write"), name("writeln"), name("addr_of"), name("addr_of_mut"), name("assert"), name("assert_eq"), name("assert_ne"),
-    name("assert_matches"), name("debug_assert_matches"), name("debug_assert"), name("debug_assert_eq"), name("debug_assert_ne"),
-    name("matches"), name("offset_of"), name("thread_local"), name("asm"), name("global_asm"), name("naked_asm"), name("todo"),
-    name("unimplemented"), name("unreachable"), name("panic"), name("dbg"), name("concat"), name("env"), name("include_str"),
-    name("is_x86_feature_detected"), name("is_aarch64_feature_detected"), name("format_args"),
+    name("pin"),
+    name("ready"),
+    name("join"),
+    name("vec"),
+    name("format"),
+    name("print"),
+    name("println"),
+    name("eprint"),
+    name("eprintln"),
+    name("write"),
+    name("writeln"),
+    name("addr_of"),
+    name("addr_of_mut"),
+    name("assert"),
+    name("assert_eq"),
+    name("assert_ne"),
+    name("assert_matches"),
+    name("debug_assert_matches"),
+    name("debug_assert"),
+    name("debug_assert_eq"),
+    name("debug_assert_ne"),
+    name("matches"),
+    name("offset_of"),
+    name("thread_local"),
+    name("asm"),
+    name("global_asm"),
+    name("naked_asm"),
+    name("todo"),
+    name("unimplemented"),
+    name("unreachable"),
+    name("panic"),
+    name("dbg"),
+    name("concat"),
+    name("env"),
+    name("include_str"),
+    name("is_x86_feature_detected"),
+    name("is_aarch64_feature_detected"),
+    name("format_args"),
 ];
+
+/// Lookups for one question before cycles are cut short.
+const ENOUGH: u32 = 2000;
 
 const CRATE: Name = name("crate");
 const SELF: Name = name("self");
@@ -406,6 +479,8 @@ impl<'w, 'a> Names<'w, 'a> {
             active: Default::default(),
             cut: Cell::new(usize::MAX),
             using: Default::default(),
+            globs: Default::default(),
+            spent: Cell::new(0),
             traits: Default::default(),
             preludes: Default::default(),
             in_mod: Default::default(),
@@ -436,18 +511,26 @@ impl<'w, 'a> Names<'w, 'a> {
         }
         let depth = self.active.borrow().len();
         if let Some(at) = self.active.borrow().iter().position(|a| *a == key) {
-            self.cut.set(self.cut.get().min(at));
+            self.cut.set(self.cut.get().min(2 * at + 1));
             return Rc::default();
         }
         if depth > 200 {
             self.cut.set(0);
             return Rc::new(Got { all: vec![], unknown: true });
         }
+        if depth == 0 {
+            self.spent.set(0);
+        }
+        self.spent.set(self.spent.get() + 1);
         self.active.borrow_mut().push(key);
         let was = self.cut.replace(usize::MAX);
-        let got = Rc::new(self.look_inside(m, n, ns));
+        let mut got = self.look_inside(m, n, ns);
+        let tired = self.spent.get() > ENOUGH && self.cut.get() <= 2 * depth;
+        // Modules that import each other without end: what is known by now has to do.
+        got.unknown |= tired;
+        let got = Rc::new(got);
         self.active.borrow_mut().pop();
-        if self.cut.get() >= depth {
+        if tired || self.cut.get() > 2 * depth {
             self.memo.borrow_mut().insert(key, got.clone());
             self.cut.set(was);
         } else {
@@ -456,7 +539,105 @@ impl<'w, 'a> Names<'w, 'a> {
         got
     }
 
+    /// Runs `f` while import `u` of `m` is being followed; nothing if it is already.
+    fn following<X>(&self, m: ModId, u: Ix, f: impl FnOnce() -> X) -> Option<X> {
+        let had = self.using.borrow().iter().find(|x| (x.0, x.1) == (m, u)).map(|x| x.2);
+        if let Some(at) = had {
+            self.cut.set(self.cut.get().min(at));
+            return None;
+        }
+        let at = 2 * self.active.borrow().len();
+        self.using.borrow_mut().push((m, u, at));
+        let x = f();
+        self.using.borrow_mut().pop();
+        Some(x)
+    }
+
+    /// Where the globs of `m` lead.
+    fn globs(&self, m: ModId) -> Rc<Globs> {
+        if let Some(g) = self.globs.borrow().get(&m) {
+            return g.clone();
+        }
+        let w = self.w;
+        let inst = w.inst(m);
+        let r = w.rs(inst.file);
+        let at = 2 * self.active.borrow().len();
+        let was = self.cut.replace(usize::MAX);
+        let mut out = Globs::default();
+        for u in w.index(inst.file).globs.get(&(m - inst.base)).into_iter().flatten() {
+            let us = &r.uses[*u as usize];
+            match self.following(m, *u, || self.walk(m, &r.paths[us.path as usize], Ns::Type, true).end) {
+                Some(End::Found(all)) => out.to.extend(all.into_iter().map(|(r, _)| (r, w.see(m, us.vis)))),
+                Some(_) => out.unknown = true,
+                None => {}
+            }
+        }
+        let tired = self.spent.get() > ENOUGH && self.cut.get() < at;
+        out.unknown |= tired;
+        let out = Rc::new(out);
+        if tired || self.cut.get() >= at {
+            self.globs.borrow_mut().insert(m, out.clone());
+            self.cut.set(was);
+        } else {
+            self.cut.set(was.min(self.cut.get()));
+        }
+        out
+    }
+
     fn look_inside(&self, m: ModId, n: Name, ns: Ns) -> Got {
+        let w = self.w;
+        let mut out = Got::default();
+        // Every module that globs lead to, once for each way it can be seen.
+        let mut todo: Vec<(ModId, See, ModId)> = vec![(m, None, m)];
+        let mut at = 0;
+        while at < todo.len() {
+            let (t, see, by) = todo[at];
+            at += 1;
+            let g = self.declared(t, n, ns);
+            let seen = g.all.iter().filter(|(_, s)| t == m || w.sees(*s, by));
+            out.all.extend(seen.map(|(r, s)| (*r, narrower(w, *s, see))));
+            out.unknown |= g.unknown;
+            if !g.all.is_empty() || g.unknown {
+                continue;
+            }
+            if self.may_make(t, n) {
+                out.unknown = true;
+                continue;
+            }
+            let all = self.globs(t);
+            out.unknown |= all.unknown;
+            for (res, s) in &all.to {
+                // A private import is not passed on, but seen by those below.
+                if t != m && !w.sees(*s, by) {
+                    continue;
+                }
+                let s = narrower(w, *s, see);
+                match *res {
+                    Res::Mod(to) => {
+                        if !todo.iter().any(|x| x.0 == to && (x.1 == s || x.1.is_none())) && todo.len() < 3000 {
+                            todo.push((to, s, t));
+                        }
+                    }
+                    Res::Item(i, home) => {
+                        if let What::Enum(vs) = &w.item(i).what
+                            && let Some(v) = vs.iter().position(|v| v.name == n)
+                            && (ns == Ns::Type || ns == Ns::Value && vs[v].fields.form != Form::Named)
+                        {
+                            out.all.push((Res::Variant(i, v as u32, home), s));
+                        }
+                        out.unknown |= w.item(i).open && matches!(w.item(i).what, What::Enum(_));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.all.sort_by_key(|(r, s)| (format_key(r), s.is_some()));
+        out.all.dedup_by_key(|x| x.0);
+        out
+    }
+
+    /// Of `m` itself, without what its globs bring.
+    fn declared(&self, m: ModId, n: Name, ns: Ns) -> Got {
         let w = self.w;
         let inst = w.inst(m);
         let (f, s, r) = (inst.file, m - inst.base, w.rs(inst.file));
@@ -464,7 +645,9 @@ impl<'w, 'a> Names<'w, 'a> {
         let mut out = Got::default();
         for i in x.items.get(&(s, n)).into_iter().flatten() {
             let it = &r.items[*i as usize];
-            if is_in(it, ns) {
+            // `#[cfg(not(feature = "std"))] extern crate core as std;`
+            let other = it.dim && matches!(it.what, What::Crate { .. }) && n == name("std");
+            if is_in(it, ns) && !other {
                 match self.enter(m, It { file: f, ix: *i }) {
                     Some(res) => out.all.push((res, w.see(m, it.vis))),
                     None => out.unknown = true,
@@ -485,50 +668,6 @@ impl<'w, 'a> Names<'w, 'a> {
         }
         for u in x.uses.get(&(s, n)).into_iter().flatten() {
             self.imported(m, *u, ns, &mut out);
-        }
-        if !out.all.is_empty() || out.unknown {
-            return out;
-        }
-        for u in x.globs.get(&s).into_iter().flatten() {
-            let us = &r.uses[*u as usize];
-            if self.using.borrow().contains(&(m, *u)) {
-                continue;
-            }
-            self.using.borrow_mut().push((m, *u));
-            let to = self.walk(m, &r.paths[us.path as usize], Ns::Type, true).end;
-            self.using.borrow_mut().pop();
-            let see = w.see(m, us.vis);
-            match to {
-                End::Found(all) => {
-                    for (res, _) in all {
-                        match res {
-                            Res::Mod(t) => {
-                                let g = self.inside(t, n, ns);
-                                out.unknown |= g.unknown;
-                                // A private import is not passed on, but seen by those below.
-                                out.all.extend(g.all.iter().filter(|(_, s)| w.sees(*s, m)).map(|(r, s)| (*r, narrower(w, *s, see))));
-                            }
-                            Res::Item(i, at) => {
-                                if let What::Enum(vs) = &w.item(i).what
-                                    && let Some(v) = vs.iter().position(|v| v.name == n)
-                                    && (ns == Ns::Type || ns == Ns::Value && vs[v].fields.form != Form::Named)
-                                {
-                                    out.all.push((Res::Variant(i, v as u32, at), see));
-                                }
-                                out.unknown |= w.item(i).open && matches!(w.item(i).what, What::Enum(_));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                End::Missing(..) if !us.dim => out.unknown = true,
-                _ => out.unknown = true,
-            }
-        }
-        out.all.sort_by_key(|(r, s)| (format_key(r), s.is_some()));
-        out.all.dedup_by_key(|x| x.0);
-        if out.all.is_empty() && !out.unknown {
-            out.unknown = self.may_make(m, n);
         }
         out
     }
@@ -554,7 +693,10 @@ impl<'w, 'a> Names<'w, 'a> {
             }
             let last = r.paths[x.path as usize].segs.last().map_or(0, |s| s.name);
             let known = self.macro_named(m, last);
-            last == name("include") || known.is_empty() || w.pastes || known.iter().any(|k| matches!(&w.item(*k).what, What::Macro { words, .. } if words.contains(&n)))
+            last == name("include")
+                || known.is_empty()
+                || w.pastes
+                || known.iter().any(|k| matches!(&w.item(*k).what, What::Macro { words, .. } if words.contains(&n)))
         })
     }
 
@@ -575,42 +717,45 @@ impl<'w, 'a> Names<'w, 'a> {
         let w = self.w;
         let r = w.rs(w.inst(m).file);
         let us = &r.uses[u as usize];
-        if us.only_type && ns != Ns::Type || self.using.borrow().contains(&(m, u)) {
+        if us.only_type && ns != Ns::Type {
             return;
         }
         let p = &r.paths[us.path as usize];
-        self.using.borrow_mut().push((m, u));
-        let look = |ns: Ns| self.walk(m, p, ns, true).end;
-        let see = w.see(m, us.vis);
-        match look(ns) {
-            End::Found(all) => out.all.extend(all.into_iter().map(|(r, s)| (r, narrower(w, s, see)))),
-            End::Unknown => out.unknown = true,
-            // Not of this kind; or not there at all, which is said once, where it is imported.
-            _ => {
-                let others = [Ns::Type, Ns::Value, Ns::Macro].into_iter().filter(|o| *o != ns);
-                let mut there = false;
-                for o in others {
-                    match look(o) {
-                        End::Found(_) => there = true,
-                        End::Unknown => there = true,
-                        _ => {}
+        self.following(m, u, || {
+            let look = |ns: Ns| self.walk(m, p, ns, true).end;
+            let see = w.see(m, us.vis);
+            match look(ns) {
+                End::Found(all) => out.all.extend(all.into_iter().map(|(r, s)| (r, narrower(w, s, see)))),
+                End::Unknown => out.unknown = true,
+                // Not of this kind; or not there at all, which is said once, where it is imported.
+                _ => {
+                    let others = [Ns::Type, Ns::Value, Ns::Macro].into_iter().filter(|o| *o != ns);
+                    let mut there = false;
+                    for o in others {
+                        match look(o) {
+                            End::Found(_) => there = true,
+                            End::Unknown => there = true,
+                            _ => {}
+                        }
                     }
+                    out.unknown |= !there;
                 }
-                out.unknown |= !there;
             }
-        }
-        self.using.borrow_mut().pop();
+        });
     }
 
     /// A name on its own, as seen from inside `m`.
     pub fn lexical(&self, m: ModId, n: Name, ns: Ns) -> Rc<Got> {
         let w = self.w;
         let mut at = m;
+        // Something nearer may have this name, by a macro or an import nobody can follow.
+        let mut unknown = false;
         loop {
             let g = self.inside(at, n, ns);
-            if !g.all.is_empty() || g.unknown {
+            if !g.all.is_empty() {
                 return g;
             }
+            unknown |= g.unknown;
             if w.scope(at).module {
                 break;
             }
@@ -623,7 +768,9 @@ impl<'w, 'a> Names<'w, 'a> {
                 return Rc::new(g);
             }
         }
+        // `use anyhow::*` often brings a `Result`, hardly ever a `Some`.
         if ns != Ns::Macro
+            && !(unknown && [name("Result"), name("Error")].contains(&n))
             && let Some(p) = self.prelude(m)
         {
             let g = self.inside(p, n, ns);
@@ -637,7 +784,7 @@ impl<'w, 'a> Names<'w, 'a> {
             return Rc::new(Got { all: vec![(Res::Prim(p), None)], unknown: false });
         }
         // In no crate anybody told us of.
-        Rc::new(Got { all: vec![], unknown: w.krate(m).is_none() })
+        Rc::new(Got { all: vec![], unknown: unknown || w.krate(m).is_none() })
     }
 
     fn extern_crate(&self, m: ModId, n: Name) -> Got {
@@ -679,7 +826,9 @@ impl<'w, 'a> Names<'w, 'a> {
             return *p;
         }
         let of = w.roots[if bare { 0 } else { 2 }]?;
-        let step = |m: ModId, n: &str| self.inside(m, name(n), Ns::Type).all.iter().find_map(|(r, _)| if let Res::Mod(m) = r { Some(*m) } else { None });
+        let step = |m: ModId, n: &str| {
+            self.inside(m, name(n), Ns::Type).all.iter().find_map(|(r, _)| if let Res::Mod(m) = r { Some(*m) } else { None })
+        };
         let year = match krate.edition {
             ..2018 => "rust_2015",
             2018..2021 => "rust_2018",
@@ -865,9 +1014,7 @@ impl<'w, 'a> Names<'w, 'a> {
             if !w.sees(w.see(m, us.vis), from) {
                 continue;
             }
-            self.using.borrow_mut().push((m, *u));
-            let end = self.walk(m, &r.paths[us.path as usize], Ns::Type, true).end;
-            self.using.borrow_mut().pop();
+            let Some(end) = self.following(m, *u, || self.walk(m, &r.paths[us.path as usize], Ns::Type, true).end) else { continue };
             match end {
                 End::Found(all) => {
                     for (res, _) in all {
@@ -894,12 +1041,14 @@ impl<'w, 'a> Names<'w, 'a> {
             }
         }
         // A macro may declare a trait as well.
-        out.unknown |= !scope.makers.is_empty() && scope.makers.iter().any(|x| {
-            let x = &r.makers[*x as usize];
-            let last = r.paths[x.path as usize].segs.last().map_or(0, |s| s.name);
-            let known = self.macro_named(m, last);
-            known.is_empty() || known.iter().any(|k| matches!(&w.item(*k).what, What::Macro { words, .. } if words.contains(&name("trait"))))
-        });
+        out.unknown |= !scope.makers.is_empty()
+            && scope.makers.iter().any(|x| {
+                let x = &r.makers[*x as usize];
+                let last = r.paths[x.path as usize].segs.last().map_or(0, |s| s.name);
+                let known = self.macro_named(m, last);
+                known.is_empty()
+                    || known.iter().any(|k| matches!(&w.item(*k).what, What::Macro { words, .. } if words.contains(&name("trait"))))
+            });
         seen.pop();
         let out = Rc::new(out);
         if first {

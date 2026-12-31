@@ -69,7 +69,8 @@ pub struct Pool {
 impl Default for Pool {
     fn default() -> Self {
         let mut p = Pool { all: vec![], flags: vec![], seen: FxHashMap::default() };
-        let first = [K::Unknown, K::Never, K::Tuple([].into()), K::Prim(Prim::Bool), K::Prim(Prim::Char), K::Prim(Prim::Str), K::Ref(false, STR)];
+        let first =
+            [K::Unknown, K::Never, K::Tuple([].into()), K::Prim(Prim::Bool), K::Prim(Prim::Char), K::Prim(Prim::Str), K::Ref(false, STR)];
         for k in first.into_iter().chain((0..14).map(|n| K::Prim(Prim::Num(n)))) {
             p.add(k);
         }

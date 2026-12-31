@@ -325,7 +325,11 @@ fn implements(inf: &mut Infer, found: &mut Found, f: u32, base: ModId, i: Ix, im
             _ => false,
         };
         let has = im.items.iter().any(|i| r.items[*i as usize].name == x.name);
-        if needed && !has && !x.dim && let Some(member) = gid(It { file: of.file, ix: *t }) {
+        if needed
+            && !has
+            && !x.dim
+            && let Some(member) = gid(It { file: of.file, ix: *t })
+        {
             inf.out.lacks.push((im.line, member, by, false));
         }
     }
@@ -388,7 +392,14 @@ pub fn known(files: &[File], own: usize) -> Vec<(String, usize, usize)> {
         for p in 0..w.rs(f as u32).items.len().div_ceil(PART) {
             functions(&mut inf, &mut Found::default(), f as u32, p * PART);
         }
-        let asked: FxHashSet<Ix> = inf.notes.iter().flatten().map(|n| n.0).filter(|n| *n != NO).collect();
+        let asked: FxHashSet<Ix> = inf.notes.iter().flatten().map(|n| n.0).filter(|n| *n < NO - 1).collect();
+        if std::env::var_os("CODESCOPE_BLANK").is_some() {
+            for n in inf.notes.iter().flatten().filter(|n| n.0 == NO - 1) {
+                let (rf, what) = n.1.split_once(' ').unwrap_or_default();
+                let pos = files[f].facts.refs.get(rf.parse::<usize>().unwrap_or(usize::MAX)).map_or(0, |r| r.pos);
+                eprintln!("{} {pos} {what}", files[f].path);
+            }
+        }
         let blind: FxHashSet<Ix> = inf.out.possible.iter().copied().filter(|r| asked.contains(r)).collect();
         out.push((files[f].path.clone(), asked.len() - blind.len(), asked.len()));
     };

@@ -163,9 +163,12 @@ pub fn read(root: &Path, own: &[&str], disk: &Disk, kept: &Kept) -> (Crates, Vec
         if has(build) {
             add("build_script_build", build, Sort::Build);
         }
-        for (key, folder, sort) in
-            [("bin", "src/bin", Sort::Bin), ("test", "tests", Sort::Other), ("example", "examples", Sort::Other), ("bench", "benches", Sort::Other)]
-        {
+        for (key, folder, sort) in [
+            ("bin", "src/bin", Sort::Bin),
+            ("test", "tests", Sort::Other),
+            ("example", "examples", Sort::Other),
+            ("bench", "benches", Sort::Other),
+        ] {
             for t in v.get(key).and_then(Value::as_array).into_iter().flatten() {
                 let n = t.get("name").and_then(Value::as_str).unwrap_or("");
                 match t.get("path").and_then(Value::as_str) {

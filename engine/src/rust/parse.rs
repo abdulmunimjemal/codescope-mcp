@@ -567,7 +567,11 @@ impl<'s> P<'s> {
         match t.name {
             FN | STRUCT | ENUM | TRAIT | MOD | TYPE | IMPL | USE | PUB => true,
             STATIC => self.is_word(1) || w(n1, MUT),
-            CONST => (self.is_word(1) || w(n1, UNDERSCORE)) || [FN, UNSAFE, EXTERN, IMPL, TRAIT].iter().any(|x| w(n1, *x)) || w(n1, ASYNC) && w(n2, FN),
+            CONST => {
+                (self.is_word(1) || w(n1, UNDERSCORE))
+                    || [FN, UNSAFE, EXTERN, IMPL, TRAIT].iter().any(|x| w(n1, *x))
+                    || w(n1, ASYNC) && w(n2, FN)
+            }
             UNSAFE => [FN, IMPL, TRAIT, EXTERN, MOD].iter().any(|x| w(n1, *x)),
             ASYNC => w(n1, FN) || w(n1, UNSAFE) && w(n2, FN),
             EXTERN => w(n1, CRATE) || w(n1, FN) || n1.k == K::Str || n1.k == K::Open(b'{'),
@@ -635,7 +639,8 @@ impl<'s> P<'s> {
     fn ends(&mut self, d: DefIx) {
         let t = self.toks[self.i.max(1) - 1];
         let d = &mut self.f.defs[d as usize];
-        (d.end, d.end_line) = (t.end, if t.k == K::Str { t.line + self.text[t.at as usize..t.end as usize].matches('\n').count() as u32 } else { t.line });
+        (d.end, d.end_line) =
+            (t.end, if t.k == K::Str { t.line + self.text[t.at as usize..t.end as usize].matches('\n').count() as u32 } else { t.line });
     }
 
     fn body_at(&mut self, d: DefIx) {
@@ -1382,7 +1387,13 @@ impl<'s> P<'s> {
     fn function(&mut self, a: &Attrs, vis: Vis, own: Owner, is_async: bool) -> Ok_<()> {
         let t = self.word()?;
         let test = a.test && own == Owner::None;
-        let kind = if test { Kind::Test } else if own == Owner::None { Kind::Function } else { Kind::Method };
+        let kind = if test {
+            Kind::Test
+        } else if own == Owner::None {
+            Kind::Function
+        } else {
+            Kind::Method
+        };
         let empty = Fun { take: Take::Not, params: vec![], ret: None, body: None, has_body: false, is_async, rest: false, ref_: NO };
         let i = self.add(t, kind, a, vis, What::Fn(Box::new(empty.clone())), own);
         let d = self.r.items[i as usize].def.expect("just added");
@@ -2110,7 +2121,8 @@ impl<'s> P<'s> {
                 Pa::Ex(self.block(BlockKind::Odd)?)
             }
             K::Word | K::Raw | K::P(b'<' | b':' | b'$') if !(t.k == K::Word && matches!(t.name, TRUE | FALSE)) => {
-                let plain = self.is_word(0) && !self.sign_n(1, "::") && !matches!(self.ahead(1).k, K::Open(b'(' | b'{')) && !self.sign_n(1, "!");
+                let plain =
+                    self.is_word(0) && !self.sign_n(1, "::") && !matches!(self.ahead(1).k, K::Open(b'(' | b'{')) && !self.sign_n(1, "!");
                 if plain && !(self.sign_n(1, "..") && !self.sign_n(1, "...") || self.sign_n(1, "..=")) {
                     self.i += 1;
                     if self.eat_sign("@") {
@@ -2878,7 +2890,12 @@ impl<'s> P<'s> {
             }
             let t = self.t();
             let e = self.expr()?;
-            if said.is_none() && !called && t.k == K::Str && text.is_some_and(|x| n >= x) && matches!(self.r.exs[e as usize], E::Lit(Lit::Str)) {
+            if said.is_none()
+                && !called
+                && t.k == K::Str
+                && text.is_some_and(|x| n >= x)
+                && matches!(self.r.exs[e as usize], E::Lit(Lit::Str))
+            {
                 said = Some(t);
             }
             n += 1;
@@ -2916,7 +2933,8 @@ impl<'s> P<'s> {
             }
             let Some(n) = s[i..].find('}') else { return };
             let hole = &s[i + 1..i + n];
-            let word = |w: &str| w.starts_with(|c: char| c.is_alphabetic() || c == '_') && w.chars().all(|c| c.is_alphanumeric() || c == '_');
+            let word =
+                |w: &str| w.starts_with(|c: char| c.is_alphabetic() || c == '_') && w.chars().all(|c| c.is_alphanumeric() || c == '_');
             let (name_, spec) = hole.split_once(':').unwrap_or((hole, ""));
             let mut found = vec![];
             if word(name_.trim_end()) {
@@ -2951,7 +2969,27 @@ impl<'s> P<'s> {
         let mut fresh = true;
         while j < end.min(self.toks.len()) {
             let t = self.toks[j];
-            if fresh && t.k == K::Word && (matches!(t.name, USE | FN | STRUCT | ENUM | TRAIT | IMPL | STATIC | CONST | TYPE | MOD | PUB | EXTERN | UNSAFE | ASYNC | UNION | MACRO_RULES)) {
+            if fresh
+                && t.k == K::Word
+                && (matches!(
+                    t.name,
+                    USE | FN
+                        | STRUCT
+                        | ENUM
+                        | TRAIT
+                        | IMPL
+                        | STATIC
+                        | CONST
+                        | TYPE
+                        | MOD
+                        | PUB
+                        | EXTERN
+                        | UNSAFE
+                        | ASYNC
+                        | UNION
+                        | MACRO_RULES
+                ))
+            {
                 let probe = P2 { p: self, i: j };
                 if probe.item_ahead() {
                     return true;
@@ -3091,8 +3129,25 @@ enum Bin {
 fn is_plain_derive(n: &str) -> bool {
     matches!(
         n,
-        "Clone" | "Copy" | "Debug" | "Default" | "PartialEq" | "Eq" | "Hash" | "PartialOrd" | "Ord" | "Serialize" | "Deserialize" | "Error" | "Diagnostic"
-            | "JsonSchema" | "Arbitrary" | "Zeroize" | "ZeroizeOnDrop" | "Pod" | "Zeroable"
+        "Clone"
+            | "Copy"
+            | "Debug"
+            | "Default"
+            | "PartialEq"
+            | "Eq"
+            | "Hash"
+            | "PartialOrd"
+            | "Ord"
+            | "Serialize"
+            | "Deserialize"
+            | "Error"
+            | "Diagnostic"
+            | "JsonSchema"
+            | "Arbitrary"
+            | "Zeroize"
+            | "ZeroizeOnDrop"
+            | "Pod"
+            | "Zeroable"
     )
 }
 
@@ -3100,14 +3155,74 @@ fn is_plain_derive(n: &str) -> bool {
 fn is_plain_attr(first: &str, whole: &str) -> bool {
     matches!(
         first,
-        "allow" | "warn" | "deny" | "forbid" | "expect" | "doc" | "inline" | "cold" | "must_use" | "deprecated" | "repr" | "ignore" | "should_panic"
-            | "no_mangle" | "link" | "link_name" | "link_section" | "export_name" | "target_feature" | "track_caller" | "non_exhaustive"
-            | "automatically_derived" | "macro_use" | "global_allocator" | "panic_handler" | "proc_macro" | "proc_macro_derive"
-            | "proc_macro_attribute" | "rustfmt" | "clippy" | "diagnostic" | "no_link" | "used" | "recursion_limit" | "type_length_limit"
-            | "feature" | "stable" | "unstable" | "lang" | "fundamental" | "const_trait" | "marker" | "may_dangle" | "optimize" | "coverage"
-            | "instrument" | "serde" | "async_trait" | "debugger_visualizer" | "naked" | "no_coverage" | "collapse_debuginfo" | "unsafe"
-            | "crate_type" | "crate_name" | "miri" | "default" | "error" | "source" | "from" | "backtrace" | "cfg_eval" | "rustc_const_unstable"
-            | "rustc_const_stable" | "allow_internal_unstable" | "alloc_error_handler" | "reexport_test_harness_main" | "test_runner"
+        "allow"
+            | "warn"
+            | "deny"
+            | "forbid"
+            | "expect"
+            | "doc"
+            | "inline"
+            | "cold"
+            | "must_use"
+            | "deprecated"
+            | "repr"
+            | "ignore"
+            | "should_panic"
+            | "no_mangle"
+            | "link"
+            | "link_name"
+            | "link_section"
+            | "export_name"
+            | "target_feature"
+            | "track_caller"
+            | "non_exhaustive"
+            | "automatically_derived"
+            | "macro_use"
+            | "global_allocator"
+            | "panic_handler"
+            | "proc_macro"
+            | "proc_macro_derive"
+            | "proc_macro_attribute"
+            | "rustfmt"
+            | "clippy"
+            | "diagnostic"
+            | "no_link"
+            | "used"
+            | "recursion_limit"
+            | "type_length_limit"
+            | "feature"
+            | "stable"
+            | "unstable"
+            | "lang"
+            | "fundamental"
+            | "const_trait"
+            | "marker"
+            | "may_dangle"
+            | "optimize"
+            | "coverage"
+            | "instrument"
+            | "serde"
+            | "async_trait"
+            | "debugger_visualizer"
+            | "naked"
+            | "no_coverage"
+            | "collapse_debuginfo"
+            | "unsafe"
+            | "crate_type"
+            | "crate_name"
+            | "miri"
+            | "default"
+            | "error"
+            | "source"
+            | "from"
+            | "backtrace"
+            | "cfg_eval"
+            | "rustc_const_unstable"
+            | "rustc_const_stable"
+            | "allow_internal_unstable"
+            | "alloc_error_handler"
+            | "reexport_test_harness_main"
+            | "test_runner"
     ) || whole.starts_with("rustc_")
         || matches!(whole, "tokio::main" | "tracing::instrument" | "async_std::main")
 }

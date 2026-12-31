@@ -18,11 +18,44 @@ enum In {
 
 /// Traits that say nothing a caller could see.
 pub(super) const QUIET: &[&str] = &[
-    "Send", "Sync", "Unpin", "UnwindSafe", "RefUnwindSafe", "StructuralPartialEq", "TrivialClone", "UseCloned", "Freeze", "CoerceUnsized",
-    "DispatchFromDyn", "PinCoerceUnsized", "TrustedLen", "TrustedStep", "SourceIter", "InPlaceIterable", "TrustedRandomAccess",
-    "TrustedRandomAccessNoCoerce", "ConstParamTy_", "UnsizedConstParamTy", "DerefPure", "LegacyReceiver", "TrustedFused", "BytewiseEq",
-    "CloneFromCell", "UnsafeUnpin", "AsyncDrop", "Drop", "Allocator", "AsyncIterator", "Step", "NonDrop", "CloneToUninit", "StepByImpl",
-    "ZipImpl", "FloatToInt", "ZeroablePrimitive", "Carryless",
+    "Send",
+    "Sync",
+    "Unpin",
+    "UnwindSafe",
+    "RefUnwindSafe",
+    "StructuralPartialEq",
+    "TrivialClone",
+    "UseCloned",
+    "Freeze",
+    "CoerceUnsized",
+    "DispatchFromDyn",
+    "PinCoerceUnsized",
+    "TrustedLen",
+    "TrustedStep",
+    "SourceIter",
+    "InPlaceIterable",
+    "TrustedRandomAccess",
+    "TrustedRandomAccessNoCoerce",
+    "ConstParamTy_",
+    "UnsizedConstParamTy",
+    "DerefPure",
+    "LegacyReceiver",
+    "TrustedFused",
+    "BytewiseEq",
+    "CloneFromCell",
+    "UnsafeUnpin",
+    "AsyncDrop",
+    "Drop",
+    "Allocator",
+    "AsyncIterator",
+    "Step",
+    "NonDrop",
+    "CloneToUninit",
+    "StepByImpl",
+    "ZipImpl",
+    "FloatToInt",
+    "ZeroablePrimitive",
+    "Carryless",
 ];
 
 pub fn outline(root: &Path, skip: &[String]) -> String {
@@ -122,9 +155,13 @@ impl Walk<'_> {
             }
         }
         let head = i;
-        while matches!(self.say(i), "unsafe" | "const" | "async" | "default" | "auto" | "extern" | "safe" | "final") || self.toks[i].k == K::Str {
+        while matches!(self.say(i), "unsafe" | "const" | "async" | "default" | "auto" | "extern" | "safe" | "final")
+            || self.toks[i].k == K::Str
+        {
             // `const X: T`, `extern crate`, `extern {`
-            if self.say(i) == "const" && (matches!(self.toks[i + 1].k, K::Raw) || matches!(self.say(i + 2), ":")) || self.say(i + 1) == "crate" {
+            if self.say(i) == "const" && (matches!(self.toks[i + 1].k, K::Raw) || matches!(self.say(i + 2), ":"))
+                || self.say(i + 1) == "crate"
+            {
                 break;
             }
             i += 1;
