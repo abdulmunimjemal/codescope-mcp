@@ -40,6 +40,15 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
     std::fs::rename(&tmp, &path).map_err(e)
 }
 
+/// Nothing but ours was in it. Its folder goes too, if that leaves it empty.
+fn drop_file(path: &Path) -> Result<String, String> {
+    std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(d) = path.parent().filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))) {
+        let _ = std::fs::remove_dir(d);
+    }
+    Ok(format!("{}: removed, nothing else was in it", path.display()))
+}
+
 /// Changes a JSON settings file and says what happened.
 fn edit(path: &Path, f: impl FnOnce(&mut Map<String, Value>) -> Result<(), String>) -> Result<String, String> {
     let old = read(path)?;
@@ -47,6 +56,9 @@ fn edit(path: &Path, f: impl FnOnce(&mut Map<String, Value>) -> Result<(), Strin
     f(new.as_object_mut().expect("read() returns objects"))?;
     if new == old {
         return Ok(format!("{}: nothing to change", path.display()));
+    }
+    if new.as_object().is_some_and(Map::is_empty) {
+        return drop_file(path);
     }
     let indent = std::fs::read_to_string(path).ok().and_then(|t| {
         let l = t.lines().find(|l| l.starts_with([' ', '\t']))?;
@@ -69,7 +81,9 @@ fn server(path: &Path, key: &str, entry: Value, add: bool) -> Result<String, Str
         if add {
             object(m, key)?.insert("codescope".into(), entry);
         } else if let Some(s) = m.get_mut(key).and_then(Value::as_object_mut) {
-            s.shift_remove("codescope");
+            if s.shift_remove("codescope").is_some() && s.is_empty() {
+                m.shift_remove(key);
+            }
         }
         Ok(())
     })
@@ -151,6 +165,9 @@ fn codex(path: &Path, command: &[String], add: bool) -> Result<String, String> {
     }
     if new == old || new.is_empty() && old.is_empty() {
         return Ok(format!("{}: nothing to change", path.display()));
+    }
+    if new.is_empty() {
+        return drop_file(path);
     }
     write(path, &new)?;
     Ok(format!("{}: updated", path.display()))
@@ -250,6 +267,13 @@ mod tests {
         // Installed properly later: one entry, not two.
         set(&d, "claude", &by_name(), true).unwrap();
         assert!(!read(".claude/settings.json").contains("npx") && !read(".mcp.json").contains("npx"));
+        // Nobody else's settings were there, so nothing stays behind.
+        for agent in AGENTS {
+            set(&d, agent, &npx, false).unwrap();
+        }
+        for f in [".mcp.json", ".claude", ".cursor", ".codex", ".vscode"] {
+            assert!(!d.join(f).exists(), "{f} is still there");
+        }
     }
 
     #[test]
