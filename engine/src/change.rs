@@ -745,7 +745,12 @@ fn misfit(g: &Graph, u: (u32, u32)) -> Option<(Gid, u8, Takes)> {
     };
     let d = g.def(to);
     // JavaScript lets a call leave arguments out, and `<Component/>` is another kind of call.
-    if is_script(g.path(to.file)) || is_script(g.path(u.0)) || r.kind == RefKind::Jsx || d.ty.is_some() && d.funcs.is_empty() {
+    if is_script(g.path(to.file))
+        || is_script(g.path(u.0))
+        || g.facts(u.0).unchecked
+        || r.kind == RefKind::Jsx
+        || d.ty.is_some() && d.funcs.is_empty()
+    {
         return None;
     }
     let facts = g.facts(to.file);
@@ -913,7 +918,7 @@ fn global(f: &FileFacts, r: &Ref) -> Option<Name> {
 
 /// Is this a file where something that cannot be found is a mistake? Not in plain JavaScript.
 fn strict(g: &Graph, f: u32) -> bool {
-    g.facts(f).py || g.facts(f).go || !is_script(g.path(f))
+    g.facts(f).py || g.facts(f).go || !g.facts(f).unchecked && !is_script(g.path(f))
 }
 
 fn may_be_undeclared(g: &Graph, f: u32, r: &Ref, word: &str) -> bool {

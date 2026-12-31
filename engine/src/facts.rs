@@ -56,6 +56,10 @@ pub enum Ctx {
     Prop(ShapeIx, Name),
     /// An element of an array literal in context `.0`.
     Elem(CtxIx),
+    /// Value of a member of object literal `.0` whose name is worked out.
+    Slot(ShapeIx),
+    /// The attributes of a JSX element, read as the call `.0` of its component.
+    Attrs(ExId),
 }
 
 /// A lowered value expression. Only what can influence "which definition is this".
@@ -90,6 +94,10 @@ pub enum Ex {
     As(TyId),
     /// `import("x")` or `require("x")`.
     Module(Str),
+    /// What the JSX tag `<div>` takes.
+    Tag(Name),
+    /// `rest` in `{ a, b, ...rest } = x`: `x` without `a` and `b`.
+    Rest(ExId, Box<[Name]>),
     // Python only, from here on.
     /// What iterating over it gives.
     Iter(ExId),
@@ -475,6 +483,10 @@ pub struct FileFacts {
     pub stars: Vec<Str>,
     /// Files a `.d.ts` asks for in its first lines: `./fs.d.ts`, `types:node`.
     pub wants: Vec<Str>,
+    /// `@ts-nocheck`
+    pub unchecked: bool,
+    /// It has JSX, and the package `@jsxImportSource` names, or nothing.
+    pub jsx: Option<Str>,
     /// Each `declare module "x" {..}` of a `.d.ts` outside the project that is no module itself.
     pub modules: Vec<(Str, std::sync::Arc<FileFacts>)>,
     /// Python: the names in `__all__`, when they are written out.

@@ -8,14 +8,14 @@
 //
 // Usage: node oracle-edges.mjs <root> <out.json>      (needs `typescript` 5 or 6)
 
-import { writeFileSync, readdirSync, statSync, existsSync } from "node:fs";
+import { realpathSync, writeFileSync, readdirSync, statSync, existsSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { createRequire } from "node:module";
 
 const require = createRequire(process.env.TS_FROM ?? import.meta.url);
 const ts = require("typescript");
 
-const root = resolve(process.argv[2]);
+const root = realpathSync(resolve(process.argv[2]));
 const out = process.argv[3];
 const NOISE = new Set(["node_modules", "dist", "build", "coverage", ".next", "out", "vendor"]);
 const EXT = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;

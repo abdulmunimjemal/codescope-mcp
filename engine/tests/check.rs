@@ -793,3 +793,113 @@ fn hidden_folders_are_read_and_worktrees_are_not() {
     assert!(t.contains(".tools/b.ts:2") || t.contains(".tools/b.ts:1"), "{t}");
     assert!(!t.contains(".trees") && !t.contains("only types"), "{t}");
 }
+
+const REACT: &str = "export = React;\nexport as namespace React;\ndeclare namespace React {\n  type ReactNode = string | number | ReactElement | null | undefined;\n  interface ReactElement { type: any; props: any }\n  interface Attributes { key?: string | number | null }\n  interface RefObject<T> { current: T | null }\n  interface FunctionComponent<P = {}> { (props: P): ReactNode; displayName?: string }\n  type FC<P = {}> = FunctionComponent<P>;\n  interface NamedExoticComponent<P = {}> { (props: P): ReactNode; displayName?: string }\n  function memo<P extends object>(c: FunctionComponent<P>): NamedExoticComponent<P>;\n  function forwardRef<T, P = {}>(render: (props: P, ref: RefObject<T>) => ReactNode): NamedExoticComponent<P & { ref?: RefObject<T> }>;\n  interface MouseEvent<T = Element> { currentTarget: T; clientX: number }\n  interface HTMLAttributes<T> { className?: string; children?: ReactNode; onClick?: (event: MouseEvent<T>) => void }\n  interface ButtonHTMLAttributes<T> extends HTMLAttributes<T> { disabled?: boolean }\n  namespace JSX {\n    type ElementType = any;\n    interface Element extends ReactElement {}\n    interface IntrinsicAttributes extends Attributes {}\n    interface ElementChildrenAttribute { children: {} }\n    interface IntrinsicElements { button: ButtonHTMLAttributes<HTMLButtonElement>; div: HTMLAttributes<HTMLDivElement> }\n  }\n}\n";
+const REACT_JSX: &str = "import * as React from './';\nexport namespace JSX {\n  type ElementType = React.JSX.ElementType;\n  interface Element extends React.JSX.Element {}\n  interface IntrinsicAttributes extends React.JSX.IntrinsicAttributes {}\n  interface ElementChildrenAttribute extends React.JSX.ElementChildrenAttribute {}\n  interface IntrinsicElements extends React.JSX.IntrinsicElements {}\n}\nexport function jsx(type: any, props: unknown, key?: string): React.ReactElement;\n";
+
+fn react(files: &[(&str, &str)]) -> Repo {
+    let mut all = vec![
+        ("package.json", r#"{ "dependencies": { "react": "19" } }"#),
+        (
+            "tsconfig.json",
+            r#"{ "compilerOptions": { "jsx": "react-jsx", "strict": true, "module": "esnext", "moduleResolution": "bundler" } }"#,
+        ),
+        (".gitignore", "node_modules\n"),
+        (
+            "node_modules/react/package.json",
+            r#"{ "name": "react", "version": "19.0.0", "types": "index.d.ts", "exports": { ".": { "types": "./index.d.ts" }, "./jsx-runtime": { "types": "./jsx-runtime.d.ts" } } }"#,
+        ),
+        ("node_modules/react/index.d.ts", REACT),
+        ("node_modules/react/jsx-runtime.d.ts", REACT_JSX),
+    ];
+    all.extend(files);
+    Repo::with(&all)
+}
+
+const CARD: &[(&str, &str)] = &[
+    (
+        "src/card.tsx",
+        "import { memo, forwardRef } from 'react'\nexport interface User { name: string; age: number }\nexport interface CardProps {\n  user: User\n  onPick?: (user: User) => void\n}\nexport function Card({ user, onPick }: CardProps) {\n  return <button onClick={(e) => { e.clientX; onPick?.(user) }}>{user.name}</button>\n}\nexport const Quick = memo(Card)\nexport const Held = forwardRef<HTMLButtonElement, CardProps>((props, ref) => <div>{props.user.name}</div>)\n",
+    ),
+    (
+        "src/page.tsx",
+        "import { Card, Held, Quick, type User } from './card'\nexport const Page = ({ user }: { user: User }) => (\n  <div className=\"p\">\n    <Card key=\"1\" user={user} onPick={(u) => u.age} />\n    <Quick key=\"2\" user={user} data-x=\"1\" />\n    <Held\n      user={user}\n    />\n  </div>\n)\n",
+    ),
+];
+
+/// A component's attributes are its arguments, however it is wrapped.
+#[test]
+fn react_props_are_followed() {
+    let r = react(CARD);
+    quiet(&r.check());
+    r.edit("src/card.tsx", "  onPick?:", "  size: number\n  onPick?:");
+    let t = r.check();
+    for line in [4, 5, 6] {
+        assert!(t.contains(&format!("src/page.tsx:{line}")), "a new required prop, line {line}:\n{t}");
+    }
+    r.git(&["checkout", "-q", "src"]);
+    r.edit("src/card.tsx", "  user: User\n", "  person: User\n");
+    r.edit("src/card.tsx", "{ user, onPick }", "{ person: user, onPick }");
+    r.edit("src/card.tsx", "props.user", "props.person");
+    let t = r.check();
+    for line in [4, 5] {
+        assert!(t.contains(&format!("src/page.tsx:{line}")), "a renamed prop, line {line}:\n{t}");
+    }
+    assert!(!t.contains("`data-x`") && !t.contains("`key`"), "{t}");
+}
+
+/// What a callback is given comes from the component it is handed to.
+#[test]
+fn react_callbacks_know_their_arguments() {
+    let r = react(CARD);
+    r.edit("src/page.tsx", "u.age", "u.years");
+    r.edit("src/card.tsx", "e.clientX", "e.clientQ");
+    let t = r.check();
+    let s = section(&t, "NO SUCH MEMBER");
+    assert!(s.contains("years") && s.contains("clientQ"), "{t}");
+    r.git(&["checkout", "-q", "src"]);
+    r.edit("src/page.tsx", "<Card key=\"1\"", "<Card key=\"1\" colour=\"red\"");
+    let t = r.check();
+    assert!(t.contains("colour") && t.contains("src/page.tsx:4"), "{t}");
+}
+
+/// Types that only show once several members of one argument are read together.
+#[test]
+fn typescript_infers_across_members() {
+    let r = Repo::with(&[
+        ("package.json", "{}"),
+        (
+            "q.ts",
+            "export interface User { name: string }\nexport interface Options<A, D = A> { fetch: () => A | Promise<A>; select?: (data: A) => D; done?: (data: D) => void }\nexport declare function query<A, D = A>(o: Options<A, D>): { data: D }\nexport async function load(): Promise<User> { return { name: 'x' } }\n",
+        ),
+        (
+            "a.ts",
+            "import { load, query, type User } from './q'\nexport const one = query({ fetch: load }).data.name\nexport const two = query({ fetch: load, select: (u) => ({ long: u.name.length }), done: (d) => d.long }).data.long\nexport const sum = [{ name: 'a' }].reduce<Record<string, User>>((all, u) => { all[u.name] = u; return all }, {})\nexport function split({ name, ...rest }: { name: string; size: number }, [first, ...more]: string[]) { return rest.size + more.length + first.length + name.length }\nexport const caught = async () => { const e = await load().catch((x: Error) => x); return 'message' in e ? e.message : e.name }\n",
+        ),
+    ]);
+    quiet(&r.check());
+    r.edit("a.ts", "fetch: load }).data.name", "fetch: load }).data.nick");
+    r.edit("a.ts", "u.name.length", "u.nick.length");
+    r.edit("a.ts", ".data.long", ".data.short");
+    r.edit("a.ts", "rest.size", "rest.name");
+    let t = r.check();
+    let s = section(&t, "NO SUCH MEMBER");
+    for (name, line) in [("nick", 2), ("nick", 3), ("short", 3)] {
+        assert!(s.contains(name) && s.contains(&format!("a.ts:{line}")), "{name} {line}:\n{t}");
+    }
+}
+
+/// Files that opt out of type checking are left alone, and a class may use one name twice.
+#[test]
+fn typescript_leaves_unchecked_files_alone() {
+    let r = Repo::with(&[
+        ("package.json", "{}"),
+        ("a.ts", "export class Box { static of() { return new Box() } of(n: number) { return n } }\n"),
+        ("b.ts", "import { Box } from './a'\nexport const n = Box.of().of(1)\n"),
+    ]);
+    r.write("c.ts", "// @ts-nocheck\nimport { Box } from './a'\nBox.of().gone()\n");
+    quiet(&r.check());
+    r.write("c.ts", "import { Box } from './a'\nBox.of().gone()\n");
+    let t = r.check();
+    assert!(section(&t, "NO SUCH MEMBER").contains("gone"), "{t}");
+}

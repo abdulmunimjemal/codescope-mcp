@@ -271,27 +271,31 @@ pub fn supported(path: &str) -> bool {
 
 pub fn build(root: &Path, files: Vec<Parsed>, skipped: Vec<String>, mut times: Times, cache: &Cache) -> Project {
     let t = Instant::now();
-    let mut files: Vec<File> = files.into_iter().map(|p| File { path: p.path, facts: p.facts, dests: FxHashMap::default() }).collect();
+    let mut files: Vec<File> =
+        files.into_iter().map(|p| File { path: p.path, facts: p.facts, dests: FxHashMap::default(), jsx: None }).collect();
     let index: FxHashMap<PathBuf, u32> = files.iter().enumerate().map(|(i, f)| (root.join(&f.path), i as u32)).collect();
     let packages = workspace_packages(root, &files);
     let res = resolver();
     let golang = files.iter().any(|f| f.facts.go).then(|| crate::goimport::Modules::new(root, &files));
     let python = files.iter().any(|f| f.facts.py).then(|| crate::pyimport::Modules::new(root, &files));
-    let dests: Vec<FxHashMap<Str, Dest>> = files
+    let configs = Mutex::new(FxHashMap::default());
+    let dests: Vec<(FxHashMap<Str, Dest>, Option<Str>)> = files
         .par_iter()
         .map(|f| {
             if let (true, Some(m)) = (f.facts.py, &python) {
-                return f.facts.specs.iter().map(|s| (s.clone(), m.resolve(&f.path, s))).collect();
+                return (f.facts.specs.iter().map(|s| (s.clone(), m.resolve(&f.path, s))).collect(), None);
             }
             if let (true, Some(m)) = (f.facts.go, &golang) {
-                return f.facts.specs.iter().map(|s| (s.clone(), m.resolve(&f.path, s))).collect();
+                return (f.facts.specs.iter().map(|s| (s.clone(), m.resolve(&f.path, s))).collect(), None);
             }
             let abs = root.join(&f.path);
-            f.facts.specs.iter().map(|s| (s.clone(), resolve_one(&res, root, &abs, s, &index, &packages))).collect()
+            let jsx = jsx_module(&res, f, &abs, &configs);
+            let all = f.facts.specs.iter().chain(&jsx);
+            (all.map(|s| (s.clone(), resolve_one(&res, root, &abs, s, &index, &packages))).collect(), jsx)
         })
         .collect();
     for (f, d) in files.iter_mut().zip(dests) {
-        f.dests = d;
+        (f.dests, f.jsx) = d;
     }
     let own = files.len();
     let complete =
@@ -368,6 +372,36 @@ fn relative(from: &Path, spec: &str, index: &FxHashMap<PathBuf, u32>) -> Option<
         }
     }
     probe(&base, index)
+}
+
+/// Where the types of JSX tags come from: what the file says, else its `tsconfig.json`
+/// or one beside it, else React.
+fn jsx_module(res: &Resolver, f: &File, abs: &Path, seen: &Mutex<FxHashMap<PathBuf, Option<String>>>) -> Option<Str> {
+    let said = f.facts.jsx.as_ref()?;
+    if !said.is_empty() {
+        return Some(format!("{said}/jsx-runtime").into());
+    }
+    let config = res.find_tsconfig(abs).ok().flatten();
+    let named = config.and_then(|c| {
+        c.compiler_options.jsx_import_source.clone().or_else(|| {
+            let dir = c.path.parent()?;
+            let mut seen = seen.lock().expect("configs");
+            seen.entry(dir.to_path_buf()).or_insert_with(|| beside(dir)).clone()
+        })
+    });
+    Some(format!("{}/jsx-runtime", named.as_deref().unwrap_or("react")).into())
+}
+
+/// `jsxImportSource` of a `tsconfig.*.json` in this folder.
+fn beside(dir: &Path) -> Option<String> {
+    let mut all: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).collect();
+    all.retain(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("tsconfig.") && n.ends_with(".json")));
+    all.sort_unstable();
+    all.iter().find_map(|p| {
+        let text = std::fs::read_to_string(p).ok()?;
+        let after = text.split_once("\"jsxImportSource\"")?.1.trim_start().strip_prefix(':')?;
+        after.trim_start().strip_prefix('"')?.split('"').next().map(Into::into)
+    })
 }
 
 fn resolve_one(

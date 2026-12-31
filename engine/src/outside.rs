@@ -271,7 +271,7 @@ impl Go {
                 if &*facts.package != "main" && &*facts.package != "documentation" {
                     first.get_or_insert(ix);
                 }
-                files.push(File { path: p.to_string_lossy().into_owned(), facts, dests: FxHashMap::default() });
+                files.push(File { path: p.to_string_lossy().into_owned(), facts, dests: FxHashMap::default(), jsx: None });
                 scopes.push(*scope);
             }
             for (f, spec, dir, _) in asks {
@@ -460,7 +460,7 @@ impl Node {
                     let f = &files[i];
                     let open = f.facts.specs.iter().filter(|s| i >= own || f.dests.get(*s) == Some(&Dest::External));
                     let here = root.join(f.path.split('#').next().unwrap_or(&f.path));
-                    let open = open.chain(&f.facts.wants);
+                    let open = open.chain(&f.facts.wants).chain(f.jsx.iter().filter(|s| f.dests.get(*s) == Some(&Dest::External)));
                     open.filter_map(|s| self.find(&here, s).map(|p| (i as u32, s.clone(), p))).collect::<Vec<_>>()
                 })
                 .collect();
@@ -489,10 +489,10 @@ impl Node {
                 at.insert(p.clone(), Some(files.len() as u32));
                 let path = p.to_string_lossy().into_owned();
                 let inner = facts.modules.iter().map(|(n, m)| (Some(n.clone()), format!("{path}#{n}"), m.clone())).collect::<Vec<_>>();
-                files.push(File { path, facts, dests: FxHashMap::default() });
+                files.push(File { path, facts, dests: FxHashMap::default(), jsx: None });
                 for (name, path, facts) in inner {
                     modules.entry(name.unwrap_or_default()).or_insert(files.len() as u32);
-                    files.push(File { path, facts, dests: FxHashMap::default() });
+                    files.push(File { path, facts, dests: FxHashMap::default(), jsx: None });
                 }
             }
             for (f, spec, p) in asks {
@@ -629,7 +629,7 @@ impl Python {
             for (p, facts) in new.into_iter().zip(read) {
                 let Some(facts) = facts else { continue };
                 at.insert(p.clone(), Some(files.len() as u32));
-                files.push(File { path: p.to_string_lossy().into_owned(), facts, dests: FxHashMap::default() });
+                files.push(File { path: p.to_string_lossy().into_owned(), facts, dests: FxHashMap::default(), jsx: None });
             }
             for (f, spec, p) in asks {
                 if let Some(Some(d)) = at.get(&p) {

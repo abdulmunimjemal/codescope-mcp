@@ -162,6 +162,7 @@ fn read(path: &str, text: &str, inner: bool) -> FileFacts {
         fns: vec![],
         exported: false,
         depth: 0,
+        has_jsx: false,
     };
     x.f.exs.push(Ex::Unknown);
     x.f.exs.push(Ex::Prim);
@@ -174,7 +175,11 @@ fn read(path: &str, text: &str, inner: bool) -> FileFacts {
             x.f.excused.push(l);
         }
         x.f.quiet.push((c.span.start, c.span.end));
+        x.f.unchecked |= t.contains("@ts-nocheck");
         x.f.wants.extend(wanted(t));
+        if let Some((_, s)) = t.split_once("@jsxImportSource ") {
+            x.f.jsx = s.split_whitespace().next().map(Into::into);
+        }
     }
     x.visit_program(program);
     if inner {
@@ -195,10 +200,15 @@ fn read(path: &str, text: &str, inner: bool) -> FileFacts {
                 }
             }
         }
-    } else if path.ends_with(".d.ts") && x.f.exports.is_empty() && x.f.stars.is_empty() && !is_module {
+    } else if path.ends_with(".d.ts") && !is_module && !program.body.iter().any(|s| s.is_module_declaration()) {
         for (_, d) in x.block_defs(&program.body, true) {
             x.f.ambient.push((None, d));
         }
+    }
+    if !x.has_jsx {
+        x.f.jsx = None;
+    } else if x.f.jsx.is_none() {
+        x.f.jsx = Some("".into());
     }
     x.finish()
 }
@@ -248,6 +258,7 @@ struct X<'s> {
     exported: bool,
     /// Function/class/block nesting: 0 is module level.
     depth: u32,
+    has_jsx: bool,
 }
 
 impl<'s> X<'s> {
@@ -342,7 +353,7 @@ impl<'s> X<'s> {
                     let Some(name) = self.key(shape, &m.key) else {
                         continue;
                     };
-                    let md = self.member_def(shape, &name, Kind::Method, m.key.span(), m.span);
+                    let md = self.side_def(shape, &name, Kind::Method, m.key.span(), m.span, m.r#static);
                     if let Some(b) = &m.value.body {
                         self.f.defs[md as usize].body = Some(b.span.start);
                     }
@@ -372,7 +383,7 @@ impl<'s> X<'s> {
                     let ex = p.value.as_ref().map(|v| self.lower(v));
                     self.this = prev;
                     let kind = if p.value.as_ref().is_some_and(is_fn_like) { Kind::Method } else { Kind::Property };
-                    let pd = self.member_def(shape, &name, kind, p.key.span(), p.span);
+                    let pd = self.side_def(shape, &name, kind, p.key.span(), p.span, p.r#static);
                     if let (Some(t), Some(e)) = (ty, ex) {
                         self.give(e, Ctx::Ty(t), p.key.span().start);
                     }
@@ -660,6 +671,12 @@ impl<'s> X<'s> {
                     self.push_ref(Target::Ex(m), RefKind::Use, p.key.span().start);
                     self.bind_pattern(&p.value, m);
                 }
+                if let Some(r) = &o.rest
+                    && let Some(taken) = o.properties.iter().map(|p| key_name(&p.key).map(|n| nm(&n))).collect::<Option<_>>()
+                {
+                    let m = self.ex(Ex::Rest(src, taken));
+                    self.bind_pattern(&r.argument, m);
+                }
             }
             BindingPattern::ArrayPattern(a) => {
                 for (i, el) in a.elements.iter().enumerate() {
@@ -667,6 +684,10 @@ impl<'s> X<'s> {
                         let m = self.ex(Ex::Member(src, nm(&i.to_string())));
                         self.bind_pattern(p, m);
                     }
+                }
+                if let Some(r) = &a.rest {
+                    let m = self.ex(Ex::Part(src));
+                    self.bind_pattern(&r.argument, m);
                 }
             }
         }
@@ -881,6 +902,12 @@ impl<'s> X<'s> {
             }
             Expression::LogicalExpression(l) => {
                 let v = Box::new([self.lower(&l.left), self.lower(&l.right)]);
+                // `x ?? {}` is an `x` if there always is one.
+                if !l.operator.is_and()
+                    && let Ex::Obj(s) = self.f.exs[v[1] as usize]
+                {
+                    self.f.shapes[s as usize].cast = true;
+                }
                 self.ex(Ex::OneOf(v))
             }
             Expression::ArrayExpression(a) => {
@@ -1168,11 +1195,16 @@ impl<'s> X<'s> {
     }
 
     fn member_def(&mut self, shape: ShapeIx, name: &str, kind: Kind, key: Span, span: Span) -> DefIx {
+        self.side_def(shape, name, kind, key, span, false)
+    }
+
+    /// On the static side of a class, or on its instances.
+    fn side_def(&mut self, shape: ShapeIx, name: &str, kind: Kind, key: Span, span: Span, is_static: bool) -> DefIx {
         // Overloaded signatures collapse onto the first one.
         if let Some(d) = self.f.shapes[shape as usize]
             .members
             .iter()
-            .find(|m| m.name == nm(name) && m.def.is_some_and(|d| self.f.defs[d as usize].kind == kind))
+            .find(|m| m.name == nm(name) && m.is_static == is_static && m.def.is_some_and(|d| self.f.defs[d as usize].kind == kind))
             .and_then(|m| m.def)
         {
             let (line, end_line) = (self.line(key.start), self.line(span.end.saturating_sub(1)));
@@ -1664,6 +1696,8 @@ impl<'a> Visit<'a> for X<'_> {
                             ty: None,
                             ex: Some(ex),
                         });
+                    } else {
+                        self.give(ex, Ctx::Slot(shape), p.key.span().start);
                     }
                     if p.key.static_name().is_none() {
                         self.visit_property_key(&p.key);
@@ -2232,8 +2266,9 @@ impl<'a> Visit<'a> for X<'_> {
         walk::walk_decorator(self, d);
     }
 
-    fn visit_jsx_opening_element(&mut self, j: &JSXOpeningElement<'a>) {
-        let component = match &j.name {
+    fn visit_jsx_element(&mut self, j: &JSXElement<'a>) {
+        self.has_jsx = true;
+        let component = match &j.opening_element.name {
             JSXElementName::IdentifierReference(i) => {
                 self.kind_at.insert((i.span.start, i.span.end), RefKind::Jsx);
                 self.sym_of(i).map(|s| self.ex(Ex::Sym(s)))
@@ -2243,18 +2278,13 @@ impl<'a> Visit<'a> for X<'_> {
                 self.push_ref(Target::Ex(e), RefKind::Jsx, m.property.span.start);
                 Some(e)
             }
+            JSXElementName::Identifier(i) => Some(self.ex(Ex::Tag(nm(&i.name)))),
             _ => None,
         };
         if let Some(c) = component {
-            for a in &j.attributes {
-                if let JSXAttributeItem::Attribute(a) = a
-                    && let JSXAttributeName::Identifier(n) = &a.name
-                {
-                    self.push_ref(Target::Prop(c, nm(&n.name)), RefKind::Key, n.span.start);
-                }
-            }
+            self.jsx_attributes(c, j);
         }
-        walk::walk_jsx_opening_element(self, j);
+        walk::walk_jsx_element(self, j);
     }
 
     fn visit_identifier_reference(&mut self, i: &IdentifierReference<'a>) {
@@ -2320,6 +2350,56 @@ impl<'a> Visit<'a> for X<'_> {
 }
 
 impl X<'_> {
+    /// `<C a={x} {...rest}>child</C>` is `C({ a: x, ...rest, children: child })`.
+    fn jsx_attributes(&mut self, component: ExId, j: &JSXElement) {
+        let shape = self.shape_at(j.span.start);
+        let me = self.ex(Ex::Obj(shape));
+        let targs = self.lower_targs(&j.opening_element.type_arguments);
+        let call = self.ex(Ex::Call(component, Box::new([me]), targs));
+        self.give(me, Ctx::Attrs(call), u32::MAX);
+        let has = |x: &mut Self, name: Name, ex: ExId| {
+            let m = Member { name, is_static: false, accessor: false, optional: false, def: None, ty: None, ex: Some(ex) };
+            x.f.shapes[shape as usize].members.push(m);
+        };
+        for a in &j.opening_element.attributes {
+            match a {
+                JSXAttributeItem::SpreadAttribute(s) => {
+                    let e = self.lower(&s.argument);
+                    self.f.shapes[shape as usize].spreads.push(e);
+                }
+                JSXAttributeItem::Attribute(a) => {
+                    let JSXAttributeName::Identifier(n) = &a.name else { continue };
+                    let name = nm(&n.name);
+                    let ex = match &a.value {
+                        Some(JSXAttributeValue::StringLiteral(_)) => self.ex(Ex::Str),
+                        Some(JSXAttributeValue::ExpressionContainer(c)) => c.expression.as_expression().map_or(EX_PRIM, |e| self.lower(e)),
+                        _ => EX_PRIM,
+                    };
+                    self.give(ex, Ctx::Prop(shape, name), n.span.start);
+                    // `data-x` is allowed on anything.
+                    let to = if n.name.contains('-') { Target::Prop(me, name) } else { Target::Key(shape, name) };
+                    self.push_ref(to, RefKind::Key, n.span.start);
+                    has(self, name, ex);
+                }
+            }
+        }
+        let mut inside = j.children.iter().filter(|c| match c {
+            JSXChild::Text(t) => !t.value.trim().is_empty(),
+            JSXChild::ExpressionContainer(c) => !matches!(c.expression, JSXExpression::EmptyExpression(_)),
+            _ => true,
+        });
+        if let Some(first) = inside.next() {
+            let ex = match first {
+                JSXChild::ExpressionContainer(c) if inside.next().is_none() => {
+                    c.expression.as_expression().map_or(EX_PRIM, |e| self.lower(e))
+                }
+                _ => EX_PRIM,
+            };
+            self.give(ex, Ctx::Prop(shape, nm("children")), u32::MAX);
+            has(self, nm("children"), ex);
+        }
+    }
+
     fn jsx_member(&mut self, m: &JSXMemberExpression) -> ExId {
         let o = match &m.object {
             JSXMemberExpressionObject::IdentifierReference(i) => match self.sym_of(i) {
