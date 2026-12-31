@@ -134,10 +134,11 @@ impl Includes<'_> {
     /// `Ok(.., true)`: there are others it might be.
     fn find(&mut self, from: &Path, files: &[File], spec: &str) -> Result<(u32, bool), Option<PathBuf>> {
         let (quoted, path) = (spec.starts_with('"'), &spec[1..]);
-        if !quoted && libc::is_known(path) {
-            return Err(None);
-        }
         let dir = from.parent().unwrap_or(from).to_path_buf();
+        if !quoted && libc::is_known(path) {
+            // `<regex.h>` with one of our own beside it: either.
+            return self.at.get(&plain(&dir.join(path))).map(|i| (*i, true)).ok_or(None);
+        }
         let mut places: Vec<PathBuf> = vec![];
         if quoted {
             places.push(plain(&dir.join(path)));

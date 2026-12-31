@@ -5,6 +5,7 @@
 use super::*;
 use crate::link::{Dest, Edge, File, Gid, Links, Misfit};
 use std::rc::Rc;
+use std::sync::Arc;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -52,8 +53,8 @@ struct View {
     cpp: bool,
     /// Every header in it is known.
     whole: bool,
-    /// Those of single branches of an `#if` too.
-    full: bool,
+    /// What the conditions around those that are not known have to do with.
+    odd: FxHashSet<Name>,
     /// One of them is only the likeliest of several.
     doubt: bool,
 }
@@ -84,10 +85,17 @@ struct World<'g> {
     /// Which files include each.
     by: Vec<Vec<u32>>,
     build: Option<&'g FxHashSet<Name>>,
+    /// Asked about in some `#if`.
+    asked: FxHashSet<Name>,
     spaces: std::sync::OnceLock<FxHashSet<u64>>,
+    called: std::sync::OnceLock<FxHashSet<Name>>,
+    /// What each file sees.
+    views: Vec<std::sync::OnceLock<Arc<View>>>,
 }
 
 const STD: Name = name("std");
+const ITERATOR: Name = name("iterator");
+const ITERATORS: [Name; 4] = [ITERATOR, name("const_iterator"), name("reverse_iterator"), name("const_reverse_iterator")];
 
 fn c(f: &File) -> Option<&C> {
     f.facts.c.as_deref()
@@ -105,13 +113,19 @@ impl<'g> World<'g> {
             usings: FxHashMap::default(),
             by: vec![vec![]; files.len()],
             build: files.iter().find_map(|f| c(f)?.build.as_ref()),
+            asked: files.iter().filter_map(c).flat_map(|c| &c.refs).filter_map(|p| if let R::Cond(n) = p.r { Some(n) } else { None }).collect(),
             spaces: std::sync::OnceLock::new(),
+            called: std::sync::OnceLock::new(),
+            views: (0..files.len()).map(|_| std::sync::OnceLock::new()).collect(),
         };
         for (i, f) in files.iter().enumerate() {
             let Some(c) = c(f) else { continue };
             let i = i as u32;
+            // One that includes every source is another way to build them, not where they belong.
+            let all = c.includes.iter().filter(|i| i.cond == 0 && is_source(&i.path)).count() > 5;
             for d in f.dests.values() {
                 if let Dest::File(t) = d
+                    && !(all && is_source(&files[*t as usize].path))
                     && !w.by[*t as usize].contains(&i)
                 {
                     w.by[*t as usize].push(i);
@@ -157,10 +171,14 @@ impl<'g> World<'g> {
         &self.c(r.0).recs[r.1 as usize]
     }
 
+    fn seen(&self, f: u32) -> &Arc<View> {
+        self.views[f as usize].get_or_init(|| Arc::new(self.view(&[f])))
+    }
+
     /// Everything `from` include, directly or not.
     fn view(&self, from: &[u32]) -> View {
         let none = vec![0; self.files.len().div_ceil(64)];
-        let mut v = View { files: none.clone(), firm: none, whole: true, full: true, ..View::default() };
+        let mut v = View { files: none.clone(), firm: none, whole: true, ..View::default() };
         let mut todo = from.to_vec();
         let mut later = vec![];
         let mut firm = true;
@@ -180,27 +198,37 @@ impl<'g> World<'g> {
             v.files[f as usize / 64] |= 1 << (f % 64);
             v.list.push(f);
             let file = &self.files[f as usize];
-            for i in &self.c(f).includes {
+            // By `#if`: how many of its branches have one that is not known.
+            let mut forks: Vec<((u32, u32), Vec<u32>)> = vec![];
+            let c = self.c(f);
+            let mut miss = |v: &mut View, i: &Include| {
+                v.odd.extend(c.about.get(i.cond as usize).into_iter().flatten());
+                match i.fork {
+                    _ if i.cond == 0 => v.whole = false,
+                    (0, _) => {}
+                    fork => match forks.iter_mut().find(|x| x.0 == fork) {
+                        Some(x) if x.1.contains(&i.cond) => {}
+                        Some(x) => x.1.push(i.cond),
+                        None => forks.push((fork, vec![i.cond])),
+                    },
+                }
+            };
+            for i in &c.includes {
                 let spec: Str = format!("{}{}", if i.quoted { '"' } else { '<' }, i.path).into();
                 match file.dests.get(&spec) {
                     Some(Dest::File(t)) => {
                         v.doubt |= file.nowhere.contains(&spec);
-                        if i.cond { later.push(*t) } else { todo.push(*t) }
+                        if i.cond != 0 { later.push(*t) } else { todo.push(*t) }
                     }
-                    _ if i.path.is_empty() => {
-                        v.whole &= i.soft;
-                        v.full = false;
-                    }
+                    _ if i.path.is_empty() => miss(&mut v, i),
                     _ => match super::libc::header(&i.path) {
                         Some(h) => _ = v.heads.insert(h),
                         None if super::libc::is_cpp(&i.path) => v.cpp = true,
-                        None => {
-                            v.whole &= i.soft;
-                            v.full = false;
-                        }
+                        None => miss(&mut v, i),
                     },
                 }
             }
+            v.whole &= !forks.iter().any(|(fork, some)| some.len() as u32 == fork.1);
         }
         v
     }
@@ -273,6 +301,8 @@ pub fn link(files: &[File], own: usize, out: &mut Links) {
         out.limited += p.limited;
         bare.extend(p.orphans);
     }
+    out.lacking.sort_unstable();
+    out.lacking.dedup();
     out.orphans.extend(bare.into_iter().filter(|g| used.contains(g)));
 }
 
@@ -284,6 +314,14 @@ pub fn explain(files: &[File], own: usize, f: u32, line: u32) -> String {
     let facts = &files[f as usize].facts;
     let c = w.c(f);
     let mut out = format!("cpp={} whole={} files={}\n", c.cpp, ev.near.whole, ev.near.list.len());
+    for g in &ev.near.list {
+        for i in &w.c(*g).includes {
+            let spec: Str = format!("{}{}", if i.quoted { '"' } else { '<' }, i.path).into();
+            if !matches!(files[*g as usize].dests.get(&spec), Some(Dest::File(_))) && !super::libc::is_known(&i.path) {
+                let _ = writeln!(out, "  not known: {} in {} fork {:?} branch {}", i.path, files[*g as usize].path, i.fork, i.cond);
+            }
+        }
+    }
     for (i, r) in facts.refs.iter().enumerate().filter(|(_, r)| r.line == line) {
         let Target::Nom(_, n) = r.target else { continue };
         let p = c.refs[i];
@@ -291,7 +329,12 @@ pub fn explain(files: &[File], own: usize, f: u32, line: u32) -> String {
         let found = ev.meaning(p.r);
         let word = c.words.get(&n).map_or("", |s| s);
         let _ = writeln!(out, "{word} {:?} {:?} soft={} unknown={} absent={}", r.kind, p.r, p.soft, found.unknown, found.absent);
-        for h in &found.hits {
+        if found.hits.is_empty() {
+            let about: Vec<&Name> = c.about.get(p.cond as usize).into_iter().flatten().filter(|a| ev.near.odd.contains(a)).collect();
+            let _ = writeln!(out, "   about {about:?}");
+            let _ = writeln!(out, "   {:?} cond={} doubt={} whole={} given={}", ev.claim(n, word, &p, r), p.cond, ev.is_doubtful(), ev.is_whole(), ev.is_given(&p));
+        }
+        for h in found.hits.iter().take(6) {
             let d = w.decl(*h);
             let _ = writeln!(out, "   {:?} {}:{} -> {:?}", d.sort, files[h.0 as usize].path, d.line, ev.targets(*h));
         }
@@ -316,33 +359,45 @@ struct Eval<'w, 'g> {
     /// The file at hand.
     f: u32,
     cpp: bool,
-    near: View,
+    near: Arc<View>,
     /// Of a header: what is there where it is included.
     wide: Option<View>,
+    /// The sources that include it.
+    by: Vec<u32>,
     exs: FxHashMap<Id, V>,
     tys: FxHashMap<Id, V>,
     looks: FxHashMap<(u64, Name), Rc<[Id]>>,
     depth: u32,
     steps: u32,
+    elsewhere: bool,
+    /// Classes that were asked whether they have all they must.
+    checked: Vec<Id>,
 }
 
 impl<'w, 'g> Eval<'w, 'g> {
     fn new(w: &'w World<'g>, f: u32) -> Self {
-        let near = w.view(&[f]);
+        let near = w.seen(f).clone();
         let above = w.above(f);
+        let by = above.iter().filter(|x| is_source(&w.files[**x as usize].path) && w.by[**x as usize].is_empty()).copied().collect();
         let wide = (!above.is_empty()).then(|| w.view(&above));
-        Eval {
+        let mut me = Eval {
             w,
             f,
-            cpp: w.c(f).cpp,
+            // Nothing in a header may tell, but who includes it does.
+            cpp: w.c(f).cpp || near.list.iter().any(|x| w.c(*x).cpp) || !above.is_empty() && above.iter().all(|x| w.c(*x).cpp),
             near,
             wide,
+            by,
             exs: FxHashMap::default(),
             tys: FxHashMap::default(),
             looks: FxHashMap::default(),
             depth: 0,
             steps: 0,
-        }
+            checked: vec![],
+            elsewhere: false,
+        };
+        me.elsewhere = me.is_elsewhere();
+        me
     }
 
     fn show(&self, v: &V) -> String {
@@ -363,6 +418,19 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// Was some header taken for want of a better one?
     fn is_doubtful(&self) -> bool {
         self.near.doubt || self.wide.as_ref().is_some_and(|w| w.doubt)
+    }
+
+    /// Is this file for one system, whose headers are asked for in an `#if`?
+    fn is_elsewhere(&self) -> bool {
+        let path = self.w.files[self.f as usize].path.to_ascii_lowercase();
+        let odd = |v: &View| !(v.odd.is_empty() && v.whole) && (path.contains("win") || path.contains("msvc") || v.list.iter().any(|f| {
+            let c = self.w.c(*f);
+            v.odd.iter().filter_map(|n| c.words.get(n)).any(|w| {
+                let w = w.trim_matches('_').to_ascii_lowercase();
+                w.len() > 3 && path.contains(&w)
+            })
+        }));
+        odd(&self.near) || self.wide.as_ref().is_some_and(odd)
     }
 
     fn is_whole(&self) -> bool {
@@ -388,10 +456,14 @@ impl<'w, 'g> Eval<'w, 'g> {
                 continue;
             }
             self.steps = 0;
-            let found = self.meaning(place.r);
+            let mut found = self.meaning(place.r);
+            if self.cpp && found.hits.iter().any(|h| self.w.decl(*h).sort == Sort::Alias) {
+                found.hits = self.beyond(found.hits);
+            }
             out.limited += (self.steps >= MAX_STEPS) as u32;
             let mut any = false;
-            let mut to: Vec<Gid> = found.hits.iter().flat_map(|h| self.targets(*h)).filter(|g| g.file < own).collect();
+            let on = self.meant(place.r, &found);
+            let mut to: Vec<Gid> = on.iter().flat_map(|h| self.targets(*h)).filter(|g| g.file < own).collect();
             to.sort_unstable();
             to.dedup();
             for g in to {
@@ -401,18 +473,47 @@ impl<'w, 'g> Eval<'w, 'g> {
                 }
                 any = true;
             }
-            if let R::Call(call) = place.r {
-                self.misfit(i, call, &found, out);
+            let word = me.words.get(&n).map_or("", |w| w);
+            match place.r {
+                R::Call(call) if found.hits.is_empty() && self.cpp => {
+                    // `std::make_unique<Foo>(1)`
+                    if let E::Path(t) = me.exs[me.calls[call as usize].callee as usize]
+                        && let V::Std(_, a) = self.made_by_std(f, t, call)
+                        && let [v] = &a[..]
+                    {
+                        self.misbuilt(i, v, call, out);
+                        self.whole(v, out);
+                    }
+                }
+                R::Call(call) => self.misfit(i, call, &found, out),
+                R::Init(_, call) if call != u32::MAX && !found.unknown => {
+                    if let Some(v) = self.made_of(&found.hits) {
+                        self.misbuilt(i, &v, call, out);
+                    }
+                }
+                R::Ex(e) if let E::New(t, call) = me.exs[e as usize] => {
+                    let v = self.ty(f, t);
+                    self.misbuilt(i, &v, call, out);
+                    self.whole(&v, out);
+                    // The name here is that of a variable, whose type has been looked at.
+                    if place.soft && found.hits.is_empty() {
+                        continue;
+                    }
+                }
+                _ => {}
             }
             if any || !found.hits.is_empty() {
+                let alone = matches!(place.r, R::Ex(_) | R::Call(_) | R::Ty(_, 1)) && !place.soft && !self.is_member(place.r);
+                if alone && !self.cpp && self.wide.is_some() && !found.hits.iter().any(|h| self.near.has(h.0)) && !super::libc::may_have(word) && self.is_missed(&found.hits) {
+                    out.undeclared.push((f, i));
+                }
                 continue;
             }
-            let word = me.words.get(&n).map_or("", |w| w);
             if (found.absent || found.unknown) && matches!(place.r, R::Ex(_) | R::Call(_) | R::Key(..)) && self.look(0, n).iter().any(|h| self.w.decl(*h).mac.is_some()) {
                 // `#define Freq fc.freq`
                 let to: Vec<Gid> = self.look(0, n).iter().filter_map(|h| self.w.gid(*h)).filter(|g| g.file < own).collect();
                 out.edges.extend(to.into_iter().map(|to| Edge { file: f, rf: i, to }));
-            } else if found.absent && !place.soft && !found.weak && self.steps < MAX_STEPS && !super::libc::may_have(word) && !self.is_doubtful() {
+            } else if found.absent && (!place.soft || place.cond != 0) && !found.weak && self.steps < MAX_STEPS && !super::libc::may_have(word) && !self.is_doubtful() {
                 out.absent.push((f, i));
             } else if found.absent {
                 out.inherited.push((f, i));
@@ -434,8 +535,200 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
         for d in 0..me.decls.len() as u32 {
             self.steps = 0;
+            let x = &me.decls[d as usize];
+            if self.cpp && matches!(x.sort, Sort::Var | Sort::Field) && matches!(me.tys[x.ty as usize], T::Path { .. }) {
+                let v = self.ty(f, x.ty);
+                self.whole(&v, out);
+            }
             self.contract((f, d), out);
         }
+    }
+
+    /// `using a::b;`: what that is, if it is ours.
+    fn beyond(&mut self, hits: Vec<Id>) -> Vec<Id> {
+        let mut out = vec![];
+        for h in hits {
+            let d = self.w.decl(h);
+            let to = match &self.w.c(h.0).tys[d.ty as usize] {
+                T::Path { segs, scope, global, .. } if d.sort == Sort::Alias && segs.len() > 1 => self.part_of(h.0, segs, *scope, false, *global).hits,
+                _ => vec![],
+            };
+            match to.is_empty() || to.contains(&h) {
+                true => out.push(h),
+                false => out.extend(to),
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Of several functions with the same name, those that this call can go to, and
+    /// what makes an object of a class, where it does that.
+    fn meant(&mut self, r: R, found: &Found) -> Vec<Id> {
+        let hits = found.hits.clone();
+        let me = self.w.c(self.f);
+        if !self.cpp || hits.is_empty() {
+            return hits;
+        }
+        let (call, v) = match r {
+            R::Call(c) if hits.iter().all(|h| self.w.decl(*h).sort == Sort::Fun) => {
+                let some = self.chosen(hits.clone(), c);
+                return if some.is_empty() { hits } else { some };
+            }
+            R::Call(c) => (c, self.made_of(&hits)),
+            R::Init(_, c) if c != u32::MAX => (c, self.made_of(&hits)),
+            R::Ex(e) => match me.exs[e as usize] {
+                E::New(t, c) => (c, Some(self.ty(self.f, t))),
+                _ => return hits,
+            },
+            _ => return hits,
+        };
+        let Some(V::Rec(c, _)) = v else { return hits };
+        let all = self.makers(c);
+        let some = self.chosen(all.clone(), call);
+        [hits, if some.is_empty() { all } else { some }].concat()
+    }
+
+    /// The constructors of a class.
+    fn makers(&self, r: Id) -> Vec<Id> {
+        let (x, c) = (self.w.rec(r), self.w.c(r.0));
+        let mine = |d: &&Ix| c.decls[**d as usize].sort == Sort::Fun && c.decls[**d as usize].name == x.name && x.name != 0;
+        x.fields.iter().filter(mine).map(|d| (r.0, *d)).collect()
+    }
+
+    /// The class of which `hits`, called, gives a new object: the class itself, or a member of that type.
+    fn made_of(&mut self, hits: &[Id]) -> Option<V> {
+        let [h] = hits else { return None };
+        let d = self.w.decl(*h);
+        match d.sort {
+            Sort::Tag | Sort::Type => Some(self.type_of(hits, vec![])),
+            Sort::Field => match self.w.c(h.0).tys[d.ty as usize] {
+                T::Path { .. } => Some(self.ty(h.0, d.ty)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Of these functions, those that can take what `call` passes: by how many, and then by plain types.
+    fn chosen(&mut self, mut all: Vec<Id>, call: Ix) -> Vec<Id> {
+        let c = &self.w.c(self.f).calls[call as usize];
+        let Some(n) = c.argc else { return all };
+        all.retain(|h| self.fits(*h, n).is_ok());
+        if all.len() < 2 {
+            return all;
+        }
+        let args: Vec<V> = c.args.iter().map(|a| self.ex(self.f, *a)).collect();
+        let marks: Vec<Option<u32>> = all.iter().map(|h| {
+            let (f, x) = self.called(*h)?;
+            let params = self.w.c(f).funs[x as usize].params.clone();
+            let mut sum = 0;
+            for (a, p) in args.iter().zip(params) {
+                let p = self.ty(f, p);
+                sum += match (a, &p) {
+                    (V::Rec(a, _), V::Rec(b, _)) if a == b => 4,
+                    (V::Ptr(a), V::Ptr(b)) if a == b => 4,
+                    (V::Std(a, _), V::Std(b, _)) if a == b => 4,
+                    (V::Prim(P::Nil), V::Ptr(_)) => 3,
+                    (V::Prim(a), V::Prim(b)) => if a == b { 4 } else { 2 },
+                    // One that is no such thing at all.
+                    (V::Prim(P::Int | P::Char | P::Float | P::Bool), V::Ptr(_)) | (V::Ptr(_), V::Prim(P::Int | P::Char | P::Float)) => return None,
+                    (V::Rec(..), V::Ptr(_)) | (V::Ptr(_), V::Rec(..)) => 0,
+                    _ => 1,
+                };
+            }
+            Some(sum)
+        }).collect();
+        // Where two do as well, both may be meant.
+        let best = marks.iter().flatten().max().copied();
+        if best.is_none() {
+            return all;
+        }
+        let known = !args.contains(&V::Unknown) && !args.contains(&V::Out);
+        let keep: Vec<bool> = marks.iter().map(|m| if known { *m == best } else { m.is_some() }).collect();
+        let mut keep = keep.into_iter();
+        all.retain(|_| keep.next().unwrap_or(true));
+        all
+    }
+
+    /// An object of class `v` made with what `call` passes: is there a constructor for that?
+    fn misbuilt(&mut self, i: u32, v: &V, call: Ix, out: &mut Links) {
+        let V::Rec(r, _) = v else { return };
+        let (x, c) = (self.w.rec(*r), self.w.c(r.0));
+        let me = &self.w.c(self.f).calls[call as usize];
+        let Some(n) = me.argc.filter(|_| !self.is_several(&me.args)) else { return };
+        let all = self.makers(*r);
+        // One is that of another of its kind, which goes without saying. `using Base::Base` brings more.
+        if !x.body || x.open || all.is_empty() || n == 1 || x.fields.iter().any(|d| c.decls[*d as usize].sort == Sort::Alias) {
+            return;
+        }
+        let mut why = None;
+        for h in &all {
+            match self.fits(*h, n) {
+                Ok(()) => return,
+                Err(w) => why = why.or(Some((w, *h))),
+            }
+        }
+        let Some((w, h)) = why else { return };
+        let w = if all.len() > 1 { "has no constructor for that".to_string() } else { w };
+        if let Some(to) = self.targets(h).into_iter().next().filter(|t| (t.file as usize) < self.w.own) {
+            out.misfits.push(Misfit { at: (self.f, i), to, why: format!("{w}, passes {n}"), line: None });
+        }
+    }
+
+    /// An object of class `v` is made here: does it have all that it is said to have?
+    fn whole(&mut self, v: &V, out: &mut Links) {
+        let V::Rec(r, a) = v else { return };
+        let x = self.w.rec(*r);
+        if !a.is_empty() || x.bases.is_empty() || !self.is_known(v) || self.near.doubt || self.checked.contains(r) {
+            return;
+        }
+        self.checked.push(*r);
+        let Some(def) = x.decl.and_then(|d| self.w.gid((r.0, d))).filter(|d| (d.file as usize) < self.w.own) else { return };
+        let mut have: Vec<(Name, usize)> = vec![];
+        let mut lack = vec![];
+        if !self.promised(*r, &mut have, &mut lack) {
+            return;
+        }
+        for h in lack {
+            let Some(member) = self.w.gid(h).filter(|g| (g.file as usize) < self.w.own) else { continue };
+            let differs = have.iter().any(|x| x.0 == self.w.decl(h).name);
+            out.lacking.push(crate::link::Lack { file: r.0, line: self.w.c(r.0).decls[x.decl.unwrap_or(0) as usize].line, member, by: Some(def), differs });
+        }
+    }
+
+    /// Goes through a class and its bases: what is there, and what is only promised. False: hard to say.
+    fn promised(&mut self, r: Id, have: &mut Vec<(Name, usize)>, lack: &mut Vec<Id>) -> bool {
+        let (x, c) = (self.w.rec(r), self.w.c(r.0));
+        if self.depth > MAX_DEPTH || !x.macros.is_empty() {
+            return false;
+        }
+        let mut open = vec![];
+        for d in &x.fields {
+            let y = &c.decls[*d as usize];
+            let Some(f) = y.fun.filter(|_| y.sort == Sort::Fun).map(|f| &c.funs[f as usize]) else { continue };
+            if y.cond || f.vague || f.generic {
+                return false;
+            }
+            let key = (y.name, f.params.len());
+            if !f.pure {
+                have.push(key);
+            } else if !have.contains(&key) {
+                open.push((r.0, *d));
+            }
+        }
+        lack.extend(open);
+        for b in &x.bases {
+            let V::Rec(b, a) = self.ty(r.0, *b) else { return false };
+            self.depth += 1;
+            let ok = a.is_empty() && self.promised(b, have, lack);
+            self.depth -= 1;
+            if !ok {
+                return false;
+            }
+        }
+        true
     }
 
     fn meaning(&mut self, r: R) -> Found {
@@ -444,6 +737,18 @@ impl<'w, 'g> Eval<'w, 'g> {
         match r {
             R::Ex(e) => self.named(f, e),
             R::Call(c) => self.named(f, me.calls[c as usize].callee),
+            R::Init(e, _) => {
+                let mut found = self.named(f, e);
+                if let (true, E::Arrow(this, n)) = (found.hits.is_empty(), &me.exs[e as usize])
+                    && let E::This(s) = me.exs[*this as usize]
+                {
+                    let hits = self.any(f, *n, s);
+                    if !hits.is_empty() || self.is_vague(f, s) {
+                        found = Found { unknown: hits.is_empty(), hits, ..Found::default() };
+                    }
+                }
+                found
+            }
             R::Ty(t, n) | R::Space(t, n) => self.part(f, t, n as usize),
             R::Key(t, n) => {
                 let v = self.ty(f, t);
@@ -477,12 +782,14 @@ impl<'w, 'g> Eval<'w, 'g> {
     fn is_member(&self, r: R) -> bool {
         let c = self.w.c(self.f);
         let e = match r {
+            R::Init(..) => return true,
             R::Ex(e) => e,
             R::Call(x) => c.calls[x as usize].callee,
             R::Key(..) => return true,
+            R::Ty(_, n) => return n > 1,
             _ => return false,
         };
-        matches!(c.exs[e as usize], E::Member(..) | E::Arrow(..))
+        matches!(c.exs[e as usize], E::Member(..) | E::Arrow(..) | E::Path(_))
     }
 
     /// What an expression that is a name stands for.
@@ -509,6 +816,10 @@ impl<'w, 'g> Eval<'w, 'g> {
                 self.member(&v, *n)
             }
             E::Local(d) => Found { hits: vec![(f, *d)], ..Found::default() },
+            E::New(t, _) => match &self.w.c(f).tys[*t as usize] {
+                T::Path { segs, .. } => self.part(f, *t, segs.len()),
+                _ => Found { unknown: true, ..Found::default() },
+            },
             _ => Found::default(),
         }
     }
@@ -573,6 +884,12 @@ impl<'w, 'g> Eval<'w, 'g> {
             // What a source file keeps to itself is not for others.
             hits = all.iter().filter(|d| w.has(d.0) && !(self.w.decl(**d).is_static && is_source(&self.w.files[d.0 as usize].path))).copied().collect();
         }
+        // `struct foo` says nothing of a type `foo`, which may be there where this is included.
+        if let (false, false, Some(w)) = (self.cpp, hits.is_empty(), &self.wide)
+            && hits.iter().all(|h| self.w.decl(*h).sort == Sort::Tag)
+        {
+            hits.extend(all.iter().filter(|d| w.has(d.0) && self.w.decl(**d).sort != Sort::Tag && !self.w.decl(**d).is_static));
+        }
         let hits: Rc<[Id]> = hits.into();
         self.looks.insert((space, n), hits.clone());
         hits
@@ -619,7 +936,13 @@ impl<'w, 'g> Eval<'w, 'g> {
                     Some(k) => self.look_through(k, n, &mut vec![]),
                     None => {
                         let v = self.ty(f, t);
-                        self.member(&v, n).hits
+                        let mut hits = self.member(&v, n).hits;
+                        let mut on = if let V::Rec(r, _) = &v { self.outer(*r) } else { None };
+                        while let Some(r) = on.filter(|_| hits.is_empty()) {
+                            hits = if self.w.rec(r).name == n { self.w.rec(r).decl.map(|d| (r.0, d)).into_iter().collect() } else { self.member(&V::Rec(r, [].into()), n).hits };
+                            on = self.outer(r);
+                        }
+                        hits
                     }
                 },
                 Around::Space(k) => self.look_through(k, n, &mut vec![]),
@@ -640,6 +963,15 @@ impl<'w, 'g> Eval<'w, 'g> {
         vec![]
     }
 
+    /// The class around a class.
+    fn outer(&self, r: Id) -> Option<Id> {
+        let c = self.w.c(r.0);
+        match c.scopes[c.scopes[self.w.rec(r).scope as usize].up? as usize].around {
+            Around::Rec(o) => Some((r.0, o)),
+            _ => None,
+        }
+    }
+
     /// The key of the namespace that type `t` names, if it is one of the project's.
     fn space(&mut self, f: u32, t: Ix) -> Option<u64> {
         let T::Path { segs, scope, global, .. } = &self.w.c(f).tys[t as usize] else { return None };
@@ -648,6 +980,21 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     fn is_space(&self, k: u64) -> bool {
         self.w.spaces().contains(&k)
+    }
+
+    /// `std`, or something in it: ours adds to it, and no more.
+    fn is_std(&self, k: u64) -> bool {
+        let std = step(0, STD);
+        k == std || self.w.files.iter().filter_map(c).any(|c| c.scopes.iter().any(|s| s.around == Around::Space(k) && {
+            let mut up = s.up;
+            while let Some(i) = up {
+                if c.scopes[i as usize].around == Around::Space(std) {
+                    return true;
+                }
+                up = c.scopes[i as usize].up;
+            }
+            false
+        }))
     }
 
     fn space_at(&mut self, f: u32, segs: &[Name], scope: Ix, global: bool) -> Option<u64> {
@@ -749,7 +1096,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         if let Some(k) = self.space_at(f, up, scope, global) {
             let hits = self.look_through(k, *last, &mut vec![]);
             // A space of ours that has no such thing, unless there is one inside it.
-            let absent = hits.is_empty() && !self.is_space(step(k, *last)) && self.near.whole;
+            let absent = hits.is_empty() && !self.is_space(step(k, *last)) && self.near.whole && !self.is_std(k);
             return Found { unknown: hits.is_empty() && !absent, hits, absent, weak: false };
         }
         let on = self.part_of(f, up, scope, false, global);
@@ -799,7 +1146,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 let found = self.part_of(f, segs, *scope, *tag, *global);
                 if found.hits.is_empty() {
                     let n = segs[segs.len() - 1];
-                    return match self.cpp && is_usual(n) {
+                    return match self.cpp && super::libc::is_std(n) {
                         true => V::Std(n, args.into()),
                         false => V::Out,
                     };
@@ -848,8 +1195,12 @@ impl<'w, 'g> Eval<'w, 'g> {
                     if self.w.rec((h.0, r)).body {
                         V::Rec((h.0, r), args.clone())
                     } else {
-                        // Only named here: it may be written out where this file does not look.
-                        continue;
+                        if let Some(r) = self.apart(*h) {
+                            V::Rec(r, args.clone())
+                        } else {
+                            // Only named here: it may be written out where this file does not look.
+                            continue;
+                        }
                     }
                 }
                 Sort::Alias => match self.w.c(h.0).tys[d.ty as usize].clone() {
@@ -899,17 +1250,34 @@ impl<'w, 'g> Eval<'w, 'g> {
         match all.len() {
             0 => {
                 // `struct foo;` and no more is seen from here.
-                V::Out
+                let bare = hits.iter().find_map(|h| Some((h.0, self.w.decl(*h).rec.filter(|_| self.w.decl(*h).sort == Sort::Tag)?)));
+                bare.filter(|_| !self.cpp).map_or(V::Out, |r| V::Rec(r, args))
             }
             1 => all.pop().expect("one"),
             _ => V::Any(all.into()),
         }
     }
 
+    /// `struct Foo::Bar { .. };` for a `struct Bar;` in `Foo`.
+    fn apart(&self, h: Id) -> Option<Id> {
+        let d = self.w.decl(h);
+        let Around::Rec(o) = self.w.c(h.0).scopes[d.scope as usize].around else { return None };
+        let class = self.w.rec((h.0, o)).name;
+        let all = self.w.outs.get(&d.name)?.iter().filter(|x| {
+            let y = self.w.decl(**x);
+            let T::Path { segs, .. } = &self.w.c(x.0).tys[y.of.unwrap_or(0) as usize] else { return false };
+            y.sort == Sort::Tag && y.body && segs.len() > 1 && segs[segs.len() - 2] == class
+        });
+        let all = self.nearest(all.copied().collect(), h);
+        let x = all.iter().find(|x| self.near.has(x.0)).or(all.first())?;
+        Some((x.0, self.w.decl(*x).rec?))
+    }
+
     fn pointee(&mut self, v: &V) -> V {
         match v {
             V::Ptr(x) => (**x).clone(),
-            V::Std(n, a) if is_holder(*n) && !a.is_empty() => a[0].clone(),
+            V::Std(n, a) if is_holder(*n) && !a.is_empty() || ITERATORS.contains(n) && a.len() == 1 => a[0].clone(),
+            V::Std(n, a) if ITERATORS.contains(n) && a.len() > 1 => V::Std(name("pair"), a[..2].into()),
             V::Any(all) => {
                 let all: Vec<V> = all.iter().map(|v| self.pointee(v)).collect();
                 V::Any(all.into())
@@ -948,17 +1316,34 @@ impl<'w, 'g> Eval<'w, 'g> {
                 let x = self.w.rec(*r);
                 let me = self.w.c(r.0);
                 let mut out = Found::default();
-                let mut unknown = x.open || !x.body;
+                // C: `struct foo` with all of it said nowhere has no members to ask for.
+                let bare = !x.body && !self.cpp && self.is_whole() && !self.is_doubtful() && !me.strange;
+                let mut unknown = x.open || !x.body && !bare;
                 for d in &x.fields {
                     let y = &me.decls[*d as usize];
                     if y.name == n {
-                        out.hits.push((r.0, *d));
+                        // The name of a class in it is that class, though its constructors go by it too.
+                        let class = x.decl.filter(|_| n == x.name && y.sort == Sort::Fun);
+                        out.hits.push((r.0, class.unwrap_or(*d)));
                     } else if y.name == 0 {
                         let v = self.ty(r.0, y.ty);
                         let inner = self.member(&v, n);
                         unknown |= inner.unknown;
                         out.hits.extend(inner.hits);
                     }
+                }
+                out.hits.dedup();
+                let macros = if out.hits.is_empty() { &x.macros[..] } else { &[] };
+                for m in macros {
+                    let by: Vec<Id> = self.look(0, *m).iter().filter(|h| self.w.decl(**h).mac.is_some()).copied().collect();
+                    unknown |= by.is_empty();
+                    let has = |h: &Id| {
+                        let m = &self.w.c(h.0).macros[self.w.decl(*h).mac.unwrap_or(0) as usize];
+                        m.makes.contains(&n)
+                    };
+                    // One macro in another is not followed.
+                    let hits: Vec<Id> = by.iter().filter(|h| has(h)).copied().collect();
+                    out.hits.extend(hits);
                 }
                 if out.hits.is_empty() {
                     for b in &x.bases {
@@ -1025,6 +1410,9 @@ impl<'w, 'g> Eval<'w, 'g> {
             E::Str => V::Ptr(Rc::new(V::Prim(P::Char))),
             E::Name(..) | E::Path(_) | E::Member(..) | E::Arrow(..) | E::Local(_) => {
                 let found = self.named(f, e);
+                if let (true, true, E::Member(..) | E::Arrow(..)) = (self.cpp, found.hits.is_empty(), &me.exs[e as usize]) {
+                    return self.std_part(f, e);
+                }
                 self.value_of(&found)
             }
             E::Call(c) => {
@@ -1036,7 +1424,11 @@ impl<'w, 'g> Eval<'w, 'g> {
                     E::Name(..) | E::Path(_) | E::Member(..) | E::Arrow(..) => {
                         let found = self.named(f, callee);
                         match found.hits.is_empty() {
-                            true => return if let E::Path(t) = me.exs[callee as usize] { self.made_by_std(f, t) } else { V::Unknown },
+                            true => return match me.exs[callee as usize] {
+                                E::Path(t) => self.made_by_std(f, t, *c),
+                                E::Member(..) | E::Arrow(..) if self.cpp => self.std_part(f, callee),
+                                _ => V::Unknown,
+                            },
                             false => return self.gives(&found.hits),
                         }
                     }
@@ -1048,7 +1440,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 let v = self.ex(f, *x);
                 match &v {
                     V::Ptr(x) => (**x).clone(),
-                    V::Std(_, a) if !a.is_empty() => a[a.len() - 1].clone(),
+                    V::Std(n, a) if !a.is_empty() => if is_map(*n) && a.len() > 1 { a[1].clone() } else { a[0].clone() },
                     V::Rec(..) if self.cpp => {
                         let found = self.member(&v, name("operator[]"));
                         self.gives(&found.hits)
@@ -1112,7 +1504,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 let v = self.ex(f, *x);
                 match &v {
                     V::Ptr(x) => (**x).clone(),
-                    V::Std(n, a) if a.len() == 2 && is_map(*n) => V::Std(name("pair"), a.clone()),
+                    V::Std(n, a) if a.len() > 1 && is_map(*n) => V::Std(name("pair"), a[..2].into()),
                     V::Std(_, a) if !a.is_empty() => a[0].clone(),
                     V::Rec(..) => {
                         let found = self.member(&v, name("begin"));
@@ -1143,10 +1535,55 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
     }
 
+    fn std_part(&mut self, f: u32, e: Ix) -> V {
+        let (v, n) = match self.w.c(f).exs[e as usize] {
+            E::Member(o, n) => (self.ex(f, o), n),
+            E::Arrow(o, n) => {
+                let v = self.ex(f, o);
+                (self.pointee(&v), n)
+            }
+            _ => return V::Unknown,
+        };
+        self.of_std(&v, n)
+    }
+
+    /// What `v`, of the C++ library, gives for its member `n`.
+    fn of_std(&mut self, v: &V, n: Name) -> V {
+        let V::Std(kind, a) = v else { return V::Unknown };
+        let is = |all: &[&str]| all.iter().any(|w| name(w) == n);
+        if a.is_empty() {
+            return V::Unknown;
+        }
+        let map = is_map(*kind);
+        if is(&["begin", "end", "cbegin", "cend", "rbegin", "rend", "find", "lower_bound", "upper_bound"]) && !is_holder(*kind) {
+            let on = if map && a.len() > 1 { V::Std(name("pair"), a[..2].into()) } else { a[0].clone() };
+            return V::Std(ITERATOR, [on].into());
+        }
+        if map {
+            return if is(&["at"]) && a.len() > 1 { a[1].clone() } else { V::Unknown };
+        }
+        if is(&["first", "second"]) && *kind == name("pair") {
+            return a.get((n == name("second")) as usize).cloned().unwrap_or(V::Unknown);
+        }
+        if is(&["front", "back", "at", "top", "value"]) {
+            return a[0].clone();
+        }
+        if is(&["get", "release"]) && is_holder(*kind) { V::Ptr(Rc::new(a[0].clone())) } else { V::Unknown }
+    }
+
     /// `std::make_unique<Foo>()`
-    fn made_by_std(&mut self, f: u32, t: Ix) -> V {
+    fn made_by_std(&mut self, f: u32, t: Ix, call: Ix) -> V {
         let T::Path { segs, args, .. } = &self.w.c(f).tys[t as usize] else { return V::Unknown };
         let last = segs[segs.len() - 1];
+        // `std::move(x)` is `x`.
+        if segs[0] != STD {
+            return V::Unknown;
+        }
+        if ["move", "forward", "ref", "cref"].iter().any(|w| name(w) == last)
+            && let [x] = self.w.c(f).calls[call as usize].args[..]
+        {
+            return self.ex(f, x);
+        }
         let kind = [("make_unique", "unique_ptr"), ("make_shared", "shared_ptr")].into_iter().find(|k| name(k.0) == last);
         match (kind, args.first()) {
             (Some(k), Some(a)) => V::Std(name(k.1), [self.ty(f, *a)].into()),
@@ -1256,10 +1693,6 @@ impl<'w, 'g> Eval<'w, 'g> {
         let c = self.w.c(h.0);
         match d.sort {
             Sort::Fun if !d.body => {
-                let same = |x: &Decl| match (x.fun, d.fun) {
-                    (Some(a), Some(b)) => (a, b),
-                    _ => (0, 0),
-                };
                 let around = &c.scopes[d.scope as usize].around;
                 if d.of.is_none() && !matches!(around, Around::Rec(_)) {
                     let space = space_of(c, d.scope);
@@ -1278,17 +1711,27 @@ impl<'w, 'g> Eval<'w, 'g> {
                     }
                 } else if let Around::Rec(r) = around {
                     let class = c.recs[*r as usize].name;
-                    let all = self.w.outs.get(&d.name).into_iter().flatten().filter(|x| {
+                    let around = self.outer((h.0, *r)).map(|o| self.w.rec(o).name);
+                    let mut all: Vec<Id> = self.w.outs.get(&d.name).into_iter().flatten().filter(|x| {
                         let y = self.w.decl(**x);
                         let T::Path { segs, .. } = &self.w.c(x.0).tys[y.of.unwrap_or(0) as usize] else { return false };
-                        y.body && segs.last() == Some(&class)
-                    });
-                    out = self.nearest(all.copied().collect(), h);
+                        // `Foo::Bar::baz` is not of a `Bar` that is on its own.
+                        let up = segs.len().checked_sub(2).map(|i| segs[i]);
+                        let fits = match around {
+                            Some(a) => up == Some(a),
+                            None => up.is_none_or(|u| !self.w.tags.contains_key(&u)),
+                        };
+                        y.body && segs.last() == Some(&class) && fits
+                    }).copied().collect();
+                    let space = space_of(c, d.scope);
+                    if all.iter().any(|x| space_of(self.w.c(x.0), self.w.decl(*x).scope) == space) {
+                        all.retain(|x| space_of(self.w.c(x.0), self.w.decl(*x).scope) == space);
+                    }
+                    out = self.nearest(all, h);
                     if out.len() > 1 {
                         self.like(&mut out, h);
                     }
                 }
-                let _ = same;
             }
             Sort::Var if d.is_extern => {
                 let all = self.w.made.get(&d.name).into_iter().flatten().filter(|x| self.w.decl(**x).sort == Sort::Var);
@@ -1349,35 +1792,48 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// May a name that nothing declares be there all the same?
     fn claim(&mut self, n: Name, word: &str, at: &Place, r: &Ref) -> Claim {
         let me = self.w.c(self.f);
+        if word.starts_with('_') && at.soft {
+            // `_strdup` and its like, of one system.
+            return Claim::None;
+        }
         if super::libc::may_have(word) {
             // It is there if its header is, and that can be told.
             let Some(from) = super::libc::sources(n) else { return Claim::None };
-            if self.near.list.len() < 2 && self.near.heads.is_empty() {
+            if self.by.is_empty() && self.near.list.len() < 2 && self.near.heads.is_empty() {
                 return Claim::None;
             }
             let there = |v: &View| v.cpp || !v.whole || from.iter().any(|h| v.heads.contains(h));
-            let seen = there(&self.near) || self.wide.as_ref().is_some_and(there);
+            // A header may count on the sources to bring it, but then on each of them.
+            let seen = there(&self.near) || self.wide.as_ref().is_some_and(there) && !(!self.is_doubtful() && self.by.iter().any(|s| {
+                let v = self.w.seen(*s);
+                v.is_firm(self.f) && !v.doubt && !there(v)
+            }));
             return if seen || self.cpp || at.soft || self.is_given(at) { Claim::None } else { Claim::Sure };
         }
-        if self.w.build.is_some_and(|b| b.contains(&n)) && word.to_uppercase() == word {
+        let loud = word.to_uppercase() == word;
+        if self.w.build.is_some_and(|b| b.contains(&n)) && loud || self.w.asked.contains(&n) {
             return Claim::None;
         }
         // A header that nobody includes, or not in a way that can be seen. A source with nothing to go by.
         let apart = self.wide.is_none() && (!is_source(&self.w.files[self.f as usize].path) || me.includes.is_empty());
         // In a branch of an `#if`, only what is nowhere at all.
-        let full = |v: &View| v.full;
-        let soft = at.soft && !(at.cond && !self.w.names.contains_key(&(0, n)) && full(&self.near) && self.wide.as_ref().is_none_or(full));
-        if apart || self.is_doubtful() || soft || me.strange || !self.is_whole() || self.is_given(at) {
+        let apart_from = |v: &View| me.about.get(at.cond as usize).is_some_and(|a| !a.is_empty() && !a.iter().any(|w| v.odd.contains(w)));
+        let soft = at.soft && !(at.cond != 0 && !self.w.names.contains_key(&(0, n)) && apart_from(&self.near) && self.wide.as_ref().is_none_or(apart_from));
+        if apart || self.elsewhere || soft || me.strange || !self.is_seen() || self.is_given(at) {
             return Claim::Likely;
         }
         let files: Vec<u32> = self.near.list.iter().chain(self.wide.iter().flat_map(|w| &w.list)).copied().collect();
-        for f in files {
+        let mut glues: Vec<&(Str, Str)> = vec![];
+        for f in files.iter().copied() {
             let c = self.w.c(f);
-            let made = c.makers.iter().any(|(_, words)| words.iter().any(|w| w.len() > 1 && word.contains(&**w)))
-                || c.macros.iter().any(|m| {
-                    m.makes.contains(&n)
-                        || m.glues.iter().any(|(a, b)| (!a.is_empty() || !b.is_empty()) && word.len() > a.len() + b.len() && word.starts_with(&**a) && word.ends_with(&**b))
-                });
+            let made = c.makers.iter().any(|(by, words)| {
+                let known = self.look(0, *by).iter().any(|h| self.w.decl(*h).mac.is_some());
+                let ends = |w: &str| w.len() > 2 && (word.starts_with(w) || word.ends_with(w));
+                words.iter().any(|w| if known { **w == *word || ends(w) } else { w.len() > 1 && word.contains(&**w) })
+            }) || c.macros.iter().any(|m| m.makes.contains(&n));
+            glues.extend(c.macros.iter().flat_map(|m| &m.glues).filter(|(a, b)| {
+                (!a.is_empty() || !b.is_empty()) && word.len() > a.len() + b.len() && word.starts_with(&**a) && word.ends_with(&**b)
+            }));
             // `#define foo our_foo` before `int foo(void);`
             let renamed = c.macros.iter().any(|m| {
                 m.params.is_none() && matches!(c.exs.get(m.value as usize), Some(E::Name(v, _)) if *v == n) && self.look(0, m.name).iter().any(|h| self.w.decl(*h).mac.is_none())
@@ -1386,27 +1842,55 @@ impl<'w, 'g> Eval<'w, 'g> {
                 return Claim::Likely;
             }
         }
+        // `OP_##x` makes `OP_ADD` where `ADD` is a word somewhere.
+        let middle = |(a, b): &&(Str, Str)| name(&word[a.len()..word.len() - b.len()]);
+        let said = |f: &u32, n: Name| self.w.c(*f).words.contains_key(&n) || self.w.c(*f).makers.iter().any(|m| m.1.iter().any(|w| name(w) == n));
+        if glues.iter().any(|g| files.iter().any(|f| said(f, middle(g)))) {
+            return Claim::Likely;
+        }
         // `FOR_EACH(x, list)` may declare `x`.
         for (from, w, call) in &me.handed {
             if *w == n && *from == r.from && !self.is_plain(*call, None) {
                 return Claim::Likely;
             }
         }
-        if self.cpp && self.near.cpp && matches!(at.r, R::Ty(..)) && is_usual(n) {
-            return Claim::None;
-        }
         if self.cpp {
-            // Found by what it is given, or in a space of others.
-            let R::Call(_) = at.r else { return self.in_reach() };
-            return Claim::Likely;
+            // Often used without saying that it is of `std`.
+            if super::libc::is_std(n) {
+                return Claim::None;
+            }
+            // A function is found by what it is given, too, wherever that is from.
+            return if matches!(at.r, R::Call(_)) && self.w.called().contains(&n) { Claim::Likely } else { self.in_reach() };
         }
         Claim::Sure
     }
 
+    /// Is there a source that has this file, or this one itself, of which all that it includes is known?
+    fn is_seen(&self) -> bool {
+        if self.wide.is_none() || self.by.is_empty() {
+            return self.is_whole() && !self.is_doubtful();
+        }
+        self.near.whole && !self.near.doubt && self.by.iter().any(|s| {
+            let v = self.w.seen(*s);
+            v.whole && !v.doubt && v.is_firm(self.f)
+        })
+    }
+
+    /// A header counts on what is included before it: does some source that has it lack these?
+    fn is_missed(&self, hits: &[Id]) -> bool {
+        !self.is_doubtful()
+            && self.by.iter().any(|s| {
+                let v = self.w.seen(*s);
+                v.whole && !v.doubt && v.is_firm(self.f) && !self.w.c(*s).strange && !hits.iter().any(|h| v.has(h.0))
+            })
+    }
+
     /// C++: is every `using namespace` seen from here one that is known?
     fn in_reach(&mut self) -> Claim {
-        let all: Vec<Id> = self.w.usings.values().flatten().filter(|u| self.near.has(u.0)).copied().collect();
-        match all.into_iter().all(|(f, t)| self.space(f, t).is_some()) {
+        let has = |f: u32| self.near.has(f) || self.wide.as_ref().is_some_and(|w| w.has(f));
+        let all: Vec<Id> = self.w.usings.values().flatten().filter(|u| has(u.0)).copied().collect();
+        let std = |w: &World, (f, t): Id| matches!(&w.c(f).tys[t as usize], T::Path { segs, .. } if segs[0] == STD && (segs.len() == 1 || segs[1] == name("literals")));
+        match all.into_iter().all(|(f, t)| std(self.w, (f, t)) || self.space(f, t).is_some_and(|k| !self.is_std(k))) {
             true => Claim::Sure,
             false => Claim::Likely,
         }
@@ -1461,19 +1945,10 @@ impl<'w, 'g> Eval<'w, 'g> {
                 let ok = n == p || m.rest && n + 1 >= p || p == 1 && n == 0;
                 return if ok { Ok(()) } else { Err(takes(p, if m.rest { None } else { Some(p) })) };
             }
-            Sort::Fun => &c.funs[d.fun.unwrap_or(0) as usize],
-            Sort::Var | Sort::Field => {
-                let v = self.ty(h.0, d.ty);
-                match &v {
-                    V::Fn(g, x) => &self.w.c(*g).funs[*x as usize],
-                    V::Ptr(x) => match &**x {
-                        V::Fn(g, x) => &self.w.c(*g).funs[*x as usize],
-                        _ => return Ok(()),
-                    },
-                    _ => return Ok(()),
-                }
-            }
-            _ => return Ok(()),
+            _ => match self.called(h) {
+                Some((g, x)) => &self.w.c(g).funs[x as usize],
+                None => return Ok(()),
+            },
         };
         // The system may have another by that name.
         if d.cond && self.w.gid(h).is_some_and(|g| super::libc::may_have(&self.w.files[g.file as usize].facts.defs[g.def as usize].name)) {
@@ -1489,19 +1964,43 @@ impl<'w, 'g> Eval<'w, 'g> {
         Err(takes(f.required, if f.rest { None } else { Some(f.params.len() as u32) }))
     }
 
+    /// What `h` takes, be it a function or something that points at one.
+    fn called(&mut self, h: Id) -> Option<(u32, Ix)> {
+        let d = self.w.decl(h);
+        match d.sort {
+            Sort::Fun => Some((h.0, d.fun?)),
+            Sort::Var | Sort::Field => match self.ty(h.0, d.ty) {
+                V::Fn(g, x) => Some((g, x)),
+                V::Ptr(x) => if let V::Fn(g, x) = *x { Some((g, x)) } else { None },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn has_macro(&mut self, f: u32, params: &[Ix]) -> bool {
         params.iter().any(|p| {
             let T::Path { segs, .. } = &self.w.c(f).tys[*p as usize] else { return *p == 0 };
             let hits = self.look(0, segs[0]);
-            hits.iter().any(|h| self.w.decl(*h).sort == Sort::Macro) || hits.is_empty() && !self.cpp && self.w.c(f).words.get(&segs[0]).is_some_and(|w| w.to_uppercase() == **w)
+            let odd = |h: &Id| self.w.decl(*h).mac.is_some_and(|m| {
+                let m = &self.w.c(h.0).macros[m as usize];
+                m.several || m.empty || params.len() == 1
+            });
+            !hits.is_empty() && hits.iter().all(odd) || hits.is_empty() && !self.cpp && self.w.c(f).words.get(&segs[0]).is_some_and(|w| w.to_uppercase() == **w)
         })
     }
 
     fn misfit(&mut self, i: u32, call: Ix, found: &Found, out: &mut Links) {
         let f = self.f;
         let c = &self.w.c(f).calls[call as usize];
-        if found.hits.is_empty() || found.unknown {
+        if found.hits.is_empty() || found.unknown || self.elsewhere && (self.cpp || !found.hits.iter().any(|h| self.near.is_firm(h.0))) {
             return;
+        }
+        if self.cpp && !found.hits.iter().any(|h| self.w.decl(*h).sort == Sort::Fun)
+            && let Some(v) = self.made_of(&found.hits).filter(|_| self.w.decl(found.hits[0]).sort != Sort::Field)
+        {
+            self.misbuilt(i, &v, call, out);
+            return self.whole(&v, out);
         }
         if let Some(n) = c.argc.filter(|_| !self.is_several(&c.args)) {
             let mut why = None;
@@ -1528,10 +2027,9 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
         // Functions passed on: do they take what they will be called with?
         if let [h] = found.hits[..]
-            && let Some(fun) = self.w.decl(h).fun
-            && self.w.decl(h).sort == Sort::Fun
+            && let Some((g, fun)) = self.called(h)
         {
-            let params = &self.w.c(h.0).funs[fun as usize].params;
+            let params = &self.w.c(g).funs[fun as usize].params;
             for (a, p) in c.args.iter().zip(params) {
                 let mut a = *a;
                 if let E::Addr(x) = self.w.c(f).exs[a as usize] {
@@ -1542,7 +2040,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                     // It stands after the call it is given to.
                     let rf = (i as usize..refs.len().min(i as usize + 400)).find(|j| matches!(refs[*j].r, R::Ex(e) if e == a));
                     if let Some(rf) = rf {
-                        self.handed_over(a, (h.0, *p), rf as u32, out);
+                        self.handed_over(a, (g, *p), rf as u32, out);
                     }
                 }
             }
@@ -1606,15 +2104,18 @@ impl<'w, 'g> Eval<'w, 'g> {
             let to = self.targets(d);
             if to[..] != [gid] && !to.is_empty() {
                 out.parts.insert(gid, to[0]);
-            } else if !me.is_static && !class && !f.deleted && self.w.made.get(&me.name).is_none() {
+            } else if !me.is_static && !class && !f.deleted && me.of.is_none() && !self.is_made(d) {
                 out.orphans.push(gid);
             }
+        }
+        if me.body && self.cpp && me.of.is_some() && !f.vague && !f.generic && !me.cond && !self.near.doubt && !self.has_macro(d.0, &f.params) {
+            self.outside(d, def, f, out);
         }
         // `int foo(int)` in a header and `int foo(int, int)` in the source.
         if me.body && !self.cpp && !class && me.of.is_none() && !f.vague && !me.cond && !self.has_macro(d.0, &f.params) {
             for h in self.look(0, me.name).iter() {
                 let other = self.w.decl(*h);
-                let Some(g) = other.fun.filter(|_| other.sort == Sort::Fun && *h != d && !other.body && !other.cond && self.near.has(h.0)) else { continue };
+                let Some(g) = other.fun.filter(|_| other.sort == Sort::Fun && *h != d && !(me.is_static && !other.is_static && h.0 != d.0) && !self.near.doubt && !other.body && !other.cond && self.near.has(h.0)) else { continue };
                 let g = &self.w.c(h.0).funs[g as usize];
                 if !g.vague && (g.params.len(), g.rest) != (f.params.len(), f.rest) && !self.has_macro(h.0, &g.params) {
                     let word = c.words.get(&me.name).map_or("", |w| w);
@@ -1633,6 +2134,48 @@ impl<'w, 'g> Eval<'w, 'g> {
         if self.cpp && class {
             self.stands_for(d, f, gid, out);
         }
+    }
+
+    /// Is what declaration `d` promises there, as far as can be told?
+    fn is_made(&mut self, d: Id) -> bool {
+        let me = self.w.decl(d);
+        let Some(all) = self.w.made.get(&me.name) else { return false };
+        let fun = |h: Id| self.w.decl(h).fun.map(|f| &self.w.c(h.0).funs[f as usize]);
+        let Some(f) = fun(d).filter(|f| self.cpp && !f.vague && !f.generic && !me.cond) else { return true };
+        let space = space_of(self.w.c(d.0), me.scope);
+        // In C++ one that takes something else is another function.
+        self.has_macro(d.0, &f.params) || all.iter().any(|h| {
+            let same = space_of(self.w.c(h.0), self.w.decl(*h).scope) == space;
+            !same || fun(*h).is_none_or(|g| g.vague || g.generic || g.params.len() == f.params.len() || self.has_macro(h.0, &g.params))
+        })
+    }
+
+    /// `void Foo::bar(int) { .. }`: does the class have one that takes as much?
+    fn outside(&mut self, d: Id, def: DefIx, f: &Fun, out: &mut Links) {
+        let me = self.w.decl(d);
+        let V::Rec(r, _) = self.ty(d.0, me.of.unwrap_or(0)) else { return };
+        let (x, c) = (self.w.rec(r), self.w.c(r.0));
+        if !x.body || x.open {
+            return;
+        }
+        let mut other = None;
+        for i in &x.fields {
+            let y = &c.decls[*i as usize];
+            let Some(g) = y.fun.filter(|_| y.name == me.name).map(|g| &c.funs[g as usize]) else { continue };
+            if g.vague || g.generic || y.cond || g.params.len() == f.params.len() || self.has_macro(r.0, &g.params) {
+                return;
+            }
+            other = Some(g);
+        }
+        let Some(g) = other else { return };
+        let what = format!(
+            "`{}` {} here, and {} where it is declared ({})",
+            self.w.files[d.0 as usize].facts.defs[def as usize].name,
+            takes(f.params.len() as u32, Some(f.params.len() as u32)),
+            takes(g.params.len() as u32, Some(g.params.len() as u32)),
+            self.w.files[r.0 as usize].path
+        );
+        out.odd.push((d.0, me.line, what));
     }
 
     /// C++: which function of a base this one stands for.
@@ -1656,7 +2199,8 @@ impl<'w, 'g> Eval<'w, 'g> {
                 }
             }
         }
-        if same.is_empty() && known && f.instead > 0 && x.params_known() {
+        let word = &self.w.files[d.0 as usize].facts.defs[gid.def as usize].name;
+        if same.is_empty() && known && f.instead > 0 && x.params_known() && !word.contains('~') {
             out.strays.push((gid, f.instead));
         }
     }
@@ -1669,6 +2213,14 @@ impl Rec {
 }
 
 impl World<'_> {
+    /// C++: the names of all functions there are.
+    fn called(&self) -> &FxHashSet<Name> {
+        self.called.get_or_init(|| {
+            let all = self.files.iter().filter_map(c).flat_map(|c| &c.decls);
+            all.filter(|d| matches!(d.sort, Sort::Fun | Sort::Macro)).map(|d| d.name).collect()
+        })
+    }
+
     /// The keys of every namespace.
     fn spaces(&self) -> &FxHashSet<u64> {
         self.spaces.get_or_init(|| {
@@ -1678,6 +2230,7 @@ impl World<'_> {
     }
 }
 
+#[derive(Debug)]
 enum Claim {
     Sure,
     Likely,
@@ -1699,13 +2252,4 @@ fn is_holder(n: Name) -> bool {
 
 fn is_map(n: Name) -> bool {
     ["map", "unordered_map", "multimap", "unordered_multimap"].iter().any(|w| name(w) == n)
-}
-
-/// Types of the C++ library that are often named without `std::`.
-fn is_usual(n: Name) -> bool {
-    const ALL: [&str; 22] = [
-        "string", "vector", "map", "set", "list", "pair", "unique_ptr", "shared_ptr", "weak_ptr", "function", "string_view", "ostream",
-        "istream", "deque", "queue", "stack", "array", "tuple", "optional", "unordered_map", "unordered_set", "stringstream",
-    ];
-    ALL.iter().any(|w| name(w) == n)
 }

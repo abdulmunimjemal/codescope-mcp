@@ -1,5 +1,7 @@
 //! Words of C and C++, and the lines that start with `#`.
 
+use crate::facts::{Name, name};
+
 pub type K = u16;
 
 macro_rules! kinds {
@@ -138,6 +140,10 @@ enum Ask {
 #[derive(Default)]
 pub struct Lexed {
     pub toks: Vec<Tok>,
+    /// What each branch asks about, with those around it and beside it, as words.
+    pub about: Vec<Vec<Name>>,
+    /// The first branch of the `#if` each belongs to, and how many it has, if one of them is always there.
+    pub fork: Vec<(u32, u32)>,
     /// Left out of `toks`: another branch stands there in its place.
     pub aside: Vec<Tok>,
     pub defines: Vec<Define>,
@@ -147,10 +153,9 @@ pub struct Lexed {
     pub asked: Vec<Tok>,
     pub quiet: Vec<(u32, u32)>,
     /// By branch: whether it differs between builds (that of a guard around the whole file
-    /// does not), the one around it, and whether there are others in its place.
+    /// does not), and the one around it.
     pub soft: Vec<bool>,
     up: Vec<u32>,
-    either: Vec<bool>,
     /// Some branches could not be read side by side.
     pub picked: bool,
     /// Text the lexer could not make sense of: `@`.
@@ -164,14 +169,6 @@ impl Lexed {
             c = self.up[c as usize];
         }
         c
-    }
-
-    /// Is something else there in other builds?
-    pub fn is_either(&self, mut c: u32) -> bool {
-        while c != 0 && !self.either[c as usize] {
-            c = self.up[c as usize];
-        }
-        c != 0
     }
 }
 
@@ -370,7 +367,7 @@ impl<'s> Lexer<'s> {
 }
 
 pub fn lex(text: &str, cpp: bool) -> Lexed {
-    let mut l = Lexer { t: text, b: text.as_bytes(), i: 0, line: 1, nl: true, cpp, out: Lexed { soft: vec![false], up: vec![0], either: vec![false], ..Lexed::default() } };
+    let mut l = Lexer { t: text, b: text.as_bytes(), i: 0, line: 1, nl: true, cpp, out: Lexed { soft: vec![false], up: vec![0], about: vec![vec![]], fork: vec![(0, 0)], ..Lexed::default() } };
     if text.starts_with('\u{feff}') {
         l.i = 3;
     }
@@ -477,13 +474,17 @@ pub fn lex(text: &str, cpp: bool) -> Lexed {
                     l.out.asked.extend(words.iter().filter(|t| t.k == k::ID && !matches!(say(t), "defined" | "__cplusplus")));
                     let question = question(what, &said);
                     l.out.soft.push(true);
-                    l.out.either.push(false);
                     let above = match what.starts_with("if") {
                         true => cond,
                         false => open.len().checked_sub(2).map_or(0, |i| *open[i].ids.last().expect("a branch")),
                     };
                     l.out.up.push(above);
                     let id = l.out.soft.len() as u32 - 1;
+                    let beside = if what.starts_with("if") { None } else { open.last().and_then(|g| g.ids.last()) };
+                    let mut about = l.out.about[*beside.unwrap_or(&above) as usize].clone();
+                    about.extend(words.iter().filter(|t| t.k == k::ID).flat_map(|t| topics(say(t))));
+                    l.out.about.push(about);
+                    l.out.fork.push((0, 0));
                     if what.starts_with("if") {
                         let guard = first && matches!(what, "ifndef" | "if");
                         open.push(Group { parts: vec![(n, n)], asks: vec![ask], ids: vec![id], said: vec![question], guard });
@@ -522,8 +523,9 @@ pub fn lex(text: &str, cpp: bool) -> Lexed {
                                 l.out.soft[*id as usize] = false;
                             }
                         }
-                        let several = g.parts.len() > 1;
-                        g.ids.iter().for_each(|id| l.out.either[*id as usize] = several);
+                        if g.asks.last() == Some(&Ask::Else) || g.parts.len() == 2 && matches!(g.asks[1], Ask::Cpp | Ask::NotCpp | Ask::Always | Ask::Never) {
+                            g.ids.iter().for_each(|id| l.out.fork[*id as usize] = (g.ids[0], g.ids.len() as u32));
+                        }
                         done.push(g);
                     }
                 }
@@ -555,6 +557,15 @@ pub fn lex(text: &str, cpp: bool) -> Lexed {
     out
 }
 
+/// What a macro asked about in `#if` has to do with: `HAVE_FOO_H` is about foo.
+fn topics(word: &str) -> impl Iterator<Item = Name> + '_ {
+    const PLAIN: [&str; 16] = ["DEFINED", "HAVE", "HAS", "USE", "WITH", "ENABLE", "ENABLED", "CONFIG", "VERSION", "SUPPORT", "BUILD", "NOT", "DISABLE", "DISABLED", "WITHOUT", "MAJOR"];
+    let low = word.to_ascii_uppercase();
+    let system = ["WIN", "MSC", "MINGW", "CYGWIN"].iter().any(|w| low.contains(w));
+    let parts: Vec<Name> = low.split('_').filter(|w| w.len() > 2 && !PLAIN.contains(w)).map(name).collect();
+    parts.into_iter().chain(system.then(|| name("WINDOWS")))
+}
+
 /// `#ifndef X` asks what `#ifdef X` does, the other way round.
 fn question(what: &str, said: &[&str]) -> (u64, bool) {
     let what = what.trim_start_matches("el");
@@ -566,7 +577,7 @@ fn question(what: &str, said: &[&str]) -> (u64, bool) {
         (_, ["!", x @ ..]) if x.len() < 3 => (x.to_vec(), false),
         _ => (said.to_vec(), true),
     };
-    (crate::facts::name(&said.join(" ")), yes)
+    (name(&said.join(" ")), yes)
 }
 
 /// Which branches can be read one after the other, and which have to give way to another.

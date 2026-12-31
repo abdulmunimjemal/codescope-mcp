@@ -161,6 +161,8 @@ pub struct Rec {
     pub bases: Vec<Ix>,
     /// There is more in it than could be read.
     pub open: bool,
+    /// `CommonHeader;`: macros that stand for members.
+    pub macros: Vec<Name>,
     pub union: bool,
     pub enumeration: bool,
     /// Only by the name of it: `enum class`.
@@ -245,6 +247,8 @@ pub enum R {
     Space(Ix, u32),
     /// A member said to be of a type, where it is defined outside it.
     Out(Ix),
+    /// `: foo(1)` of a constructor: the member, or else a base by that name, and the call.
+    Init(Ix, Ix),
 }
 
 /// Where a reference stands.
@@ -256,8 +260,8 @@ pub struct Place {
     pub nth: u32,
     /// Something here may differ between builds, or was not understood.
     pub soft: bool,
-    /// Soft for no other reason than the `#if` it is in.
-    pub cond: bool,
+    /// Soft for no other reason than this branch, by number in [`C::about`]. Else 0.
+    pub cond: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,9 +287,10 @@ pub struct Include {
     pub path: Str,
     pub quoted: bool,
     pub line: u32,
-    pub soft: bool,
-    /// Inside an `#if`, with or without an `#else`.
-    pub cond: bool,
+    /// The branch of an `#if` it is in, by number in [`C::about`], or 0.
+    pub cond: u32,
+    /// The `#if` with an `#else` around it, and how many branches that has.
+    pub fork: (u32, u32),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -310,6 +315,8 @@ pub struct C {
     /// Words given to something in a function that may be a macro and declare them.
     pub handed: Vec<(Option<DefIx>, Name, Ix)>,
     pub words: rustc_hash::FxHashMap<Name, Str>,
+    /// What each branch of an `#if` has to do with.
+    pub about: Vec<Vec<Name>>,
     /// A test program: it has `main`.
     pub main: bool,
     /// Not all of it is C or C++.

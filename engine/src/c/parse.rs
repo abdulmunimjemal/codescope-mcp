@@ -157,7 +157,6 @@ impl<'s> Px<'s> {
         for (path, quoted, line, pos, cond) in includes {
             // Something else may be there in other builds; one that is only there in some says nothing of the rest.
             let soft = l.build(cond) != 0;
-            let either = l.is_either(cond);
             if !path.is_empty() {
                 let spec: Str = format!("{}{path}", if quoted { '"' } else { '<' }).into();
                 self.f.refs.push(Ref {
@@ -168,15 +167,16 @@ impl<'s> Px<'s> {
                     argc: None,
                     from: None,
                 });
-                self.c.refs.push(Place { r: R::Local, within: 0, nth: 0, soft, cond: false });
+                self.c.refs.push(Place { r: R::Local, within: 0, nth: 0, soft, cond: 0 });
                 self.f.spec_refs.push((spec.clone(), WHOLE));
                 if !self.f.specs.contains(&spec) {
                     self.f.specs.push(spec);
                 }
             }
-            self.c.includes.push(Include { path: path.into(), quoted, line, soft: soft && !either, cond: soft });
+            self.c.includes.push(Include { path: path.into(), quoted, line, cond: l.build(cond), fork: l.fork[cond as usize] });
         }
         self.f.quiet = std::mem::take(&mut l.quiet);
+        self.c.about = std::mem::take(&mut l.about);
         for t in std::mem::take(&mut l.asked) {
             let n = name(self.said(&t));
             self.push(RefKind::Use, t, R::Cond(n), n);
@@ -338,7 +338,7 @@ impl<'s> Px<'s> {
             self.c.words.entry(n).or_insert_with(|| text.into());
         }
         self.f.refs.push(Ref { target: Target::Nom(u32::MAX, n), kind, pos: t.s, line: t.line, argc: None, from: self.from });
-        self.c.refs.push(Place { r, within: self.within, nth: self.nth, soft: self.soft || t.cond != 0, cond: !self.soft && t.cond != 0 });
+        self.c.refs.push(Place { r, within: self.within, nth: self.nth, soft: self.soft || t.cond != 0, cond: if self.soft { 0 } else { t.cond } });
         self.f.refs.len() - 1
     }
 
@@ -515,7 +515,7 @@ impl<'s> Px<'s> {
                 let end = if param(last) { "" } else { word(last) };
                 m.glues.push((start.into(), end.into()));
             }
-            let named = b[i].k == k::ID && matches!(before, k::ID | k::TYPE | STAR | COMMA) && matches!(kind(i + 1), SEMI | IS | OPEN | SQUARE | COMMA);
+            let named = b[i].k == k::ID && matches!(before, k::ID | k::TYPE | STAR | COMMA) && matches!(kind(i + 1), SEMI | IS | OPEN | SQUARE | COMMA | 0);
             let last = b[i].k == k::ID && kind(i + 1) == CLOSE && (matches!(before, k::ID | k::TYPE) || before == STAR && i > 1 && matches!(kind(i - 2), OPEN | k::ID | k::TYPE));
             if (named || last) && !param(i) {
                 m.makes.push(name(word(i)));
@@ -899,7 +899,9 @@ impl<'s> Px<'s> {
         while self.i < end {
             let start = self.i;
             let next = self.comma_at(self.i, end);
-            let mut names = (start..next).filter(|i| self.t[*i].k == k::ID && matches!(self.at(i + 1), COMMA | GT | IS));
+            // `template <int> class T`
+            let after = if self.at(start) == k::TEMPLATE { self.angle(start + 1).unwrap_or(start) } else { start };
+            let mut names = (after..next).filter(|i| self.t[*i].k == k::ID && matches!(self.at(i + 1), COMMA | GT | IS));
             let named = names.next();
             if let Some(i) = named {
                 self.soup(start, i);
@@ -1003,7 +1005,9 @@ impl<'s> Px<'s> {
             && self.path_end(self.i) == self.i + 1
             && let Some(d) = self.local_type(n)
         {
-            self.refer(RefKind::Type, self.i, R::Local);
+            // One written out in a function has a definition to point at.
+            let r = if self.c.decls[d as usize].def.is_some() { R::Ex(self.ex(E::Local(d))) } else { R::Local };
+            self.refer(RefKind::Type, self.i, r);
             self.i += 1;
             return self.ty(T::Local(d));
         }
@@ -1101,6 +1105,20 @@ impl<'s> Px<'s> {
                 STAR | AMP | k::AND | k::QUAL | k::DOTS | 94 | k::SPEC => i += 1,
                 // `foo (*)(int)`; `foo(x)` is a call.
                 OPEN if !built && !self.angled && !matches!(self.at(i + 1), STAR | 94) => return false,
+                OPEN if matches!(self.at(i + 1), STAR | 94) => {
+                    // `(*)`, `(**)[3]`, `(*name)(int)`; `(*(p + 1))` is a value.
+                    let close = self.end_of(i);
+                    let mut j = i + 1;
+                    while matches!(self.at(j), STAR | 94 | k::QUAL) {
+                        j += 1;
+                    }
+                    let named = self.at(j) == k::ID && (j + 1 == close && matches!(self.at(close + 1), OPEN | SQUARE) || self.at(j + 1) == SQUARE);
+                    if !(j == close || named || self.at(j) == SQUARE || self.at(j) == OPEN && matches!(self.at(j + 1), STAR | 94)) {
+                        return false;
+                    }
+                    built = true;
+                    i = close + 1;
+                }
                 OPEN => {
                     built = true;
                     i = self.end_of(i) + 1;
@@ -1257,9 +1275,7 @@ impl<'s> Px<'s> {
     /// A word that is most likely a macro.
     fn word_ref(&mut self) {
         let n = name(self.say(self.i));
-        let soft = std::mem::replace(&mut self.soft, true);
         self.refer(RefKind::Use, self.i, R::Word(n, false));
-        self.soft = soft;
         self.i += 1;
     }
 
@@ -1299,13 +1315,17 @@ impl<'s> Px<'s> {
                 let m = self.at(next);
                 let (me, other) = (self.loud(i), self.at(end) == k::ID && self.loud(end));
                 match m {
-                    k::ID if self.loud(next) && !me => Lead::Type,
+                    k::ID if self.loud(next) && !me && !matches!(self.at(next + 1), k::ID | STAR) => Lead::Type,
+                    // `foo_t FAR x;`, and not `static_ INLINE int f(`.
+                    k::ID if other && !me && !matches!(self.at(next + 1), k::ID | STAR) => Lead::Type,
                     // `FOO_T foo ALIGNED(8);`
-                    k::ID if self.loud(next) && !other && !self.macs.contains(&name(self.say(i))) => Lead::Type,
-                    k::ID => Lead::Word,
+                    k::ID if self.loud(next) && !other && !self.macs.contains(&name(self.say(i))) && matches!(self.at(next + 1), OPEN | SEMI | IS) => Lead::Type,
+                    k::ID | k::OPERATOR => Lead::Word,
                     x if starts(x) => Lead::Word,
                     k::QUAL => Lead::Word,
                     STAR | AMP if me || !other => Lead::Word,
+                    // `API size_t (*foo)(int);`
+                    OPEN if me && self.at(end) == k::ID && !other && self.at(next + 1) == STAR && self.at(next + 2) == k::ID && self.at(next + 3) == CLOSE && self.at(next + 4) == OPEN => Lead::Word,
                     OPEN if self.at(end) == k::ID => {
                         let z = self.at(self.end_of(next) + 1);
                         if starts(z) && !self.nl(self.end_of(next) + 1) || z == k::ID && me && !self.nl(self.end_of(next) + 1) && !self.loud(self.end_of(next) + 1) {
@@ -1324,13 +1344,17 @@ impl<'s> Px<'s> {
                     j += 1;
                 }
                 let more = self.at(j);
-                if starts(more) || more == k::ID && self.loud(i) && matches!(self.at(self.path_end(j)), k::ID | STAR | AMP) {
+                // `local const uch order[]`
+                let four = || self.at(self.path_end(j)) == k::ID && !self.loud(self.path_end(j));
+                if starts(more) || more == k::ID && (self.loud(i) && matches!(self.at(self.path_end(j)), k::ID | STAR | AMP) || four()) {
                     Lead::Word
                 } else {
                     Lead::Type
                 }
             }
             x if starts(x) && single => Lead::Word,
+            // `Foo(Foo &&) NOEXCEPT`
+            OPEN if self.cpp && single && self.owner_rec().is_some_and(|r| self.c.recs[r as usize].name == name(self.say(i))) => Lead::Name,
             OPEN if single => {
                 let m = self.end_of(end);
                 let next = self.at(m + 1);
@@ -1403,8 +1427,10 @@ impl<'s> Px<'s> {
                 let at = if self.cpp && !self.blocks.is_empty() && self.generic == 0 { At::Block } else { At::File };
                 // One in a class belongs to the class, and nothing is lost if it is not known there.
                 let ty = self.type_path(true);
-                if self.owner.is_none() || !self.cpp {
-                    self.put(d, at);
+                match self.owner_rec().filter(|_| self.cpp) {
+                    Some(r) if start == 0 || self.at(start - 1) != k::FRIEND => _ = self.put(d, At::Rec(r)),
+                    None if self.owner.is_none() || !self.cpp => _ = self.put(d, at),
+                    _ => {}
                 }
                 return (ty, None);
             }
@@ -1419,7 +1445,9 @@ impl<'s> Px<'s> {
             }
             return (ty, None);
         }
-        let rec = self.rec(named.map_or(0, |i| name(self.say(if special { end - 1 } else { i }))));
+        // `Foo<int>` and `Foo::Bar<int>` are both called by what stands before the `<`.
+        let called = if self.at(end - 1) == GT && special { (self.i..end).rev().find(|j| self.at(*j) == LT && self.angle(*j) == Some(end - 1)).map_or(self.i, |j| j - 1) } else { end - 1 };
+        let rec = self.rec(named.map_or(0, |i| name(self.say(if special { called } else { i }))));
         self.c.recs[rec as usize].union = union;
         self.c.recs[rec as usize].body = true;
         let mut of = None;
@@ -1526,7 +1554,7 @@ impl<'s> Px<'s> {
         while matches!(self.k(0), k::ATTR) || self.k(0) == SQUARE && self.k(1) == SQUARE {
             self.attributes();
         }
-        while self.k(0) == k::ID && self.k(1) == k::ID && self.loud(self.i) {
+        while self.k(0) == k::ID && self.k(1) == k::ID && self.loud(self.i) && matches!(self.at(self.path_end(self.i + 1)), CURL | COLON) {
             self.word_ref();
         }
         let named = (self.k(0) == k::ID).then_some(self.i);
@@ -1543,6 +1571,14 @@ impl<'s> Px<'s> {
         }
         if self.at(open) != CURL {
             let ty = if end > self.i { self.type_path(true) } else { 0 };
+            if let (Some(i), false) = (named, self.cpp) {
+                let mut d = self.blank(name(self.say(i)), Sort::Tag, self.t[i].line);
+                let rec = self.rec(d.name);
+                self.c.recs[rec as usize].enumeration = true;
+                (d.rec, d.cond) = (Some(rec), self.soft);
+                self.c.decls.push(d);
+                self.c.top.push(self.c.decls.len() as u32 - 1);
+            }
             if self.at(open) == SEMI {
                 // `enum class Foo : int;`
                 if let Some(i) = named {
@@ -1663,7 +1699,13 @@ impl<'s> Px<'s> {
                 && matches!(self.c.tys[s.ty as usize], T::Path { tag: false, .. })
                 && !s.friend
             {
-                self.c.recs[r as usize].open = true;
+                match &self.c.tys[s.ty as usize] {
+                    T::Path { segs, .. } if segs.len() == 1 && !self.cpp => {
+                        let n = segs[0];
+                        self.c.recs[r as usize].macros.push(n);
+                    }
+                    _ => self.c.recs[r as usize].open = true,
+                }
             }
             // A struct without a name in another: its members are those of the one around it.
             if let (At::Rec(r), Some(inner), false) = (at, s.rec, s.typedef)
@@ -1853,7 +1895,7 @@ impl<'s> Px<'s> {
                     let e = self.ex(E::New(d.ty, c));
                     if !s.auto && matches!(sort, Sort::Var) {
                         self.f.refs.push(Ref { target: Target::Nom(u32::MAX, id), kind: RefKind::New, pos: self.t[ni].s, line, argc: None, from: self.from });
-                        self.c.refs.push(Place { r: R::Ex(e), within: self.within, nth: self.nth, soft: true, cond: false });
+                        self.c.refs.push(Place { r: R::Ex(e), within: self.within, nth: self.nth, soft: true, cond: 0 });
                     }
                     e
                 }
@@ -2037,6 +2079,14 @@ impl<'s> Px<'s> {
 
     /// The name itself: `foo`, `Foo::bar`, `operator+`, `~Foo`.
     fn names(&mut self, d: &mut Named) {
+        // `static int IN_RAM(foo)(int x)`
+        let wrapped = self.k(0) == k::ID && self.k(1) == OPEN && self.k(2) == k::ID && self.k(3) == CLOSE;
+        if wrapped && (self.k(4) == OPEN && !self.cpp || self.loud(self.i) && matches!(self.k(4), OPEN | SQUARE | IS)) {
+            self.word_ref();
+            d.name = Some(self.i + 1);
+            self.i += 3;
+            return;
+        }
         let mut name_at = self.i;
         if self.cpp && matches!(self.k(0), k::ID | k::SCOPE) {
             let end = self.path_end(self.i);
@@ -2075,14 +2125,8 @@ impl<'s> Px<'s> {
         }
         match self.k(0) {
             k::ID => {
-                // `static int IN_RAM(foo)(int x)`
-                let wrapped = self.k(1) == OPEN && self.k(2) == k::ID && self.k(3) == CLOSE && self.k(4) == OPEN;
-                if wrapped {
-                    self.word_ref();
-                    self.i += 1;
-                }
                 d.name = Some(self.i);
-                self.i += 1 + wrapped as usize;
+                self.i += 1;
             }
             TILDE => {
                 self.i += 1;
@@ -2124,7 +2168,7 @@ impl<'s> Px<'s> {
             k::ID => {
                 let loud = self.loud(a) && self.at(a + 1) == STAR;
                 let member = self.cpp && self.at(self.path_end(a)) == k::SCOPE && self.at(self.path_end(a) + 1) == STAR;
-                loud || member || !bare && self.at(a + 1) == CLOSE && self.at(end + 1) == OPEN || bare && loud
+                loud || member || self.at(a + 1) == CLOSE && self.at(end + 1) == OPEN || bare && loud
             }
             OPEN => !bare && self.at(end + 1) == OPEN,
             k::ATTR => self.at(self.end_of(a + 1) + 1) == STAR,
@@ -2377,13 +2421,17 @@ impl<'s> Px<'s> {
                         self.type_path(false);
                         None
                     };
+                    let mut rf = None;
                     let field = e.map(|e| {
-                        self.soft_ref(i, R::Ex(e));
+                        rf = Some((e, self.refer(RefKind::Use, i, R::Init(e, u32::MAX))));
                         self.ty(T::Of(e))
                     });
                     match self.k(0) {
                         OPEN => {
-                            self.call_here(0, None);
+                            let c = self.call_here(0, None);
+                            if let Some((e, r)) = rf {
+                                self.c.refs[r].r = R::Init(e, c);
+                            }
                         }
                         CURL => {
                             self.init_list(field.unwrap_or(0));
@@ -2550,6 +2598,7 @@ impl<'s> Px<'s> {
     fn head(&mut self) {
         let end = self.end_of(self.i);
         self.i += 1;
+        let begin = self.i;
         let stop = std::mem::replace(&mut self.stop, end);
         while self.i < end {
             let i = self.i;
@@ -2562,7 +2611,10 @@ impl<'s> Px<'s> {
                 self.each(c, end);
                 continue;
             }
-            if self.is_decl() {
+            // `if (a & b(c))`: what is declared here has a value.
+            let first = (i..end).find(|j| matches!(self.at(*j), SEMI | IS));
+            let valued = || first.is_some_and(|j| self.at(j) == IS || i == begin);
+            if self.is_decl() && (!matches!(self.k(0), k::ID | k::SCOPE) || valued()) {
                 self.decl(At::Block);
             } else {
                 self.comma();
@@ -2672,7 +2724,7 @@ impl<'s> Px<'s> {
                     k::ID => {
                         let next = self.at(self.path_end(j));
                         let value = self.local(name(self.say(j))).is_some() && !sure;
-                        matches!(next, SEMI | IS | COMMA | SQUARE | k::EOF) && !(value && next != IS && self.at(stars) != STAR)
+                        matches!(next, SEMI | IS | COMMA | SQUARE) && !(value && next != IS && self.at(stars) != STAR)
                             || next == COLON
                             || next == CURL && self.cpp
                             || next == OPEN && self.cpp
@@ -2885,7 +2937,6 @@ impl<'s> Px<'s> {
         let grouped = self.k(0) == OPEN;
         let end = self.end_of(self.i);
         self.i += grouped as usize;
-        let at = self.i;
         let refs = self.f.refs.len();
         let s = self.specs(true);
         let mut ty = s.ty;
@@ -2904,7 +2955,8 @@ impl<'s> Px<'s> {
             self.skip(end + 1);
             array = true;
         }
-        let _ = at;
+        // The class, which is also what makes one of it.
+        let class = self.f.refs[refs..].iter().rposition(|r| r.kind == RefKind::Type).filter(|_| ty == s.ty && !array);
         let call = match self.k(0) {
             OPEN => self.call_here(0, None),
             CURL => {
@@ -2917,11 +2969,7 @@ impl<'s> Px<'s> {
             _ => self.no_call(),
         };
         let e = self.ex(E::New(ty, call));
-        if ty == s.ty
-            && !array
-            && let Some(r) = self.f.refs[refs..].iter().rposition(|r| r.kind == RefKind::Type)
-        {
-            // The class and what makes one of it.
+        if let Some(r) = class {
             self.f.refs[refs + r].kind = RefKind::New;
             self.c.refs[refs + r].r = R::Ex(e);
         }
@@ -2960,7 +3008,8 @@ impl<'s> Px<'s> {
                 CURL => self.init_list(0),
                 k::STRUCT | k::UNION | k::ENUM | k::TYPEOF | k::QUAL | k::TYPENAME => self.type_arg(next),
                 k::TYPE if !self.cpp || !matches!(self.k(1), OPEN | CURL) => self.type_arg(next),
-                _ if next > from + 1 && self.is_type(from, next) => self.type_arg(next),
+                // `int(x)` is a value.
+                _ if next > from + 1 && !(self.cpp && self.k(0) == k::TYPE) && self.is_type(from, next) => self.type_arg(next),
                 _ => self.assign(),
             };
             many |= (from..next).any(|i| self.at(i) == k::DOTS) || self.many != 0 && next == from + 1 && name(self.say(from)) == self.many;

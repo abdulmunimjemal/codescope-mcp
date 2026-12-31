@@ -1138,6 +1138,11 @@ fn may_be_undeclared(g: &Graph, f: u32, r: &Ref, word: &str) -> bool {
     !is_builtin(word) && word != "const"
 }
 
+/// C: in a branch that is perhaps never built.
+fn is_soft(g: &Graph, at: (u32, u32)) -> bool {
+    g.facts(at.0).c.as_ref().is_some_and(|c| c.refs[at.1 as usize].soft)
+}
+
 /// Everything this engine would object to if the whole project were new. In a
 /// project that compiles, each of these is a mistake of the engine.
 pub fn audit(p: &Project) -> Vec<String> {
@@ -1150,8 +1155,7 @@ pub fn audit(p: &Project) -> Vec<String> {
     for m in &p.links.misfits {
         let r = g.rf(m.at);
         // In a branch that is perhaps never built, nobody would have noticed.
-        let soft = g.facts(m.at.0).c.as_ref().is_some_and(|c| c.refs[m.at.1 as usize].soft);
-        if ok(m.at.0, r.line) && !soft {
+        if ok(m.at.0, r.line) && !is_soft(&g, m.at) {
             out.push(format!("arguments {}:{} {}: {}", g.path(m.at.0), m.line.unwrap_or(r.line), g.title(m.to), m.why));
         }
     }
@@ -1189,11 +1193,11 @@ pub fn audit(p: &Project) -> Vec<String> {
             }
         }
     }
-    for &u in &p.links.undeclared {
+    for &u in p.links.undeclared.iter().filter(|u| !is_soft(&g, **u)) {
         let text = std::fs::read_to_string(p.root.join(g.path(u.0))).unwrap_or_default();
         out.push(format!("name      {}:{} {}", g.path(u.0), g.rf(u).line, word_at(&text, g.rf(u).pos)));
     }
-    for &u in &p.links.absent {
+    for &u in p.links.absent.iter().filter(|u| !is_soft(&g, **u)) {
         let r = g.rf(u);
         if ok(u.0, r.line) {
             let text = std::fs::read_to_string(p.root.join(g.path(u.0))).unwrap_or_default();
@@ -1482,9 +1486,35 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
             }
         }
     }
+    names.extend(since(g, og, pairs, |l| &l.undeclared).filter(|u| !told.contains(u) && nom_word(g.rf(*u)).is_some_and(|n| !usual.contains(&n))).map(|u| {
+        let word = g.facts(u.0).c.as_ref().and_then(|c| c.words.get(&nom_word(g.rf(u))?)).map_or(String::new(), |w| w.to_string());
+        let there = g.find_exported(&word);
+        (u, word, there)
+    }));
     names.sort_by_key(|n| (n.0.0, g.rf(n.0).line));
     names.dedup_by(|a, b| (a.0.0, g.rf(a.0).line, &a.1) == (b.0.0, g.rf(b.0).line, &b.1));
     (no_members(g, og, pairs, broken, |l| &l.absent), names)
+}
+
+/// C: what is wrong now in files the change did not touch, and was not before.
+fn since<'a>(
+    g: &'a Graph,
+    og: &'a Graph,
+    pairs: &'a [Pair],
+    list: impl Fn(&crate::link::Links) -> &Vec<(u32, u32)> + Copy + 'a,
+) -> impl Iterator<Item = (u32, u32)> + 'a {
+    let touched: FxHashSet<u32> = pairs.iter().filter_map(|p| Some(p.new?.0)).collect();
+    let any = pairs.iter().any(|p| p.new.or(p.old).is_some_and(|_| crate::c::is_c(p.change.new.as_deref().or(p.change.old.as_deref()).unwrap_or(""))));
+    let old_ix: FxHashMap<&str, u32> = match any {
+        true => og.p.own().iter().enumerate().map(|(i, f)| (f.path.as_str(), i as u32)).collect(),
+        false => FxHashMap::default(),
+    };
+    let all = if any { &list(&g.p.links)[..] } else { &[] };
+    all.iter().copied().filter(move |u| {
+        g.facts(u.0).c.is_some()
+            && !touched.contains(&u.0)
+            && old_ix.get(g.path(u.0)).is_some_and(|o| list(&og.p.links).binary_search(&(*o, u.1)).is_err())
+    })
 }
 
 /// C#: what a dropped `using` gave. Something else that is not known here might give
@@ -1563,7 +1593,7 @@ fn no_members(
     og: &Graph,
     pairs: &[Pair],
     broken: &[Broken],
-    list: impl Fn(&crate::link::Links) -> &Vec<(u32, u32)>,
+    list: impl Fn(&crate::link::Links) -> &Vec<(u32, u32)> + Copy,
 ) -> Vec<((u32, u32), String)> {
     let told: FxHashSet<(u32, u32)> = broken.iter().map(|b| b.at).collect();
     let named = |g: &Graph, u: &(u32, u32)| ref_name(g.facts(u.0), g.rf(*u));
@@ -1590,6 +1620,8 @@ fn no_members(
             }
         }
     }
+    let new = since(g, og, pairs, list).filter(|u| !told.contains(u) && named(g, u).is_some_and(|n| !usual.contains(&n)));
+    out.extend(new.map(|u| (u, g.facts(u.0).c.as_ref().and_then(|c| c.words.get(&named(g, &u)?)).map_or(String::new(), |w| w.to_string()))));
     out.dedup_by_key(|u| (u.0.0, g.rf(u.0).line));
     out
 }

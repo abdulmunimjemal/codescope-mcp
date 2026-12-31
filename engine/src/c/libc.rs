@@ -2,7 +2,7 @@
 //! those of macOS, musl and Android. A name is listed with every header that brings it.
 
 use crate::facts::{Name, name};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::LazyLock;
 
 struct Table {
@@ -57,14 +57,30 @@ pub fn is_cpp(path: &str) -> bool {
     !path.is_empty() && CPP.contains(&format!(" {path} "))
 }
 
+/// Does the C++ library have `n` in `std`? `std.txt` is what that of macOS has, up to C++26.
+pub fn is_std(n: Name) -> bool {
+    const MORE: &str = "generator spanstream stacktrace stacktrace_entry flat_map flat_set flat_multimap flat_multiset move_only_function \
+copyable_function function_ref inplace_vector hive submdspan print println start_lifetime_as float16_t float32_t float64_t text_encoding \
+simd indirect polymorphic execution latch barrier osyncstream format_to out_ptr inout_ptr tr1 experimental";
+    static ALL: LazyLock<FxHashSet<Name>> = LazyLock::new(|| include_str!("std.txt").split_whitespace().chain(MORE.split_whitespace()).map(name).collect());
+    ALL.contains(&n)
+}
+
 /// The headers that bring `n`, if one of them does.
 pub fn sources(n: Name) -> Option<&'static [u16]> {
     TABLE.names.get(&n).map(|g| &TABLE.groups[*g as usize][..])
 }
 
+/// `__foo` and `_Foo` are for compilers and systems alone.
+fn is_kept(word: &str) -> bool {
+    word.strip_prefix('_').is_some_and(|w| w.starts_with(|c: char| c == '_' || c.is_ascii_uppercase()))
+}
+
 /// May a system's own header declare `word`?
 pub fn may_have(word: &str) -> bool {
-    word.starts_with('_') || sources(name(word)).is_some() || MORE.contains(&format!(" {word} "))
+    let known = |w: &str| sources(name(w)).is_some() || MORE.contains(&format!(" {w} "));
+    // `_popen`: the same, on Windows.
+    is_kept(word) || known(word) || word.strip_prefix('_').is_some_and(known)
 }
 
 /// The header a person would take for it.

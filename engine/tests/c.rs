@@ -1,0 +1,253 @@
+//! C and C++: what `check` says after an edit of small projects.
+
+use codescope::{answer, change, project};
+use std::path::PathBuf;
+use std::process::Command;
+
+struct Repo(PathBuf);
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Repo {
+    fn with(files: &[(&str, &str)]) -> Repo {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("codescope-check-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let r = Repo(dir.canonicalize().unwrap());
+        files.iter().for_each(|(p, t)| r.write(p, t));
+        r.git(&["init", "-q", "-b", "main"]);
+        // Git for Windows rewrites files it checks out.
+        r.git(&["config", "core.autocrlf", "false"]);
+        r.commit();
+        r
+    }
+
+    fn git(&self, args: &[&str]) {
+        let set = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"];
+        let ok = Command::new("git").arg("-C").arg(&self.0).args(set).args(args).status().unwrap().success();
+        assert!(ok, "git {args:?}");
+    }
+
+    fn commit(&self) {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-qm", "x"]);
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let p = self.0.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    fn read(&self, path: &str) -> String {
+        std::fs::read_to_string(self.0.join(path)).unwrap()
+    }
+
+    fn edit(&self, path: &str, from: &str, to: &str) {
+        let t = self.read(path);
+        assert!(t.contains(from), "{path} has no {from:?}");
+        self.write(path, &t.replace(from, to));
+    }
+
+    fn undo(&self) {
+        self.git(&["checkout", "-q", "--", "."]);
+        self.git(&["clean", "-fdq"]);
+    }
+
+    fn check(&self) -> String {
+        answer::check(&change::check(&self.0, None, None).unwrap(), false)
+    }
+}
+
+/// The lines of one section of an answer.
+fn section(text: &str, title: &str) -> String {
+    let mut out = String::new();
+    let mut on = false;
+    for l in text.lines() {
+        if !l.starts_with(' ') {
+            on = l.starts_with(title);
+        }
+        if on {
+            out += l;
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn quiet(text: &str) {
+    for bad in ["BROKEN", "UNDECLARED", "NO SUCH", "DO NOT FIT", "MISSING A MEMBER", "NEW PROBLEMS", "DECLARED"] {
+        assert!(!text.contains(bad), "should not report {bad}:\n{text}");
+    }
+}
+
+/// A library in C with a program and a test of it.
+fn shelf() -> Repo {
+    Repo::with(&[
+        ("CMakeLists.txt", "add_library(shelf src/shelf.c src/text.c)\ntarget_include_directories(shelf PUBLIC include)\nadd_executable(test_shelf test/test_shelf.c)\nadd_test(NAME test_shelf COMMAND test_shelf)\n"),
+        (
+            "include/shelf.h",
+            "#ifndef SHELF_H\n#define SHELF_H\n#include <stddef.h>\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n#define SHELF_MAX 16\n#define SHELF_AT(s, i) ((s)->items[(i)])\ntypedef struct item {\n    int id;\n    size_t weight;\n} item_t;\ntypedef int (*visit_fn)(const item_t *item, void *with);\ntypedef struct shelf {\n    item_t items[SHELF_MAX];\n    size_t used;\n    visit_fn visit;\n} shelf;\nenum shelf_state { SHELF_EMPTY, SHELF_FULL };\nint shelf_add(shelf *s, item_t item);\nenum shelf_state shelf_state_of(const shelf *s);\nint shelf_each(shelf *s, visit_fn fn, void *with);\n#ifdef __cplusplus\n}\n#endif\n#endif\n",
+        ),
+        (
+            "src/shelf.c",
+            "#include \"shelf.h\"\n#include \"text.h\"\n#include <stdio.h>\n\nstatic int print_item(const item_t *item, void *with) {\n    printf(\"%s%d\", (const char *)with, item->id);\n    return text_width(\"x\");\n}\n\nint shelf_add(shelf *s, item_t item) {\n    if (s->used == SHELF_MAX)\n        return -1;\n    SHELF_AT(s, s->used) = item;\n    s->used++;\n    s->visit = print_item;\n    return 0;\n}\n\nenum shelf_state shelf_state_of(const shelf *s) {\n#ifdef SHELF_LOOSE\n    return loose_state(s);\n#else\n    return s->used == SHELF_MAX ? SHELF_FULL : SHELF_EMPTY;\n#endif\n}\n\nint shelf_each(shelf *s, visit_fn fn, void *with) {\n    for (size_t i = 0; i < s->used; i++)\n        fn(&s->items[i], with);\n    return 0;\n}\n",
+        ),
+        ("src/text.h", "int text_width(const char *s);\n"),
+        ("src/text.c", "#include \"text.h\"\n#include <string.h>\nstatic int print_item(int a) { return a; }\nint text_width(const char *s) { return (int)strlen(s) + print_item(0); }\n"),
+        (
+            "test/test_shelf.c",
+            "#include <assert.h>\n#include \"shelf.h\"\n\nstatic int count(const item_t *item, void *with) {\n    (void)item;\n    return ++*(int *)with;\n}\n\nint main(void) {\n    shelf s = {.used = 0};\n    item_t it = {.id = 1, .weight = 2};\n    int n = 0;\n    shelf_add(&s, it);\n    shelf_each(&s, count, &n);\n    assert(n == 1);\n    return 0;\n}\n",
+        ),
+    ])
+}
+
+#[test]
+fn c_project() {
+    let r = shelf();
+    quiet(&r.check());
+    let p = project::load(&r.0, None);
+    assert_eq!(change::audit(&p), Vec::<String>::new());
+
+    // A field, used through an arrow, a macro and a designated value.
+    r.edit("include/shelf.h", "size_t weight;", "size_t grams;");
+    let t = r.check();
+    assert!(section(&t, "BROKEN").contains("test/test_shelf.c:11"), "{t}");
+    r.undo();
+    r.edit("include/shelf.h", "item_t items[SHELF_MAX];", "item_t things[SHELF_MAX];");
+    let t = r.check();
+    assert!(t.contains("src/shelf.c:29"), "{t}");
+    r.undo();
+
+    // One more to pass: callers, and a declaration that says otherwise.
+    r.edit("include/shelf.h", "int shelf_add(shelf *s, item_t item);", "int shelf_add(shelf *s, item_t item, int row);");
+    r.edit("src/shelf.c", "int shelf_add(shelf *s, item_t item) {", "int shelf_add(shelf *s, item_t item, int row) {");
+    let t = r.check();
+    assert!(section(&t, "DO NOT FIT").contains("test/test_shelf.c:13") || t.contains("test/test_shelf.c:13"), "{t}");
+    r.undo();
+    r.edit("src/shelf.c", "int shelf_add(shelf *s, item_t item) {", "int shelf_add(shelf *s, item_t item, int row) {");
+    let t = r.check();
+    assert!(section(&t, "DECLARED ANOTHER WAY").contains("src/shelf.c:10"), "{t}");
+    r.undo();
+
+    // A function passed on is called with two.
+    r.edit("test/test_shelf.c", "count(const item_t *item, void *with) {", "count(const item_t *item) { void *with = 0;");
+    assert!(r.check().contains("test/test_shelf.c:14"), "{}", r.check());
+    r.undo();
+
+    // `static` is of one file: the other of that name is not meant.
+    r.edit("src/shelf.c", "static int print_item(const", "static int show_item(const");
+    let t = r.check();
+    assert!(section(&t, "BROKEN").contains("src/shelf.c:15") && !t.contains("src/text.c"), "{t}");
+}
+
+#[test]
+fn c_stays_quiet() {
+    let r = shelf();
+    // In a branch, of a header that is not there, or made by a macro.
+    r.write(
+        "src/more.c",
+        "#include \"shelf.h\"\n#include <stdlib.h>\n#ifdef HAVE_ZSTD\n#include <zstd.h>\n#endif\n#define MAKE(name) static int name##_run(void) { return 0; }\nMAKE(first)\n#ifdef HAVE_ZSTD\nstatic int pack(void) { return ZSTD_versionNumber(); }\n#endif\n#if defined(_WIN32)\nint more(void) {\n#else\nint more(int a) {\n#endif\n    return first_run() + (int)strtol(\"1\", NULL, 10);\n}\n",
+    );
+    quiet(&r.check());
+    // Renamed everywhere.
+    for f in ["include/shelf.h", "src/shelf.c", "test/test_shelf.c"] {
+        r.edit(f, "shelf_each", "shelf_visit");
+    }
+    quiet(&r.check());
+    // And one that is nowhere.
+    r.edit("src/more.c", "first_run() +", "second_run() + shelf_drop(0) +");
+    let t = section(&r.check(), "UNDECLARED");
+    assert!(t.contains("shelf_drop"), "{t}");
+}
+
+#[test]
+fn c_include_and_tests() {
+    let r = shelf();
+    r.edit("src/shelf.c", "#include \"text.h\"\n", "");
+    let t = r.check();
+    assert!(section(&t, "BROKEN").contains("src/shelf.c:6") || t.contains("text_width"), "{t}");
+    r.undo();
+    r.edit("src/shelf.c", "return 0;\n}\n\nenum", "return 1;\n}\n\nenum");
+    let t = r.check();
+    assert!(t.contains("test/test_shelf.c") && t.contains("ctest --test-dir build -R '^(test_shelf)$'"), "{t}");
+}
+
+/// A library in C++ with a test.
+fn shapes() -> Repo {
+    Repo::with(&[
+        ("CMakeLists.txt", "add_library(shapes src/circle.cpp)\ninclude_directories(include)\n"),
+        (
+            "include/shapes/shape.hpp",
+            "#pragma once\n#include <memory>\n#include <string>\n#include <vector>\n\nnamespace shapes {\n\nclass Shape {\npublic:\n    virtual ~Shape() = default;\n    virtual double area() const = 0;\n    virtual std::string name(int depth) const { return \"shape\"; }\n    int id() const { return id_; }\nprotected:\n    explicit Shape(int id) : id_(id) {}\n    int id_;\n};\n\ntemplate <typename T>\nT twice(T v) { return v + v; }\n\nstd::unique_ptr<Shape> make(const std::string &kind, double size = 1.0);\n\nusing Shapes = std::vector<std::unique_ptr<Shape>>;\n\n}  // namespace shapes\n",
+        ),
+        (
+            "include/shapes/circle.hpp",
+            "#pragma once\n#include \"shapes/shape.hpp\"\n\nnamespace shapes {\n\nclass Circle : public Shape {\npublic:\n    Circle(int id, double r);\n    double area() const override;\n    std::string name(int depth) const override;\n    double radius() const { return r_; }\nprivate:\n    double r_;\n};\n\n}  // namespace shapes\n",
+        ),
+        (
+            "src/circle.cpp",
+            "#include \"shapes/circle.hpp\"\n\nnamespace shapes {\n\nCircle::Circle(int id, double r) : Shape(id), r_(r) {}\n\ndouble Circle::area() const { return 3.14 * r_ * this->r_; }\n\nstd::string Circle::name(int depth) const { return std::string(depth, ' ') + \"circle\"; }\n\nstd::unique_ptr<Shape> make(const std::string &kind, double size) {\n    auto c = std::make_unique<Circle>(1, size);\n    if (c->radius() > 3 && kind.size() > 2) return nullptr;\n    return c;\n}\n\n}  // namespace shapes\n",
+        ),
+        (
+            "test/shapes_test.cc",
+            "#include <gtest/gtest.h>\n#include \"shapes/circle.hpp\"\n\nusing namespace shapes;\n\nTEST(Shapes, Area) {\n    Circle c(1, 2.0);\n    Shapes all;\n    all.push_back(make(\"circle\"));\n    for (const auto &s : all) EXPECT_GT(s->area(), twice(1.0));\n    EXPECT_EQ(c.id(), 1);\n}\n",
+        ),
+    ])
+}
+
+#[test]
+fn cpp_project() {
+    let r = shapes();
+    quiet(&r.check());
+    let p = project::load(&r.0, None);
+    assert_eq!(change::audit(&p), Vec::<String>::new());
+
+    // Through a smart pointer in a container, two aliases away.
+    r.edit("include/shapes/shape.hpp", "virtual double area() const = 0;", "virtual double surface() const = 0;");
+    let t = r.check();
+    assert!(t.contains("test/shapes_test.cc:10"), "a use through `auto`:\n{t}");
+    assert!(t.contains("include/shapes/circle.hpp:9"), "`override` of nothing:\n{t}");
+    r.undo();
+
+    // A constructor with one more, and a default that is gone.
+    r.edit("include/shapes/circle.hpp", "Circle(int id, double r);", "Circle(int id, double r, int colour);");
+    r.edit("src/circle.cpp", "Circle::Circle(int id, double r) :", "Circle::Circle(int id, double r, int colour) :");
+    let t = r.check();
+    assert!(t.contains("test/shapes_test.cc:7") && t.contains("src/circle.cpp:12"), "{t}");
+    r.undo();
+    r.edit("include/shapes/shape.hpp", "double size = 1.0);", "double size);");
+    let t = r.check();
+    assert!(t.contains("test/shapes_test.cc:9"), "{t}");
+    r.undo();
+
+    // Something new that every shape must have.
+    r.edit("include/shapes/shape.hpp", "virtual double area() const = 0;", "virtual double area() const = 0;\n    virtual int sides() const = 0;");
+    let t = r.check();
+    assert!(t.contains("sides") && t.contains("Circle"), "{t}");
+    r.undo();
+
+    // A member that is not there.
+    r.edit("src/circle.cpp", "this->r_;", "this->rad_;");
+    let t = r.check();
+    assert!(t.contains("rad_"), "{t}");
+}
+
+#[test]
+fn cpp_stays_quiet() {
+    let r = shapes();
+    r.write(
+        "src/more.cpp",
+        "#include \"shapes/circle.hpp\"\n#include <boost/any.hpp>\n#include <map>\n\nusing namespace std;\n\nnamespace {\n\nstruct Key { int a; bool operator<(const Key &o) const { return a < o.a; } };\n\ntemplate <class T, class U = typename T::other>\nclass Box : public T {\npublic:\n    using T::T;\n    void go() { this->start(); T::stop(); U u; u.run(); }\n};\n\nenum class Way { Up, Down };\n\n}  // namespace\n\nint more(map<Key, vector<string>> &m) {\n    boost::any x = 1;\n    auto [it, ok] = m.insert({Key{1}, {}});\n    auto f = [&](auto &v) { return v.size() + it->second.size(); };\n    Way w = Way::Up;\n    return ok ? static_cast<int>(f(m)) : (w == Way::Down);\n}\n",
+    );
+    quiet(&r.check());
+    // Another overload takes nothing away.
+    r.edit("include/shapes/shape.hpp", "int id() const { return id_; }", "int id() const { return id_; }\n    void id(int to) { id_ = to; }");
+    quiet(&r.check());
+}
