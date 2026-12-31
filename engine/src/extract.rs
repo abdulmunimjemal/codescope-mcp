@@ -1,13 +1,13 @@
 //! TypeScript / JavaScript source text -> [`FileFacts`].
 
 use crate::facts::{Str, name as nm, *};
-use oxc_allocator::Allocator;
+use oxc_allocator::{Allocator, Vec as ArenaVec};
 use oxc_ast::ast::*;
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::{ParseOptions, Parser};
 use oxc_semantic::{Scoping, SemanticBuilder};
 use oxc_span::{GetSpan, SourceType, Span};
-use oxc_syntax::scope::ScopeFlags;
+use oxc_syntax::{scope::ScopeFlags, symbol::SymbolId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// `/// <reference path="fs.d.ts" />` in a comment.
@@ -185,6 +185,7 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
             ..Default::default()
         },
         ex_memo: FxHashMap::default(),
+        known: vec![],
         shared: Shared::default(),
         fn_memo: FxHashMap::default(),
         shape_memo: FxHashMap::default(),
@@ -314,6 +315,8 @@ struct X<'s> {
     sc: &'s Scoping,
     f: FileFacts,
     ex_memo: FxHashMap<(u32, u32), ExId>,
+    /// Names a check has just said the class of, and that class.
+    known: Vec<(SymIx, ExId)>,
     shared: Shared,
     fn_memo: FxHashMap<u32, FnIx>,
     shape_memo: FxHashMap<u32, ShapeIx>,
@@ -401,6 +404,48 @@ impl<'s> X<'s> {
             }
             _ => {}
         }
+    }
+
+    /// What `x instanceof Foo` says while it is so (`yes`), or while it is not.
+    fn learn(&mut self, e: &Expression, yes: bool) {
+        match strip(e) {
+            Expression::LogicalExpression(l) if l.operator != LogicalOperator::Coalesce && l.operator.is_and() == yes => {
+                self.learn(&l.left, yes);
+                self.learn(&l.right, yes);
+            }
+            Expression::UnaryExpression(u) if u.operator == UnaryOperator::LogicalNot => self.learn(&u.argument, !yes),
+            Expression::BinaryExpression(b) if yes && b.operator == BinaryOperator::Instanceof => {
+                if let Expression::Identifier(i) = strip(&b.left)
+                    && let Some(s) = self.sym_of(i)
+                    && self.is_open(s)
+                {
+                    let class = self.lower(&b.right);
+                    self.known.push((s, class));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A name that is given a value once, of which no type is said.
+    fn is_open(&self, s: SymIx) -> bool {
+        if s as usize >= self.sc.symbols_len() || self.sc.symbol_is_mutated(SymbolId::from_usize(s as usize)) {
+            return false;
+        }
+        match self.f.syms[s as usize].src {
+            SymSrc::None => self.f.syms[s as usize].defs.is_empty(),
+            SymSrc::Typed(t) => t == TY_UNKNOWN || matches!(self.f.tys[t as usize], Ty::Unknown),
+            SymSrc::Init(e) => matches!(self.f.exs[e as usize], Ex::Param(..)),
+            _ => false,
+        }
+    }
+
+    fn while_known<R>(&mut self, test: &Expression, yes: bool, inner: impl FnOnce(&mut Self) -> R) -> R {
+        let n = self.known.len();
+        self.learn(test, yes);
+        let r = inner(self);
+        self.known.truncate(n);
+        r
     }
 
     /// `x.kind` is compared with something.
@@ -1262,6 +1307,9 @@ impl<'s> X<'s> {
             Expression::Identifier(i) => match self.sym_of(i) {
                 Some(s) => {
                     let e = self.ex(Ex::Sym(s));
+                    if let Some((_, class)) = self.known.iter().rfind(|k| k.0 == s).copied() {
+                        return self.ex(Ex::Narrowed(e, class));
+                    }
                     if self.in_vue(i.span.start) { self.ex(Ex::Shown(e)) } else { e }
                 }
                 None if i.name == "undefined" => EX_NIL,
@@ -1311,11 +1359,17 @@ impl<'s> X<'s> {
                 self.ex(Ex::As(t))
             }
             Expression::ConditionalExpression(c) => {
-                let v = Box::new([self.lower(&c.consequent), self.lower(&c.alternate)]);
-                self.ex(Ex::OneOf(v))
+                let a = self.while_known(&c.test, true, |x| x.lower(&c.consequent));
+                let b = self.while_known(&c.test, false, |x| x.lower(&c.alternate));
+                self.ex(Ex::OneOf(Box::new([a, b])))
             }
             Expression::LogicalExpression(l) => {
-                let mut v = Box::new([self.lower(&l.left), self.lower(&l.right)]);
+                let left = self.lower(&l.left);
+                let right = match l.operator {
+                    LogicalOperator::Coalesce => self.lower(&l.right),
+                    op => self.while_known(&l.left, op.is_and(), |x| x.lower(&l.right)),
+                };
+                let mut v = Box::new([left, right]);
                 if l.operator.is_and() {
                     v[0] = self.ex(Ex::Falsy(v[0]));
                 }
@@ -2692,17 +2746,42 @@ impl<'a> Visit<'a> for X<'_> {
 
     fn visit_if_statement(&mut self, s: &IfStatement<'a>) {
         self.guards(&s.test);
-        walk::walk_if_statement(self, s);
+        self.visit_expression(&s.test);
+        self.while_known(&s.test, true, |x| x.visit_statement(&s.consequent));
+        if let Some(b) = &s.alternate {
+            self.while_known(&s.test, false, |x| x.visit_statement(b));
+        }
+    }
+
+    /// After `if (!(x instanceof Foo)) return`, `x` is a `Foo`.
+    fn visit_statements(&mut self, list: &ArenaVec<'a, Statement<'a>>) {
+        let n = self.known.len();
+        for s in list {
+            self.visit_statement(s);
+            if let Statement::IfStatement(i) = s
+                && i.alternate.is_none()
+                && exits(&i.consequent)
+            {
+                self.learn(&i.test, false);
+            }
+        }
+        self.known.truncate(n);
     }
 
     fn visit_conditional_expression(&mut self, e: &ConditionalExpression<'a>) {
         self.guards(&e.test);
-        walk::walk_conditional_expression(self, e);
+        self.visit_expression(&e.test);
+        self.while_known(&e.test, true, |x| x.visit_expression(&e.consequent));
+        self.while_known(&e.test, false, |x| x.visit_expression(&e.alternate));
     }
 
     fn visit_logical_expression(&mut self, e: &LogicalExpression<'a>) {
         self.guards(&e.left);
-        walk::walk_logical_expression(self, e);
+        self.visit_expression(&e.left);
+        match e.operator {
+            LogicalOperator::Coalesce => self.visit_expression(&e.right),
+            op => self.while_known(&e.left, op.is_and(), |x| x.visit_expression(&e.right)),
+        }
     }
 
     fn visit_while_statement(&mut self, s: &WhileStatement<'a>) {
@@ -3104,6 +3183,17 @@ impl X<'_> {
                 ex,
             });
         }
+    }
+}
+
+/// Does nothing after this statement run?
+fn exits(s: &Statement) -> bool {
+    match s {
+        Statement::ReturnStatement(_) | Statement::ThrowStatement(_) | Statement::ContinueStatement(_) | Statement::BreakStatement(_) => {
+            true
+        }
+        Statement::BlockStatement(b) => b.body.last().is_some_and(exits),
+        _ => false,
     }
 }
 
