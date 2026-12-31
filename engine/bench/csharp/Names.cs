@@ -31,7 +31,7 @@ static class Names {
             var says = (INamedTypeSymbol)mine.GetSemanticModel(t.SyntaxTree).GetDeclaredSymbol(t);
             string full = Full(says);
             if (c.GetTypeByMetadataName(full) is not { } real) { if (!full.StartsWith("System.BuiltIn")) Console.WriteLine("no type  " + full); continue; }
-            if (real.TypeKind != TypeKind.Delegate) lines.Add($"{full.Replace('+', '.')}|{string.Join(' ', Has(real).Order(StringComparer.Ordinal))}");
+            if (real.TypeKind != TypeKind.Delegate) lines.Add($"{full.Replace('+', '.')}|{string.Join(' ', Besides(says, real).Order(StringComparer.Ordinal))}");
             Check(says, real);
         }
         File.WriteAllLines(a[0] + "/std_members.txt", lines);
@@ -48,11 +48,15 @@ static class Names {
         return up.SelectMany(b => b.GetMembers()).Where(Seen).Where(m => m is not IMethodSymbol { MethodKind: not (MethodKind.Ordinary or MethodKind.Destructor) } and not IPropertySymbol { IsIndexer: true });
     }
 
-    static HashSet<string> Has(INamedTypeSymbol t) => [.. All(t).Select(m => m.Name)];
+    /// The names of what it has that is not said, or not in all its ways.
+    static HashSet<string> Besides(INamedTypeSymbol says, INamedTypeSymbol real) {
+        var said = All(says).Select(Shape).ToHashSet();
+        return [.. All(real).Where(m => !said.Contains(Shape(m))).Select(m => m.Name)];
+    }
 
-    /// What is said of a type that it does not have.
-    static void Check(INamedTypeSymbol says, INamedTypeSymbol real) {
-        string Shape(ISymbol m) => m switch {
+    /// A member by its name and types.
+    static string Shape(ISymbol m) {
+        return m switch {
             IMethodSymbol f => $"{(f.MethodKind == MethodKind.Constructor ? "new" : f.Name)}`{f.TypeParameters.Length}({string.Join(", ", f.Parameters.Select(p => (p.RefKind == RefKind.None || p.RefKind.ToString().StartsWith("In") || p.RefKind.ToString().StartsWith("RefReadOnly") ? "" : p.RefKind + " ") + Type(p.Type)))}){(f.IsStatic ? " static" : "")} {(f.MethodKind == MethodKind.Constructor ? "" : Type(f.ReturnType))}",
             IPropertySymbol p => $"{p.Name}({string.Join(", ", p.Parameters.Select(q => Type(q.Type)))}){(p.IsStatic ? " static" : "")} {Type(p.Type)}",
             IFieldSymbol f => $"{f.Name}{(f.IsStatic ? " static" : "")} {Type(f.Type)}",
@@ -65,6 +69,14 @@ static class Names {
             INamedTypeSymbol { TypeArguments.Length: > 0 } n => $"{n.Name}<{string.Join(",", n.TypeArguments.Select(Type))}>",
             _ => t.SpecialType == SpecialType.System_Object || t.TypeKind == TypeKind.Dynamic ? "Object" : t.Name,
         };
+    }
+
+    /// What is said of a type that it does not have.
+    static void Check(INamedTypeSymbol says, INamedTypeSymbol real) {
+        // Whoever is based on it has to have these.
+        var asked = real.GetMembers().Where(m => m.IsAbstract).Select(Shape).ToHashSet();
+        foreach (var m in says.GetMembers().Where(m => m.IsAbstract && m is not (IMethodSymbol { AssociatedSymbol: not null } or INamedTypeSymbol) && Seen(m) && !asked.Contains(Shape(m)))) Console.WriteLine($"not asked {Full(says)} {Shape(m)}");
+        if (says.IsAbstract) foreach (var m in real.GetMembers().Where(m => m.IsAbstract && m is not (IMethodSymbol { AssociatedSymbol: not null } or INamedTypeSymbol) && !says.GetMembers().Where(s => s.IsAbstract).Select(Shape).Contains(Shape(m)))) Console.WriteLine($"asked too {Full(says)} {Shape(m)}");
         var there = real.GetMembers().Concat(All(real)).Where(Seen).Select(Shape).ToHashSet();
         foreach (var m in says.GetMembers().Where(m => !m.IsImplicitlyDeclared && m is not (IMethodSymbol { AssociatedSymbol: not null } or INamedTypeSymbol) && Seen(m)))
             if (!there.Contains(Shape(m))) Console.WriteLine($"not so   {Full(says)} {Shape(m)}");

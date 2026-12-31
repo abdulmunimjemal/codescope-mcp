@@ -732,7 +732,8 @@ impl<'w, 'g> Eval<'w, 'g> {
                     E::Call(c, ..) => self.ex(f, *c),
                     _ => V::Unknown,
                 };
-                let V::Inst(t, _) = &v else { return Found::default() };
+                // `new(..)` may be of a type that is gone, which is said where that is named.
+                let V::Inst(t, _) = &v else { return Found { unknown: self.w.lang.extends(), ..Default::default() } };
                 let (ways, _) = self.ways(f, e);
                 let mut hits: Vec<Hit> = self
                     .pick(f, e, ways, false)

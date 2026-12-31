@@ -932,27 +932,35 @@ fn go_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
     out
 }
 
-/// One `dotnet test` for each project file, by the classes the tests are in.
+/// One `dotnet test` for each project file, by test name when they are few.
 fn dotnet_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
     let mut by_project: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     for h in tests.iter().filter(|h| g.path(h.file).ends_with(".cs")) {
-        let is_project = |d: &Path| {
+        let project = |d: &Path| {
             let all = std::fs::read_dir(g.p.root.join(d)).into_iter().flatten().flatten();
-            all.map(|e| e.file_name()).any(|n| n.to_string_lossy().ends_with(".csproj"))
+            let n = all.map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with(".csproj")).min()?;
+            Some(d.join(n).to_string_lossy().replace('\\', "/"))
         };
-        let Some(dir) = Path::new(g.path(h.file)).ancestors().skip(1).find(|d| is_project(d)) else { continue };
-        let dir = dir.to_string_lossy().into_owned();
+        let Some(project) = Path::new(g.path(h.file)).ancestors().skip(1).find_map(project) else { continue };
         let f = g.facts(h.file);
-        let classes = f.defs.iter().filter(|d| d.kind == Kind::Test).filter_map(|d| f.defs.get(d.owner.or(d.parent)? as usize));
-        by_project.entry(if dir.is_empty() { ".".into() } else { dir }).or_default().extend(classes.map(|c| c.name.to_string()));
+        let to = by_project.entry(project).or_default();
+        for d in f.defs.iter().filter(|d| d.kind == Kind::Test) {
+            let Some(class) = d.owner.or(d.parent).map(|c| &f.defs[c as usize].name) else { continue };
+            let few = !h.names.is_empty() && h.names.len() <= 4;
+            if !few {
+                to.push(class.to_string());
+            } else if h.names.iter().any(|n| **n == *d.name) {
+                to.push(format!("{class}.{}", d.name));
+            }
+        }
     }
     let mut out = vec![];
-    for (dir, mut classes) in by_project {
-        classes.sort_unstable();
-        classes.dedup();
-        let mut cmd = format!("dotnet test {dir}");
-        if (1..=8).contains(&classes.len()) {
-            let _ = write!(cmd, " --filter \"{}\"", classes.iter().map(|c| format!("FullyQualifiedName~{c}")).collect::<Vec<_>>().join("|"));
+    for (project, mut names) in by_project {
+        names.sort_unstable();
+        names.dedup();
+        let mut cmd = format!("dotnet test {project}");
+        if (1..=8).contains(&names.len()) {
+            let _ = write!(cmd, " --filter \"{}\"", names.iter().map(|c| format!("FullyQualifiedName~{c}")).collect::<Vec<_>>().join("|"));
         }
         out.push(cmd);
     }

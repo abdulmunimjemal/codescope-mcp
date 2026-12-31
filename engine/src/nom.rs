@@ -275,16 +275,24 @@ fn read_all(lang: Lang, path: &str, text: &str) -> Vec<(String, Arc<FileFacts>)>
         }
         parts.last_mut().expect("just added").push_str(l);
     }
-    parts
-        .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            let p = format!("library/{i}.{path}");
-            let f = lang.read(&p, t);
-            debug_assert!(f.first_error.is_none(), "{p}: {:?}", f.first_error);
-            (p, Arc::new(f.fit()))
-        })
-        .collect()
+    let one = |i: usize| {
+        let p = format!("library/{i}.{path}");
+        let f = lang.read(&p, &parts[i]);
+        debug_assert!(f.first_error.is_none(), "{p}: {:?}", f.first_error);
+        (i, p, Arc::new(f.fit()))
+    };
+    // Not with rayon: whoever waits there may be given work that waits for this.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let next = || Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).filter(|i| *i < parts.len());
+        std::iter::from_fn(next).map(one).collect::<Vec<_>>()
+    };
+    let mut all: Vec<_> = std::thread::scope(|s| {
+        let others: Vec<_> = (0..parts.len().min(5)).map(|_| s.spawn(work)).collect();
+        others.into_iter().flat_map(|t| t.join().expect("library")).collect()
+    });
+    all.sort_unstable_by_key(|f| f.0);
+    all.into_iter().map(|(_, p, f)| (p, f)).collect()
 }
 
 /// What a value is when it is no object of a class: enough to tell overloads apart.

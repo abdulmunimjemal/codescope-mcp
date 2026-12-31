@@ -21,10 +21,21 @@ static LEADING: std::sync::LazyLock<FxHashSet<u64>> = std::sync::LazyLock::new(|
     include_str!("../std_cs.txt").lines().map(path).flat_map(|p| (1..=p.len()).map(move |k| key(&p[..k]))).collect()
 });
 
-/// The members of the types in `std.cs`, with those they inherit: `space.type`arity|names`.
+/// Of each type in `std.cs`, the members it has besides, or in more ways: `space.type`arity|names`.
 static MEMBERS: std::sync::LazyLock<FxHashMap<u64, FxHashSet<Name>>> = std::sync::LazyLock::new(|| {
     let row = |l: &'static str| l.split_once('|').map(|(t, all)| (key(&parts(t)), all.split(' ').map(name).collect()));
     include_str!("../std_members.txt").lines().filter_map(row).collect()
+});
+
+/// Packages in much use that add nothing to the spaces of .NET.
+static APART: std::sync::LazyLock<FxHashSet<u64>> = std::sync::LazyLock::new(|| {
+    let all = "xunit xunit.v3 xunit.assert xunit.core xunit.abstractions xunit.runner.visualstudio xunit.analyzers NUnit \
+NUnit3TestAdapter NUnit.Analyzers MSTest MSTest.TestFramework MSTest.TestAdapter Microsoft.NET.Test.Sdk coverlet.collector \
+coverlet.msbuild Shouldly FluentAssertions AwesomeAssertions Moq NSubstitute FakeItEasy AutoFixture Bogus Verify.Xunit \
+BenchmarkDotNet Newtonsoft.Json MinVer GitVersion.MsBuild Nerdbank.GitVersioning Microsoft.SourceLink.GitHub PolySharp Nullable \
+IsExternalInit Microsoft.NETFramework.ReferenceAssemblies StyleCop.Analyzers SonarAnalyzer.CSharp Roslynator.Analyzers \
+JetBrains.Annotations Microsoft.CodeAnalysis.NetAnalyzers Microsoft.CodeAnalysis.PublicApiAnalyzers";
+    all.split(' ').map(|p| key(&parts(p))).collect()
 });
 
 const NONE: u32 = u32::MAX;
@@ -41,7 +52,7 @@ pub struct More {
     units: Vec<At>,
     /// Paths that lead to a space of the project.
     own_ways: FxHashSet<u64>,
-    /// All that library types are known to have.
+    /// What library types have besides what is written down.
     has: FxHashMap<Id, &'static FxHashSet<Name>>,
 }
 
@@ -276,7 +287,20 @@ impl<'w, 'g> Eval<'w, 'g> {
         let given = match name {
             Some((n, s)) if found.hits.is_empty() => self.is_listed(f, self.w.nom(f).scopes[s as usize].space, n),
             Some(_) => found.hits.iter().all(|h| h.file >= own),
-            None => !found.hits.is_empty() && found.hits.iter().all(|h| h.file >= own && added(self, h)),
+            // One that is still there may not be found only for what it is called on.
+            None if found.hits.is_empty() => match what {
+                R::Call(e) => match n.exs[e as usize] {
+                    E::Call(c, ..) => match n.exs[c as usize] {
+                        // Nor may one called on what is not known any more.
+                        E::Member(o, _) if self.ex(f, o) == V::Unknown => true,
+                        E::Member(_, n) => (0..self.w.nom(f).spaces.len() as u32).any(|s| self.is_listed(f, s, n)),
+                        _ => false,
+                    },
+                    _ => false,
+                },
+                _ => false,
+            },
+            None => found.hits.iter().all(|h| h.file >= own && added(self, h)),
         };
         if given {
             out.given.push((f, i));
@@ -302,7 +326,9 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// Is all known of what space `at`, going by `path`, holds?
     fn is_known(&self, u: Option<&At>, at: u64, path: &[Name]) -> bool {
         if LISTED.contains_key(&at) {
-            return true;
+            // Many packages put `services.AddThis()` where .NET has its own.
+            let known = |p: &Vec<Name>| LEADING.contains(&key(p)) || APART.contains(&key(p));
+            return path.first() != Some(&name("Microsoft")) || u.is_some_and(|u| u.packages.iter().all(known));
         }
         // Some of what older versions of .NET had is not listed.
         if path.len() > 1 && LEADING.contains(&key(&path[..1])) && !self.w.more.own_ways.contains(&at) {
@@ -337,7 +363,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             let mut first = true;
             loop {
                 let mut l = Level { path: path.clone(), ..Default::default() };
-                l.open = !path.is_empty() && !LISTED.contains_key(&key(&path)) && unit.is_some_and(|u| u.packages.iter().any(|p| p.iter().zip(&path).all(|(a, b)| a == b)));
+                l.open = !path.is_empty() && !LEADING.contains(&key(&path)) && unit.is_some_and(|u| u.packages.iter().any(|p| p.iter().zip(&path).all(|(a, b)| a == b)));
                 if std::mem::take(&mut first) {
                     let common = unit.into_iter().flat_map(|u| &u.common).filter(|_| path.is_empty()).map(|(_, i)| i);
                     for im in sp.imports.iter().chain(common) {
@@ -1373,6 +1399,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             (_, V::Out(l)) if *l == name(LIST) => return self.fit_list(p),
             (V::Inst(_, a), _) if self.is_soft(p) => {
                 return match v {
+                    V::Any(vs) => vs.iter().map(|v| self.fit_more(p, v)).max().flatten().filter(|_| vs.iter().all(|v| self.fit_more(p, v).is_some())),
                     V::Prim(P::Nil) => Some(SAME),
                     V::Inst(_, b) if self.is_soft(v) => self.fit_more(&a[0], &b[0]),
                     _ => self.fit_more(&a[0], v),
@@ -1657,7 +1684,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 let Some(def) = def.map(|def| Gid { file: p.0, def }) else { continue };
                 // `void IFoo.Bar()`: only of that one.
                 let only = m.of.map(|o| self.ty(p.0, o));
-                let mut stray = instead > 0 && supers.1;
+                let mut stray = instead > 0 && supers.2 && !supers.0.iter().any(|s| self.may_have(s.0, m.name));
                 if let Some(V::Inst(i, _)) = &only
                     && i.0 < own
                     && self.supers(*i).1
@@ -1696,22 +1723,26 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
         }
         let ty = self.typ(t);
-        if !supers.1 || !matches!(ty.sort, Sort::Class | Sort::Abstract) {
+        let open = supers.0.iter().any(|s| s.0.0 < own && self.typ(s.0).open);
+        if !supers.2 || open || !matches!(ty.sort, Sort::Class | Sort::Abstract) {
             return;
         }
         // What a class it is based on says it is, that one has to see to.
-        let mut faces: FxHashSet<Id> = FxHashSet::default();
+        let (mut faces, mut seen): (FxHashSet<Id>, FxHashSet<Id>) = Default::default();
         for (p, b) in parts.iter().flat_map(|p| w.nom(p.0).types[p.1 as usize].bases.iter().map(|b| (p.0, *b))) {
-            if let V::Inst(b, _) = self.ty(p, b)
-                && self.typ(b).sort == Sort::Interface
-            {
-                faces.extend(self.supers(b).0.iter().map(|s| s.0));
+            let V::Inst(b, _) = self.ty(p, b) else { continue };
+            let all = self.supers(b);
+            match self.typ(b).sort {
+                Sort::Interface => faces.extend(all.0.iter().map(|s| s.0)),
+                // An abstract one may leave its own kind to others, but not an interface.
+                Sort::Abstract => seen.extend(all.0.iter().map(|s| s.0).filter(|s| self.typ(*s).sort == Sort::Interface)),
+                _ => seen.extend(all.0.iter().map(|s| s.0)),
             }
         }
         for (up, env) in ups.iter() {
             let abst = self.typ(*up);
             let face = abst.sort == Sort::Interface;
-            if face && !faces.contains(up) || up.0 >= own && (!face || abst.open) {
+            if face && !faces.contains(up) || seen.contains(up) {
                 continue;
             }
             if abst.sort == Sort::Class || abst.delegate || abst.sort == Sort::Abstract && ty.sort == Sort::Abstract {
@@ -1725,7 +1756,8 @@ impl<'w, 'g> Eval<'w, 'g> {
                 };
                 let Some(member) = need else { continue };
                 let mut named = false;
-                let mut done = false;
+                // Another from outside may have it, written down or not.
+                let mut done = supers.0.iter().any(|s| s.0 != *up && s.0.0 >= own && self.typ(s.0).sort != Sort::Interface && self.may_have(s.0, b.name));
                 for (s, a) in supers.0.iter().filter(|s| s.0 != *up) {
                     let senv = self.env_of(*s, a);
                     let there = self.typ(*s);
