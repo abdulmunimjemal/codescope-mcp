@@ -27,7 +27,6 @@ fn language(ext: &str) -> Option<&'static str> {
         "rs" => "Rust",
         "kt" | "kts" => "Kotlin",
         "rb" => "Ruby",
-        "php" => "PHP",
         "swift" => "Swift",
         "c" | "h" => "C",
         "cc" | "cpp" | "cxx" | "hpp" | "hh" => "C++",
@@ -44,7 +43,8 @@ fn language(ext: &str) -> Option<&'static str> {
     })
 }
 
-pub const EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte", "astro", "py", "go", "java", "cs"];
+pub const EXTS: &[&str] =
+    &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte", "astro", "py", "go", "java", "cs", "php", "phtml"];
 /// Bigger files are bundles or generated data, and are reported as skipped.
 const MAX_BYTES: u64 = 2_000_000;
 
@@ -81,6 +81,10 @@ impl Project {
         let file = &self.files[f as usize];
         if file.facts.go {
             return matches!(file.dests.get(spec), Some(Dest::Missing));
+        }
+        if file.facts.php.is_some() {
+            let at = file.lost.iter().find(|l| l.0 == *spec);
+            return matches!(file.dests.get(spec), Some(Dest::Missing)) && at.is_some_and(|l| !self.is_made(&l.1));
         }
         if file.facts.py {
             // `from settings import X`, where the folder it is in was only just added.
@@ -202,7 +206,7 @@ fn is_worktree(dir: &Path) -> bool {
 fn is_output(p: &Path) -> bool {
     let has = |names: &[&str]| p.components().any(|c| c.as_os_str().to_str().is_some_and(|c| names.contains(&c)));
     match p.extension().and_then(|x| x.to_str()) {
-        Some("go") => has(&["vendor"]),
+        Some("go" | "php" | "phtml") => has(&["vendor"]),
         // What the compiler makes of a project goes beside it.
         Some("cs") => has(&["obj", "bin"]),
         // `setup.py build` copies the package to `build/lib`.
@@ -446,6 +450,17 @@ pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, 
                     f.facts.specs.iter().filter(|s| !m.is_known(s)).cloned().collect(),
                 );
             }
+            if f.facts.php.is_some() {
+                let mut lost = vec![];
+                let one = |s: &Str| {
+                    let (to, at) = crate::php::composer::required(root, &f.path, s, &index, disk);
+                    if to == Dest::Missing {
+                        lost.push((s.clone(), at));
+                    }
+                    (s.clone(), to)
+                };
+                return (f.facts.specs.iter().map(one).collect(), None, lost, vec![]);
+            }
             let abs = root.join(&f.path);
             let jsx = jsx_module(&res, f, &abs, &configs);
             let all = f.facts.specs.iter().chain(&jsx);
@@ -479,8 +494,11 @@ pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, 
     let mut langs: Vec<crate::nom::Lang> = files[..own].iter().filter_map(|f| Some(f.facts.nom.as_ref()?.lang)).collect();
     langs.sort_unstable_by_key(|l| *l as u32);
     langs.dedup();
-    let known: Vec<(String, Arc<FileFacts>)> =
+    let mut known: Vec<(String, Arc<FileFacts>)> =
         langs.into_iter().flat_map(|l| l.outside(root, &files[..own], disk, &cache.installed.java)).collect();
+    if files[..own].iter().any(|f| f.facts.php.is_some()) {
+        known.extend(crate::php::composer::add(root, &files[..own], disk, &cache.installed.php));
+    }
     for (path, facts) in known {
         files.push(File { path, facts, dests: FxHashMap::default(), jsx: None, lost: vec![], nowhere: vec![], auto: None });
     }

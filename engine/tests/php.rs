@@ -1,0 +1,514 @@
+//! PHP: what `check` says after an edit of a small project.
+
+use codescope::{answer, change, project};
+use std::path::PathBuf;
+use std::process::Command;
+
+struct Repo(PathBuf);
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Repo {
+    fn with(files: &[(&str, &str)]) -> Repo {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("codescope-check-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let r = Repo(dir.canonicalize().unwrap());
+        files.iter().for_each(|(p, t)| r.write(p, t));
+        r.git(&["init", "-q", "-b", "main"]);
+        // Git for Windows rewrites files it checks out.
+        r.git(&["config", "core.autocrlf", "false"]);
+        r.commit();
+        r
+    }
+
+    fn git(&self, args: &[&str]) {
+        let set = ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"];
+        let ok = Command::new("git").arg("-C").arg(&self.0).args(set).args(args).status().unwrap().success();
+        assert!(ok, "git {args:?}");
+    }
+
+    fn commit(&self) {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-qm", "x"]);
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let p = self.0.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    fn read(&self, path: &str) -> String {
+        std::fs::read_to_string(self.0.join(path)).unwrap()
+    }
+
+    fn edit(&self, path: &str, from: &str, to: &str) {
+        let t = self.read(path);
+        assert!(t.contains(from), "{path} has no {from:?}");
+        self.write(path, &t.replace(from, to));
+    }
+
+    fn undo(&self) {
+        self.git(&["checkout", "-q", "--", "."]);
+        self.git(&["clean", "-fdq"]);
+    }
+
+    fn check(&self) -> String {
+        answer::check(&change::check(&self.0, None, None).unwrap(), false)
+    }
+}
+
+/// The lines of one section of an answer.
+fn section(text: &str, title: &str) -> String {
+    let mut out = String::new();
+    let mut on = false;
+    for l in text.lines() {
+        if !l.starts_with(' ') {
+            on = l.starts_with(title);
+        }
+        if on {
+            out += l;
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn quiet(text: &str) {
+    for bad in ["BROKEN", "UNDECLARED", "NO SUCH", "DO NOT FIT", "MISSING A MEMBER"] {
+        assert!(!text.contains(bad), "should not report {bad}:\n{text}");
+    }
+}
+
+const COMPOSER: &str = r#"{"name": "acme/shop", "require": {"php": ">=8.1"},
+ "autoload": {"psr-4": {"Acme\\": "src/"}, "files": ["src/helpers.php"]},
+ "autoload-dev": {"psr-4": {"Acme\\Tests\\": "tests/"}}}"#;
+
+const CART: &str = r#"<?php
+declare(strict_types=1);
+
+namespace Acme;
+
+use Acme\Model\Item;
+use Acme\Model\{Money, Priced};
+use function Acme\format_money as fmt;
+use const Acme\LIMIT;
+
+final class Cart implements \Countable
+{
+    /** @var Item[] */
+    private array $items = [];
+
+    public function __construct(private readonly Store $store, protected ?Money $limit = null)
+    {
+    }
+
+    public function add(Item $item, int $times = 1): static
+    {
+        if (count($this->items) >= LIMIT) {
+            throw new CartFull('full');
+        }
+        for ($i = 0; $i < $times; $i++) {
+            $this->items[] = $item;
+        }
+        return $this;
+    }
+
+    public function total(): Money
+    {
+        $sum = Money::zero();
+        foreach ($this->items as $item) {
+            $sum = $sum->plus($item->price());
+        }
+        return $sum;
+    }
+
+    public function save(): void
+    {
+        $this->store->write('cart', array_map(fn (Item $i) => $i->name, $this->items));
+        $this->store?->flush();
+    }
+
+    public function count(): int
+    {
+        return count($this->items);
+    }
+
+    public function show(): string
+    {
+        return fmt($this->total());
+    }
+}
+"#;
+
+const MONEY: &str = r#"<?php
+namespace Acme\Model;
+
+final class Money
+{
+    public const CURRENCY = 'EUR';
+    public static int $made = 0;
+
+    public function __construct(public readonly int $cents)
+    {
+        self::$made++;
+    }
+
+    public static function zero(): self
+    {
+        return new self(0);
+    }
+
+    public function plus(Money $other): self
+    {
+        return new self($this->cents + $other->cents);
+    }
+}
+"#;
+
+const ITEM: &str = r#"<?php
+namespace Acme\Model;
+
+interface Priced
+{
+    public function price(): Money;
+}
+
+trait Named
+{
+    public string $name = '';
+
+    public function rename(string $to): void
+    {
+        $this->name = $to;
+        $this->changed();
+    }
+}
+
+enum Size: string
+{
+    case Small = 's';
+    case Large = 'l';
+
+    public static function usual(): self
+    {
+        return self::Small;
+    }
+
+    public function label(): string
+    {
+        return match ($this) {
+            self::Small => 'small',
+            self::Large => 'large',
+        };
+    }
+}
+
+class Item implements Priced
+{
+    use Named { rename as protected renameTo; }
+
+    public function __construct(string $name, private Money $price, public Size $size = Size::Small)
+    {
+        $this->name = $name;
+    }
+
+    public function price(): Money
+    {
+        return $this->price;
+    }
+
+    protected function changed(): void
+    {
+    }
+}
+
+final class Gift extends Item
+{
+    public function price(): Money
+    {
+        return Money::zero();
+    }
+
+    public function plain(): Money
+    {
+        return parent::price();
+    }
+}
+"#;
+
+const STORE: &str = r#"<?php
+namespace Acme;
+
+abstract class Store
+{
+    abstract public function write(string $key, mixed $value): bool;
+
+    public function flush(): void
+    {
+    }
+}
+
+class CartFull extends \RuntimeException
+{
+}
+"#;
+
+const FILES: &str = r#"<?php
+namespace Acme;
+
+class FileStore extends Store
+{
+    public function write(string $key, mixed $value): bool
+    {
+        return file_put_contents($key, json_encode($value)) !== false;
+    }
+}
+"#;
+
+const HELPERS: &str = r#"<?php
+namespace Acme;
+
+const LIMIT = 10;
+
+function format_money(Model\Money $m, int $digits = 2): string
+{
+    return number_format($m->cents / 100, $digits) . ' ' . Model\Money::CURRENCY;
+}
+
+function total_of(Cart ...$carts): Model\Money
+{
+    $sum = Model\Money::zero();
+    foreach ($carts as $cart) {
+        $sum = $sum->plus($cart->total());
+    }
+    return $sum;
+}
+"#;
+
+const TEST: &str = r#"<?php
+namespace Acme\Tests;
+
+use Acme\Cart;
+use Acme\FileStore;
+use Acme\Model\Item;
+use Acme\Model\Money;
+use PHPUnit\Framework\TestCase;
+
+final class CartTest extends TestCase
+{
+    public function testTotal(): void
+    {
+        $cart = new Cart(new FileStore());
+        $cart->add(new Item('a', new Money(100)))->add(new Item('b', new Money(50)), times: 2);
+        $this->assertSame(200, $cart->total()->cents);
+    }
+
+    public function testShow(): void
+    {
+        $cart = new Cart(new FileStore());
+        $this->assertSame('0.00 EUR', $cart->show());
+    }
+}
+"#;
+
+fn shop() -> Repo {
+    Repo::with(&[
+        ("composer.json", COMPOSER),
+        ("src/Cart.php", CART),
+        ("src/Model/Money.php", MONEY),
+        ("src/Model/Item.php", ITEM),
+        ("src/Store.php", STORE),
+        ("src/FileStore.php", FILES),
+        ("src/helpers.php", HELPERS),
+        ("tests/CartTest.php", TEST),
+    ])
+}
+
+/// After the edit, `title` must have a line with all of `words`.
+#[track_caller]
+fn says(r: &Repo, title: &str, words: &[&str]) {
+    let all = r.check();
+    let s = section(&all, title);
+    assert!(s.lines().any(|l| words.iter().all(|w| l.contains(w))), "no {words:?} under {title}:\n{all}");
+}
+
+#[test]
+fn code_that_works_is_left_alone() {
+    let r = shop();
+    let p = project::load(&r.0, None);
+    assert_eq!(change::audit(&p), Vec::<String>::new());
+    r.edit("src/Cart.php", "$sum = Money::zero();", "$sum = Money::zero();\n        $n = 0;");
+    quiet(&r.check());
+}
+
+#[test]
+fn removed_and_renamed_things() {
+    let r = shop();
+    for (file, from, to, at) in [
+        ("src/Model/Money.php", "function plus", "function add", "src/Cart.php:"),
+        ("src/Model/Money.php", "static function zero", "static function none", "src/helpers.php:"),
+        ("src/Model/Money.php", "const CURRENCY", "const UNIT", "src/helpers.php:"),
+        ("src/Model/Money.php", "readonly int $cents", "readonly int $amount", "tests/CartTest.php:"),
+        ("src/Model/Item.php", "string $name = ''", "string $title = ''", "src/Cart.php:"),
+        ("src/Store.php", "function flush", "function sync", "src/Cart.php:"),
+        ("src/helpers.php", "function format_money", "function show_money", "src/Cart.php:"),
+        ("src/helpers.php", "const LIMIT", "const MOST", "src/Cart.php:"),
+        ("src/Store.php", "class CartFull", "class Full", "src/Cart.php:"),
+        ("src/Cart.php", "function show(", "function print(", "tests/CartTest.php:"),
+        ("src/Model/Money.php", "final class Money", "final class Cash", "src/Cart.php:"),
+    ] {
+        r.edit(file, from, to);
+        says(&r, "BROKEN", &[at]);
+        r.undo();
+    }
+}
+
+#[test]
+fn names_ignore_case_where_php_does() {
+    let r = shop();
+    r.edit("src/Cart.php", "Money::zero()", "MONEY::Zero()");
+    quiet(&r.check());
+    r.undo();
+    r.edit("src/helpers.php", "Money::CURRENCY", "Money::Currency");
+    says(&r, "NO SUCH MEMBER", &["src/helpers.php:"]);
+}
+
+#[test]
+fn calls_that_do_not_fit() {
+    let r = shop();
+    r.edit("src/Store.php", "write(string $key, mixed $value)", "write(string $key, mixed $value, int $ttl)");
+    r.edit("src/FileStore.php", "write(string $key, mixed $value)", "write(string $key, mixed $value, int $ttl)");
+    says(&r, "CALLS THAT DO NOT FIT", &["src/Cart.php:", "write"]);
+    r.undo();
+    r.edit("src/Cart.php", "int $times = 1", "int $count = 1");
+    r.edit("src/Cart.php", "$i < $times", "$i < $count");
+    says(&r, "CALLS THAT DO NOT FIT", &["tests/CartTest.php:", "times"]);
+    r.undo();
+    r.edit("src/Model/Money.php", "plus(Money $other)", "plus()");
+    says(&r, "CALLS THAT DO NOT FIT", &["src/Cart.php:", "plus"]);
+    r.undo();
+    r.edit("src/Model/Money.php", "public function plus", "private function plus");
+    says(&r, "CALLS THAT DO NOT FIT", &["src/Cart.php:", "private"]);
+}
+
+#[test]
+fn a_new_abstract_method_has_to_be_written() {
+    let r = shop();
+    r.edit(
+        "src/Store.php",
+        "    public function flush",
+        "    abstract public function read(string $key): mixed;\n\n    public function flush",
+    );
+    says(&r, "MISSING A MEMBER", &["src/FileStore.php"]);
+    r.undo();
+    r.edit(
+        "src/Model/Item.php",
+        "    public function price(): Money;",
+        "    public function price(): Money;\n    public function tax(): Money;",
+    );
+    says(&r, "MISSING A MEMBER", &["src/Model/Item.php"]);
+}
+
+#[test]
+fn names_that_are_nowhere() {
+    let r = shop();
+    r.edit(
+        "src/Cart.php",
+        "$sum = Money::zero();",
+        "$sum = Money::zero();\n        $this->store->sink();\n        $x = new Bucket();\n        strlenn('a');\n        echo $tottal;",
+    );
+    let all = r.check();
+    for w in ["sink", "Bucket", "strlenn", "$tottal"] {
+        assert!(all.lines().any(|l| l.contains(w)), "{w} in\n{all}");
+    }
+    r.undo();
+    // What PHP brings is there.
+    r.edit("src/Cart.php", "$sum = Money::zero();", "$sum = Money::zero();\n        $d = new \\DateTimeImmutable();\n        $d->modify('+1 day')->format(\\DATE_ATOM);\n        preg_match('/a/', 'a', $found);\n        echo $found[0], PHP_EOL, \\strlen('a');");
+    quiet(&r.check());
+}
+
+#[test]
+fn what_is_not_certain_is_quiet() {
+    let r = shop();
+    r.edit(
+        "src/helpers.php",
+        "function total_of",
+        r#"function loose($x, object $o, string $class)
+{
+    $x->anything()->more;
+    $o->whatever();
+    $m = new $class();
+    $m->run();
+    if (method_exists($o, 'boot')) {
+        $o->boot();
+    }
+    if (class_exists(\Redis2::class)) {
+        new \Redis2();
+    }
+    if (function_exists('igbinary')) {
+        \igbinary('x');
+    }
+    $magic = new class { public function __call($n, $a) { return 1; } public function __get($n) { return 2; } };
+    $magic->foo();
+    return $magic->bar;
+}
+
+function total_of"#,
+    );
+    quiet(&r.check());
+}
+
+#[test]
+fn a_dropped_import() {
+    let r = shop();
+    r.edit("src/Cart.php", "use Acme\\Model\\Item;\n", "");
+    let all = r.check();
+    assert!(all.lines().any(|l| l.contains("src/Cart.php") && l.contains("Item")), "{all}");
+}
+
+#[test]
+fn a_file_that_is_required() {
+    let r = Repo::with(&[
+        ("index.php", "<?php\nrequire __DIR__ . '/lib/a.php';\nrequire_once dirname(__FILE__) . '/lib/b.php';\nhello('x');\n"),
+        ("lib/a.php", "<?php\nfunction hello($who) { return \"hi $who\"; }\n"),
+        ("lib/b.php", "<?php\n"),
+    ]);
+    quiet(&r.check());
+    std::fs::remove_file(r.0.join("lib/b.php")).unwrap();
+    says(&r, "BROKEN", &["index.php:3"]);
+    r.undo();
+    r.edit("lib/a.php", "function hello", "function greet");
+    says(&r, "BROKEN", &["index.php:4"]);
+}
+
+#[test]
+fn the_tests_to_run() {
+    let r = shop();
+    r.edit("src/helpers.php", "/ 100", "/ 100.0");
+    let all = r.check();
+    assert!(all.contains("vendor/bin/phpunit --filter 'testShow' tests/CartTest.php"), "{all}");
+}
+
+#[test]
+fn who_uses_it() {
+    let r = shop();
+    let p = project::load(&r.0, None);
+    for (what, at) in [
+        ("Acme\\Model\\Money::plus", "src/Cart.php"),
+        ("Cart::add", "tests/CartTest.php"),
+        ("format_money", "src/Cart.php"),
+        ("Money::$made", "src/Model/Money.php"),
+        ("Size::Small", "src/Model/Item.php"),
+    ] {
+        let s = answer::uses_of(&p, what, false);
+        assert!(s.contains(at), "{what}:\n{s}");
+    }
+}

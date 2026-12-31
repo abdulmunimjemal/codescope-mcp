@@ -64,6 +64,8 @@ impl<'p> Graph<'p> {
         for &(f, r) in &p.links.possible {
             let facts = &p.files[f as usize].facts;
             if let Some(n) = ref_name(facts, &facts.refs[r as usize]) {
+                // PHP: a text that may name a function is no use of a method of that name.
+                let n = if facts.php.is_some() && crate::php::is_word(facts, r) { !n } else { n };
                 possible.entry(n).or_default().push((f, r));
             }
         }
@@ -114,6 +116,9 @@ impl<'p> Graph<'p> {
     /// References that name `g` on a value whose type is not known.
     pub fn possible(&self, g: Gid) -> &[(u32, u32)] {
         let d = self.def(g);
+        if self.facts(g.file).php.is_some() && d.owner.is_none() && d.kind == Kind::Function {
+            return self.possible.get(&!name(&d.name)).map_or(&[], |v| v);
+        }
         if d.owner.is_none() && d.kind != Kind::Method {
             return &[];
         }
@@ -171,7 +176,12 @@ impl<'p> Graph<'p> {
     /// Definitions a user might mean by `what`: `name`, `Owner.name`, `file:name`,
     /// `file:line`, or a file. Best matches only.
     pub fn find(&self, what: &str) -> Vec<Gid> {
-        let what = what.trim().trim_end_matches("()");
+        // PHP: `App\Store::save`, `Store::$items`, `$store->save`
+        let plain = what.trim().trim_end_matches("()").replace("::", ".").replace("->", ".").replace('$', "");
+        let what = match plain.rsplit_once('\\') {
+            Some((_, last)) if self.p.own().iter().any(|f| f.facts.php.is_some()) => last,
+            _ => &plain,
+        };
         let (file, rest) = match what.rsplit_once(':') {
             Some((f, r)) if !f.is_empty() && !r.is_empty() => (Some(f), r),
             _ => (None, what),
@@ -307,6 +317,7 @@ impl<'p> Graph<'p> {
         let by_language = match () {
             _ if facts.py => d.name.starts_with("__") && d.name.ends_with("__"),
             _ if facts.go => matches!(&*d.name, "Error" | "String"),
+            _ if facts.php.is_some() => d.name.starts_with("__") && !d.name.eq_ignore_ascii_case("__construct"),
             _ => matches!(&*d.name, "toString" | "toJSON" | "valueOf" | "then"),
         };
         let outward = d.owner.is_some() && (by_language || self.p.links.outward.contains(&g));
@@ -327,7 +338,7 @@ impl<'p> Graph<'p> {
             let part_of = match up.kind {
                 Kind::Class | Kind::Type if up.kind == Kind::Class || facts.go => {
                     (owner_is_class || facts.go)
-                        && (matches!(&*d.name, "constructor" | "__init__" | "__new__" | "__post_init__")
+                        && (matches!(&*d.name, "constructor" | "__construct" | "__init__" | "__new__" | "__post_init__")
                             || d.kind == Kind::Property
                             || !used)
                 }

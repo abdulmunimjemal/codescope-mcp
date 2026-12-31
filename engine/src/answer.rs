@@ -697,9 +697,13 @@ pub fn check(c: &Check, all: bool) -> String {
             let line = g.rf(*u).line;
             let _ = writeln!(
                 out,
-                "  {}:{line}: {}  nothing here declares `{n}`, but the class also sets attributes while it runs",
+                "  {}:{line}: {}  nothing here declares `{n}`, but {}",
                 g.path(u.0),
-                t.line(u.0, line, 80)
+                t.line(u.0, line, 80),
+                match g.facts(u.0).php.is_some() {
+                    true => "what it is asked of is not certain",
+                    false => "the class also sets attributes while it runs",
+                }
             );
         }
         if c.doubtful.len() > 8 {
@@ -826,12 +830,13 @@ fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
     if tests.len() <= 12 && !tests.is_empty() {
         let (classes, rest): (Vec<_>, Vec<_>) = tests.iter().partition(|h| g.facts(h.file).nom.is_some());
         let (java, dotnet): (Vec<_>, Vec<_>) = classes.into_iter().partition(|h| g.path(h.file).ends_with(".java"));
+        let (php, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).php.is_some());
         let (go, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).go);
         let (py, js): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).py);
         let js: Vec<&str> = js.iter().map(|h| g.path(h.file)).collect();
         let cmds = [command(&g.p.root, &js), (!py.is_empty()).then(|| pytest(g, &py))];
         let classes = java_test(g, &java).into_iter().chain(dotnet_test(g, &dotnet));
-        cmds.into_iter().flatten().chain(go_test(g, &go)).chain(classes).for_each(|c| {
+        cmds.into_iter().flatten().chain(go_test(g, &go)).chain(php_test(g, &php)).chain(classes).for_each(|c| {
             let _ = writeln!(out, "  {c}");
         });
     }
@@ -952,6 +957,51 @@ fn java_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
         format!("{run} {at}{}", hs.iter().map(of).collect::<String>())
     });
     each.collect()
+}
+
+/// One run of PHPUnit or Pest for each folder that has its settings, by test name when they are few.
+fn php_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
+    let mut out = vec![];
+    for (module, hs) in by_module(g, tests, &["phpunit.xml", "phpunit.xml.dist", "phpunit.dist.xml"]) {
+        let dir = g.p.root.join(&module);
+        let has = |n: &str| dir.join(n).exists();
+        let pest =
+            has("vendor/bin/pest") || std::fs::read_to_string(dir.join("composer.json")).is_ok_and(|t| t.contains("\"pestphp/pest\""));
+        let run = match () {
+            _ if pest => "vendor/bin/pest",
+            _ if has("vendor/bin/phpunit") => "vendor/bin/phpunit",
+            _ if has("bin/phpunit") => "bin/phpunit",
+            _ => "vendor/bin/phpunit",
+        };
+        // `--filter` takes a pattern, and names of Pest's tests are sentences.
+        let plain = |n: &str| -> String {
+            n.chars()
+                .flat_map(|c| [Some('\\').filter(|_| "\\.+*?()[]{}|^$/'".contains(c)), Some(if c == '\'' { '.' } else { c })])
+                .flatten()
+                .collect()
+        };
+        let names =
+            |h: &crate::change::TestHit| h.names.iter().map(|n| plain(n.rsplit(" > ").next().unwrap_or(n))).collect::<Vec<_>>().join("|");
+        let few = |h: &crate::change::TestHit| !h.names.is_empty() && h.names.len() <= 4;
+        let file = |h: &crate::change::TestHit| {
+            g.path(h.file).strip_prefix(module.as_str()).unwrap_or(g.path(h.file)).trim_start_matches('/').to_string()
+        };
+        let what = match &hs[..] {
+            [h] if few(h) => format!("--filter '{}' {}", names(h), file(h)),
+            [h] => file(h),
+            // Before version 11 it takes one path only.
+            _ => {
+                let one = |h: &&crate::change::TestHit| {
+                    let f = file(h);
+                    let class = f.rsplit('/').next().unwrap_or(&f).trim_end_matches(".php").to_string();
+                    if few(h) { format!("{class}::.*({})", names(h)) } else { class }
+                };
+                format!("--filter '{}'", hs.iter().map(one).collect::<Vec<_>>().join("|"))
+            }
+        };
+        out.push(format!("{}{run} {what}", if module.is_empty() { String::new() } else { format!("cd {module} && ") }));
+    }
+    out
 }
 
 /// One `go test` for each module, by test name when they are few.

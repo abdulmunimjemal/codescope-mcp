@@ -1005,7 +1005,8 @@ fn python_calls(g: &Graph, og: &Graph, pairs: &[Pair]) -> Vec<BadCall> {
     let now_ix: FxHashMap<&str, u32> = g.p.own().iter().enumerate().map(|(i, f)| (f.path.as_str(), i as u32)).collect();
     let mut before: FxHashSet<(u32, u32, String)> = FxHashSet::default();
     let mut often: FxHashMap<String, (usize, usize)> = FxHashMap::default();
-    for m in &og.p.links.misfits {
+    let php = |m: &&Misfit| og.facts(m.at.0).php.is_some();
+    for m in og.p.links.misfits.iter().chain(og.p.links.doubts.iter().filter(php)) {
         let line = m.line.unwrap_or(og.rf(m.at).line);
         let now = match by_old.get(&m.at.0) {
             Some(p) => p.new.and_then(|n| Some((n.0, moved(&p.change.hunks, line)?))),
