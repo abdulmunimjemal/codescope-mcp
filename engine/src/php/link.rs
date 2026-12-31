@@ -172,17 +172,27 @@ impl<'g> World<'g> {
         }
         let mut lost: [FxHashMap<u64, FxHashSet<u32>>; 3] = Default::default();
         for (i, n) in all().take_while(|f| (f.0 as usize) < own) {
+            let mut gone: Vec<u64> = vec![];
+            let mut missed = |k: u64| {
+                if w.class(i, k).is_none() && !w.asked.contains(&k) && !n.names.get(&k).is_some_and(|n| n.contains('\\')) {
+                    gone.push(k);
+                }
+            };
             for r in &n.refs {
                 match *r {
                     R::Fun(a, b, _) if w.fun(i, a, b).is_none() && !w.asked.contains(&b) => _ = lost[0].entry(b).or_default().insert(i),
                     R::Const(a, b) if w.constant(i, a, b).is_none() && !w.asked.contains(&b) => _ = lost[1].entry(b).or_default().insert(i),
-                    R::Class(k, Sure::Yes) if w.class(i, k).is_none() && !w.asked.contains(&k) => {
-                        if !n.names.get(&k).is_some_and(|n| n.contains('\\')) {
-                            lost[2].entry(k).or_default().insert(i);
+                    R::Class(k, Sure::Yes) => missed(k),
+                    R::New(e, _) => {
+                        if let E::Class(k) = n.exs[e as usize] {
+                            missed(k)
                         }
                     }
                     _ => {}
                 }
+            }
+            for k in gone {
+                lost[2].entry(k).or_default().insert(i);
             }
         }
         // Many of them, or the same in many files.

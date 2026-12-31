@@ -176,6 +176,10 @@ pub fn read(path: &str, text: &str, outline: bool) -> FileFacts {
     r.statements(program.statements.iter());
     r.settle();
     // `define($name, ..)` in a function of a library, whose inside was not read.
+    // A test may hold a piece of code in a text, and run it.
+    if r.is_test && text.matches("<?php").count() > 1 {
+        r.n.asked.extend(super::composer::declared(text).iter().map(|n| key(n)));
+    }
     r.n.binds = ["::bind(", "->bindTo(", "->call("].iter().any(|w| text.contains(w));
     // Mockery does it for its stand-ins alone.
     r.n.renames |= !text.contains("namespace Mockery\\")

@@ -301,7 +301,7 @@ pub fn methods_near(root: &Path, file: &str) -> FxHashSet<Name> {
 }
 
 /// The names of the functions a text declares, more or less.
-fn declared(text: &str) -> Vec<String> {
+pub fn declared(text: &str) -> Vec<String> {
     let mut out: Vec<String> = text
         .match_indices("function ")
         .filter_map(|(i, m)| {
