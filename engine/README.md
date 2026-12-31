@@ -160,7 +160,8 @@ a list made of the stubs in php-src.
   and lists texts such as `[$this, 'save']` as possible uses.
 - An argument too many is told where the call was right before: PHP itself passes over it.
 - When packages are not installed, a class that may be theirs is not said to be missing.
-- Names WordPress, Laravel or Symfony find by a text, such as hooks and services, are not followed.
+- A function whose name stands in a text, such as a WordPress hook, is listed as a possible use.
+  Services, routes and events that a framework finds by other names are not followed.
 
 ## Coming from 0.5
 

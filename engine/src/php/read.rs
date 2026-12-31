@@ -2886,7 +2886,11 @@ impl<'a> Rd<'a> {
         // One without a name goes by where it stands.
         let k = if named.is_some() {
             self.declares();
-            key(&path)
+            let k = key(&path);
+            if !self.outline {
+                self.n.names.entry(k).or_insert_with(|| path.as_str().into());
+            }
+            k
         } else {
             name(&format!("{}@{pos}", self.space.path))
         };

@@ -681,3 +681,15 @@ fn a_variable_before_it_is_given() {
     let all = r.check();
     assert!(all.contains("a.php:3") && !all.contains("a.php:13"), "{all}");
 }
+
+#[test]
+fn a_class_and_its_file() {
+    let r = shop();
+    r.edit("src/Store.php", "class CartFull", "final class CartFull");
+    r.edit("src/Model/Money.php", "final class Money", "final class Cash");
+    says(&r, "COMPOSER WILL NOT FIND IT", &["src/Model/Money.php:4"]);
+    r.undo();
+    r.write("src/Model/Cash.php", &MONEY.replace("final class Money", "final class Cash"));
+    std::fs::remove_file(r.0.join("src/Model/Money.php")).unwrap();
+    assert!(!r.check().contains("COMPOSER"), "{}", r.check());
+}

@@ -307,6 +307,29 @@ pub struct Php {
     pub unit: Option<Unit>,
 }
 
+/// Are the classes of a file where Composer looks for them? `None`: it does not look for them
+/// by their names. If they are not: a line, and what is wrong.
+pub fn placed(unit: &Unit, path: &str, n: &Php) -> Option<Result<(), (u32, String)>> {
+    let mut wrong = None;
+    for c in n.classes.iter().filter(|c| !c.name.is_empty()) {
+        let Some(whole) = n.names.get(&c.key) else { continue };
+        let low = whole.to_ascii_lowercase();
+        let at = |p: &str| path.strip_suffix(p).is_some_and(|before| before.is_empty() || before.ends_with('/'));
+        let fits: Vec<String> = unit
+            .ours
+            .iter()
+            .filter(|p| !p.is_empty() && low.starts_with(p.as_str()))
+            .map(|p| format!("{}.php", whole[p.len()..].replace('\\', "/")))
+            .collect();
+        let first = fits.iter().min_by_key(|f| f.len())?;
+        if fits.iter().any(|f| at(f)) || at(&format!("{}.php", whole.replace(['\\', '_'], "/"))) {
+            return Some(Ok(()));
+        }
+        wrong.get_or_insert((c.line, format!("`{whole}` is looked for in `{first}`")));
+    }
+    wrong.map(Err)
+}
+
 /// Is reference `r` the call of a function that is in no class?
 pub fn is_function(f: &FileFacts, r: u32) -> bool {
     let Target::Nom(i, _) = f.refs[r as usize].target else { return false };

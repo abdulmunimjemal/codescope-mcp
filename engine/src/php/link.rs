@@ -803,10 +803,14 @@ impl<'w, 'g> Eval<'w, 'g> {
         } else {
             let left = g.params.iter().enumerate().skip(a.count as usize).filter(|(_, p)| !p.optional);
             let mut left = left.filter(|(_, p)| !a.named.iter().any(|n| n.0 == p.name));
-            if let Some((_, p)) = left.next()
-                && !some_below(self, &|g| g.required() <= passes)
-            {
-                why = Some(if a.named.is_empty() { format!("{}, passes {passes}", takes(g)) } else { format!("needs `{}`", p.name) });
+            if let Some((_, p)) = left.next() {
+                let said = if a.named.is_empty() { format!("{}, passes {passes}", takes(g)) } else { format!("needs `{}`", p.name) };
+                // It breaks what the type promises, and may still work with those there are.
+                if some_below(self, &|g| g.required() <= passes) {
+                    out.doubts.push(Misfit { at: u, to, why: said, line: None });
+                } else {
+                    why = Some(said);
+                }
             }
         }
         out.misfits.extend(why.map(|why| Misfit { at: u, to, why, line }));

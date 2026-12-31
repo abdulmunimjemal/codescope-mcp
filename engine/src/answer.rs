@@ -571,6 +571,7 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
         lacks.add_line(format!("`{}` is required ({})", g.title(l.member), g.at(l.member)), l.at, what);
     }
     let (mut twice, mut counts, mut uneven, mut unused, mut stray) = (section(), section(), section(), section(), section());
+    let mut placed = section();
     for f in &c.faults {
         let to = match f.kind {
             FaultKind::Twice => &mut twice,
@@ -578,6 +579,7 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
             FaultKind::Uneven => &mut uneven,
             FaultKind::Unused => &mut unused,
             FaultKind::Stray => &mut stray,
+            FaultKind::Misplaced => &mut placed,
         };
         to.add_line(f.what.clone(), f.at, String::new());
     }
@@ -586,6 +588,7 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
         ("WRONG NUMBER OF VALUES", counts),
         ("EXPORTED IN PART", uneven),
         ("OVERRIDES NOTHING", stray),
+        ("COMPOSER WILL NOT FIND IT", placed),
         (UNUSED, unused),
         ("BROKEN", gone),
         ("BROKEN IMPORTS", imports),
@@ -1187,6 +1190,7 @@ pub fn check_json(c: &Check) -> String {
             FaultKind::Uneven => "exported in part",
             FaultKind::Unused => "unused",
             FaultKind::Stray => "overrides nothing",
+            FaultKind::Misplaced => "composer will not find it",
         };
         json!({"file": g.path(f.at.0), "line": f.at.1, "problem": problem, "about": f.what})
     }));
