@@ -1143,7 +1143,9 @@ impl<'w, 'a> Infer<'w, 'a> {
     fn by_impl(&mut self, t: Ty, of: It, args: &[Ty], deep: u32) -> Sel {
         // Of `Allocator` or `Step` the outline of the library does not say who has them.
         if self.w.is_std(of.file) && super::outline::QUIET.iter().any(|q| name(q) == self.w.item(of).name) {
-            return Sel::Yes(None);
+            // Nobody else can have `Step` yet.
+            let no = self.w.item(of).name == name("Step") && matches!(self.k(t), K::Adt(i, _) if !self.w.is_std(i.file));
+            return if no { Sel::No } else { Sel::Yes(None) };
         }
         let Some(all) = self.tab.by_trait.get(&of) else {
             return if self.is_loose(t, of) { Sel::Maybe } else { Sel::No };
@@ -1527,7 +1529,7 @@ impl<'w, 'a> Infer<'w, 'a> {
                     let Some(me) = self.fits_take(c.it, *t, way) else { continue };
                     let im = c.im;
                     let got = self.trying(|s| {
-                        let got = s.fits(im, me).filter(|sub| s.typed_self(c.it, sub, me, *t, way));
+                        let got = s.fits(im, me).filter(|sub| s.typed_self(c.it, sub, *t, way));
                         (got.map(|x| (x, s.vague)), false)
                     });
                     let Some((_, vague)) = got else { continue };
@@ -1666,22 +1668,42 @@ impl<'w, 'a> Infer<'w, 'a> {
                 _ => None,
             },
             (Take::Ref, 1) | (Take::Mut, 2) => Some(t),
-            (Take::Typed, 0) => {
-                // `self: Rc<Self>`, `self: &Self`, `self: Pin<&mut Self>`
-                match self.k(t).clone() {
-                    K::Adt(_, a) if !a.is_empty() => {
-                        let x = self.see(a[0]);
-                        Some(if let K::Ref(_, y) = *self.k(x) { self.see(y) } else { x })
-                    }
-                    K::Ref(_, x) => Some(self.see(x)),
-                    _ => Some(t),
+            (Take::Typed, _) => {
+                // `self: Rc<Self>`, `self: &Arc<Self>`, `self: Pin<&mut Self>`
+                let r = self.w.rs(f.file);
+                let (mut at, mut deep) = (x.params[0].1, 0);
+                match (&r.tys[at as usize], way) {
+                    (_, 0) => {}
+                    (T::Ref(m, x), _) if *m == (way == 2) => at = *x,
+                    _ => return None,
                 }
+                loop {
+                    at = match &r.tys[at as usize] {
+                        T::Ref(_, x) => *x,
+                        T::Path(p) => match r.paths[*p as usize].segs.last().and_then(|s| r.args.get(s.args as usize)?.tys.first()) {
+                            Some(x) => *x,
+                            None => break,
+                        },
+                        _ => break,
+                    };
+                    deep += 1;
+                }
+                let mut t = t;
+                for _ in 0..deep {
+                    t = match self.k(t) {
+                        K::Adt(_, a) if !a.is_empty() => a[0],
+                        K::Ref(_, x) => *x,
+                        _ => return None,
+                    };
+                    t = self.see(t);
+                }
+                Some(t)
             }
             _ => None,
         }
     }
 
-    fn typed_self(&mut self, f: It, sub: &Sub, _me: Ty, t: Ty, _way: u8) -> bool {
+    fn typed_self(&mut self, f: It, sub: &Sub, t: Ty, way: u8) -> bool {
         let What::Fn(x) = &self.w.item(f).what else { return false };
         if x.take != Take::Typed {
             return true;
@@ -1693,6 +1715,7 @@ impl<'w, 'a> Infer<'w, 'a> {
         let n = self.w.rs(f.file).gens[gens as usize].params.len();
         let vars = (0..n).map(|_| self.var(Sort::Any)).collect();
         let want = self.pool.subst(want, &Sub(vec![(f.file, gens, vars, None)]));
+        let t = if way == 0 { t } else { self.mk(K::Ref(way == 2, t)) };
         self.unify(want, t)
     }
 
@@ -3318,13 +3341,9 @@ impl<'w, 'a> Infer<'w, 'a> {
             }
         }
         let t = self.arguments(&ps, given, ret, want);
-        if f.sure {
-            t
-        } else if self.pool.has_unknown(t) {
-            UNKNOWN
-        } else {
-            t
-        }
+        // Of two that may be meant, what the first gives says nothing.
+        let two = || self.tab.traits.get(&m.name).map_or(0, |a| a.len()) + self.tab.own.get(&m.name).map_or(0, |a| a.len()) > 1;
+        if f.sure || !self.pool.has_unknown(t) && !two() { t } else { UNKNOWN }
     }
 
     pub fn trait_of(&self, f: It) -> Option<It> {

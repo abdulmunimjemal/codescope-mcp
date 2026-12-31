@@ -31,6 +31,8 @@ pub struct Scope {
     pub uses: Vec<Ix>,
     /// Macros called where items stand: they may declare anything they mention.
     pub makers: Vec<Ix>,
+    /// Names given to attributes, as in `#[extension(trait Foo)]`: they may declare them.
+    pub given: Vec<Name>,
     /// Folders its `mod x;` are looked for in, below that of the file.
     pub dirs: Vec<Str>,
 }

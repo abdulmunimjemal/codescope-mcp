@@ -43,6 +43,7 @@ struct Attrs {
     derives: Vec<Name>,
     path: Option<Str>,
     exported: bool,
+    given: Vec<Name>,
     start: u32,
     line: u32,
 }
@@ -436,6 +437,7 @@ impl<'s> P<'s> {
                     }
                     a.open |= b.open;
                     a.grown |= b.grown;
+                    a.given.extend(b.given);
                     a.test |= b.test;
                     a.derives.extend(b.derives);
                     a.exported |= b.exported;
@@ -463,7 +465,10 @@ impl<'s> P<'s> {
                 a.open |= !matches!(whole, "test" | "bench" | "tokio::test" | "async_std::test" | "actix_rt::test" | "actix_web::test");
             }
             _ if is_plain_attr(first, whole) || word == "async_trait" => {}
-            _ => a.open = true,
+            _ => {
+                a.open = true;
+                a.given.extend(self.words(self.i, end));
+            }
         }
     }
 
@@ -638,6 +643,7 @@ impl<'s> P<'s> {
         });
         let i = self.r.items.len() as Ix - 1;
         if own == Owner::None {
+            self.r.scopes[self.scope as usize].given.extend(&a.given);
             self.r.scopes[self.scope as usize].items.push(i);
         }
         i
@@ -1220,6 +1226,7 @@ impl<'s> P<'s> {
         // `impl <T as X>::Y {` does not exist; `impl<` always starts parameters.
         let g = self.params()?;
         let me = self.r.impls.len() as Ix;
+        self.r.scopes[self.scope as usize].given.extend(&a.given);
         self.r.impls.push(Impl {
             scope: self.scope,
             gens: g,
@@ -2020,9 +2027,9 @@ impl<'s> P<'s> {
                         a.named.push((t.name, ty));
                     } else {
                         self.i += 1;
-                        let b = self.bounds()?;
-                        let ty = self.ty(T::Impl(b.into()));
-                        a.named.push((t.name, ty));
+                        // `Iter: Foo`: some type, and nobody says which.
+                        self.bounds()?;
+                        a.named.push((t.name, 0));
                     }
                 }
                 _ => {
@@ -2032,8 +2039,8 @@ impl<'s> P<'s> {
                         let by_bounds = self.colon();
                         self.i += 1;
                         let ty = if by_bounds {
-                            let b = self.bounds()?;
-                            self.ty(T::Impl(b.into()))
+                            self.bounds()?;
+                            0
                         } else {
                             self.typ()?
                         };

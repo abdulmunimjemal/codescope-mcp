@@ -70,6 +70,12 @@ pub struct Got {
     pub unknown: bool,
     /// There may be something only if a macro makes it, and nothing of this name was given to one.
     pub made: bool,
+    /// An import has this name, and nobody can say of what.
+    pub taken: bool,
+    /// A macro was given this name, and may declare it.
+    pub given: bool,
+    /// A crate, though something nearer may have its name.
+    pub loose: bool,
 }
 
 /// One file as part of one crate.
@@ -656,7 +662,7 @@ impl<'w, 'a> Names<'w, 'a> {
         }
         if depth > 200 {
             self.cut.set(0);
-            return Rc::new(Got { all: vec![], unknown: true, made: false });
+            return Rc::new(Got { unknown: true, ..Got::default() });
         }
         if depth == 0 {
             self.spent.set(0);
@@ -738,11 +744,12 @@ impl<'w, 'a> Names<'w, 'a> {
             out.all.extend(seen.map(|(r, s)| (*r, narrower(w, *s, see))));
             out.unknown |= g.unknown;
             out.made |= g.made;
-            if !g.all.is_empty() {
+            out.taken |= g.taken;
+            if !g.all.is_empty() || g.taken {
                 continue;
             }
             match self.may_make(t, n) {
-                Some(true) => out.unknown = true,
+                Some(true) => (out.unknown, out.given) = (true, true),
                 // Another version of a crate may be made in another way.
                 Some(false) if w.is_own(w.inst(t).file) => out.made = true,
                 Some(false) => out.unknown = true,
@@ -863,6 +870,9 @@ impl<'w, 'a> Names<'w, 'a> {
         if w.is_own(inst.file) && w.scope(m).items.iter().any(|i| news(&r.items[*i as usize])) {
             out = Some(false);
         }
+        if w.scope(m).given.contains(&n) {
+            return Some(true);
+        }
         for x in makers {
             let x = &r.makers[*x as usize];
             // `os_only! { mod unix; pub use unix::*; }`
@@ -898,8 +908,8 @@ impl<'w, 'a> Names<'w, 'a> {
             let see = w.see(m, us.vis);
             match look(ns) {
                 End::Found(all) => out.all.extend(all.into_iter().map(|(r, s)| (r, narrower(w, s, see)))),
-                End::Unknown => out.unknown = true,
-                End::Doubt(_) => out.made = true,
+                End::Unknown => (out.unknown, out.taken) = (true, true),
+                End::Doubt(_) => (out.made, out.taken) = (true, true),
                 // Not of this kind; or not there at all, which is said once, where it is imported.
                 _ => {
                     let others = [Ns::Type, Ns::Value, Ns::Macro].into_iter().filter(|o| *o != ns);
@@ -912,6 +922,7 @@ impl<'w, 'a> Names<'w, 'a> {
                         }
                     }
                     out.unknown |= !there;
+                    out.taken |= !there;
                 }
             }
         });
@@ -925,7 +936,7 @@ impl<'w, 'a> Names<'w, 'a> {
         let (mut unknown, mut made) = (false, false);
         loop {
             let g = self.inside(at, n, ns);
-            if !g.all.is_empty() {
+            if !g.all.is_empty() || g.taken {
                 return g;
             }
             unknown |= g.unknown;
@@ -939,12 +950,12 @@ impl<'w, 'a> Names<'w, 'a> {
         if ns == Ns::Type {
             let g = self.extern_crate(m, n);
             if !g.all.is_empty() || g.unknown {
-                return Rc::new(g);
+                return Rc::new(Got { unknown: g.unknown || unknown, made, loose: unknown || made, ..g });
             }
         }
         // `use anyhow::*` often brings a `Result`, hardly ever a `Some`.
         if ns != Ns::Macro
-            && !((unknown || made) && [name("Result"), name("Error")].contains(&n))
+            && !(unknown && [name("Result"), name("Error")].contains(&n))
             && let Some(p) = self.prelude(m)
         {
             let g = self.inside(p, n, ns);
@@ -955,10 +966,10 @@ impl<'w, 'a> Names<'w, 'a> {
         if ns == Ns::Type
             && let Some(p) = prim(n)
         {
-            return Rc::new(Got { all: vec![(Res::Prim(p), None)], unknown: false, made: false });
+            return Rc::new(Got { all: vec![(Res::Prim(p), None)], ..Got::default() });
         }
         // In no crate anybody told us of.
-        Rc::new(Got { all: vec![], unknown: unknown || w.krate(m).is_none(), made })
+        Rc::new(Got { unknown: unknown || w.krate(m).is_none(), made, ..Got::default() })
     }
 
     fn extern_crate(&self, m: ModId, n: Name) -> Got {
@@ -986,6 +997,8 @@ impl<'w, 'a> Names<'w, 'a> {
                     }
                 }
             }
+            // `either! { extern crate foo or bar; }`
+            out.unknown |= out.all.is_empty() && self.may_make(root, n) == Some(true);
         }
         out
     }
@@ -1066,6 +1079,7 @@ impl<'w, 'a> Names<'w, 'a> {
             };
             return done(steps, end);
         }
+        let loose = here.loose.then_some(here.unknown);
         // What the first name means is seen already, unless it was looked up in the first module.
         let mut i = 0;
         loop {
@@ -1077,7 +1091,8 @@ impl<'w, 'a> Names<'w, 'a> {
             let (n, want) = (segs[i].name, ns_at(i));
             let mut next: Vec<(Res, See)> = vec![];
             let mut hidden = None;
-            let (mut unknown, mut made) = (false, false);
+            let (mut unknown, mut made) = (loose == Some(true), loose == Some(false));
+            let mut masked = loose.is_some();
             let mut of = None;
             for (r, _) in &all {
                 match *r {
@@ -1090,6 +1105,7 @@ impl<'w, 'a> Names<'w, 'a> {
                         let g = self.inside(t, n, want);
                         unknown |= g.unknown;
                         made |= g.made;
+                        masked |= g.taken || g.given;
                         for x in &g.all {
                             if w.sees(x.1, m) { next.push(*x) } else { hidden = Some(x.0) }
                         }
@@ -1120,7 +1136,7 @@ impl<'w, 'a> Names<'w, 'a> {
                     return done(steps, End::Of(Res::Prim(p), 1));
                 }
                 // What is there but not for us leaves no room for another of that name.
-                let sure = matches!(hidden, Some(Res::Item(h, _)) if w.there(h.file, w.item(h).line) == Some(true));
+                let sure = !masked && matches!(hidden, Some(Res::Item(h, _)) if w.there(h.file, w.item(h).line) == Some(true));
                 let end = match () {
                     _ if sure => End::Missing(i, hidden),
                     _ if unknown => End::Unknown,

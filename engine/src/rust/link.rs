@@ -166,7 +166,9 @@ pub fn link(files: &[File], own: usize, out: &mut Links) {
 /// Takes over what was found out about file `f`.
 fn keep(w: &World, to: &mut Found, f: u32, o: Out) {
     let facts = &w.files[f as usize].facts;
-    let quiet = |line: u32| w.there(f, line) != Some(true);
+    // A file that no crate has, such as a sample for the tests of a parser, is not compiled.
+    let loose = w.krate_of(f) == NO;
+    let quiet = |line: u32| loose || w.there(f, line) != Some(true);
     let sure = |rf: &Ix| !quiet(facts.refs[*rf as usize].line);
     let l = &mut to.links;
     let linked: FxHashSet<Ix> = o.edges.iter().map(|e| e.0).collect();
