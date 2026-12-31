@@ -75,6 +75,8 @@ impl View {
     }
 }
 
+type Twins = FxHashMap<(Name, (u64, Option<Name>)), Vec<Id>>;
+
 struct World<'g> {
     files: &'g [File],
     own: usize,
@@ -100,6 +102,7 @@ struct World<'g> {
     said: std::sync::OnceLock<FxHashSet<Name>>,
     in_macros: std::sync::OnceLock<FxHashMap<Name, FxHashSet<Name>>>,
     macros_in: std::sync::OnceLock<FxHashMap<Name, Vec<Name>>>,
+    twins: std::sync::OnceLock<Twins>,
     inlines: FxHashMap<u64, u64>,
     /// A macro opens some namespace: what is in it does not seem to be.
     hazy: Vec<(u32, &'g [Name])>,
@@ -145,6 +148,7 @@ impl<'g> World<'g> {
             said: std::sync::OnceLock::new(),
             in_macros: std::sync::OnceLock::new(),
             macros_in: std::sync::OnceLock::new(),
+            twins: std::sync::OnceLock::new(),
             hazy: files
                 .iter()
                 .enumerate()
@@ -1245,11 +1249,7 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     /// The class around a class.
     fn outer(&self, r: Id) -> Option<Id> {
-        let c = self.w.c(r.0);
-        match c.scopes[c.scopes[self.w.rec(r).scope as usize].up? as usize].around {
-            Around::Rec(o) => Some((r.0, o)),
-            _ => None,
-        }
+        self.w.outer(r)
     }
 
     /// The key of the namespace that type `t` names, if it is one of the project's.
@@ -1757,21 +1757,9 @@ impl<'w, 'g> Eval<'w, 'g> {
                 }
                 out.unknown = out.hits.is_empty() && unknown;
                 out.absent = out.hits.is_empty() && !unknown;
-                let place = |t: Id, r: &Rec| (space_of(self.w.c(t.0), r.scope), self.outer(t).map(|o| self.w.rec(o).name));
                 // Another version of a template may be the one.
                 out.weak |= !args.is_empty() && self.w.tags.get(&x.name).is_some_and(|t| t.len() > 1);
-                let others = x.name != 0
-                    && self.w.tags.get(&x.name).is_some_and(|t| {
-                        t.iter()
-                            .filter(|t| {
-                                self.w
-                                    .decl(**t)
-                                    .rec
-                                    .is_some_and(|i| (t.0, i) != *r && place((t.0, i), self.w.rec((t.0, i))) == place(*r, x))
-                            })
-                            .count()
-                            > 0
-                    });
+                let others = x.name != 0 && self.w.twins().get(&(x.name, self.w.place(*r))).is_some_and(|all| all.iter().any(|t| t != r));
                 let firm = !others || self.near.is_firm(r.0) || self.wide.as_ref().is_some_and(|w| w.is_firm(r.0));
                 out.weak |= !firm
                     || (others || x.name == 0 && r.0 != self.f) && self.is_doubtful()
@@ -2486,7 +2474,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             return Ok(());
         }
         // `int f(ARGS)`: what a macro stands for there, nobody has looked at.
-        if self.has_macro(h.0, &f.params) {
+        if self.has_macro(h.0, &f.params) || self.cpp && d.sort == Sort::Fun && !d.body && self.is_object(h.0, &f.params) {
             return Ok(());
         }
         Err(takes(f.required, if f.rest { None } else { Some(f.params.len() as u32) }))
@@ -2512,6 +2500,15 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
     }
 
+    /// `Foo x(y);` reads as a function that takes a `y`, but `y` is no type: `x` is a `Foo`.
+    fn is_object(&mut self, f: u32, params: &[Ix]) -> bool {
+        params.iter().any(|p| {
+            let T::Path { segs, .. } = &self.w.c(f).tys[*p as usize] else { return false };
+            let hits = self.look(0, segs[segs.len() - 1]);
+            !hits.is_empty() && hits.iter().all(|h| matches!(self.w.decl(*h).sort, Sort::Fun | Sort::Var | Sort::Const))
+        })
+    }
+
     fn has_macro(&mut self, f: u32, params: &[Ix]) -> bool {
         params.iter().any(|p| {
             let T::Path { segs, .. } = &self.w.c(f).tys[*p as usize] else { return *p == 0 };
@@ -2525,6 +2522,16 @@ impl<'w, 'g> Eval<'w, 'g> {
             !hits.is_empty() && hits.iter().all(odd)
                 || hits.is_empty() && !self.cpp && self.w.c(f).words.get(&segs[0]).is_some_and(|w| w.to_uppercase() == **w)
         })
+    }
+
+    /// May a macro have made another function of this name? `DECLARE_BOTH(Status, Get, int x);` in a class does.
+    fn is_one_made(&self, found: &Found) -> bool {
+        let Some(word) =
+            found.hits.iter().find_map(|h| self.w.gid(*h)).map(|g| &self.w.files[g.file as usize].facts.defs[g.def as usize].name)
+        else {
+            return false;
+        };
+        found.hits.iter().any(|h| self.w.c(h.0).makers.iter().any(|(_, words)| words.iter().any(|w| **w == **word)))
     }
 
     fn misfit(&mut self, i: u32, call: Ix, found: &Found, out: &mut Links) {
@@ -2566,6 +2573,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             _ => false,
         };
         let hidden = hidden || twin();
+        let hidden = hidden || self.cpp && self.is_one_made(found);
         if let Some(n) = c.argc.filter(|_| !hidden && !self.is_several(&c.args)) {
             if self.cpp
                 && n > 0
@@ -2827,6 +2835,36 @@ impl World<'_> {
             })
             .map(|d| d.name)
             .collect()
+        })
+    }
+
+    fn outer(&self, r: Id) -> Option<Id> {
+        let c = self.c(r.0);
+        match c.scopes[c.scopes[self.rec(r).scope as usize].up? as usize].around {
+            Around::Rec(o) => Some((r.0, o)),
+            _ => None,
+        }
+    }
+
+    /// The namespace a class is in, and the name of the class around it.
+    fn place(&self, r: Id) -> (u64, Option<Name>) {
+        (space_of(self.c(r.0), self.rec(r).scope), self.outer(r).map(|o| self.rec(o).name))
+    }
+
+    /// The first two classes of each name and place.
+    fn twins(&self) -> &Twins {
+        self.twins.get_or_init(|| {
+            let mut out = Twins::default();
+            for (n, all) in &self.tags {
+                for t in all {
+                    let Some(r) = self.decl(*t).rec.map(|i| (t.0, i)) else { continue };
+                    let of = out.entry((*n, self.place(r))).or_default();
+                    if of.len() < 2 && !of.contains(&r) {
+                        of.push(r);
+                    }
+                }
+            }
+            out
         })
     }
 

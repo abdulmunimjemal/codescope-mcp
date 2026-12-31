@@ -1418,6 +1418,7 @@ impl<'s> Px<'s> {
                     built = true;
                     i = self.end_of(i) + 1;
                 }
+                k::NOEXCEPT if built => i += 1,
                 SQUARE => i = self.end_of(i) + 1,
                 k::ID if self.at(i - 1) == STAR && self.at(i + 1) == k::SCOPE => return true,
                 _ => return false,
@@ -1525,7 +1526,11 @@ impl<'s> Px<'s> {
                 }
                 k::ID | k::SCOPE if s.typed || prim.is_some() => {
                     // `void WINAPI foo(`
-                    if self.k(0) == k::ID && self.k(1) == k::ID && self.loud(self.i) && !self.loud(self.i + 1) {
+                    // `bool _pure_ foo(`
+                    if self.k(0) == k::ID
+                        && self.k(1) == k::ID
+                        && (self.loud(self.i) && !self.loud(self.i + 1) || self.k(2) == OPEN && self.is_plain(self.i + 1))
+                    {
                         self.word_ref();
                         continue;
                     }
@@ -1574,6 +1579,11 @@ impl<'s> Px<'s> {
             s.typed = true;
         }
         s
+    }
+
+    /// Can this be a name that is declared? `UNUSED`, `__aligned` and `_unused_` seldom are.
+    fn is_plain(&self, i: usize) -> bool {
+        !self.loud(i) && !self.say(i).starts_with('_')
     }
 
     /// A word that is most likely a macro.
@@ -1731,7 +1741,7 @@ impl<'s> Px<'s> {
         let inside = self.blocks.len() > self.generic as usize;
         while self.k(0) == k::ID
             && matches!(self.k(1), k::ID | k::ATTR)
-            && (self.cpp && !inside || self.loud(self.i))
+            && (self.cpp && !inside || self.loud(self.i) || !self.cpp && self.k(1) == k::ID && self.k(2) == CURL)
             && self.say(self.i + 1) != "final"
         {
             let end = self.path_end(self.i + 1);
@@ -1919,10 +1929,16 @@ impl<'s> Px<'s> {
         while self.k(0) == k::ID && self.k(1) == k::ID && self.loud(self.i) && matches!(self.at(self.path_end(self.i + 1)), CURL | COLON) {
             self.word_ref();
         }
+        // `enum ENUM_S64(foo) {`
+        let made = self.k(0) == k::ID && self.k(1) == OPEN && self.k(2) == k::ID && self.k(3) == CLOSE && self.k(4) == CURL;
+        if made {
+            self.word_ref();
+            self.i += 1;
+        }
         let named = (self.k(0) == k::ID).then_some(self.i);
         let end = if named.is_some() || self.k(0) == k::SCOPE { self.path_end(self.i) } else { self.i };
         // `enum foo : uint8_t {`
-        let mut open = end;
+        let mut open = end + made as usize;
         if self.at(open) == COLON {
             while !matches!(self.at(open), CURL | SEMI | k::EOF | COMMA | CLOSE | IS) {
                 open += 1;
@@ -1987,7 +2003,7 @@ impl<'s> Px<'s> {
         if n != 0 {
             place(self, n, decl);
         }
-        if open > end {
+        if open > end && !made {
             self.i = end + 1;
             self.type_name();
         }
@@ -2444,6 +2460,7 @@ impl<'s> Px<'s> {
     }
 
     fn declarator(&mut self, mut base: Ix, bare: bool) -> Named {
+        let start = self.i;
         loop {
             match self.k(0) {
                 STAR | 94 => {
@@ -2460,6 +2477,17 @@ impl<'s> Px<'s> {
                     if matches!(self.k(1), k::ID | STAR)
                         && self.loud(self.i)
                         && (!self.loud(self.i + 1) || self.k(2) == OPEN && self.at(self.end_of(self.i + 2) + 1) == k::ID) =>
+                {
+                    self.word_ref()
+                }
+                // `char *nonnull foo`, `char *nonnull *foo`
+                k::ID
+                    if self.i > start
+                        && (self.k(1) == k::ID
+                            && self.is_plain(self.i + 1)
+                            && matches!(self.k(2), COMMA | CLOSE | IS | SEMI | OPEN | SQUARE | COLON)
+                            || matches!(self.k(1), STAR | k::QUAL)
+                            || self.cpp && matches!(self.k(1), AMP)) =>
                 {
                     self.word_ref()
                 }
@@ -2554,6 +2582,23 @@ impl<'s> Px<'s> {
             d.name = Some(self.i + 1);
             self.i += 3;
             return;
+        }
+        // `foo *MALLOC(x);`, `foo *MALLOC_N(3, x);`
+        if self.k(0) == k::ID
+            && self.k(1) == OPEN
+            && self.loud(self.i)
+            && self.i > 0
+            && self.at(self.i - 1) == STAR
+            && self.blocks.len() > self.generic as usize
+        {
+            let end = self.end_of(self.i + 1);
+            if self.at(end + 1) == SEMI && self.at(end - 1) == k::ID && matches!(self.at(end - 2), OPEN | COMMA) {
+                self.word_ref();
+                self.soup(self.i + 1, end - 1);
+                d.name = Some(end - 1);
+                self.i = end + 1;
+                return;
+            }
         }
         let mut name_at = self.i;
         if self.cpp && matches!(self.k(0), k::ID | k::SCOPE) {
