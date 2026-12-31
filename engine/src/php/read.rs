@@ -1479,6 +1479,11 @@ impl<'a> Rd<'a> {
                         self.n.asked.insert(k);
                     }
                 }
+                // The other branch may be for a version that had it.
+                R::Method(o, m, c) => self.n.refs[at as usize] = R::Method(self.ex(E::Loose(o)), m, c),
+                R::SMethod(o, m, c) => self.n.refs[at as usize] = R::SMethod(self.ex(E::Loose(o)), m, c),
+                R::Prop(o, m) => self.n.refs[at as usize] = R::Prop(self.ex(E::Loose(o)), m),
+                R::CConst(o, m) => self.n.refs[at as usize] = R::CConst(self.ex(E::Loose(o)), m),
                 _ => {}
             }
         }

@@ -1211,6 +1211,10 @@ impl<'w, 'g> Eval<'w, 'g> {
         if want == Want::Method && kin.0.iter().any(|k| FORWARDS.contains(&w.def(k.0).key)) {
             return unknown;
         }
+        // Each driver brings constants of its own.
+        if want == Want::Const && kin.0.iter().any(|k| w.def(k.0).key == name("pdo")) {
+            return unknown;
+        }
         if kin.0.iter().any(|k| MOCKS.contains(&w.def(k.0).key)) {
             return unknown;
         }

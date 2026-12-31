@@ -456,6 +456,10 @@ fn what_is_not_certain_is_quiet() {
     if (function_exists('igbinary')) {
         \igbinary('x');
     }
+    $old = new Model\Money(1);
+    if (!method_exists(Model\Money::class, 'plus')) {
+        $old->add($old);
+    }
     $magic = new class { public function __call($n, $a) { return 1; } public function __get($n) { return 2; } };
     $magic->foo();
     return $magic->bar;
