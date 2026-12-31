@@ -1173,6 +1173,9 @@ fn versions_are_not_mixed() {
         ("src/lib/store.ts", "export function save(a: string) {\n  return a;\n}\n"),
         ("src/lib/other.ts", "export const other = 1;\n"),
         ("src/setup.ts", "console.log(1);\n"),
+        ("node_modules/@types/node/package.json", "{\"name\":\"@types/node\",\"version\":\"1.0.0\",\"types\":\"index.d.ts\"}"),
+        ("node_modules/@types/node/index.d.ts", "declare module \"node:fs\" {\n  export function read(): void;\n}\n"),
+        ("src/disk.ts", "import { read } from 'node:fs';\nread();\n"),
         ("src/app.ts", "import '@/setup';\nimport { save } from '@/lib/store';\n\nexport const x = save('a');\n"),
         ("go.mod", "module x.org/m\n\ngo 1.22\n\nrequire x.org/far v1.0.0\n"),
         ("a/a.go", "package a\n\nfunc A() {}\n"),
@@ -1194,7 +1197,7 @@ fn versions_are_not_mixed() {
     let t = r.check();
     assert!(section(&t, "BROKEN").contains("src/app.ts:2"), "{t}");
     let bad = section(&t, "BROKEN IMPORTS");
-    assert!(bad.contains("m.go:5") && !bad.contains("m.go:4"), "{t}");
+    assert!(bad.contains("m.go:5") && !bad.contains("m.go:4") && !t.contains("src/disk.ts"), "{t}");
 }
 
 /// Code nested deeper than any stack is still only code.

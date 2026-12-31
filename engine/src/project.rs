@@ -126,6 +126,13 @@ impl Project {
 }
 
 impl Project {
+    /// Does this import name a package that is not here, not installed and not asked for?
+    pub fn is_nowhere(&self, f: u32, spec: &Str) -> bool {
+        let file = &self.files[f as usize];
+        // Modules of the platform get their files later than the rest.
+        file.nowhere.contains(spec) && !matches!(file.dests.get(spec), Some(Dest::File(_)))
+    }
+
     /// Will a build put this file there? It goes to a folder with such a name and
     /// no source in it, or to where git does not look.
     fn is_made(&self, at: &Path) -> bool {

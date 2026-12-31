@@ -731,7 +731,7 @@ enum Lost {
 /// mean something from outside, or can nobody tell?
 fn lost(g: &Graph, at: (u32, u32), word: &str) -> Lost {
     let (f, facts, r) = (at.0, g.facts(at.0), g.rf(at));
-    let nowhere = |s: &Str| g.p.files[f as usize].nowhere.contains(s);
+    let nowhere = |s: &Str| g.p.is_nowhere(f, s);
     let sym = |s: SymIx| match &facts.syms[s as usize].src {
         SymSrc::Import(spec, _) if nowhere(spec) => Lost::Yes,
         SymSrc::Import(spec, ImportName::Named(n)) if g.p.is_missing(f, &(spec.clone(), *n)) => Lost::Yes,
@@ -1095,8 +1095,8 @@ fn bad_imports(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> Vec<
                     && !og.p.is_missing(*o, what)
             };
             if what.1 == WHOLE
-                && (matches!(file.dests.get(&what.0), Some(crate::link::Dest::Missing)) || file.nowhere.contains(&what.0))
-                && matches!(og.p.files[*o as usize].dests.get(&what.0), Some(crate::link::Dest::File(_)))
+                && (matches!(file.dests.get(&what.0), Some(crate::link::Dest::Missing)) || g.p.is_nowhere(f as u32, &what.0))
+                && matches!(og.p.files[*o as usize].dests.get(&what.0), Some(crate::link::Dest::File(d)) if (*d as usize) < og.p.own)
                 || gone()
             {
                 out.push((f as u32, i as u32));

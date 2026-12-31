@@ -527,7 +527,7 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
     for u in &c.bad_imports {
         let f = g.facts(u.0);
         let gone = matches!(g.rf(*u).target, crate::facts::Target::Spec(s) if matches!(g.p.files[u.0 as usize].dests.get(&f.spec_refs[s as usize].0), Some(crate::link::Dest::Missing)))
-            || matches!(g.rf(*u).target, crate::facts::Target::Spec(s) if g.p.files[u.0 as usize].nowhere.contains(&f.spec_refs[s as usize].0));
+            || matches!(g.rf(*u).target, crate::facts::Target::Spec(s) if g.p.is_nowhere(u.0, &f.spec_refs[s as usize].0));
         let why = match gone {
             true if f.go => "there is no such package",
             true => "there is no such file",
