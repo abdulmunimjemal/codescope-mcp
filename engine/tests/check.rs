@@ -1162,3 +1162,75 @@ fn quiet_on_what_working_projects_do() {
     let t = r.check();
     assert!(t.contains("Nothing broken"), "{t}");
 }
+
+/// Both versions are read as git had them: files behind an alias, and the settings
+/// that say what an import means.
+#[test]
+fn versions_are_not_mixed() {
+    let paths = "{\"compilerOptions\":{\"strict\":true,\"paths\":{\"@/*\":[\"./src/*\"]}}}";
+    let r = Repo::with(&[
+        ("tsconfig.json", paths),
+        ("src/lib/store.ts", "export function save(a: string) {\n  return a;\n}\n"),
+        ("src/lib/other.ts", "export const other = 1;\n"),
+        ("src/setup.ts", "console.log(1);\n"),
+        ("src/app.ts", "import '@/setup';\nimport { save } from '@/lib/store';\n\nexport const x = save('a');\n"),
+        ("go.mod", "module x.org/m\n\ngo 1.22\n\nrequire x.org/far v1.0.0\n"),
+        ("a/a.go", "package a\n\nfunc A() {}\n"),
+        ("m.go", "package m\n\nimport (\n\t\"x.org/far/b\"\n\t\"x.org/m/a\"\n)\n\nfunc M() { a.A(); b.B() }\n"),
+    ]);
+    r.write("src/new.ts", "import { save } from '@/lib/stoer';\nimport logo from '@/logo.svg';\nimport { made } from '@/lib/made';\n\nexport const y = save(logo + made);\n");
+    r.write(".gitignore", "made.ts\n");
+    let t = r.check();
+    let bad = section(&t, "BROKEN IMPORTS");
+    assert!(bad.contains("src/new.ts:1") && !bad.contains("src/new.ts:2") && !bad.contains("src/new.ts:3"), "{t}");
+    std::fs::remove_file(r.0.join("src/new.ts")).unwrap();
+    std::fs::remove_file(r.0.join("src/lib/store.ts")).unwrap();
+    std::fs::remove_file(r.0.join("src/setup.ts")).unwrap();
+    let t = r.check();
+    assert!(section(&t, "BROKEN").contains("src/app.ts:2") && section(&t, "BROKEN IMPORTS").contains("src/app.ts:1"), "{t}");
+    r.git(&["checkout", "-q", "--", "."]);
+    r.edit("tsconfig.json", "@/*", "~/*");
+    r.edit("go.mod", "x.org/m", "x.org/n");
+    let t = r.check();
+    assert!(section(&t, "BROKEN").contains("src/app.ts:2"), "{t}");
+    let bad = section(&t, "BROKEN IMPORTS");
+    assert!(bad.contains("m.go:5") && !bad.contains("m.go:4"), "{t}");
+}
+
+/// Code nested deeper than any stack is still only code.
+#[test]
+fn deep_nesting_is_survived() {
+    let deep = |n: usize| format!("{}1{}", "(".repeat(n), ")".repeat(n));
+    let r = Repo::with(&[
+        ("a.ts", &format!("export const a = {};\n", deep(100_000))),
+        ("b.py", &format!("b = {}\n", deep(100_000))),
+        ("c.go", &format!("package c\n\nvar c = {}\n", deep(100_000))),
+        ("d.ts", "export const d = 1;\n"),
+        ("e.ts", "import { d } from './d';\nconsole.log(d);\n"),
+    ]);
+    r.edit("d.ts", "const d", "const dd");
+    let t = r.check();
+    assert!(section(&t, "BROKEN").contains("e.ts:1"), "{t}");
+}
+
+/// What was broken before the session is not its fault.
+#[test]
+fn the_hook_knows_what_was_broken_before() {
+    let r = Repo::new();
+    let session = format!("before-{}", std::process::id());
+    let event = |name: &str, file: &str| {
+        let input = serde_json::json!({ "cwd": r.0, "session_id": session, "hook_event_name": name, "tool_input": { "file_path": r.0.join(file) } });
+        hook::run(&input.to_string())
+    };
+    r.edit("src/app.ts", "helper(3)", "helperr(3)");
+    assert_eq!(event("SessionStart", ""), None);
+    r.edit("src/store.ts", "n * 2", "n * 3");
+    assert_eq!(event("PostToolUse", "src/store.ts"), None);
+    assert_eq!(event("Stop", ""), None);
+    r.edit("src/app.ts", "store.save", "store.saave");
+    let said = event("PostToolUse", "src/app.ts").unwrap();
+    assert!(said.contains("saave") && !said.contains("helperr is"), "{said}");
+    let said = event("Stop", "").unwrap();
+    assert!(said.contains("saave") && !said.contains("`helperr`"), "{said}");
+    let _ = std::fs::remove_file(std::env::temp_dir().join(format!("codescope-{session}.json")));
+}

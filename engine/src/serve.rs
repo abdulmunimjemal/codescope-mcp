@@ -22,11 +22,11 @@ fn tool() -> Value {
         "description": "Follows code by meaning, not text: real imports, scopes and types (TypeScript, JavaScript, Python, Go). \
     Always reads the current files.\n\
     - check: compare the working tree with git and report what your edits broke (renamed or removed things still in use, \
-    wrong imports, members that do not exist, wrong argument counts), what they affect, and which tests to run. Use after editing.\n\
+    wrong imports, members that do not exist, wrong argument counts, names declared twice), what they affect, and which tests to run. Use after editing.\n\
     - uses: everything that uses a function, method, type, field or constant, with the code of each line. \
     Use before changing it, instead of grep.\n\
     - show: source of one or more definitions with what they use and who uses them; or the outline of a file.\n\
-    - tests: the test files that reach a definition, nearest first.\n\
+    - tests: the test files that run a definition, likeliest first.\n\
     Answers say when something could not be determined.",
         "inputSchema": {
             "type": "object",

@@ -117,9 +117,64 @@ fn blind_spots(p: &Project) -> String {
     if !bad.is_empty() {
         let _ = writeln!(s, "Not read, syntax errors: {}", some(&bad, 5));
     }
-    if !p.skipped.is_empty() {
-        let v: Vec<&str> = p.skipped.iter().map(|s| s.as_str()).collect();
+    if !p.left.skipped.is_empty() {
+        let v: Vec<&str> = p.left.skipped.iter().map(|s| s.as_str()).collect();
         let _ = writeln!(s, "Not read, too large or unreadable: {}", some(&v, 5));
+    }
+    s
+}
+
+/// `38 Rust and 4 Vue files`
+fn foreign(p: &Project) -> String {
+    let mut by: Vec<(usize, &str)> = vec![];
+    for (_, l) in &p.left.foreign {
+        match by.iter_mut().find(|b| b.1 == *l) {
+            Some(b) => b.0 += 1,
+            None => by.push((1, l)),
+        }
+    }
+    by.sort_unstable_by(|a, b| b.cmp(a));
+    let parts: Vec<String> = by.iter().map(|(n, l)| format!("{n} {l}")).collect();
+    let files = if p.left.foreign.len() == 1 { "file" } else { "files" };
+    match parts.split_last() {
+        Some((last, [])) => format!("{last} {files}"),
+        Some((last, rest)) => format!("{} and {last} {files}", rest.join(", ")),
+        None => String::new(),
+    }
+}
+
+/// What files in other languages say about these names. They are searched, not understood.
+fn unseen(p: &Project, names: &[&str], about: &str, limit: usize) -> String {
+    use rayon::prelude::*;
+    let names: Vec<&str> = names.iter().copied().filter(|n| n.len() > 2).collect();
+    if p.left.foreign.is_empty() || names.is_empty() {
+        return String::new();
+    }
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let hits: Vec<String> = p
+        .left
+        .foreign
+        .par_iter()
+        .flat_map_iter(|(path, _)| {
+            let text = std::fs::read_to_string(p.root.join(path)).unwrap_or_default();
+            let mut out = vec![];
+            for (i, l) in text.lines().enumerate() {
+                if l.split(|c| !word(c)).any(|w| names.contains(&w)) {
+                    out.push(format!("  {path}:{}: {}", i + 1, l.trim().chars().take(100).collect::<String>()));
+                }
+            }
+            out
+        })
+        .collect();
+    let mut s = format!("Not read: {}, ", foreign(p));
+    if hits.is_empty() {
+        let _ = writeln!(s, "and {about} is not named in them.");
+        return s;
+    }
+    let _ = writeln!(s, "which name {about} here:");
+    hits.iter().take(limit).for_each(|h| s += &format!("{h}\n"));
+    if hits.len() > limit {
+        let _ = writeln!(s, "  … {} more lines", hits.len() - limit);
     }
     s
 }
@@ -148,13 +203,17 @@ fn not_found(g: &Graph, what: &str) -> String {
 /// Plain-text search for a word, for what no parser can see: templates, config,
 /// strings. At most ten lines.
 fn mentions(p: &Project, word: &str, skip: Option<(&str, u32)>) -> Vec<String> {
-    if word.len() < 3 {
+    if word.is_empty() {
         return vec![];
     }
     let mut out = vec![];
-    let walk = ignore::WalkBuilder::new(&p.root).hidden(true).require_git(false).build();
+    let walk = ignore::WalkBuilder::new(&p.root)
+        .hidden(false)
+        .require_git(false)
+        .filter_entry(|e| !crate::project::is_noise(&e.file_name().to_string_lossy()))
+        .build();
     for e in walk.flatten() {
-        if !e.file_type().is_some_and(|t| t.is_file()) || e.metadata().is_ok_and(|m| m.len() > 400_000) {
+        if !e.file_type().is_some_and(|t| t.is_file()) || e.metadata().is_ok_and(|m| m.len() > 5_000_000) {
             continue;
         }
         let path = e.path().strip_prefix(&p.root).unwrap_or(e.path()).to_string_lossy().replace('\\', "/");
@@ -231,6 +290,8 @@ pub fn uses_of(p: &Project, what: &str, all: bool) -> String {
             zero(&mut out, &g, *d, !maybe.is_empty());
         }
     }
+    let names: Vec<&str> = found.iter().map(|d| &*g.def(*d).name).take(1).collect();
+    out += &unseen(p, &names, &format!("`{}`", names[0]), if all { usize::MAX } else { 6 });
     out + &blind_spots(p)
 }
 
@@ -465,7 +526,8 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
     let mut imports = section();
     for u in &c.bad_imports {
         let f = g.facts(u.0);
-        let gone = matches!(g.rf(*u).target, crate::facts::Target::Spec(s) if matches!(g.p.files[u.0 as usize].dests.get(&f.spec_refs[s as usize].0), Some(crate::link::Dest::Missing)));
+        let gone = matches!(g.rf(*u).target, crate::facts::Target::Spec(s) if matches!(g.p.files[u.0 as usize].dests.get(&f.spec_refs[s as usize].0), Some(crate::link::Dest::Missing)))
+            || matches!(g.rf(*u).target, crate::facts::Target::Spec(s) if g.p.files[u.0 as usize].nowhere.contains(&f.spec_refs[s as usize].0));
         let why = match gone {
             true if f.go => "there is no such package",
             true => "there is no such file",
@@ -665,6 +727,14 @@ pub fn check(c: &Check, all: bool) -> String {
     if !c.unread.is_empty() {
         let v: Vec<&str> = c.unread.iter().map(|s| s.as_str()).collect();
         let _ = writeln!(out, "\nChanged but not analysed: {}", some(&v, 8));
+    }
+    let gone = c.changed.iter().filter(|x| matches!(x.what, What::Removed | What::Signature));
+    let mut names: Vec<&str> = gone.map(|x| &*if x.what == What::Removed { &og } else { &g }.def(x.def).name).collect();
+    names.sort_unstable();
+    names.dedup();
+    let other = unseen(&c.now, &names, "something this changes or removes", if all { usize::MAX } else { 6 });
+    if !other.is_empty() {
+        let _ = write!(out, "\n{other}");
     }
     out + &blind_spots(&c.now)
 }
@@ -907,24 +977,23 @@ fn syntax_key((f, _, what): &(String, u32, crate::facts::Str)) -> String {
 }
 
 /// Only what is worth interrupting for, or nothing. Leaves out what was `told`.
-pub fn urgent(c: &Check, told: Option<&std::collections::BTreeSet<String>>) -> Option<String> {
+/// `done`: the work is meant to be finished.
+pub fn urgent(c: &Check, told: &std::collections::BTreeSet<String>, done: bool) -> Option<String> {
     let (g, og, t) = (Graph::new(&c.now), Graph::new(&c.old), Texts::new(&c.now));
     let mut out = String::new();
-    for e in c.syntax.iter().filter(|e| !told.is_some_and(|t| t.contains(&syntax_key(e)))) {
+    for e in c.syntax.iter().filter(|e| !told.contains(&syntax_key(e))) {
         let _ = writeln!(out, "Syntax error at {}:{}  {}", e.0, e.1, e.2);
     }
     for (title, mut s) in problems(c, &g, &og, &t, 10) {
         // An import often comes one edit before its first use.
-        if title == UNUSED && told.is_some() {
+        if title == UNUSED && !done {
             continue;
         }
-        if let Some(told) = told {
-            let mut keys = keys_of(&s).into_iter();
-            for group in &mut s.groups {
-                group.1.retain(|_| keys.next().is_none_or(|k| !told.contains(&k)));
-            }
-            s.groups.retain(|g| !g.1.is_empty());
+        let mut keys = keys_of(&s).into_iter();
+        for group in &mut s.groups {
+            group.1.retain(|_| keys.next().is_none_or(|k| !told.contains(&k)));
         }
+        s.groups.retain(|g| !g.1.is_empty());
         s.write(&mut out, title);
     }
     (!out.is_empty()).then(|| out.trim().to_string())

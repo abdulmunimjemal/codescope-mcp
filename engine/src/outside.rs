@@ -277,7 +277,14 @@ impl Go {
                 if &*facts.package != "main" && &*facts.package != "documentation" {
                     first.get_or_insert(ix);
                 }
-                files.push(File { path: p.to_string_lossy().into_owned(), facts, dests: FxHashMap::default(), jsx: None });
+                files.push(File {
+                    path: p.to_string_lossy().into_owned(),
+                    facts,
+                    dests: FxHashMap::default(),
+                    jsx: None,
+                    lost: vec![],
+                    nowhere: vec![],
+                });
                 scopes.push(*scope);
             }
             for (f, spec, dir, _) in asks {
@@ -498,10 +505,10 @@ impl Node {
                 at.insert(p.clone(), Some(files.len() as u32));
                 let path = p.to_string_lossy().into_owned();
                 let inner = facts.modules.iter().map(|(n, m)| (Some(n.clone()), format!("{path}#{n}"), m.clone())).collect::<Vec<_>>();
-                files.push(File { path, facts, dests: FxHashMap::default(), jsx: None });
+                files.push(File { path, facts, dests: FxHashMap::default(), jsx: None, lost: vec![], nowhere: vec![] });
                 for (name, path, facts) in inner {
                     modules.entry(name.unwrap_or_default()).or_insert(files.len() as u32);
-                    files.push(File { path, facts, dests: FxHashMap::default(), jsx: None });
+                    files.push(File { path, facts, dests: FxHashMap::default(), jsx: None, lost: vec![], nowhere: vec![] });
                 }
             }
             for (f, spec, p) in asks {
@@ -648,7 +655,14 @@ impl Python {
             for (p, facts) in new.into_iter().zip(read) {
                 let Some(facts) = facts else { continue };
                 at.insert(p.clone(), Some(files.len() as u32));
-                files.push(File { path: p.to_string_lossy().into_owned(), facts, dests: FxHashMap::default(), jsx: None });
+                files.push(File {
+                    path: p.to_string_lossy().into_owned(),
+                    facts,
+                    dests: FxHashMap::default(),
+                    jsx: None,
+                    lost: vec![],
+                    nowhere: vec![],
+                });
             }
             for (f, spec, p) in asks {
                 if let Some(Some(d)) = at.get(&p) {

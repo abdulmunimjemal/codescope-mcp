@@ -68,6 +68,15 @@ pub fn has_head(root: &Path) -> bool {
     line(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_some()
 }
 
+/// Does an ignore rule cover this file, which is not there? Then a tool makes it.
+pub fn is_ignored(root: &Path, p: &Path) -> bool {
+    let named = |e: &str| format!("{}{e}", p.display());
+    let ask = ["", ".ts", ".tsx", ".js", ".d.ts"].map(named);
+    let run =
+        Command::new("git").arg("-C").arg(root).args(["check-ignore", "--"]).args(ask).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    run.is_ok_and(|s| s.success())
+}
+
 /// Files git keeps although an ignore rule matches them.
 pub fn kept(root: &Path) -> Vec<String> {
     let all = git(root, &["ls-files", "-z", "--cached", "--ignored", "--exclude-standard"]).unwrap_or_default();

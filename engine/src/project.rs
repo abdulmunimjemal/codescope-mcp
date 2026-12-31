@@ -1,14 +1,53 @@
 //! From a directory to a linked project, in one pass.
 
+use crate::disk::Disk;
 use crate::extract::extract;
 use crate::facts::*;
 use crate::link::{Dest, File, Links, link};
-use oxc_resolver::{ResolveOptions, Resolver, TsconfigDiscovery};
+use oxc_resolver::{ResolveOptions, ResolverGeneric, TsconfigDiscovery};
+
+type Resolver = ResolverGeneric<Disk>;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Source files that were not read.
+#[derive(Default)]
+pub struct Left {
+    /// Too large, or the reader failed on them.
+    pub skipped: Vec<String>,
+    /// In languages this engine does not know: path and language.
+    pub foreign: Vec<(String, &'static str)>,
+}
+
+fn language(ext: &str) -> Option<&'static str> {
+    Some(match ext {
+        "rs" => "Rust",
+        "java" => "Java",
+        "kt" | "kts" => "Kotlin",
+        "cs" => "C#",
+        "rb" => "Ruby",
+        "php" => "PHP",
+        "swift" => "Swift",
+        "c" | "h" => "C",
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" => "C++",
+        "m" | "mm" => "Objective-C",
+        "scala" => "Scala",
+        "ex" | "exs" => "Elixir",
+        "dart" => "Dart",
+        "lua" => "Lua",
+        "zig" => "Zig",
+        "vue" => "Vue",
+        "svelte" => "Svelte",
+        "astro" => "Astro",
+        "mdx" => "MDX",
+        "ipynb" => "notebook",
+        "pyx" | "pxd" => "Cython",
+        _ => return None,
+    })
+}
 
 pub const EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "py", "go"];
 /// Bigger files are bundles or generated data, and are reported as skipped.
@@ -21,7 +60,7 @@ pub struct Project {
     /// How many are its own.
     pub own: usize,
     pub links: Links,
-    pub skipped: Vec<String>,
+    pub left: Left,
     pub times: Times,
 }
 
@@ -78,13 +117,30 @@ impl Project {
                 ![crate::facts::name("module.exports"), crate::facts::WHOLE].contains(name) && !crate::link::exports(&self.files, *d, *name)
             }
             Some(Dest::Missing) => {
-                // What a build will put there is not missing.
-                spec.starts_with('.')
-                    && supported_or_bare(spec)
-                    && !spec.split('/').any(|p| matches!(p, "dist" | "build" | "lib" | "out" | "generated" | "__generated__" | "types"))
+                let Some((_, at)) = file.lost.iter().find(|l| l.0 == *spec) else { return false };
+                supported_or_bare(spec) && !self.is_made(at)
             }
             _ => false,
         }
+    }
+}
+
+impl Project {
+    /// Will a build put this file there? It goes to a folder with such a name and
+    /// no source in it, or to where git does not look.
+    fn is_made(&self, at: &Path) -> bool {
+        let rest = at.strip_prefix(&self.root).unwrap_or(at);
+        let mut dir = PathBuf::new();
+        for part in rest.components() {
+            dir.push(part);
+            let usual = ["dist", "build", "lib", "out", "generated", "__generated__", "types"];
+            if usual.iter().any(|u| part.as_os_str() == *u)
+                && !self.own().iter().any(|f| Path::new(&f.path).starts_with(&dir) && !f.path.ends_with(".d.ts"))
+            {
+                return true;
+            }
+        }
+        crate::git::is_ignored(&self.root, at)
     }
 }
 
@@ -102,7 +158,7 @@ pub struct Times {
     pub link: Duration,
 }
 
-fn is_noise(name: &str) -> bool {
+pub fn is_noise(name: &str) -> bool {
     matches!(name, "node_modules" | "__pycache__" | "site-packages" | "venv")
         // What tools keep for themselves. Other hidden folders hold hooks, stories and scripts.
         || matches!(
@@ -139,7 +195,7 @@ fn is_typescript(p: &Path) -> bool {
     [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| n.ends_with(e)) && ![".d.ts", ".d.mts", ".d.cts"].iter().any(|e| n.ends_with(e))
 }
 
-fn walk(root: &Path) -> (Vec<PathBuf>, Vec<String>) {
+fn walk(root: &Path) -> (Vec<PathBuf>, Left) {
     let (tx, rx) = std::sync::mpsc::channel();
     let kept = std::thread::spawn({
         let root = root.to_path_buf();
@@ -159,7 +215,7 @@ fn walk(root: &Path) -> (Vec<PathBuf>, Vec<String>) {
             Box::new(move |e| {
                 if let Ok(e) = e
                     && e.file_type().is_some_and(|t| t.is_file())
-                    && e.path().extension().and_then(|x| x.to_str()).is_some_and(|x| EXTS.contains(&x))
+                    && e.path().extension().and_then(|x| x.to_str()).is_some_and(|x| EXTS.contains(&x) || language(x).is_some())
                     && !is_output(e.path().strip_prefix(root).unwrap_or(e.path()))
                 {
                     let big = e.metadata().is_ok_and(|m| m.len() > MAX_BYTES);
@@ -170,8 +226,12 @@ fn walk(root: &Path) -> (Vec<PathBuf>, Vec<String>) {
         });
     drop(tx);
     let mut files = vec![];
-    let mut skipped = vec![];
+    let (mut skipped, mut foreign) = (vec![], vec![]);
     for (p, big) in rx {
+        if let Some(l) = p.extension().and_then(|x| language(x.to_str()?)) {
+            foreign.push((rel(root, &p), l));
+            continue;
+        }
         if big { skipped.push(rel(root, &p)) } else { files.push(p) }
     }
     // A rule like `gh` also matches `internal/gh`, which is part of the project all the same.
@@ -190,7 +250,8 @@ fn walk(root: &Path) -> (Vec<PathBuf>, Vec<String>) {
     files.sort_unstable();
     files.dedup();
     skipped.sort_unstable();
-    (files, skipped)
+    foreign.sort_unstable();
+    (files, Left { skipped, foreign })
 }
 
 fn rel(root: &Path, p: &Path) -> String {
@@ -210,9 +271,9 @@ pub fn trace(what: &str) {
 
 const CONDITIONS: [&str; 7] = ["source", "types", "import", "module", "node", "default", "require"];
 
-fn resolver() -> Resolver {
+fn resolver(disk: &Disk) -> Resolver {
     let ext = |s: &str| s.to_string();
-    Resolver::new(ResolveOptions {
+    let options = ResolveOptions {
         tsconfig: Some(TsconfigDiscovery::Auto),
         extensions: [".ts", ".tsx", ".d.ts", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json"].map(ext).to_vec(),
         extension_alias: vec![
@@ -224,7 +285,16 @@ fn resolver() -> Resolver {
         condition_names: CONDITIONS.map(ext).to_vec(),
         main_fields: ["source", "types", "module", "main"].map(ext).to_vec(),
         ..Default::default()
-    })
+    };
+    Resolver::new_with_file_system(disk.clone(), options)
+}
+
+/// Threads with room for code nested as deeply as a file of the greatest size can
+/// be. Memory is only used as far as the nesting really goes.
+fn roomy() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::LazyLock<rayon::ThreadPool> =
+        std::sync::LazyLock::new(|| rayon::ThreadPoolBuilder::new().stack_size(1 << 30).build().expect("threads"));
+    &POOL
 }
 
 /// One file's facts, shared between snapshots of the project.
@@ -258,52 +328,55 @@ pub struct Cache {
 }
 
 /// Every source file under `root`, parsed, and the files left out.
-pub fn read(root: &Path, cache: Option<&Cache>, times: &mut Times) -> (Vec<Parsed>, Vec<String>) {
+pub fn read(root: &Path, cache: Option<&Cache>, times: &mut Times) -> (Vec<Parsed>, Left) {
     let t = Instant::now();
     trace("start");
-    let (paths, mut skipped) = walk(root);
+    let (paths, mut left) = walk(root);
     times.walk = t.elapsed();
     let t = Instant::now();
-    let parsed: Vec<Result<Parsed, String>> = paths
-        .par_iter()
-        .map(|p| {
-            let path = rel(root, p);
-            let st = cache.and_then(|_| stamp(&std::fs::metadata(p).ok()?));
-            if let (Some(c), Some(st)) = (cache, st)
-                && let Some((old, facts)) = c.own.lock().expect("cache").get(p)
-                && *old == st
-            {
-                return Ok(Parsed { path, facts: facts.clone() });
-            }
-            let Ok(b) = std::fs::read(p) else {
-                return Err(path);
-            };
-            // One file that trips the parser must not take the others down.
-            let text = String::from_utf8_lossy(&b);
-            let Ok(facts) = std::panic::catch_unwind(|| extract(&path, &text)) else {
-                return Err(path);
-            };
-            let facts = Arc::new(facts.fit());
-            if let (Some(c), Some(st)) = (cache, st) {
-                c.own.lock().expect("cache").insert(p.clone(), (st, facts.clone()));
-            }
-            Ok(Parsed { path, facts })
-        })
-        .collect();
+    let parse = || -> Vec<Result<Parsed, String>> {
+        paths
+            .par_iter()
+            .map(|p| {
+                let path = rel(root, p);
+                let st = cache.and_then(|_| stamp(&std::fs::metadata(p).ok()?));
+                if let (Some(c), Some(st)) = (cache, st)
+                    && let Some((old, facts)) = c.own.lock().expect("cache").get(p)
+                    && *old == st
+                {
+                    return Ok(Parsed { path, facts: facts.clone() });
+                }
+                let Ok(b) = std::fs::read(p) else {
+                    return Err(path);
+                };
+                // One file that trips the parser must not take the others down.
+                let text = String::from_utf8_lossy(&b);
+                let Ok(facts) = std::panic::catch_unwind(|| extract(&path, &text)) else {
+                    return Err(path);
+                };
+                let facts = Arc::new(facts.fit());
+                if let (Some(c), Some(st)) = (cache, st) {
+                    c.own.lock().expect("cache").insert(p.clone(), (st, facts.clone()));
+                }
+                Ok(Parsed { path, facts })
+            })
+            .collect()
+    };
+    let parsed = roomy().install(parse);
     let mut files = Vec::with_capacity(parsed.len());
     for p in parsed {
         match p {
             Ok(f) => files.push(f),
-            Err(p) => skipped.push(p),
+            Err(p) => left.skipped.push(p),
         }
     }
     times.parse = t.elapsed();
     trace("read");
-    (files, skipped)
+    (files, left)
 }
 
 pub fn parse_text(path: &str, text: &str) -> Parsed {
-    Parsed { path: path.to_string(), facts: Arc::new(extract(path, text).fit()) }
+    Parsed { path: path.to_string(), facts: roomy().install(|| Arc::new(extract(path, text).fit())) }
 }
 
 /// Is this a file the engine can read?
@@ -311,33 +384,54 @@ pub fn supported(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(_, e)| EXTS.contains(&e))
 }
 
-pub fn build(root: &Path, files: Vec<Parsed>, skipped: Vec<String>, mut times: Times, cache: &Cache) -> Project {
+pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, cache: &Cache, disk: &Disk) -> Project {
     let t = Instant::now();
-    let mut files: Vec<File> =
-        files.into_iter().map(|p| File { path: p.path, facts: p.facts, dests: FxHashMap::default(), jsx: None }).collect();
+    let mut files: Vec<File> = files
+        .into_iter()
+        .map(|p| File { path: p.path, facts: p.facts, dests: FxHashMap::default(), jsx: None, lost: vec![], nowhere: vec![] })
+        .collect();
     let index: FxHashMap<PathBuf, u32> = files.iter().enumerate().map(|(i, f)| (root.join(&f.path), i as u32)).collect();
-    let packages = Packages::new(root, &files);
-    let res = resolver();
-    let golang = files.iter().any(|f| f.facts.go).then(|| crate::goimport::Modules::new(root, &files));
+    let packages = Packages::new(root, &files, disk);
+    let res = resolver(disk);
+    let golang = files.iter().any(|f| f.facts.go).then(|| crate::goimport::Modules::new(root, &files, disk));
     let python = files.iter().any(|f| f.facts.py).then(|| crate::pyimport::Modules::new(root, &files));
     let configs = Mutex::new(FxHashMap::default());
-    let dests: Vec<(FxHashMap<Str, Dest>, Option<Str>)> = files
+    type Found = (FxHashMap<Str, Dest>, Option<Str>, Vec<(Str, PathBuf)>, Vec<Str>);
+    let dests: Vec<Found> = files
         .par_iter()
         .map(|f| {
             if let (true, Some(m)) = (f.facts.py, &python) {
-                return (f.facts.specs.iter().map(|s| (s.clone(), m.resolve(&f.path, s))).collect(), None);
+                return (f.facts.specs.iter().map(|s| (s.clone(), m.resolve(&f.path, s))).collect(), None, vec![], vec![]);
             }
             if let (true, Some(m)) = (f.facts.go, &golang) {
-                return (f.facts.specs.iter().map(|s| (s.clone(), m.resolve(&f.path, s))).collect(), None);
+                return (
+                    f.facts.specs.iter().map(|s| (s.clone(), m.resolve(&f.path, s))).collect(),
+                    None,
+                    vec![],
+                    f.facts.specs.iter().filter(|s| !m.is_known(s)).cloned().collect(),
+                );
             }
             let abs = root.join(&f.path);
             let jsx = jsx_module(&res, f, &abs, &configs);
             let all = f.facts.specs.iter().chain(&jsx);
-            (all.map(|s| (s.clone(), resolve_one(&res, root, &abs, s, &index, &packages))).collect(), jsx)
+            let (mut lost, mut nowhere) = (vec![], vec![]);
+            let one = |s: &Str| match resolve_one(&res, root, &abs, s, &index, &packages) {
+                Ok(d) => (s.clone(), d),
+                Err(Some(at)) => {
+                    lost.push((s.clone(), at));
+                    (s.clone(), Dest::Missing)
+                }
+                Err(None) => {
+                    nowhere.push(s.clone());
+                    (s.clone(), Dest::External)
+                }
+            };
+            let dests = all.map(one).collect();
+            (dests, jsx, lost, nowhere)
         })
         .collect();
     for (f, d) in files.iter_mut().zip(dests) {
-        (f.dests, f.jsx) = d;
+        (f.dests, f.jsx, f.lost, f.nowhere) = d;
     }
     let own = files.len();
     let complete =
@@ -355,19 +449,18 @@ pub fn build(root: &Path, files: Vec<Parsed>, skipped: Vec<String>, mut times: T
     let links = link(&files, own, complete);
     times.link = t.elapsed();
     trace("linked");
-    let mut skipped = skipped;
     let mut failed: Vec<String> = links.failed.iter().map(|f| files[*f as usize].path.clone()).collect();
     failed.sort_unstable();
     failed.dedup();
-    skipped.extend(failed);
-    Project { root: root.to_path_buf(), files, own, links, skipped, times }
+    left.skipped.extend(failed);
+    Project { root: root.to_path_buf(), files, own, links, left, times }
 }
 
 pub fn load(root: &Path, cache: Option<&Cache>) -> Project {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut times = Times::default();
-    let (files, skipped) = read(&root, cache, &mut times);
-    build(&root, files, skipped, times, cache.unwrap_or(&Cache::default()))
+    let (files, left) = read(&root, cache, &mut times);
+    build(&root, files, left, times, cache.unwrap_or(&Cache::default()), &Disk::default())
 }
 
 /// Every `package.json` of the project.
@@ -380,13 +473,19 @@ struct Packages {
 }
 
 impl Packages {
-    fn new(root: &Path, files: &[File]) -> Packages {
+    fn new(root: &Path, files: &[File], disk: &Disk) -> Packages {
         let mut out = Packages::default();
-        for (dir, named, wanted) in manifests(root, files) {
+        for (dir, named, wanted) in manifests(root, files, disk) {
             out.named.extend(named);
             out.wanted.insert(dir, wanted);
         }
         out
+    }
+
+    /// Does a `package.json` above `from` ask for the package of `spec`?
+    fn asked(&self, from: &Path, spec: &str) -> bool {
+        let of = |n: &str| spec.strip_prefix(n).is_some_and(|r| r.is_empty() || r.starts_with('/'));
+        from.ancestors().filter_map(|d| self.wanted.get(d)).any(|w| w.iter().any(|(n, _)| of(n)))
     }
 
     /// The package of this project that `spec` names in `from`, and the rest of `spec`.
@@ -413,15 +512,15 @@ fn major(range: &str) -> Option<u32> {
 
 type Manifest = (PathBuf, Option<(String, Package)>, Vec<(String, String)>);
 
-fn manifests(root: &Path, files: &[File]) -> Vec<Manifest> {
+fn manifests(root: &Path, files: &[File], disk: &Disk) -> Vec<Manifest> {
     let mut dirs: Vec<PathBuf> =
         files.iter().flat_map(|f| Path::new(&f.path).ancestors().skip(1).map(|a| root.join(a)).collect::<Vec<_>>()).collect();
     dirs.sort_unstable();
     dirs.dedup();
     dirs.par_iter()
         .filter_map(|d| {
-            let b = std::fs::read(d.join("package.json")).ok()?;
-            let v: serde_json::Value = serde_json::from_slice(&b).ok()?;
+            let b = disk.text(&d.join("package.json")).ok()?;
+            let v: serde_json::Value = serde_json::from_str(&b).ok()?;
             let mut entries = vec![];
             match v.get("exports") {
                 Some(serde_json::Value::Object(o)) if o.keys().any(|k| k.starts_with('.')) => {
@@ -436,7 +535,10 @@ fn manifests(root: &Path, files: &[File]) -> Vec<Manifest> {
             entries.extend(main.map(|t| (String::new(), t.to_string())));
             let version = v.get("version").and_then(|v| v.as_str()).map(String::from);
             let named = v.get("name").and_then(|n| n.as_str()).map(|n| (n.to_string(), Package { dir: d.clone(), entries, version }));
-            let wanted = ["dependencies", "devDependencies"].iter().filter_map(|k| v.get(*k)?.as_object()).flatten();
+            let wanted = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]
+                .iter()
+                .filter_map(|k| v.get(*k)?.as_object())
+                .flatten();
             Some((d.clone(), named, wanted.filter_map(|(n, r)| Some((n.clone(), r.as_str()?.to_string()))).collect()))
         })
         .collect()
@@ -505,16 +607,7 @@ fn probe(base: &Path, index: &FxHashMap<PathBuf, u32>) -> Option<u32> {
 }
 
 fn relative(from: &Path, spec: &str, index: &FxHashMap<PathBuf, u32>) -> Option<u32> {
-    let mut base = from.parent()?.to_path_buf();
-    for part in spec.split('/') {
-        match part {
-            "." | "" => {}
-            ".." => {
-                base.pop();
-            }
-            p => base.push(p),
-        }
-    }
+    let base = joined(from, spec);
     // TypeScript sources are imported by the name of their output.
     let s = base.to_string_lossy();
     for (js, ts) in
@@ -559,26 +652,71 @@ fn beside(dir: &Path) -> Option<String> {
     })
 }
 
-fn resolve_one(res: &Resolver, root: &Path, from: &Path, spec: &str, index: &FxHashMap<PathBuf, u32>, packages: &Packages) -> Dest {
-    // Relative imports resolve against the files of this snapshot, so a version
-    // from git resolves correctly even where the disk has moved on.
+/// Where an import leads. `Err`: to this file of the project, which is not there, or to nothing known.
+fn resolve_one(
+    res: &Resolver,
+    root: &Path,
+    from: &Path,
+    spec: &str,
+    index: &FxHashMap<PathBuf, u32>,
+    packages: &Packages,
+) -> Result<Dest, Option<PathBuf>> {
     if spec.starts_with('.')
         && let Some(i) = relative(from, spec, index)
     {
-        return Dest::File(i);
+        return Ok(Dest::File(i));
     }
-    if let Ok(r) = res.resolve_file(from, spec) {
+    let there = res.resolve_file(from, spec).ok();
+    if let Some(r) = &there {
         let p = r.path();
         if let Some(&i) = index.get(p) {
-            return Dest::File(i);
+            return Ok(Dest::File(i));
         }
         // A workspace package that resolves to its build output still means its source.
         if !p.starts_with(root) || p.components().any(|c| c.as_os_str() == "node_modules") {
-            return Dest::External;
+            return Ok(Dest::External);
         }
     }
     if let Some((package, sub)) = packages.find(from, spec) {
-        return package.source(sub, index).map_or(Dest::Missing, Dest::File);
+        return Ok(package.source(sub, index).map_or(Dest::External, Dest::File));
     }
-    if spec.starts_with('.') || spec.starts_with('/') || spec.starts_with('#') { Dest::Missing } else { Dest::External }
+    // A file this engine does not read.
+    if there.is_some() {
+        return Ok(Dest::External);
+    }
+    match if spec.starts_with('.') { Some(joined(from, spec)) } else { aliased(res, root, from, spec) } {
+        Some(at) => Err(Some(at)),
+        None if packages.asked(from, spec) => Ok(Dest::External),
+        None => Err(None),
+    }
+}
+
+fn joined(from: &Path, spec: &str) -> PathBuf {
+    let mut base = from.parent().unwrap_or(from).to_path_buf();
+    for part in spec.split('/') {
+        match part {
+            "." | "" => {}
+            ".." => {
+                base.pop();
+            }
+            p => base.push(p),
+        }
+    }
+    base
+}
+
+/// What `@/store` stands for, when `paths` of the `tsconfig.json` say it is in this project.
+fn aliased(res: &Resolver, root: &Path, from: &Path, spec: &str) -> Option<PathBuf> {
+    let config = res.find_tsconfig(from).ok().flatten()?;
+    let paths = config.compiler_options.paths.as_ref()?;
+    let fits = |key: &str| match key.split_once('*') {
+        // `*` alone matches the names of packages too.
+        Some(("", "")) => None,
+        Some((a, b)) => Some((a.len(), spec.strip_prefix(a)?.strip_suffix(b)?)),
+        None => (key == spec).then_some((usize::MAX, "")),
+    };
+    let (_, rest, to) = paths.iter().filter_map(|(k, to)| fits(k).map(|(n, r)| (n, r, to))).max_by_key(|m| m.0)?;
+    let at: Vec<PathBuf> = to.iter().map(|t| PathBuf::from(t.to_string_lossy().replace('*', rest))).collect();
+    let here = |p: &PathBuf| p.starts_with(root) && !p.components().any(|c| c.as_os_str() == "node_modules");
+    at.iter().all(here).then(|| at.into_iter().next())?
 }

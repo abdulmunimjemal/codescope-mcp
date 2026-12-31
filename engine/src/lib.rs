@@ -2,6 +2,7 @@
 
 pub mod answer;
 pub mod change;
+pub mod disk;
 pub mod extract;
 pub mod facts;
 pub mod git;

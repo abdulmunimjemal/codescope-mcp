@@ -2,6 +2,7 @@
 //! is, and the two are compared. A reference that pointed at something before and
 //! points at nothing now is broken. No guessing, and nothing kept on disk.
 
+use crate::disk::Disk;
 use crate::facts::*;
 use crate::git::{self, FileChange, moved};
 use crate::graph::{Graph, Node, ref_name, title};
@@ -254,12 +255,26 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
             Ok::<_, String>(c)
         });
         let mut times = Times::default();
-        let (files, skipped) = read(&root, Some(cache), &mut times);
-        (((files, skipped), times), c.join().expect("git thread"))
+        let (files, left) = read(&root, Some(cache), &mut times);
+        (((files, left), times), c.join().expect("git thread"))
     });
     let mut changes = changes?;
-    let ((mut files, skipped), times) = read_now;
+    let ((mut files, left), times) = read_now;
     crate::project::trace("changes known");
+
+    // The project's folder as it was, for what is looked up there and not in the sources.
+    let mut was: FxHashMap<std::path::PathBuf, Option<Vec<u8>>> = FxHashMap::default();
+    let says = |p: &str| p.ends_with(".json") || matches!(p.rsplit('/').next(), Some("go.mod" | "go.work"));
+    let configs: Vec<&str> = changes.iter().filter_map(|c| c.old.as_deref()).filter(|p| says(p)).collect();
+    let texts = git::show(&root, &commit, &configs)?;
+    for c in &changes {
+        was.extend(c.new.as_deref().map(|p| (root.join(p), None)));
+    }
+    for c in &changes {
+        was.extend(c.old.as_deref().map(|p| (root.join(p), Some(vec![]))));
+    }
+    was.extend(configs.iter().zip(texts).map(|(p, t)| (root.join(p), t.map(String::into_bytes))));
+    let was = Disk::with(was);
 
     let mut unread: Vec<String> = vec![];
     changes.retain(|c| {
@@ -306,8 +321,8 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     old_files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     let big = files.len() > 2000;
 
-    let one = || build(&root, files, skipped, times, cache);
-    let two = || build(&root, old_files, vec![], Times::default(), cache);
+    let one = || build(&root, files, left, times, cache, &Disk::default());
+    let two = || build(&root, old_files, Default::default(), Times::default(), cache, &was);
     // Each of them keeps every core busy on a big project; at once they only take more memory.
     let (now, old) = if big { (one(), two()) } else { rayon::join(one, two) };
     let ix = |p: &Project| -> FxHashMap<String, u32> { p.own().iter().enumerate().map(|(i, f)| (f.path.clone(), i as u32)).collect() };
@@ -716,7 +731,9 @@ enum Lost {
 /// mean something from outside, or can nobody tell?
 fn lost(g: &Graph, at: (u32, u32), word: &str) -> Lost {
     let (f, facts, r) = (at.0, g.facts(at.0), g.rf(at));
+    let nowhere = |s: &Str| g.p.files[f as usize].nowhere.contains(s);
     let sym = |s: SymIx| match &facts.syms[s as usize].src {
+        SymSrc::Import(spec, _) if nowhere(spec) => Lost::Yes,
         SymSrc::Import(spec, ImportName::Named(n)) if g.p.is_missing(f, &(spec.clone(), *n)) => Lost::Yes,
         SymSrc::Import(spec, ImportName::Sub(n, _)) if g.p.is_missing(f, &(spec.clone(), *n)) => Lost::Yes,
         SymSrc::Import(spec, ImportName::Default) if g.p.is_missing(f, &(spec.clone(), name("default"))) => Lost::Yes,
@@ -738,7 +755,7 @@ fn lost(g: &Graph, at: (u32, u32), word: &str) -> Lost {
         if may_be_undeclared(g, f, r, word) { Lost::Yes } else { Lost::No }
     };
     match r.target {
-        Target::Spec(s) => match g.p.is_missing(f, &facts.spec_refs[s as usize]) {
+        Target::Spec(s) => match nowhere(&facts.spec_refs[s as usize].0) || g.p.is_missing(f, &facts.spec_refs[s as usize]) {
             true => Lost::Yes,
             false => Lost::No,
         },
@@ -1078,7 +1095,7 @@ fn bad_imports(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> Vec<
                     && !og.p.is_missing(*o, what)
             };
             if what.1 == WHOLE
-                && matches!(file.dests.get(&what.0), Some(crate::link::Dest::Missing))
+                && (matches!(file.dests.get(&what.0), Some(crate::link::Dest::Missing)) || file.nowhere.contains(&what.0))
                 && matches!(og.p.files[*o as usize].dests.get(&what.0), Some(crate::link::Dest::File(_)))
                 || gone()
             {

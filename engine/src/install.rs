@@ -86,7 +86,7 @@ fn hooks(path: &Path, command: &str, add: bool) -> Result<String, String> {
             return Ok(());
         }
         let all = object(m, "hooks")?;
-        for (event, matcher) in [("PostToolUse", Some(EDIT_TOOLS)), ("Stop", None)] {
+        for (event, matcher) in [("SessionStart", None), ("PostToolUse", Some(EDIT_TOOLS)), ("Stop", None)] {
             if !add && !all.contains_key(event) {
                 continue;
             }

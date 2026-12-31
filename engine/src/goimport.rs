@@ -1,5 +1,6 @@
 //! Which files a Go import path means, from the `go.mod` files of the project.
 
+use crate::disk::Disk;
 use crate::link::{Dest, File};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::Path;
@@ -9,6 +10,8 @@ pub struct Modules {
     mods: Vec<(String, String)>,
     /// Folder -> a file of the package other code imports from it.
     dirs: FxHashMap<String, u32>,
+    /// Every path the `go.mod` files mention.
+    asked: Vec<String>,
     /// Folder -> a test file of that same package, for tests of package `x_test`.
     inside: FxHashMap<String, u32>,
 }
@@ -18,7 +21,7 @@ fn parent(p: &str) -> &str {
 }
 
 impl Modules {
-    pub fn new(root: &Path, files: &[File]) -> Self {
+    pub fn new(root: &Path, files: &[File], disk: &Disk) -> Self {
         let mut dirs: FxHashMap<String, u32> = FxHashMap::default();
         let mut inside: FxHashMap<String, u32> = FxHashMap::default();
         let mut above: FxHashSet<&str> = FxHashSet::default();
@@ -39,21 +42,29 @@ impl Modules {
                 d = parent(d);
             }
         }
+        let mut asked: Vec<String> = vec![];
         let mut mods: Vec<(String, String)> = above
             .iter()
             .filter_map(|d| {
-                let text = std::fs::read_to_string(root.join(d).join("go.mod")).ok()?;
+                let text = disk.text(&root.join(d).join("go.mod")).ok()?;
+                asked.extend(text.split_whitespace().filter(|w| w.contains('.') && w.contains('/')).map(str::to_string));
                 let path = text.lines().find_map(|l| l.trim().strip_prefix("module "))?;
                 Some((path.split("//").next()?.trim().trim_matches('"').to_string(), d.to_string()))
             })
             .collect();
         mods.sort_by_key(|m| (std::cmp::Reverse(m.0.len()), m.1.clone()));
-        Modules { mods, dirs, inside }
+        Modules { mods, dirs, asked, inside }
     }
 
     /// Where the `go.mod` files are.
     pub fn folders(&self) -> Vec<String> {
         self.mods.iter().map(|m| m.1.clone()).collect()
+    }
+
+    /// Is it of this project, of a module some `go.mod` asks for, or of the standard library?
+    pub fn is_known(&self, spec: &str) -> bool {
+        let of = |m: &str| spec.strip_prefix(m).is_some_and(|r| r.is_empty() || r.starts_with('/'));
+        !spec.split('/').next().unwrap_or("").contains('.') || self.mods.iter().any(|m| of(&m.0)) || self.asked.iter().any(|m| of(m))
     }
 
     pub fn resolve(&self, from: &str, spec: &str) -> Dest {

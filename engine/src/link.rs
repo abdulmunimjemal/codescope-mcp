@@ -36,6 +36,10 @@ pub struct File {
     pub dests: FxHashMap<Str, Dest>,
     /// The module that says what JSX tags take, if this file has any.
     pub jsx: Option<Str>,
+    /// Imports of files of this project that are not there, and where they would be.
+    pub lost: Vec<(Str, std::path::PathBuf)>,
+    /// Imports of a package that is not here, not installed and not asked for.
+    pub nowhere: Vec<Str>,
 }
 
 #[derive(Debug, Clone, Copy)]
