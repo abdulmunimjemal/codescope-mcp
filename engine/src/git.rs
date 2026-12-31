@@ -68,6 +68,12 @@ pub fn has_head(root: &Path) -> bool {
     line(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_some()
 }
 
+/// Files git keeps although an ignore rule matches them.
+pub fn kept(root: &Path) -> Vec<String> {
+    let all = git(root, &["ls-files", "-z", "--cached", "--ignored", "--exclude-standard"]).unwrap_or_default();
+    String::from_utf8_lossy(&all).split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect()
+}
+
 /// Every difference between `commit` and the working tree, untracked files included.
 /// Paths are relative to `root`.
 pub fn changes(root: &Path, commit: &str) -> Result<Vec<FileChange>, String> {

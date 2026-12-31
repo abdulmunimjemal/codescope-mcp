@@ -531,6 +531,12 @@ pub struct FileFacts {
     pub fixtures: Vec<(Name, DefIx)>,
     /// `(a, b)` of `from a import b` -> `a.b`, which may be a module.
     pub subs: rustc_hash::FxHashMap<(Str, Name), Str>,
+    /// What parses and is wrong all the same, with its line: a name declared twice in one place.
+    pub twice: Vec<(u32, String)>,
+    /// Go: locals and imports nothing uses, which its compiler refuses.
+    pub unused: Vec<(u32, String)>,
+    /// Go: imports no name of which is used here, going by the path: line, path, name, and whether it was given one.
+    pub idle_imports: Vec<(u32, Str, Str, bool)>,
     pub parse_errors: u32,
     /// Line of the first syntax error, and what is wrong.
     pub first_error: Option<(u32, Str)>,

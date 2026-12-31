@@ -1101,3 +1101,64 @@ fn typescript_finds_the_source_behind_an_unbuilt_package() {
     assert!(section(&t, "WRONG ARGUMENTS").contains("packages/app/src/a.ts") || t.matches("packages/app/src/a.ts").count() > 1, "{t}");
     assert!(t.contains("part"), "{t}");
 }
+
+/// Two things of one name, and names a Go function never uses.
+#[test]
+fn names_declared_twice_and_never_used() {
+    let r = Repo::with(&[
+        ("go.mod", "module x.org/m\n\ngo 1.22\n"),
+        (
+            "a.go",
+            "package m\n\nimport \"fmt\"\n\ntype T struct{}\n\nfunc (t T) Show() (n int, err error) {\n\tn, m := 1, 2\n\tm += n\n\tfmt.Println(m)\n\treturn\n}\n",
+        ),
+        ("b_windows.go", "package m\n\nfunc onlyThere() {}\n"),
+        ("b_plan9.go", "package m\n\nfunc onlyThere() {}\n"),
+        (
+            "a.ts",
+            "export function one(a: string): void;\nexport function one(a: number): void;\nexport function one(a: unknown) {}\nexport interface I { a: 1 }\nexport interface I { b: 1 }\n",
+        ),
+        (
+            "a.py",
+            "class A:\n    @property\n    def x(self):\n        return 1\n\n    @x.setter\n    def x(self, v):\n        pass\n\n    def test_a(self):\n        pass\n",
+        ),
+    ]);
+    r.edit("a.py", "        return 1", "        return 2");
+    r.edit("a.go", "1, 2", "3, 4");
+    let t = r.check();
+    assert!(t.contains("Nothing broken"), "{t}");
+    r.write("c.go", "package m\n\nimport \"os\"\n\nfunc (T) Show() {}\n\nfunc two() {\n\tx := 1\n\tx = 2\n}\n");
+    r.edit("a.ts", "export interface I { a", "export const k = 1;\nexport class k {}\nexport interface I { a");
+    r.edit("a.py", "    def test_a", "    def test_a(self):\n        assert 1\n\n    def test_a");
+    let t = r.check();
+    let twice = section(&t, "DECLARED TWICE");
+    assert!(twice.contains("c.go:5") && twice.contains("a.go:7") && twice.contains("a.ts:5") && twice.contains("a.py:13"), "{t}");
+    let unused = section(&t, "NOT USED");
+    assert!(unused.contains("c.go:3") && unused.contains("c.go:8") && !unused.contains("a.go"), "{t}");
+}
+
+/// What is no mistake of the change: files git keeps although a rule ignores them,
+/// methods of another system, defaults of modules that are not ES ones, `as const`,
+/// an example that runs on the published package.
+#[test]
+fn quiet_on_what_working_projects_do() {
+    let r = Repo::with(&[
+        ("go.mod", "module x.org/m\n\ngo 1.22\n"),
+        ("gh/a.go", "package gh\n\nfunc A() {}\n"),
+        ("t.go", "package m\n\ntype P struct{}\n\nfunc (p P) run() { p.size() }\n"),
+        ("z_all.go", "//go:build darwin || linux || windows\n\npackage m\n\nfunc (p P) size() {}\n"),
+        ("package.json", "{\"name\":\"kit\",\"version\":\"3.0.0\",\"exports\":\"./src/kit.ts\"}"),
+        ("src/kit.ts", "export const old = 1;\nexport const kept = 1;\n"),
+        ("lib/plain.js", "exports.a = 1;\n"),
+        ("examples/one/package.json", "{\"name\":\"one\",\"dependencies\":{\"kit\":\"^2.1.0\"}}"),
+        ("examples/one/a.ts", "import { old } from 'kit';\nconsole.log(old);\n"),
+    ]);
+    r.write(".gitignore", "gh\n");
+    r.commit();
+    r.write("use.go", "package m\n\nimport \"x.org/m/gh\"\n\nfunc use() { gh.A() }\n");
+    r.write("a_other.go", "//go:build wasip1 || wasip2\n\npackage m\n\nfunc (p P) size() {}\n");
+    r.write("lib/b.mjs", "import plain from './plain.js';\nimport fs from 'node:fs';\nconsole.log(plain, fs);\n");
+    r.write("src/c.ts", "export const c = ['x'] as const;\n");
+    r.edit("src/kit.ts", "export const old = 1;\n", "");
+    let t = r.check();
+    assert!(t.contains("Nothing broken"), "{t}");
+}

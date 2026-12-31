@@ -158,6 +158,8 @@ pub enum S<'s> {
         lhs: Vec<E<'s>>,
         rhs: Vec<E<'s>>,
         define: bool,
+        /// `x += y` reads `x`, which `x = y` does not.
+        op: bool,
     },
     Return(Vec<E<'s>>),
     Block(Vec<S<'s>>),
@@ -1320,7 +1322,7 @@ impl<'s> P<'s> {
                     let over = self.expr();
                     return S::Range { lhs, define, over, body: vec![] };
                 }
-                S::Assign { lhs, rhs: self.exprs(), define }
+                S::Assign { lhs, rhs: self.exprs(), define, op: t == T::OpAssign }
             }
             T::Step => {
                 self.next();
@@ -1400,7 +1402,7 @@ impl<'s> P<'s> {
         self.want(T::RBrace);
         match tag {
             Some(S::Expr(E::Assert(x, None))) => S::TypeSwitch(init, None, *x, clauses),
-            Some(S::Assign { mut lhs, mut rhs, define: true })
+            Some(S::Assign { mut lhs, mut rhs, define: true, .. })
                 if lhs.len() == 1 && rhs.len() == 1 && matches!(rhs[0], E::Assert(_, None)) =>
             {
                 let name = if let E::Name(n) = lhs.remove(0) { Some(n) } else { None };

@@ -436,6 +436,8 @@ impl Section<'_, '_> {
 }
 
 /// Everything that is certainly wrong now, most basic first.
+const UNUSED: &str = "NOT USED, WHICH GO REFUSES";
+
 fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, limit: usize) -> Vec<(&'static str, Section<'a, 'p>)> {
     let section = || Section { g, t, limit, groups: vec![] };
     let mut gone = section();
@@ -499,7 +501,13 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
         };
         lacks.add_line(format!("`{}` is required ({})", g.title(l.member), g.at(l.member)), l.at, what);
     }
+    let (mut twice, mut unused) = (section(), section());
+    for f in &c.faults {
+        if f.unused { &mut unused } else { &mut twice }.add_line(f.what.clone(), f.at, String::new());
+    }
     vec![
+        ("DECLARED TWICE", twice),
+        (UNUSED, unused),
         ("BROKEN", gone),
         ("BROKEN IMPORTS", imports),
         ("UNDECLARED NAMES", names),
@@ -906,6 +914,10 @@ pub fn urgent(c: &Check, told: Option<&std::collections::BTreeSet<String>>) -> O
         let _ = writeln!(out, "Syntax error at {}:{}  {}", e.0, e.1, e.2);
     }
     for (title, mut s) in problems(c, &g, &og, &t, 10) {
+        // An import often comes one edit before its first use.
+        if title == UNUSED && told.is_some() {
+            continue;
+        }
         if let Some(told) = told {
             let mut keys = keys_of(&s).into_iter();
             for group in &mut s.groups {
@@ -942,6 +954,11 @@ pub fn check_json(c: &Check) -> String {
         c.bad_calls.iter().map(|b| json!({"file": g.path(b.at.0), "line": b.line, "problem": "arguments", "about": def(&g, b.to)})),
     );
     problems.extend(lacks);
+    problems.extend(
+        c.faults.iter().map(
+            |f| json!({"file": g.path(f.at.0), "line": f.at.1, "problem": if f.unused { "unused" } else { "twice" }, "about": f.what}),
+        ),
+    );
     let changed: Vec<_> = c
         .changed
         .iter()

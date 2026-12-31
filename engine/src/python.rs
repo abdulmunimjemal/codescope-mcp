@@ -24,6 +24,34 @@ pub fn declarations(path: &str, text: &str) -> FileFacts {
 }
 
 /// The line of a position in the text, from 1.
+/// Two plain functions or classes of one name in one body: the first can never be used.
+fn redefined(body: &[Stmt], text: &str) -> Vec<(u32, String)> {
+    let mut out = vec![];
+    let mut last: FxHashMap<&str, usize> = FxHashMap::default();
+    for s in body {
+        let (name, plain, inner, at) = match s {
+            Stmt::FunctionDef(f) => (&f.name, f.decorator_list.is_empty(), &f.body, f.range),
+            Stmt::ClassDef(c) => (&c.name, c.decorator_list.is_empty(), &c.body, c.range),
+            _ => continue,
+        };
+        out.extend(redefined(inner, text));
+        if let Some(end) = last.remove(name.as_str())
+            && plain
+            // Something may have kept the first one: `x = wrap(x)`.
+            && !text[end..at.start().to_usize()].split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == name.as_str())
+        {
+            out.push((
+                line_at(text, name.start().to_u32()),
+                format!("`{name}` is defined twice in one place, and this one replaces the first"),
+            ));
+        }
+        if plain {
+            last.insert(name.as_str(), at.end().to_usize());
+        }
+    }
+    out
+}
+
 pub fn line_at(text: &str, pos: u32) -> u32 {
     1 + text.bytes().take(pos as usize).filter(|b| *b == b'\n').count() as u32
 }
@@ -39,6 +67,7 @@ fn read(path: &str, text: &str, outside: bool, stub: bool) -> FileFacts {
             py: true,
             exs: vec![Ex::Unknown, Ex::Prim, Ex::Str],
             tys: vec![Ty::Unknown, Ty::Prim, Ty::Str],
+            twice: if parsed.errors().is_empty() { redefined(&parsed.syntax().body, text) } else { vec![] },
             parse_errors: parsed.errors().len() as u32,
             first_error: parsed.errors().first().map(|e| (line_at(text, e.location.start().to_u32()), e.error.to_string().as_str().into())),
             ..FileFacts::default()

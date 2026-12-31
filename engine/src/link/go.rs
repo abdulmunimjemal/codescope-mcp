@@ -31,10 +31,13 @@ pub(super) fn packages(files: &[File], adds: &mut FxHashMap<Gid, Vec<Gid>>) -> P
             }
         }
     }
-    for (i, f) in files.iter().enumerate().filter(|(_, f)| f.facts.go) {
-        for (n, def) in &f.facts.parts {
-            for t in p.names.get(&(p.of[i], *n)).into_iter().flatten() {
-                adds.entry(*t).or_default().push(Gid { file: i as u32, def: *def });
+    // A method written once per system: the one this machine builds comes first.
+    for built in [true, false] {
+        for (i, f) in files.iter().enumerate().filter(|(_, f)| f.facts.go && f.facts.built == built) {
+            for (n, def) in &f.facts.parts {
+                for t in p.names.get(&(p.of[i], *n)).into_iter().flatten() {
+                    adds.entry(*t).or_default().push(Gid { file: i as u32, def: *def });
+                }
             }
         }
     }

@@ -138,7 +138,13 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
     let ret = Parser::new(allocator, text, st).with_options(opts).parse();
     let is_module = ret.module_record.as_ref().is_some_and(|m| m.has_module_syntax);
     let program = allocator_ref(allocator, ret.program);
-    let sem = SemanticBuilder::new().build(program);
+    let checked = !inner && ret.diagnostics.is_empty() && !path.ends_with(".d.ts");
+    let sem = SemanticBuilder::new().with_check_syntax_error(checked).build(program);
+    let twice = sem.diagnostics.iter().filter(|d| d.message.contains("already been declared")).map(|d| {
+        let at = d.labels.iter().map(|l| l.offset()).max().unwrap_or(0) as u32;
+        (crate::python::line_at(text, at), d.message.replacen("Identifier ", "", 1))
+    });
+    let twice: Vec<_> = twice.collect();
     let scoping = sem.semantic.scoping();
 
     let mut x = X {
@@ -151,6 +157,7 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
                 let at = d.labels.iter().map(|l| l.offset()).min().unwrap_or(0) as u32;
                 (crate::python::line_at(text, at), d.message.as_ref().into())
             }),
+            twice,
             panicked: program.is_empty() && !ret.diagnostics.is_empty(),
             syms: scoping
                 .symbol_ids()

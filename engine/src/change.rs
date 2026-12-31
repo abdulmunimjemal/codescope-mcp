@@ -87,6 +87,15 @@ pub enum Silent {
     Load(u32),
 }
 
+/// What is wrong with a changed file by itself, or with its package.
+pub struct Fault {
+    /// File and line.
+    pub at: (u32, u32),
+    pub what: String,
+    /// Declared or imported and not used. While work goes on this is no mistake.
+    pub unused: bool,
+}
+
 pub struct Check {
     /// What the working tree was compared with, in words.
     pub base: String,
@@ -105,6 +114,7 @@ pub struct Check {
     pub doubtful: Vec<((u32, u32), String)>,
     /// Names used without being declared or imported, and where the project has them.
     pub undeclared: Vec<Undeclared>,
+    pub faults: Vec<Fault>,
     pub tests: Vec<TestHit>,
     /// Test files that load changed code without a provable call into it.
     pub loading_tests: Vec<u32>,
@@ -324,6 +334,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     prune(&g, &og, &mut changed);
     crate::project::trace("compared");
     let bad_imports = bad_imports(&g, &og, &pairs, &broken);
+    let faults = faults(&g, Some(&og), &pairs);
     let (tests, loading_tests) = tests_to_run(&g, &og, &changed, &broken, &top_level);
     crate::project::trace("tests");
     let unsure = changed
@@ -365,6 +376,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         no_member,
         doubtful,
         undeclared,
+        faults,
         tests,
         loading_tests,
         unsure,
@@ -964,7 +976,8 @@ fn may_be_undeclared(g: &Graph, f: u32, r: &Ref, word: &str) -> bool {
         // `_` is often installed as the translation function.
         return !is_python(word) && word != "_" && crate::link::closed(&g.p.files, f, 0);
     }
-    !is_builtin(word)
+    // `const` of `as const` stands where a type would.
+    !is_builtin(word) && word != "const"
 }
 
 /// Everything this engine would object to if the whole project were new. In a
@@ -973,6 +986,9 @@ pub fn audit(p: &Project) -> Vec<String> {
     let g = Graph::new(p);
     let mut out = vec![];
     let ok = |f: u32, l: u32| strict(&g, f) && !g.facts(f).excused.contains(&l);
+    let all: Vec<FileChange> = p.own().iter().map(|f| FileChange { old: None, new: Some(f.path.clone()), hunks: vec![] }).collect();
+    let new: Vec<Pair> = all.iter().enumerate().map(|(i, change)| Pair { old: None, new: Some((i as u32, "")), change }).collect();
+    out.extend(faults(&g, None, &new).iter().map(|f| format!("fault     {}:{} {}", g.path(f.at.0), f.at.1, f.what)));
     for m in &p.links.misfits {
         let r = g.rf(m.at);
         if ok(m.at.0, r.line) {
@@ -1081,6 +1097,82 @@ fn bad_imports(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> Vec<
 /// Was this line written by the change?
 fn fresh(c: &FileChange, line: u32) -> bool {
     c.old.is_none() || c.hunks.iter().any(|h| h.new <= line && line < h.new + h.new_len)
+}
+
+/// `og`: the project before, when it is not all new.
+fn faults(g: &Graph, og: Option<&Graph>, pairs: &[Pair]) -> Vec<Fault> {
+    let mut out = vec![];
+    // By folder and package: each name there is, and where.
+    type Named<'a> = FxHashMap<(&'a str, &'a str, Option<&'a str>, &'a str), Vec<Gid>>;
+    fn named<'a>(g: &'a Graph, dirs: &FxHashSet<&str>) -> Named<'a> {
+        let mut all = Named::default();
+        for (f, file) in g.p.own().iter().enumerate().filter(|(_, f)| f.facts.go && f.facts.built) {
+            let dir = file.path.rsplit_once('/').map_or("", |(d, _)| d);
+            if !dirs.contains(dir) {
+                continue;
+            }
+            // Folders the go command passes over.
+            if file.path.split('/').rev().skip(1).any(|p| p.starts_with(['.', '_']) || p == "testdata") {
+                continue;
+            }
+            let top = file.facts.exports.iter().filter_map(|(_, e)| if let Export::Def(d) = e { Some((*d, None)) } else { None });
+            let methods = file.facts.defs.iter().enumerate().filter(|(_, d)| d.kind == Kind::Method && d.body.is_some());
+            let methods = methods.filter_map(|(i, d)| Some((i as u32, Some(&*file.facts.defs[d.owner? as usize].name))));
+            for (d, owner) in top.chain(methods) {
+                let name = &*file.facts.defs[d as usize].name;
+                if !matches!((owner, name), (None, "init") | (_, "_")) {
+                    all.entry((dir, &file.facts.package, owner, name)).or_default().push(Gid { file: f as u32, def: d });
+                }
+            }
+        }
+        all.retain(|_, v| v.len() > 1);
+        all
+    }
+    let dir = |f: u32| g.path(f).rsplit_once('/').map_or("", |(d, _)| d);
+    let dirs: FxHashSet<&str> = pairs.iter().filter_map(|p| p.new).filter(|(f, _)| g.facts(*f).go).map(|(f, _)| dir(f)).collect();
+    if !dirs.is_empty() {
+        let before = og.map(|g| named(g, &dirs)).unwrap_or_default();
+        for (key, at) in named(g, &dirs) {
+            if before.contains_key(&key) {
+                continue;
+            }
+            // The one the change wrote is the one to look at.
+            let wrote = |d: &Gid| pairs.iter().any(|p| p.new.is_some_and(|n| n.0 == d.file) && fresh(p.change, g.def(*d).line));
+            let new = at.iter().rposition(wrote).unwrap_or(at.len() - 1);
+            let other = at[usize::from(new == 0)];
+            let what = format!("`{}` is declared twice in this package, also in {}", g.title(at[new]), g.at(other));
+            out.push(Fault { at: (at[new].file, g.def(at[new]).line), what, unused: false });
+        }
+    }
+    for p in pairs {
+        let Some((f, _)) = p.new else { continue };
+        let (facts, was) = (g.facts(f), p.old.and_then(|o| Some(og?.facts(o.0))));
+        let ok = |l: u32| !facts.unchecked && !facts.excused.contains(&l);
+        for (l, what) in facts.twice.iter().filter(|(l, w)| ok(*l) && !was.is_some_and(|o| o.twice.iter().any(|t| t.1 == *w))) {
+            out.push(Fault { at: (f, *l), what: what.clone(), unused: false });
+        }
+        if !facts.built {
+            continue;
+        }
+        for (l, what) in facts.unused.iter().filter(|(_, w)| !was.is_some_and(|o| o.unused.iter().any(|t| t.1 == *w))) {
+            out.push(Fault { at: (f, *l), what: what.clone(), unused: true });
+        }
+        for (l, spec, name, said) in &facts.idle_imports {
+            let real = match g.p.files[f as usize].dests.get(spec) {
+                Some(crate::link::Dest::File(d)) => g.facts(*d).package.clone(),
+                // Of the standard library, whose paths end in the package's name.
+                _ if *said || !spec.split('/').next().unwrap_or("").contains('.') => name.clone(),
+                _ => continue,
+            };
+            let real = if *said { name.clone() } else { real };
+            let used = facts.refs.iter().any(|r| global(facts, r).is_some_and(|n| n == crate::facts::name(&real)));
+            if !used && !was.is_some_and(|o| o.idle_imports.iter().any(|t| t.1 == *spec)) {
+                out.push(Fault { at: (f, *l), what: format!("\"{spec}\" is imported and not used"), unused: true });
+            }
+        }
+    }
+    out.sort_by_key(|f| f.at);
+    out
 }
 
 pub type Undeclared = ((u32, u32), String, Option<Gid>);

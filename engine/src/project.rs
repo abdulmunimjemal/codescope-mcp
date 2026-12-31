@@ -64,6 +64,15 @@ impl Project {
             };
         }
         match file.dests.get(spec) {
+            // Only an ES module written here can be without a default: a CommonJS one is
+            // its own, and a declaration does not say which of the two it describes.
+            Some(Dest::File(d)) if *name == crate::facts::name("default") => {
+                let to = &self.files[*d as usize];
+                *d < self.own as u32
+                    && to.facts.is_module
+                    && ![".d.ts", ".d.mts", ".d.cts"].iter().any(|e| to.path.ends_with(e))
+                    && !crate::link::exports(&self.files, *d, *name)
+            }
             // Any module can be required whole.
             Some(Dest::File(d)) => {
                 ![crate::facts::name("module.exports"), crate::facts::WHOLE].contains(name) && !crate::link::exports(&self.files, *d, *name)
@@ -132,6 +141,10 @@ fn is_typescript(p: &Path) -> bool {
 
 fn walk(root: &Path) -> (Vec<PathBuf>, Vec<String>) {
     let (tx, rx) = std::sync::mpsc::channel();
+    let kept = std::thread::spawn({
+        let root = root.to_path_buf();
+        move || crate::git::kept(&root)
+    });
     ignore::WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
@@ -161,7 +174,21 @@ fn walk(root: &Path) -> (Vec<PathBuf>, Vec<String>) {
     for (p, big) in rx {
         if big { skipped.push(rel(root, &p)) } else { files.push(p) }
     }
+    // A rule like `gh` also matches `internal/gh`, which is part of the project all the same.
+    for path in kept.join().unwrap_or_default() {
+        let p = root.join(&path);
+        let in_noise = || Path::new(&path).ancestors().skip(1).filter_map(|a| a.file_name()).any(|n| is_noise(&n.to_string_lossy()));
+        if p.extension().and_then(|x| x.to_str()).is_some_and(|x| EXTS.contains(&x))
+            && !is_output(Path::new(&path))
+            && !in_noise()
+            && let Ok(m) = std::fs::metadata(&p)
+            && m.is_file()
+        {
+            if m.len() > MAX_BYTES { skipped.push(path) } else { files.push(p) }
+        }
+    }
     files.sort_unstable();
+    files.dedup();
     skipped.sort_unstable();
     (files, skipped)
 }
@@ -289,7 +316,7 @@ pub fn build(root: &Path, files: Vec<Parsed>, skipped: Vec<String>, mut times: T
     let mut files: Vec<File> =
         files.into_iter().map(|p| File { path: p.path, facts: p.facts, dests: FxHashMap::default(), jsx: None }).collect();
     let index: FxHashMap<PathBuf, u32> = files.iter().enumerate().map(|(i, f)| (root.join(&f.path), i as u32)).collect();
-    let packages = workspace_packages(root, &files);
+    let packages = Packages::new(root, &files);
     let res = resolver();
     let golang = files.iter().any(|f| f.facts.go).then(|| crate::goimport::Modules::new(root, &files));
     let python = files.iter().any(|f| f.facts.py).then(|| crate::pyimport::Modules::new(root, &files));
@@ -343,8 +370,50 @@ pub fn load(root: &Path, cache: Option<&Cache>) -> Project {
     build(&root, files, skipped, times, cache.unwrap_or(&Cache::default()))
 }
 
-/// Workspace packages by name, so `@scope/pkg` works before `npm install` ran.
-fn workspace_packages(root: &Path, files: &[File]) -> FxHashMap<String, Package> {
+/// Every `package.json` of the project.
+#[derive(Default)]
+struct Packages {
+    /// By name, so `@scope/pkg` works before `npm install` ran.
+    named: FxHashMap<String, Package>,
+    /// What each folder's asks for: name and version.
+    wanted: FxHashMap<PathBuf, Vec<(String, String)>>,
+}
+
+impl Packages {
+    fn new(root: &Path, files: &[File]) -> Packages {
+        let mut out = Packages::default();
+        for (dir, named, wanted) in manifests(root, files) {
+            out.named.extend(named);
+            out.wanted.insert(dir, wanted);
+        }
+        out
+    }
+
+    /// The package of this project that `spec` names in `from`, and the rest of `spec`.
+    fn find<'a>(&self, from: &Path, spec: &'a str) -> Option<(&Package, &'a str)> {
+        let rest = |n: &str| spec.strip_prefix(n).filter(|r| r.is_empty() || r.starts_with('/'));
+        let (name, package) = self.named.iter().find(|(n, _)| rest(n).is_some())?;
+        let asked = from.ancestors().filter_map(|d| self.wanted.get(d)).find_map(|w| w.iter().find(|(n, _)| n == name));
+        // An example that asks for `^2.1` of what is 3.0 here runs on the published one.
+        if let (Some((_, a)), Some(v)) = (asked, &package.version)
+            && let (Some(a), Some(v)) = (major(a), major(v))
+            && a != v
+        {
+            return None;
+        }
+        Some((package, rest(name)?.trim_start_matches('/')))
+    }
+}
+
+/// `3` of `^3.1.0`; nothing for `workspace:*`, `latest` or `>=2 <4`.
+fn major(range: &str) -> Option<u32> {
+    let r = range.trim_start_matches(['^', '~', 'v', '=']);
+    if r.contains([' ', '|']) { None } else { r.split('.').next()?.parse().ok() }
+}
+
+type Manifest = (PathBuf, Option<(String, Package)>, Vec<(String, String)>);
+
+fn manifests(root: &Path, files: &[File]) -> Vec<Manifest> {
     let mut dirs: Vec<PathBuf> =
         files.iter().flat_map(|f| Path::new(&f.path).ancestors().skip(1).map(|a| root.join(a)).collect::<Vec<_>>()).collect();
     dirs.sort_unstable();
@@ -365,7 +434,10 @@ fn workspace_packages(root: &Path, files: &[File]) -> FxHashMap<String, Package>
             }
             let main = ["source", "types", "module", "main"].iter().filter_map(|k| v.get(*k)?.as_str());
             entries.extend(main.map(|t| (String::new(), t.to_string())));
-            Some((v.get("name")?.as_str()?.to_string(), Package { dir: d.clone(), entries }))
+            let version = v.get("version").and_then(|v| v.as_str()).map(String::from);
+            let named = v.get("name").and_then(|n| n.as_str()).map(|n| (n.to_string(), Package { dir: d.clone(), entries, version }));
+            let wanted = ["dependencies", "devDependencies"].iter().filter_map(|k| v.get(*k)?.as_object()).flatten();
+            Some((d.clone(), named, wanted.filter_map(|(n, r)| Some((n.clone(), r.as_str()?.to_string()))).collect()))
         })
         .collect()
 }
@@ -374,6 +446,7 @@ fn workspace_packages(root: &Path, files: &[File]) -> FxHashMap<String, Package>
 struct Package {
     dir: PathBuf,
     entries: Vec<(String, String)>,
+    version: Option<String>,
 }
 
 fn targets(v: &serde_json::Value, out: &mut dyn FnMut(&str)) {
@@ -486,14 +559,7 @@ fn beside(dir: &Path) -> Option<String> {
     })
 }
 
-fn resolve_one(
-    res: &Resolver,
-    root: &Path,
-    from: &Path,
-    spec: &str,
-    index: &FxHashMap<PathBuf, u32>,
-    packages: &FxHashMap<String, Package>,
-) -> Dest {
+fn resolve_one(res: &Resolver, root: &Path, from: &Path, spec: &str, index: &FxHashMap<PathBuf, u32>, packages: &Packages) -> Dest {
     // Relative imports resolve against the files of this snapshot, so a version
     // from git resolves correctly even where the disk has moved on.
     if spec.starts_with('.')
@@ -511,10 +577,7 @@ fn resolve_one(
             return Dest::External;
         }
     }
-    if let Some((name, package)) =
-        packages.iter().find(|(n, _)| spec.strip_prefix(n.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('/')))
-    {
-        let sub = spec[name.len()..].trim_start_matches('/');
+    if let Some((package, sub)) = packages.find(from, spec) {
         return package.source(sub, index).map_or(Dest::Missing, Dest::File);
     }
     if spec.starts_with('.') || spec.starts_with('/') || spec.starts_with('#') { Dest::Missing } else { Dest::External }

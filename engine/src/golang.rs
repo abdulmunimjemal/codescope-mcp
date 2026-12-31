@@ -27,6 +27,11 @@ struct G<'s> {
     makes: bool,
     /// Functions being read, innermost last.
     fns: Vec<FnIx>,
+    /// Names something here reads.
+    used: std::cell::RefCell<rustc_hash::FxHashSet<SymIx>>,
+    /// Variables of functions: Go wants each of them read.
+    locals: Vec<(SymIx, u32)>,
+    imports: Vec<(SymIx, u32, Str, bool)>,
 }
 
 pub fn extract(path: &str, text: &str) -> FileFacts {
@@ -142,6 +147,9 @@ fn lower(is_test: bool, text: &str, mut file: goparse::File) -> FileFacts {
         none: 0,
         makes: false,
         fns: vec![],
+        used: Default::default(),
+        locals: vec![],
+        imports: vec![],
     };
     g.none = g.ex(Ex::Prim);
     g.f.quiet = std::mem::take(&mut file.comments);
@@ -153,6 +161,9 @@ fn lower(is_test: bool, text: &str, mut file: goparse::File) -> FileFacts {
         g.decl(d);
     }
     g.f.refs.sort_by_key(|r| r.pos);
+    if g.f.parse_errors == 0 {
+        g.unused();
+    }
     g.f
 }
 
@@ -279,7 +290,43 @@ impl<'s> G<'s> {
     }
 
     fn find(&self, n: &str) -> Option<SymIx> {
-        self.scopes.iter().rev().find_map(|s| s.get(n)).copied()
+        let s = self.scopes.iter().rev().find_map(|s| s.get(n)).copied();
+        self.used.borrow_mut().extend(s);
+        s
+    }
+
+    fn unused(&mut self) {
+        let used = self.used.take();
+        for (s, pos) in std::mem::take(&mut self.locals) {
+            if !used.contains(&s) {
+                let name = &self.f.syms[s as usize].name;
+                self.f.unused.push((self.line(pos), format!("`{name}` is declared and not used")));
+            }
+        }
+        for (s, pos, spec, named) in std::mem::take(&mut self.imports) {
+            if !used.contains(&s) {
+                self.f.idle_imports.push((self.line(pos), spec, self.f.syms[s as usize].name.clone(), named));
+            }
+        }
+    }
+
+    /// A variable of a function.
+    fn local(&mut self, n: &Id<'s>, src: SymSrc) {
+        let s = self.bind(n, src);
+        if n.s != "_" {
+            self.locals.push((s, n.pos));
+        }
+    }
+
+    /// `x = ..` does not read `x`.
+    fn assigned(&mut self, e: &E<'s>) -> ExId {
+        let E::Name(n) = plain(e) else { return self.e(e) };
+        let had = self.scopes.iter().rev().find_map(|s| s.get(n.s)).copied().filter(|s| !self.used.borrow().contains(s));
+        let x = self.e(e);
+        if let Some(s) = had {
+            self.used.borrow_mut().remove(&s);
+        }
+        x
     }
 
     fn bind(&mut self, n: &Id<'s>, src: SymSrc) -> SymIx {
@@ -348,6 +395,14 @@ impl<'s> G<'s> {
 
     /// Makes everything at the top of the file known, whatever the order.
     fn declare(&mut self, decls: &[Decl<'s>]) {
+        let mut guessed: FxHashMap<&str, u32> = FxHashMap::default();
+        for d in decls {
+            if let Decl::Import(v) = d {
+                for (name, path, _) in v {
+                    *guessed.entry(name.as_ref().map_or(package_name(path), |n| n.s)).or_default() += 1;
+                }
+            }
+        }
         for d in decls {
             match d {
                 Decl::Import(v) => {
@@ -362,11 +417,19 @@ impl<'s> G<'s> {
                         match name {
                             Some(n) if n.s == "." => self.f.stars.push(spec),
                             Some(n) => {
-                                self.bind(n, SymSrc::Import(spec, ImportName::Namespace));
+                                let s = self.bind(n, SymSrc::Import(spec.clone(), ImportName::Namespace));
+                                if n.s != "_" {
+                                    self.imports.push((s, *pos, spec, true));
+                                }
                             }
                             None => {
                                 let n = Id { pos: *pos, s: package_name(path) };
-                                self.bind(&n, SymSrc::Import(spec, ImportName::Namespace));
+                                let src = SymSrc::Import(spec.clone(), ImportName::Namespace);
+                                // `apis/abac` and `apis/abac/v0`: the linker knows what each is called.
+                                let s = if guessed[n.s] > 1 { self.sym(n.s, src) } else { self.bind(&n, src) };
+                                if *path != "C" {
+                                    self.imports.push((s, *pos, spec, false));
+                                }
                             }
                         }
                     }
@@ -713,7 +776,8 @@ impl<'s> G<'s> {
         if let Some(b) = b {
             self.f.funcs[fx as usize].has_body = true;
             self.fns.push(fx);
-            self.scoped(|g| g.stmts(b));
+            // Its parameters and results share the scope of its body.
+            self.stmts(b);
             self.fns.pop();
         }
     }
@@ -1138,11 +1202,9 @@ impl<'s> G<'s> {
         for (e, v) in lhs.iter().zip(values) {
             match e {
                 E::Name(n) if self.scopes.last().is_some_and(|s| s.contains_key(n.s)) => {
-                    self.e(e);
+                    self.assigned(e);
                 }
-                E::Name(n) => {
-                    self.bind(n, SymSrc::Init(*v));
-                }
+                E::Name(n) => self.local(n, SymSrc::Init(*v)),
                 _ => {}
             }
         }
@@ -1171,10 +1233,10 @@ impl<'s> G<'s> {
                     }
                 }
             }
-            S::Assign { lhs, rhs, define } => {
+            S::Assign { lhs, rhs, define, op } => {
                 let xs = self.es(rhs);
                 if !*define {
-                    let to = self.es(lhs);
+                    let to: Vec<ExId> = lhs.iter().map(|e| if *op { self.e(e) } else { self.assigned(e) }).collect();
                     if lhs.len() == rhs.len() {
                         for ((e, x), to) in rhs.iter().zip(xs).zip(to) {
                             self.give(e, x, Ctx::To(to));
@@ -1206,6 +1268,7 @@ impl<'s> G<'s> {
             S::TypeSwitch(init, name, x, clauses) => self.scoped(|g| {
                 g.opt(init);
                 let x = g.e(x);
+                let mut bound = vec![];
                 for (on, b) in clauses {
                     let mut ts: Vec<TyId> = vec![];
                     for on in on.iter().filter(|t| !matches!(t, E::Name(n) if n.s == "nil")) {
@@ -1217,10 +1280,18 @@ impl<'s> G<'s> {
                     g.scoped(|g| {
                         if let Some(n) = name {
                             let src = if let ([t], 1) = (&ts[..], on.len()) { SymSrc::Typed(*t) } else { SymSrc::Init(x) };
-                            g.bind(n, src);
+                            bound.push(g.bind(n, src));
                         }
                         g.stmts(b);
                     });
+                }
+                // One name, whichever clause reads it.
+                let read = bound.iter().any(|s| g.used.borrow().contains(s));
+                if let (Some(n), false) = (name, read)
+                    && n.s != "_"
+                {
+                    let s = g.sym(n.s, SymSrc::None);
+                    g.locals.push((s, n.pos));
                 }
             }),
             S::Select(clauses) => {
@@ -1283,7 +1354,11 @@ impl<'s> G<'s> {
                     None if xs.len() == 1 && s.names.len() > 1 => SymSrc::Init(self.part(&s.values[0], xs[0], i)),
                     None => SymSrc::Init(xs.get(i).copied().unwrap_or(self.none)),
                 };
-                self.bind(n, src);
+                if is_const {
+                    self.bind(n, src);
+                } else {
+                    self.local(n, src);
+                }
             }
         }
     }
