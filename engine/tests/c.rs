@@ -494,6 +494,21 @@ fn cpp_part_of_a_library() {
     assert!(r.check().contains("a.cc:6"), "{}", r.check());
 }
 
+/// A header that is not here could declare it, so it is no more than worth a look.
+#[test]
+fn names_that_may_be_of_a_header_that_is_not_here() {
+    let r = Repo::with(&[
+        ("a.h", "#include <openssl/ssl.h>\nint my_one(int a);\n"),
+        ("a.c", "#include \"a.h\"\nint my_one(int a) { return a; }\nint go(void *s) { SSL_new(s); return my_one(1); }\n"),
+    ]);
+    r.edit("a.c", "return my_one(1)", "return my_two(1)");
+    let out = r.check();
+    assert!(out.contains("Nothing is broken for certain") && out.contains("nothing here declares `my_two`"), "{out}");
+    r.undo();
+    r.edit("a.c", "SSL_new(s);", "SSL_new(s); SSL_free(s);");
+    quiet(&r.check());
+}
+
 /// Renames that only show once spaces, class macros and templates are followed.
 #[test]
 fn cpp_renames_far_from_their_uses() {

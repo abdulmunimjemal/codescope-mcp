@@ -733,6 +733,7 @@ fn doubts(c: &Check, g: &Graph, og: &Graph, t: &Texts, told: &Lines) -> String {
             g.path(u.0),
             t.line(u.0, line, 80),
             match g.facts(u.0).php.is_some() {
+                _ if g.facts(u.0).c.is_some() => "it may be of a header that is not here",
                 true if crate::php::is_global(g.facts(u.0), u.1) => "it may be of a package, or a version of one, that is not installed",
                 true => "what it is asked of is not certain",
                 false => "the class also sets attributes while it runs",

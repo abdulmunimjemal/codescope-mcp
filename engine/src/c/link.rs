@@ -442,6 +442,7 @@ pub fn link(files: &[File], own: usize, out: &mut Links) {
         out.absent.extend(p.absent);
         out.undeclared.extend(p.undeclared);
         out.apart.extend(p.apart);
+        out.doubtful.extend(p.doubtful);
         out.loose.extend(p.loose);
         out.inherited.extend(p.inherited);
         out.misfits.extend(p.misfits);
@@ -742,6 +743,9 @@ impl<'w, 'g> Eval<'w, 'g> {
                         out.loose.push(f);
                     }
                     Claim::Likely => {
+                        if self.is_odd(n, word, &place, r) {
+                            out.doubtful.push((f, i));
+                        }
                         out.inherited.push((f, i));
                         out.loose.push(f);
                     }
@@ -2628,6 +2632,25 @@ impl<'w, 'g> Eval<'w, 'g> {
                         v.whole
                             && (nowhere && (v.miss.is_empty() || v.is_firm(self.f) || v.is_clear(self.f)) || !v.doubt && v.is_firm(self.f))
                     }))
+    }
+
+    /// Nothing here says this name, and only a header that is not here could. Worth a look where it is new.
+    fn is_odd(&mut self, n: Name, word: &str, at: &Place, r: &Ref) -> bool {
+        // `uv_foo` in a project of `uv_` names. Else one that has no like in this file, and is in every build.
+        let ours = word.find('_').is_some_and(|k| k > 1 && word.is_ascii() && self.w.starts(&word[..=k]) > 9);
+        word.len() > 2
+            && !matches!(at.r, R::Ty(..))
+            && (ours || at.cond == 0 && !self.has_kin(n, word))
+            && (!self.near.miss.is_empty() || self.wide.as_ref().is_some_and(|w| !w.miss.is_empty()))
+            && !self.elsewhere
+            && !self.near.tests
+            && !(self.wide.as_ref().is_some_and(|w| w.tests) && self.w.files[self.f as usize].path.contains("test"))
+            && self.is_nowhere(n)
+            && !self.w.in_macros().contains_key(&n)
+            && !(self.cpp && super::libc::is_std(n))
+            && !self.is_given(at)
+            && !self.is_handed(n, r.from)
+            && !self.is_made_up(n, word)
     }
 
     /// No file of the project has it, whichever of them is included.
