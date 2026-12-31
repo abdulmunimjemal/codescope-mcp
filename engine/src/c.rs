@@ -215,6 +215,8 @@ pub struct Macro {
     pub odd: bool,
     /// `a, b`: several arguments, where it is one.
     pub several: bool,
+    /// `namespace a {`
+    pub opens: bool,
     pub empty: bool,
 }
 
@@ -272,6 +274,8 @@ pub enum Around {
     Rec(Ix),
     /// The body of a function said to be in this type.
     Out(Ix),
+    /// `TEST(Foo, bar) {`: in class `Foo`, if there is one.
+    Made(Ix),
 }
 
 #[derive(Debug, Clone)]
@@ -308,6 +312,8 @@ pub struct C {
     pub includes: Vec<Include>,
     /// Those declared for all of the file, in no order.
     pub top: Vec<Ix>,
+    /// `inline namespace b` in `a`: the keys of `a::b` and `a`.
+    pub inlines: Vec<(u64, u64)>,
     /// Calls that stand where a declaration would: the macro, and the words it is given.
     pub makers: Vec<(Name, Vec<Str>)>,
     /// Functions given where a type is wanted: the value, the type, the line.

@@ -72,7 +72,7 @@ fn slashed(p: &Path) -> String {
 }
 
 /// Folders and words a build file speaks of.
-fn read_build(at: &Path, text: &str, dirs: &mut Vec<PathBuf>, words: &mut FxHashSet<Name>) {
+fn read_build(at: &Path, text: &str, dirs: &mut Vec<(PathBuf, PathBuf)>, words: &mut FxHashSet<Name>) {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     words.extend(text.split(|c| !word(c)).filter(|w| w.len() > 1 && !w.starts_with(|c: char| c.is_ascii_digit())).map(name));
     let mut add = |d: &str| {
@@ -90,7 +90,7 @@ fn read_build(at: &Path, text: &str, dirs: &mut Vec<PathBuf>, words: &mut FxHash
         if d.contains(['$', '<', '*']) || d.len() > 200 {
             return;
         }
-        let p = plain(&at.join(d));
+        let p = (plain(at), plain(&at.join(d)));
         if !dirs.contains(&p) && dirs.len() < 400 {
             dirs.push(p);
         }
@@ -115,7 +115,8 @@ struct Includes<'d> {
     at: FxHashMap<PathBuf, u32>,
     /// File name -> those called that.
     named: FxHashMap<String, Vec<u32>>,
-    dirs: Vec<PathBuf>,
+    /// The folder of a build file, and one it says to look in.
+    dirs: Vec<(PathBuf, PathBuf)>,
     there: FxHashMap<PathBuf, bool>,
 }
 
@@ -143,7 +144,10 @@ impl Includes<'_> {
         if quoted {
             places.push(plain(&dir.join(path)));
         }
-        places.extend(self.dirs.iter().map(|d| plain(&d.join(path))));
+        // What the build files around it say comes first, the nearest before others.
+        let mut near: Vec<_> = self.dirs.iter().filter(|d| dir.starts_with(&d.0)).collect();
+        near.sort_by_key(|d| std::cmp::Reverse(d.0.components().count()));
+        places.extend(near.iter().map(|d| plain(&d.1.join(path))));
         places.extend(["include", "src", ""].iter().map(|d| plain(&self.root.join(d).join(path))));
         places.push(plain(&dir.join(path)));
         // The folders above it, and `include` in them.
@@ -151,6 +155,7 @@ impl Includes<'_> {
             places.push(plain(&up.join(path)));
             places.push(plain(&up.join("include").join(path)));
         }
+        places.extend(self.dirs.iter().map(|d| plain(&d.1.join(path))));
         if let Some(i) = places.iter().find_map(|p| self.at.get(p)) {
             return Ok((*i, false));
         }

@@ -302,6 +302,10 @@ impl<'s> Lexer<'s> {
             b'.' if self.at(1).is_ascii_digit() => self.number(),
             b'"' => {
                 self.quoted(b'"');
+                // `"text"_s`
+                if self.cpp && matches!(self.at(0), b'a'..=b'z' | b'_') {
+                    self.word();
+                }
                 k::STR
             }
             b'\'' => {

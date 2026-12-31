@@ -89,6 +89,9 @@ struct World<'g> {
     asked: FxHashSet<Name>,
     spaces: std::sync::OnceLock<FxHashSet<u64>>,
     called: std::sync::OnceLock<FxHashSet<Name>>,
+    inlines: FxHashMap<u64, u64>,
+    /// A macro opens some namespace: what is in it does not seem to be.
+    hazy: bool,
     /// What each file sees.
     views: Vec<std::sync::OnceLock<Arc<View>>>,
 }
@@ -116,6 +119,8 @@ impl<'g> World<'g> {
             asked: files.iter().filter_map(c).flat_map(|c| &c.refs).filter_map(|p| if let R::Cond(n) = p.r { Some(n) } else { None }).collect(),
             spaces: std::sync::OnceLock::new(),
             called: std::sync::OnceLock::new(),
+            hazy: files.iter().filter_map(c).any(|c| c.cpp && c.macros.iter().any(|m| m.opens)),
+            inlines: files.iter().filter_map(c).flat_map(|c| c.inlines.iter().copied()).collect(),
             views: (0..files.len()).map(|_| std::sync::OnceLock::new()).collect(),
         };
         for (i, f) in files.iter().enumerate() {
@@ -478,6 +483,8 @@ impl<'w, 'g> Eval<'w, 'g> {
                 R::Call(call) if found.hits.is_empty() && self.cpp => {
                     // `std::make_unique<Foo>(1)`
                     if let E::Path(t) = me.exs[me.calls[call as usize].callee as usize]
+                        && let T::Path { segs, .. } = &me.tys[t as usize]
+                        && ["make_unique", "make_shared"].iter().any(|w| name(w) == segs[segs.len() - 1])
                         && let V::Std(_, a) = self.made_by_std(f, t, call)
                         && let [v] = &a[..]
                     {
@@ -504,7 +511,9 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
             if any || !found.hits.is_empty() {
                 let alone = matches!(place.r, R::Ex(_) | R::Call(_) | R::Ty(_, 1)) && !place.soft && !self.is_member(place.r);
-                if alone && !self.cpp && self.wide.is_some() && !found.hits.iter().any(|h| self.near.has(h.0)) && !super::libc::may_have(word) && self.is_missed(&found.hits) {
+                // `friend class Foo;` is a word on `Foo` in itself.
+                let first = self.cpp && matches!(place.r, R::Ty(t, _) if matches!(me.tys[t as usize], T::Path { tag: true, .. }));
+                if alone && !first && !(self.cpp && super::libc::is_std(n)) && self.wide.is_some() && !found.hits.iter().any(|h| self.near.has(h.0)) && !super::libc::may_have(word) && self.is_missed(&found.hits) {
                     out.undeclared.push((f, i));
                 }
                 continue;
@@ -513,7 +522,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 // `#define Freq fc.freq`
                 let to: Vec<Gid> = self.look(0, n).iter().filter_map(|h| self.w.gid(*h)).filter(|g| g.file < own).collect();
                 out.edges.extend(to.into_iter().map(|to| Edge { file: f, rf: i, to }));
-            } else if found.absent && (!place.soft || place.cond != 0) && !found.weak && self.steps < MAX_STEPS && !super::libc::may_have(word) && !self.is_doubtful() {
+            } else if found.absent && (!place.soft || place.cond != 0) && !found.weak && self.steps < MAX_STEPS && !super::libc::may_have(word) && !self.is_doubtful() && !(self.cpp && !self.is_of_value(place.r) && self.is_made_up(n, word)) {
                 out.absent.push((f, i));
             } else if found.absent {
                 out.inherited.push((f, i));
@@ -779,6 +788,17 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
     }
 
+    /// `a.b`, `a->b`
+    fn is_of_value(&self, r: R) -> bool {
+        let c = self.w.c(self.f);
+        let e = match r {
+            R::Ex(e) => e,
+            R::Call(x) => c.calls[x as usize].callee,
+            _ => return self.is_member(r),
+        };
+        !matches!(c.exs[e as usize], E::Path(_)) && self.is_member(r)
+    }
+
     fn is_member(&self, r: R) -> bool {
         let c = self.w.c(self.f);
         let e = match r {
@@ -840,6 +860,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             let v = match x.around {
                 Around::Rec(r) => Some(V::Rec((f, r), [].into())),
                 Around::Out(t) => Some(self.ty(f, t)),
+                Around::Made(t) if !self.part(f, t, 1).hits.is_empty() => Some(self.ty(f, t)),
                 _ => None,
             };
             if v.is_some_and(|v| !self.is_known(&v)) {
@@ -882,7 +903,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         let mut hits: Vec<Id> = all.iter().filter(|d| self.near.has(d.0)).copied().collect();
         if let (true, Some(w)) = (hits.is_empty(), &self.wide) {
             // What a source file keeps to itself is not for others.
-            hits = all.iter().filter(|d| w.has(d.0) && !(self.w.decl(**d).is_static && is_source(&self.w.files[d.0 as usize].path))).copied().collect();
+            hits = all.iter().filter(|d| w.has(d.0) && !(self.w.decl(**d).is_static && is_source(&self.w.files[d.0 as usize].path) && self.w.by[d.0 as usize].is_empty())).copied().collect();
         }
         // `struct foo` says nothing of a type `foo`, which may be there where this is included.
         if let (false, false, Some(w)) = (self.cpp, hits.is_empty(), &self.wide)
@@ -932,7 +953,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                     let own = &self.w.rec((f, r)).name;
                     if *own == n && n != 0 { self.w.rec((f, r)).decl.map(|d| (f, d)).into_iter().collect() } else { self.member(&v, n).hits }
                 }
-                Around::Out(t) => match self.space(f, t) {
+                Around::Out(t) | Around::Made(t) => match self.space(f, t) {
                     Some(k) => self.look_through(k, n, &mut vec![]),
                     None => {
                         let v = self.ty(f, t);
@@ -982,6 +1003,18 @@ impl<'w, 'g> Eval<'w, 'g> {
         self.w.spaces().contains(&k)
     }
 
+    /// The key of `n` in space `up`. An inline one is the same as that around it.
+    fn inner(&self, up: u64, n: Name) -> u64 {
+        let k = step(up, n);
+        self.w.inlines.get(&k).copied().unwrap_or(k)
+    }
+
+    /// Does this space take in no other that is not known?
+    fn is_closed(&mut self, k: u64) -> bool {
+        let w = self.w;
+        w.usings.get(&k).into_iter().flatten().all(|(f, t)| self.space(*f, *t).is_some_and(|k| !self.is_std(k)))
+    }
+
     /// `std`, or something in it: ours adds to it, and no more.
     fn is_std(&self, k: u64) -> bool {
         let std = step(0, STD);
@@ -1018,7 +1051,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 if self.near.has(*g)
                     && let T::Path { segs: s, .. } = &self.w.c(*g).tys[*t as usize]
                 {
-                    let k = s.iter().fold(0, |k, n| step(k, *n));
+                    let k = s.iter().fold(0, |k, n| self.inner(k, *n));
                     if self.is_space(k) {
                         ups.push(k);
                     }
@@ -1026,7 +1059,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
         }
         for up in ups {
-            let first = step(up, segs[0]);
+            let first = self.inner(up, segs[0]);
             let mut k = if self.is_space(first) {
                 first
             } else {
@@ -1043,7 +1076,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             };
             let mut ok = true;
             for s in &segs[1..] {
-                k = step(k, *s);
+                k = self.inner(k, *s);
                 ok &= self.is_space(k);
             }
             if ok {
@@ -1063,9 +1096,33 @@ impl<'w, 'g> Eval<'w, 'g> {
             return Found { unknown: true, ..Found::default() };
         };
         self.depth += 1;
-        let found = self.part_of(f, &segs[..n], *scope, *tag, *global);
+        let mut found = self.part_of(f, &segs[..n], *scope, *tag, *global);
         self.depth -= 1;
+        if n < segs.len() && found.hits.iter().any(|h| !self.has_parts(*h)) {
+            // `node::foo &node`: a variable is not what is meant there.
+            found.hits.retain(|h| self.has_parts(*h));
+            found.unknown |= found.hits.is_empty();
+        }
         found
+    }
+
+    /// `a::b::c` where a macro opens `a`, so that `b` seems to be in no space.
+    fn outside_of(&mut self, segs: &[Name]) -> Vec<Id> {
+        let (last, up) = segs.split_last().expect("several");
+        for i in 1..=up.len() {
+            let k = up[i..].iter().fold(0, |k, n| self.inner(k, *n));
+            if k == 0 || self.is_space(k) {
+                let hits = self.look_through(k, *last, &mut vec![]);
+                if !hits.is_empty() {
+                    return hits;
+                }
+            }
+        }
+        vec![]
+    }
+
+    fn has_parts(&self, h: Id) -> bool {
+        matches!(self.w.decl(h).sort, Sort::Tag | Sort::Type | Sort::Alias | Sort::TParam | Sort::Macro)
     }
 
     fn part_of(&mut self, f: u32, segs: &[Name], scope: Ix, tag: bool, global: bool) -> Found {
@@ -1094,12 +1151,23 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
         let (last, up) = segs.split_last().expect("several");
         if let Some(k) = self.space_at(f, up, scope, global) {
-            let hits = self.look_through(k, *last, &mut vec![]);
+            let mut hits = self.look_through(k, *last, &mut vec![]);
+            if hits.is_empty() && self.w.hazy {
+                hits = self.outside_of(segs);
+                return Found { unknown: hits.is_empty(), hits, ..Found::default() };
+            }
             // A space of ours that has no such thing, unless there is one inside it.
-            let absent = hits.is_empty() && !self.is_space(step(k, *last)) && self.near.whole && !self.is_std(k);
+            let absent = hits.is_empty() && !self.is_space(self.inner(k, *last)) && self.near.whole && !self.is_std(k) && self.is_closed(k);
             return Found { unknown: hits.is_empty() && !absent, hits, absent, weak: false };
         }
-        let on = self.part_of(f, up, scope, false, global);
+        let mut on = self.part_of(f, up, scope, false, global);
+        on.hits.retain(|h| self.has_parts(*h));
+        if self.w.hazy && self.cpp && on.hits.is_empty() {
+            let hits = self.outside_of(segs);
+            if !hits.is_empty() {
+                return Found { hits, ..Found::default() };
+            }
+        }
         if on.hits.is_empty() {
             return unknown();
         }
@@ -1146,7 +1214,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 let found = self.part_of(f, segs, *scope, *tag, *global);
                 if found.hits.is_empty() {
                     let n = segs[segs.len() - 1];
-                    return match self.cpp && super::libc::is_std(n) {
+                    return match self.cpp && super::libc::is_std(segs[0]) {
                         true => V::Std(n, args.into()),
                         false => V::Out,
                     };
@@ -1173,7 +1241,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                     // Not where some are only there in some builds.
                     let steady = x.fields.iter().take(n.saturating_add(1)).all(|d| !self.w.c(r.0).decls[*d as usize].cond);
                     match x.fields.get(n) {
-                        Some(d) if steady && !x.open && x.bases.is_empty() && !x.enumeration => self.ty(r.0, self.w.c(r.0).decls[*d as usize].ty),
+                        Some(d) if steady && !x.open && self.makers(r).is_empty() && x.bases.is_empty() && !x.enumeration => self.ty(r.0, self.w.c(r.0).decls[*d as usize].ty),
                         _ => V::Unknown,
                     }
                 }
@@ -1251,7 +1319,18 @@ impl<'w, 'g> Eval<'w, 'g> {
             0 => {
                 // `struct foo;` and no more is seen from here.
                 let bare = hits.iter().find_map(|h| Some((h.0, self.w.decl(*h).rec.filter(|_| self.w.decl(*h).sort == Sort::Tag)?)));
-                bare.filter(|_| !self.cpp).map_or(V::Out, |r| V::Rec(r, args))
+                // It may be written out in a source, before that includes this.
+                if let (Some(r), Some(w)) = (bare, &self.wide) {
+                    let n = self.w.rec(r).name;
+                    let all = self.w.tags.get(&n).into_iter().flatten().filter(|t| w.has(t.0));
+                    let all: Vec<V> = all.filter_map(|t| Some(V::Rec((t.0, self.w.decl(*t).rec?), args.clone()))).collect();
+                    match all.len() {
+                        0 => {}
+                        1 => return all.into_iter().next().expect("one"),
+                        _ => return V::Any(all.into()),
+                    }
+                }
+                bare.map_or(V::Out, |r| V::Rec(r, args))
             }
             1 => all.pop().expect("one"),
             _ => V::Any(all.into()),
@@ -1317,7 +1396,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 let me = self.w.c(r.0);
                 let mut out = Found::default();
                 // C: `struct foo` with all of it said nowhere has no members to ask for.
-                let bare = !x.body && !self.cpp && self.is_whole() && !self.is_doubtful() && !me.strange;
+                let bare = !x.body && !x.open && self.is_whole() && !self.is_doubtful() && !me.strange;
                 let mut unknown = x.open || !x.body && !bare;
                 for d in &x.fields {
                     let y = &me.decls[*d as usize];
@@ -1348,7 +1427,11 @@ impl<'w, 'g> Eval<'w, 'g> {
                 if out.hits.is_empty() {
                     for b in &x.bases {
                         let v = self.ty(r.0, *b);
-                        let up = self.member(&v, n);
+                        let up = match &v {
+                            // The name of a base is known in what is based on it.
+                            V::Rec(b, _) if self.w.rec(*b).name == n && n != 0 => Found { hits: self.w.rec(*b).decl.map(|d| (b.0, d)).into_iter().collect(), ..Found::default() },
+                            _ => self.member(&v, n),
+                        };
                         unknown |= !up.absent && up.hits.is_empty();
                         out.weak |= up.weak;
                         out.hits.extend(up.hits);
@@ -1598,7 +1681,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             let x = &self.w.c(f).scopes[i as usize];
             match x.around {
                 Around::Rec(r) => return Some(V::Rec((f, r), [].into())),
-                Around::Out(t) if self.space(f, t).is_none() => return Some(self.ty(f, t)),
+                Around::Out(t) | Around::Made(t) if self.space(f, t).is_none() => return Some(self.ty(f, t)),
                 _ => at = x.up,
             }
         }
@@ -1819,33 +1902,10 @@ impl<'w, 'g> Eval<'w, 'g> {
         // In a branch of an `#if`, only what is nowhere at all.
         let apart_from = |v: &View| me.about.get(at.cond as usize).is_some_and(|a| !a.is_empty() && !a.iter().any(|w| v.odd.contains(w)));
         let soft = at.soft && !(at.cond != 0 && !self.w.names.contains_key(&(0, n)) && apart_from(&self.near) && self.wide.as_ref().is_none_or(apart_from));
-        if apart || self.elsewhere || soft || me.strange || !self.is_seen() || self.is_given(at) {
+        if apart || self.elsewhere || soft || me.strange || !self.is_seen(n) || self.is_given(at) {
             return Claim::Likely;
         }
-        let files: Vec<u32> = self.near.list.iter().chain(self.wide.iter().flat_map(|w| &w.list)).copied().collect();
-        let mut glues: Vec<&(Str, Str)> = vec![];
-        for f in files.iter().copied() {
-            let c = self.w.c(f);
-            let made = c.makers.iter().any(|(by, words)| {
-                let known = self.look(0, *by).iter().any(|h| self.w.decl(*h).mac.is_some());
-                let ends = |w: &str| w.len() > 2 && (word.starts_with(w) || word.ends_with(w));
-                words.iter().any(|w| if known { **w == *word || ends(w) } else { w.len() > 1 && word.contains(&**w) })
-            }) || c.macros.iter().any(|m| m.makes.contains(&n));
-            glues.extend(c.macros.iter().flat_map(|m| &m.glues).filter(|(a, b)| {
-                (!a.is_empty() || !b.is_empty()) && word.len() > a.len() + b.len() && word.starts_with(&**a) && word.ends_with(&**b)
-            }));
-            // `#define foo our_foo` before `int foo(void);`
-            let renamed = c.macros.iter().any(|m| {
-                m.params.is_none() && matches!(c.exs.get(m.value as usize), Some(E::Name(v, _)) if *v == n) && self.look(0, m.name).iter().any(|h| self.w.decl(*h).mac.is_none())
-            });
-            if made || renamed {
-                return Claim::Likely;
-            }
-        }
-        // `OP_##x` makes `OP_ADD` where `ADD` is a word somewhere.
-        let middle = |(a, b): &&(Str, Str)| name(&word[a.len()..word.len() - b.len()]);
-        let said = |f: &u32, n: Name| self.w.c(*f).words.contains_key(&n) || self.w.c(*f).makers.iter().any(|m| m.1.iter().any(|w| name(w) == n));
-        if glues.iter().any(|g| files.iter().any(|f| said(f, middle(g)))) {
+        if self.is_made_up(n, word) {
             return Claim::Likely;
         }
         // `FOR_EACH(x, list)` may declare `x`.
@@ -1865,14 +1925,44 @@ impl<'w, 'g> Eval<'w, 'g> {
         Claim::Sure
     }
 
+    /// May a macro have put this name together, or declare it?
+    fn is_made_up(&mut self, n: Name, word: &str) -> bool {
+        let files: Vec<u32> = self.near.list.iter().chain(self.wide.iter().flat_map(|w| &w.list)).copied().collect();
+        let mut glues: Vec<&(Str, Str)> = vec![];
+        for f in files.iter().copied() {
+            let c = self.w.c(f);
+            let made = c.makers.iter().any(|(by, words)| {
+                let known = self.look(0, *by).iter().any(|h| self.w.decl(*h).mac.is_some());
+                let ends = |w: &str| w.len() > 2 && (word.starts_with(w) || word.ends_with(w));
+                words.iter().any(|w| if known { **w == *word || ends(w) } else { w.len() > 1 && word.contains(&**w) })
+            }) || c.macros.iter().any(|m| m.makes.contains(&n));
+            glues.extend(c.macros.iter().flat_map(|m| &m.glues).filter(|(a, b)| {
+                (!a.is_empty() || !b.is_empty()) && word.len() > a.len() + b.len() && word.starts_with(&**a) && word.ends_with(&**b)
+            }));
+            // `#define foo our_foo` before `int foo(void);`
+            let renamed = c.macros.iter().any(|m| {
+                m.params.is_none() && matches!(c.exs.get(m.value as usize), Some(E::Name(v, _)) if *v == n) && self.look(0, m.name).iter().any(|h| self.w.decl(*h).mac.is_none())
+            });
+            if made || renamed {
+                return true;
+            }
+        }
+        // `OP_##x` makes `OP_ADD` where `ADD` is a word somewhere.
+        let middle = |(a, b): &&(Str, Str)| name(&word[a.len()..word.len() - b.len()]);
+        let said = |f: &u32, n: Name| self.w.c(*f).words.contains_key(&n) || self.w.c(*f).makers.iter().any(|m| m.1.iter().any(|w| name(w) == n));
+        glues.iter().any(|g| files.iter().any(|f| said(f, middle(g))))
+    }
+
     /// Is there a source that has this file, or this one itself, of which all that it includes is known?
-    fn is_seen(&self) -> bool {
+    fn is_seen(&self, n: Name) -> bool {
         if self.wide.is_none() || self.by.is_empty() {
             return self.is_whole() && !self.is_doubtful();
         }
+        // What is nowhere at all is not there in another build either.
+        let nowhere = if self.cpp { !self.w.called().contains(&n) } else { !self.w.names.contains_key(&(0, n)) };
         self.near.whole && !self.near.doubt && self.by.iter().any(|s| {
             let v = self.w.seen(*s);
-            v.whole && !v.doubt && v.is_firm(self.f)
+            v.whole && !v.doubt && (v.is_firm(self.f) || nowhere)
         })
     }
 

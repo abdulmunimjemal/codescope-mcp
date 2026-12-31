@@ -82,6 +82,7 @@ struct Px<'s> {
     /// What stands for any number of arguments in the macro at hand.
     many: Name,
     generic: u32,
+    suite: Option<usize>,
     /// Stand-ins for the classes that functions are said to be in.
     parts: Vec<(Name, DefIx)>,
 }
@@ -142,6 +143,7 @@ pub fn read(path: &str, text: &str) -> FileFacts {
         angled: false,
         many: 0,
         generic: 0,
+        suite: None,
         parts: vec![],
     };
     p.file(l);
@@ -302,7 +304,7 @@ impl<'s> Px<'s> {
     }
 
     fn end_of(&self, i: usize) -> usize {
-        (self.mate[i] as usize).min(self.stop)
+        self.mate.get(i).map_or(self.stop, |m| (*m as usize).min(self.stop))
     }
 
     /// Do words `a` to `b` stand in the same branch of every `#if`?
@@ -351,7 +353,7 @@ impl<'s> Px<'s> {
     }
 
     fn local_type(&self, n: Name) -> Option<Ix> {
-        self.local(n).filter(|d| matches!(self.c.decls[*d as usize].sort, Sort::Type | Sort::Tag | Sort::TParam))
+        self.local(n).filter(|d| matches!(self.c.decls[*d as usize].sort, Sort::Type | Sort::Tag | Sort::TParam | Sort::Alias))
     }
 
     /// The words from `a` to `b`, not understood.
@@ -520,6 +522,7 @@ impl<'s> Px<'s> {
             if (named || last) && !param(i) {
                 m.makes.push(name(word(i)));
             }
+            m.opens |= b[i].k == k::NAMESPACE;
             m.odd |= matches!(b[i].k, CURL | SEMI | k::TYPE if b[i].k != k::TYPE || i == 0)
                 || matches!(b[i].k, k::IF | k::FOR | k::WHILE | k::DO | k::RETURN | k::CASE | k::ELSE | k::GOTO | k::JUMP | k::SWITCH);
         }
@@ -546,7 +549,11 @@ impl<'s> Px<'s> {
                 m.odd = self.i < self.stop;
             } else if matches!(self.k(0), k::DO | CURL | k::IF | k::FOR | k::WHILE | OPEN | k::ID | k::TYPE) {
                 while self.i < self.stop {
+                    let i = self.i;
                     self.statement();
+                    if self.i == i {
+                        self.skip(i + 1);
+                    }
                 }
             }
         }
@@ -606,6 +613,8 @@ impl<'s> Px<'s> {
             // `public slots:`
             k::ID if self.k(1) == COLON && at != At::File && self.loud(self.i) => self.i += 2,
             k::ID if self.k(1) == OPEN && self.maker(at) => {}
+            // A macro on a line of its own.
+            k::ID if self.nl(self.i + 1) && self.loud(self.i) && (self.k(1) == k::EXTERN && self.k(2) == k::STR || matches!(self.k(1), k::NAMESPACE | k::TEMPLATE | k::USING)) => self.word_ref(),
             _ => self.decl(at),
         }
         if self.i == start {
@@ -650,9 +659,24 @@ impl<'s> Px<'s> {
         let named = after == k::ID && self.at(end + 2) == OPEN;
         let whole = || matches!(self.at(self.end_of(end + 2) + 1), SEMI | CURL) && !self.loud(end + 1);
         let goes_on = named && (typed || whole());
+        // `BENCHMARK(foo)->Arg(1);`, `FIXTURE(Foo, bar)(int x) {`
+        if self.cpp && matches!(after, k::ARROW | DOT) {
+            self.c.makers.push((name(word), vec![]));
+            let soft = std::mem::replace(&mut self.soft, true);
+            self.to_semi(at);
+            self.soft = soft;
+            return true;
+        }
+        if self.cpp && after == OPEN && self.at(self.end_of(end + 1) + 1) == CURL && self.loud(self.i) && at == At::File {
+            return self.made(at, end);
+        }
         let done = matches!(after, SEMI | k::EOF | UNCURL) || self.nl(end + 1) && !matches!(after, COMMA | IS | COLON) && !goes_on;
         if !done || after == COLON {
             return false;
+        }
+        if word.contains("TEST_SUITE") {
+            // `BOOST_FIXTURE_TEST_SUITE(name, Class)`: every test up to its end is of that class.
+            self.suite = (self.i + 2..end).rev().find(|_| word.contains("FIXTURE")).filter(|i| self.t[*i].k == k::ID);
         }
         let words = (self.i + 2..end).filter(|i| self.t[*i].k == k::ID).map(|i| self.say(i).into()).collect();
         self.c.makers.push((name(word), words));
@@ -684,7 +708,9 @@ impl<'s> Px<'s> {
             (true, Some(_)) => args.iter().take(2).map(|i| self.say(*i)).collect::<Vec<_>>().join("."),
             _ => self.text[self.t[at_name].s as usize..self.t[end].e as usize].split_whitespace().collect::<Vec<_>>().join(" "),
         };
-        let fixture = (test && matches!(word, "TEST_F" | "TEST_P" | "TYPED_TEST" | "TYPED_TEST_P")).then(|| args.first().copied()).flatten();
+        let sure = matches!(word, "TEST_F" | "TEST_P" | "TYPED_TEST" | "TYPED_TEST_P");
+        let nth = if word.contains("FIXTURE") { args.last() } else { self.suite.as_ref().or(args.first()) };
+        let fixture = nth.copied().filter(|i| self.cpp && test && self.t[*i].k == k::ID);
         let words = args.iter().filter(|i| self.t[**i].k == k::ID).map(|i| self.say(*i).into()).collect();
         self.c.makers.push((name(word), words));
         let soft = std::mem::replace(&mut self.soft, true);
@@ -695,6 +721,11 @@ impl<'s> Px<'s> {
         while self.k(0) == k::QUAL {
             self.i += 1;
         }
+        self.shown.clear();
+        if self.k(0) == OPEN {
+            self.params();
+        }
+        let shown = std::mem::take(&mut self.shown);
         let open = self.i;
         let close = self.end_of(open);
         let kind = if test { Kind::Test } else { Kind::Function };
@@ -704,14 +735,19 @@ impl<'s> Px<'s> {
         self.scope = match fixture {
             Some(i) => {
                 let of = self.path_of(i);
-                self.refer(RefKind::Type, i, R::Ty(of, 1));
-                self.scope_in(Around::Out(of))
+                if sure {
+                    self.refer(RefKind::Type, i, R::Ty(of, 1));
+                }
+                self.scope_in(if sure { Around::Out(of) } else { Around::Made(of) })
             }
             None => scope,
         };
         // A macro may name things for the body; a test is given nothing.
         self.soft = soft || !test;
-        self.shown.clear();
+        if let At::Rec(r) = at {
+            self.c.recs[r as usize].open = true;
+        }
+        self.shown = shown;
         self.body();
         self.soft = soft;
         (self.from, self.scope) = (from, scope);
@@ -753,8 +789,7 @@ impl<'s> Px<'s> {
             let ty = self.type_path(false);
             let mut d = self.blank(n, Sort::Alias, line);
             d.ty = ty;
-            let at = if self.blocks.is_empty() { At::File } else { At::Block };
-            self.put(d, at);
+            self.put(d, At::File);
             return self.to_semi(At::File);
         }
         let scope = self.scope;
@@ -765,6 +800,8 @@ impl<'s> Px<'s> {
                 self.scope = self.scope_in(Around::Space(key));
             } else if self.k(0) == k::ID && inline {
                 // Its names are those of the one around it as well.
+                let up = self.key();
+                self.c.inlines.push((step(up, name(self.say(self.i))), up));
                 self.scope = self.scope_in(Around::Space(self.key()));
             }
             self.i += 1;
@@ -902,7 +939,9 @@ impl<'s> Px<'s> {
             // `template <int> class T`
             let after = if self.at(start) == k::TEMPLATE { self.angle(start + 1).unwrap_or(start) } else { start };
             let mut names = (after..next).filter(|i| self.t[*i].k == k::ID && matches!(self.at(i + 1), COMMA | GT | IS));
-            let named = names.next();
+            // `int (*F)(int)`
+            let pointer = (after..next).find(|i| self.at(*i) == OPEN && self.at(i + 1) == STAR && self.at(i + 2) == k::ID).map(|i| i + 2);
+            let named = pointer.or_else(|| names.next());
             if let Some(i) = named {
                 self.soup(start, i);
                 let mut d = self.blank(name(self.say(i)), Sort::TParam, self.t[i].line);
@@ -951,7 +990,9 @@ impl<'s> Px<'s> {
                     }
                     j = e;
                 }
-                SEMI | UNCURL | CLOSE | 93 | k::OR | k::ASSIGN | k::EOF => return None,
+                // `is<A || B>::value`, and not `a < b || c > d`.
+                k::OR if depth == 1 && !(j..(j + 60).min(self.stop)).find(|x| self.at(*x) == GT).is_some_and(|x| matches!(self.at(x + 1), k::SCOPE | COMMA | GT | CURL | SEMI | AMP | k::DOTS | k::EOF | OPEN)) => return None,
+                SEMI | UNCURL | CLOSE | 93 | k::ASSIGN | k::EOF => return None,
                 _ => {}
             }
             j += 1;
@@ -1030,6 +1071,17 @@ impl<'s> Px<'s> {
         }
         // `T::value_type`
         let first = (segs.len() > 1 && !global).then(|| self.local_type(segs[0])).flatten();
+        let alias = first.map(|d| &self.c.decls[d as usize]).filter(|d| d.sort == Sort::Alias);
+        if let Some(T::Path { segs: on, .. }) = alias.map(|d| &self.c.tys[d.ty as usize]) {
+            // `using a::b;` before `b::c`
+            let all: Vec<Name> = on.iter().chain(&segs[1..]).copied().collect();
+            let skipped = all.len() - segs.len();
+            let ty = self.ty(T::Path { segs: all.into(), args: args.into(), scope: self.scope, tag, global });
+            for (n, i) in at.into_iter().enumerate() {
+                self.refer(RefKind::Type, i, R::Ty(ty, (n + skipped) as u32 + 1));
+            }
+            return ty;
+        }
         if first.is_some() {
             at.iter().for_each(|i| _ = self.refer(RefKind::Type, *i, R::Local));
             return 0;
@@ -1284,6 +1336,10 @@ impl<'s> Px<'s> {
         let i = self.i;
         let end = self.path_end(i);
         let single = end == i + 1 && self.at(i) == k::ID;
+        // One that this very block declares.
+        if single && self.cpp && self.local_type(name(self.say(i))).is_some() && self.at(end) != OPEN {
+            return Lead::Type;
+        }
         let starts = |x: K| {
             matches!(
                 x,
@@ -1321,6 +1377,8 @@ impl<'s> Px<'s> {
                     // `FOO_T foo ALIGNED(8);`
                     k::ID if self.loud(next) && !other && !self.macs.contains(&name(self.say(i))) && matches!(self.at(next + 1), OPEN | SEMI | IS) => Lead::Type,
                     k::ID | k::OPERATOR => Lead::Word,
+                    // `int32_t x alignas(16)`
+                    k::ATTR if !me => Lead::Type,
                     x if starts(x) => Lead::Word,
                     k::QUAL => Lead::Word,
                     STAR | AMP if me || !other => Lead::Word,
@@ -1423,6 +1481,7 @@ impl<'s> Px<'s> {
                 let mut d = self.blank(name(self.say(i)), Sort::Tag, self.t[i].line);
                 let rec = self.rec(name(self.say(i)));
                 self.c.recs[rec as usize].union = union;
+                self.c.recs[rec as usize].open = self.generic > 0;
                 (d.rec, d.ty, d.cond) = (Some(rec), 0, self.soft || self.t[i].cond != 0);
                 let at = if self.cpp && !self.blocks.is_empty() && self.generic == 0 { At::Block } else { At::File };
                 // One in a class belongs to the class, and nothing is lost if it is not known there.
@@ -1731,6 +1790,9 @@ impl<'s> Px<'s> {
         {
             self.c.recs[r as usize].open = true;
         }
+        if self.cpp && s.auto && (self.k(0) == SQUARE || matches!(self.k(0), AMP | k::AND) && self.k(1) == SQUARE) {
+            return self.parts_of(at);
+        }
         let mut n = 0;
         loop {
             let scope = self.scope;
@@ -1925,6 +1987,35 @@ impl<'s> Px<'s> {
         self.resync(at);
     }
 
+    /// `auto [a, b] = x;`
+    fn parts_of(&mut self, at: At) {
+        self.i += (self.k(0) != SQUARE) as usize;
+        let end = self.end_of(self.i);
+        let names: Vec<usize> = (self.i..end).filter(|i| self.t[*i].k == k::ID).collect();
+        self.i = end + 1;
+        let e = match self.k(0) {
+            IS => {
+                self.i += 1;
+                self.assign()
+            }
+            OPEN | CURL => {
+                let end = self.end_of(self.i);
+                self.i += 1;
+                let e = self.assign();
+                self.skip(end + 1);
+                e
+            }
+            _ => 0,
+        };
+        for (n, i) in names.into_iter().enumerate() {
+            let mut v = self.blank(name(self.say(i)), Sort::Var, self.t[i].line);
+            let p = self.ex(E::Part(e, n as u32));
+            v.ty = self.ty(T::Of(p));
+            self.put(v, if at == At::Block { At::Block } else { At::File });
+        }
+        self.resync(at);
+    }
+
     /// `auto *x = y`: the value itself, whatever stands before the name.
     fn auto_type(&mut self, _: Ix, init: Ix) -> Ix {
         self.ty(T::Of(init))
@@ -2066,6 +2157,10 @@ impl<'s> Px<'s> {
                     return d;
                 }
                 self.names(&mut d);
+                // `int x alignas(16) [4]`
+                while self.k(0) == k::ATTR && self.k(1) == OPEN && self.at(self.end_of(self.i + 1) + 1) == SQUARE {
+                    self.attributes();
+                }
             }
             _ if bare => {}
             _ => return d,
@@ -2179,7 +2274,8 @@ impl<'s> Px<'s> {
     /// C++: `Foo x(1, y);`, and not a function that takes something.
     fn is_args(&self, i: usize) -> bool {
         let end = self.end_of(i);
-        if end <= i + 1 {
+        // In a class there are only functions.
+        if end <= i + 1 || self.blocks.len() <= self.generic as usize && self.owner_rec().is_some() {
             return false;
         }
         // A function goes on differently after it.
@@ -2188,7 +2284,9 @@ impl<'s> Px<'s> {
         }
         let mut a = i + 1;
         while a < end {
-            let b = self.comma_at(a, end);
+            let next = self.comma_at(a, end);
+            // `int x UNUSED`
+            let b = if next > a + 2 && self.at(next - 1) == k::ID && self.loud(next - 1) && self.at(next - 2) == k::ID { next - 1 } else { next };
             // Each part of it a type, perhaps with a name.
             let named = b > a + 1 && self.at(b - 1) == k::ID && matches!(self.at(b - 2), k::ID | k::TYPE | STAR | AMP | GT | k::QUAL | k::AND);
             let split = (a..b).find(|j| self.at(*j) == IS).unwrap_or(b);
@@ -2198,7 +2296,7 @@ impl<'s> Px<'s> {
             if !ok {
                 return true;
             }
-            a = b + 1;
+            a = next + 1;
         }
         // `Foo x(y);`: in a function `y` is far more often a value.
         let lone = end == i + 2 && self.at(i + 1) == k::ID;
@@ -2276,7 +2374,11 @@ impl<'s> Px<'s> {
                 }
                 k::ARROW => {
                     self.i += 1;
+                    // `-> decltype(x.foo())`
+                    let shown = std::mem::take(&mut self.shown);
+                    self.blocks.push(shown);
                     let ty = self.type_name();
+                    self.shown = self.blocks.pop().unwrap_or_default();
                     f.ret = ty;
                 }
                 k::ID => match self.say(self.i) {
@@ -2693,7 +2795,8 @@ impl<'s> Px<'s> {
     /// Does a statement here declare something?
     fn is_decl(&self) -> bool {
         match self.k(0) {
-            k::TYPE => !(self.cpp && matches!(self.k(1), OPEN | CURL)),
+            // `void (Foo::*bar)(int)`
+            k::TYPE => !(self.cpp && matches!(self.k(1), OPEN | CURL)) || self.k(1) == OPEN && self.at(self.end_of(self.i + 1) + 1) == OPEN && matches!(self.at(self.end_of(self.i + 1) - 2), STAR),
             k::QUAL | k::TYPEDEF | k::STATIC | k::EXTERN | k::SPEC | k::ATTR | k::STRUCT | k::UNION | k::ENUM | k::CLASS | k::AUTO | k::ATOMIC
             | k::TEMPLATE => true,
             k::TYPENAME => true,
@@ -2704,7 +2807,8 @@ impl<'s> Px<'s> {
                 let end = self.path_end(self.i);
                 let known = self.local(n);
                 if known.is_some() && end == self.i + 1 && self.local_type(n).is_none() {
-                    return false;
+                    // `node *x = ..` where a `node` is about: nobody gives a product a value.
+                    return self.at(end) == STAR && self.at(end + 1) == k::ID && self.at(end + 2) == IS;
                 }
                 let sure = self.local_type(n).is_some() || end > self.i + 1;
                 let mut j = end;
@@ -3220,6 +3324,19 @@ impl<'s> Px<'s> {
                     let call = self.ex(E::Call(c));
                     return (self.ex(E::Either(ty, call)), None);
                 }
+                return (e, None);
+            }
+            // `operator[](x)`, `::operator new(n)`
+            k::OPERATOR | k::SCOPE if self.k(0) == k::OPERATOR || self.k(1) == k::OPERATOR => {
+                self.i += (self.k(0) == k::SCOPE) as usize;
+                let at = self.i;
+                let mut d = Named::default();
+                self.names(&mut d);
+                if self.i == at {
+                    self.i += 1;
+                }
+                let word = &self.text[self.t[at].s as usize..self.t[self.i - 1].e as usize];
+                let e = self.ex(E::Name(name(word), self.scope));
                 return (e, None);
             }
             SQUARE if self.cpp => return (self.lambda(), None),

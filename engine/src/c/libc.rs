@@ -80,7 +80,7 @@ fn is_kept(word: &str) -> bool {
 pub fn may_have(word: &str) -> bool {
     let known = |w: &str| sources(name(w)).is_some() || MORE.contains(&format!(" {w} "));
     // `_popen`: the same, on Windows.
-    is_kept(word) || known(word) || word.strip_prefix('_').is_some_and(known)
+    is_kept(word) || word.ends_with("_np") || known(word) || word.strip_prefix('_').is_some_and(known)
 }
 
 /// The header a person would take for it.

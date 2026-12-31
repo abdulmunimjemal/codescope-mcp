@@ -342,6 +342,9 @@ for kind, one in order:
         lines.add(at)
         about = p.get("about")
         about = about.get("name", "") if isinstance(about, dict) else about or ""
+        # clang tells of it where an object is made, and we where the class is.
+        if p["problem"] == "lacks" and any("abstract" in m for m in errs.values()):
+            truth.add(at)
         if at in truth or re.split(r"\W+", about)[-1] in unknown and p["problem"] in ("broken", "undeclared", "member", "follows"):
             truth.add(at)
             tally["lines right"] += 1
