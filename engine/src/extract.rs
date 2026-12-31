@@ -377,7 +377,7 @@ impl<'s> X<'s> {
             Expression::CallExpression(c) => {
                 let by = By::Call(self.lower(&c.callee));
                 for a in c.arguments.iter().filter_map(|a| a.as_expression()) {
-                    self.narrow(a, by, false);
+                    self.narrow(a, by);
                     // `assert(isFoo(x))`
                     if matches!(
                         strip(a),
@@ -389,11 +389,11 @@ impl<'s> X<'s> {
             }
             Expression::BinaryExpression(b) if b.operator == BinaryOperator::Instanceof => {
                 let by = By::Class(self.lower(&b.right));
-                self.narrow(&b.left, by, false);
+                self.narrow(&b.left, by);
             }
             Expression::BinaryExpression(b) if b.operator == BinaryOperator::In => {
                 let name = if let Expression::StringLiteral(s) = strip(&b.left) { Some(nm(js(&s.value))) } else { None };
-                self.narrow(&b.right, By::In(name), false);
+                self.narrow(&b.right, By::In(name));
             }
             Expression::BinaryExpression(b) if b.operator.is_equality() => {
                 self.sort(&b.left);
@@ -427,18 +427,22 @@ impl<'s> X<'s> {
         }
     }
 
-    fn narrow(&mut self, e: &Expression, by: By, part: bool) {
-        let on = match strip(e) {
+    fn narrow(&mut self, e: &Expression, by: By) {
+        let (mut e, mut path) = (strip(e), vec![]);
+        while let Some(m) = e.as_member_expression() {
+            path.push(m.static_property_name().and_then(|n| n.as_str().map(nm)));
+            e = strip(m.object());
+        }
+        path.reverse();
+        let on = match e {
             Expression::Identifier(i) => match self.sym_of(i) {
                 Some(s) => Checked::Sym(s),
                 None => return,
             },
-            Expression::StaticMemberExpression(m) => return self.narrow(&m.object, by, true),
-            Expression::ComputedMemberExpression(m) => return self.narrow(&m.object, by, true),
             Expression::ThisExpression(_) => Checked::This(self.this),
             _ => return,
         };
-        self.f.checks.push(Check { on, part, by });
+        self.f.checks.push(Check { on, path: path.into(), by });
     }
 
     /// A Vue, Svelte or Astro file: a component around everything that runs when one is made.

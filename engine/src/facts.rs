@@ -308,6 +308,14 @@ pub struct Shape {
     pub ctx: Option<CtxIx>,
 }
 
+impl Shape {
+    /// `{}`
+    pub fn is_blank(&self) -> bool {
+        let none = self.members.is_empty() && self.spreads.is_empty() && self.calls.is_empty() && self.news.is_empty();
+        none && self.index.is_none() && !self.open
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Func {
     pub params: Vec<(Option<SymIx>, Option<TyId>)>,
@@ -324,12 +332,12 @@ pub struct Func {
 }
 
 /// `isFoo(x)`, `x instanceof Foo`, `"a" in x`
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Check {
     /// The variable or `this` that it is about,
     pub on: Checked,
-    /// or only a member of that.
-    pub part: bool,
+    /// or this member of a member of that. `None` is one only known when the code runs.
+    pub path: Box<[Option<Name>]>,
     pub by: By,
 }
 

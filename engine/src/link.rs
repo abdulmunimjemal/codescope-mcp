@@ -3924,7 +3924,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         };
         !self.amb.outside_members.contains(&name)
             && !self.on_any_object.contains(&name)
-            && self.has_not(v, name)
+            && (self.has_not(v, name) || !facts.py && !facts.go && self.is_written_blank(f, r))
             && !self.limited
             && !self.tainted
     }
@@ -4279,17 +4279,23 @@ impl<'g, 'a> Eval<'g, 'a> {
         if facts.checks.is_empty() {
             return false;
         }
-        let (mut at, mut deep) = (e, false);
+        let (mut at, mut path) = (e, vec![]);
         let on = loop {
             match facts.exs[at as usize] {
                 Ex::This(c) => break Checked::This(c),
                 Ex::Sym(s) => break Checked::Sym(s),
-                Ex::Member(o, _) => (at, deep) = (o, true),
+                Ex::Member(o, n) => {
+                    at = o;
+                    path.push(n);
+                }
                 _ => return false,
             }
         };
-        // To check a member of something says nothing about all of it.
-        facts.checks.iter().filter(|c| c.on == on && (deep || !c.part)).any(|c| match c.by {
+        path.reverse();
+        // To check a member of something says nothing about all of it, nor about another.
+        let about =
+            |c: &&Check| c.on == on && c.path.len() <= path.len() && c.path.iter().zip(&path).all(|(a, b)| a.is_none_or(|a| a == *b));
+        facts.checks.iter().filter(about).map(|c| (c, c.path.len() < path.len())).any(|(c, deep)| match c.by {
             By::In(n) => name.is_none() || deep || n.is_none() || n == name,
             By::Class(x) => {
                 let v = self.ex(f, x);
@@ -4322,6 +4328,22 @@ impl<'g, 'a> Eval<'g, 'a> {
         })
     }
 
+    /// `(state: {}) => state.name`, `(x as {}).name`: said in so many words to have nothing.
+    fn is_written_blank(&self, f: u32, r: &Ref) -> bool {
+        let facts = self.facts(f);
+        let Target::Ex(e) = r.target else { return false };
+        let Ex::Member(o, _) = facts.exs[e as usize] else { return false };
+        let t = match facts.exs[o as usize] {
+            Ex::As(t) => t,
+            Ex::Sym(s) => match facts.syms[s as usize].src {
+                SymSrc::Typed(t) => t,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        matches!(facts.tys[t as usize], Ty::Shape(s) if facts.shapes[s as usize].is_blank())
+    }
+
     /// `interface Options {}`, `type Props = {}`
     fn is_empty_type(&self, v: V<'a>) -> bool {
         // Written out under a name of its own. Elsewhere `{}` is what a type
@@ -4330,12 +4352,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             let (facts, own) = (self.facts(f), (f as usize) < self.amb.own);
             let sh = &facts.shapes[s as usize];
             return own
-                && sh.members.is_empty()
-                && sh.spreads.is_empty()
-                && sh.index.is_none()
-                && !sh.open
-                && sh.calls.is_empty()
-                && sh.news.is_empty()
+                && sh.is_blank()
                 && sh.owner.is_some_and(|d| {
                     let d = &facts.defs[d as usize];
                     let whole = d.ty.is_some_and(|t| matches!(facts.tys[t as usize], Ty::Shape(x) if x == s));
@@ -4365,8 +4382,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                 // `given || {}`: the empty one says nothing of its own.
                 let is_blank = |v: &&V<'a>| {
                     matches!(*v.0, N::Shape(f, s, _) if {
-                        let s = &self.facts(f).shapes[s as usize];
-                        s.members.is_empty() && s.spreads.is_empty() && s.index.is_none() && !s.open && s.calls.is_empty() && s.news.is_empty()
+                        self.facts(f).shapes[s as usize].is_blank()
                     })
                 };
                 let vs: Vec<V> = u.iter().filter(|v| !is_blank(v)).copied().collect();
