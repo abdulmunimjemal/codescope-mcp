@@ -112,6 +112,10 @@ pub enum FaultKind {
     Uneven,
     /// Said to replace something that is not there.
     Stray,
+    /// Private, protected or abstract, and used where that does not go.
+    Closed,
+    /// Used before it has a value.
+    Early,
     /// Declared or imported and not used. While work goes on this is no mistake.
     Unused,
 }
@@ -1055,7 +1059,9 @@ fn bad_calls(g: &Graph, og: &Graph, changed: &[Changed], pairs: &[Pair]) -> Vec<
         .filter_map(|u| misfit(g, u).map(|(to, passes, needs)| BadCall { at: u, to, passes, needs, why: None, line: g.rf(u).line }))
         .filter(|b| !odd(b.to))
         .collect();
-    out.extend(python_calls(g, og, pairs));
+    // Go counts what a call passes in two ways, and one of them has the number already.
+    let told: FxHashSet<((u32, u32), Gid)> = out.iter().map(|b| (b.at, b.to)).collect();
+    out.extend(python_calls(g, og, pairs).into_iter().filter(|b| !told.contains(&(b.at, b.to))));
     out.sort_by_key(|b| (b.at.0, g.rf(b.at).line));
     out
 }
@@ -1321,6 +1327,12 @@ pub fn audit(p: &Project) -> Vec<String> {
             out.push(format!("half      {}:{} {}", g.path(u.0), r.line, word_at(&text, r.pos)));
         }
     }
+    for ((f, r), d) in p.links.closed.iter().filter(|(at, _)| ok(at.0, g.rf(*at).line)) {
+        out.push(format!("closed    {}:{} {}", g.path(*f), g.rf((*f, *r)).line, g.title(*d)));
+    }
+    for (f, file) in p.own().iter().enumerate() {
+        out.extend(file.facts.early.iter().filter(|e| ok(f as u32, e.0)).map(|(l, w)| format!("early     {}:{l} {w}", g.path(f as u32))));
+    }
     out.extend(lacking(&g).map(|l| {
         format!("lacks     {}:{} {} by {}", g.path(l.file), l.line, g.title(l.member), l.by.map_or(String::new(), |b| g.title(b)))
     }));
@@ -1456,12 +1468,27 @@ fn faults(g: &Graph, og: Option<&Graph>, pairs: &[Pair]) -> Vec<Fault> {
         let what = format!("`{}` is private, but said to override something", g.title(*d));
         out.push(Fault { at: (d.file, *line), what, kind: FaultKind::Stray });
     }
+    let before: FxHashSet<(String, String)> = og.map(|g| g.p.links.closed.iter().map(|(_, d)| called(g, d)).collect()).unwrap_or_default();
+    for ((f, r), d) in g.p.links.closed.iter().filter(|(at, d)| at.0 < g.p.own().len() as u32 && !before.contains(&called(g, d))) {
+        let (r, file) = (g.rf((*f, *r)), g.facts(*f));
+        if !file.excused.contains(&r.line) {
+            let what = match (g.def(*d).kind, g.facts(d.file).kept.get(&d.def)) {
+                (Kind::Class, _) => "is abstract, no object of it can be made",
+                (_, Some(true)) => "is private",
+                _ => "is protected",
+            };
+            out.push(Fault { at: (*f, r.line), what: format!("`{}` {what} ({})", g.title(*d), g.at(*d)), kind: FaultKind::Closed });
+        }
+    }
     for p in pairs {
         let Some((f, _)) = p.new else { continue };
         let (facts, was) = (g.facts(f), p.old.and_then(|o| Some(og?.facts(o.0))));
         let ok = |l: u32| !facts.unchecked && !facts.excused.contains(&l);
         for (l, what) in facts.twice.iter().filter(|(l, w)| ok(*l) && !was.is_some_and(|o| o.twice.iter().any(|t| t.1 == *w))) {
             out.push(Fault { at: (f, *l), what: what.clone(), kind: FaultKind::Twice });
+        }
+        for (l, what) in facts.early.iter().filter(|(l, w)| ok(*l) && !was.is_some_and(|o| o.early.iter().any(|t| t.1 == *w))) {
+            out.push(Fault { at: (f, *l), what: what.clone(), kind: FaultKind::Early });
         }
         for (l, what) in facts.miscounts.iter().filter(|(l, w)| ok(*l) && !was.is_some_and(|o| o.miscounts.iter().any(|t| t.1 == *w))) {
             out.push(Fault { at: (f, *l), what: what.clone(), kind: FaultKind::Miscount });

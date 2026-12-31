@@ -1030,6 +1030,9 @@ impl<'s> X<'s> {
         let d = self.class_def(c, None);
         self.f.defs[d as usize].body = Some(c.body.span.start);
         let shape = self.f.defs[d as usize].shape.unwrap();
+        if c.r#abstract {
+            self.f.abstracts.entry(d).or_default();
+        }
         for t in &c.implements {
             let args = self.lower_targs(&t.type_arguments);
             let b = self.lower_tn(&t.expression, args);
@@ -1052,6 +1055,10 @@ impl<'s> X<'s> {
                     let md = self.side_def(shape, &name, Kind::Method, m.key.span(), m.span, m.r#static);
                     if let Some(b) = &m.value.body {
                         self.f.defs[md as usize].body = Some(b.span.start);
+                    }
+                    self.keep(md, m.accessibility);
+                    if m.r#type.is_abstract() {
+                        self.f.abstracts.entry(d).or_default().push(md);
                     }
                     let fx = self.func_at(m.value.span.start);
                     if !matches!(m.kind, MethodDefinitionKind::Set) {
@@ -1081,6 +1088,10 @@ impl<'s> X<'s> {
                     self.this = prev;
                     let kind = if p.value.as_ref().is_some_and(is_fn_like) { Kind::Method } else { Kind::Property };
                     let pd = self.side_def(shape, &name, kind, p.key.span(), p.span, p.r#static);
+                    self.keep(pd, p.accessibility);
+                    if p.r#type.is_abstract() {
+                        self.f.abstracts.entry(d).or_default().push(pd);
+                    }
                     if let (Some(t), Some(e)) = (ty, ex) {
                         self.give(e, Ctx::Ty(t), p.key.span().start);
                     }
@@ -1103,6 +1114,45 @@ impl<'s> X<'s> {
         let prev = std::mem::replace(&mut self.this, ThisCtx::Inst(d));
         self.with_def(Some(d), |x| walk::walk_class(x, c));
         self.this = prev;
+    }
+
+    /// Notes `const id = id("a")`, where a function called `id` was meant.
+    fn early(&mut self, v: &VariableDeclarator) {
+        struct Seek<'s>(&'s Scoping, Vec<SymbolId>, Vec<(u32, String)>);
+        impl<'a> Visit<'a> for Seek<'_> {
+            // What stands in those runs later, when there is a value.
+            fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+            fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+            fn visit_class(&mut self, _: &Class<'a>) {}
+            fn visit_ts_type(&mut self, _: &TSType<'a>) {}
+            fn visit_ts_type_parameter_instantiation(&mut self, _: &TSTypeParameterInstantiation<'a>) {}
+            fn visit_identifier_reference(&mut self, i: &IdentifierReference<'a>) {
+                let s = i.reference_id.get().and_then(|r| self.0.get_reference(r).symbol_id());
+                if s.is_some_and(|s| self.1.contains(&s)) {
+                    self.2.push((i.span.start, i.name.to_string()));
+                }
+            }
+        }
+        let Some(e) = &v.init else { return };
+        let names = v.id.get_binding_identifiers();
+        let mine = names.iter().filter_map(|b| b.symbol_id.get());
+        // Not a `var`: `var app = app || {}`.
+        let mine = mine.filter(|s| self.sc.symbol_flags(*s).is_block_scoped()).collect();
+        let mut seek = Seek(&self.sc, mine, vec![]);
+        seek.visit_expression(e);
+        for (pos, n) in seek.2 {
+            let line = self.line(pos);
+            self.f.early.push((line, format!("`{n}` is the one being declared here, and has no value yet")));
+        }
+    }
+
+    /// Notes `private` and `protected`. Of several declarations of one member the last counts.
+    fn keep(&mut self, d: DefIx, a: Option<TSAccessibility>) {
+        match a {
+            Some(TSAccessibility::Private) => self.f.kept.insert(d, true),
+            Some(TSAccessibility::Protected) => self.f.kept.insert(d, false),
+            _ => self.f.kept.remove(&d),
+        };
     }
 
     fn push_ref(&mut self, target: Target, kind: RefKind, pos: u32) {
@@ -2536,6 +2586,7 @@ impl<'a> Visit<'a> for X<'_> {
             return;
         }
         self.alias(v);
+        self.early(v);
         // `const isLine = isLineElement(x)`, asked later.
         if let (BindingPattern::BindingIdentifier(_), Some(e)) = (&v.id, &v.init) {
             self.guards(e);
@@ -3288,6 +3339,7 @@ impl<'a> Visit<'a> for X<'_> {
             let ex = self.ex(Ex::Member(o, nm(&js(&s.value))));
             let kind = self.role(m.span);
             self.push_ref(Target::Ex(ex), kind, s.span.start);
+            self.f.quoted.push(s.span.start);
         }
         walk::walk_computed_member_expression(self, m);
     }

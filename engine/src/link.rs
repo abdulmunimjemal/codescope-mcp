@@ -95,6 +95,8 @@ pub struct Links {
     pub inherited: Vec<(u32, u32)>,
     /// Values without a member that is required where they go.
     pub lacking: Vec<Lack>,
+    /// TypeScript: uses of what is private, protected or abstract where that is not allowed.
+    pub closed: Vec<((u32, u32), Gid)>,
     /// member -> the same member on a base class or interface.
     pub overrides: Vec<(Gid, Gid)>,
     /// Members that code outside the project may call: they replace one of a library's class.
@@ -574,6 +576,7 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
     out.mixed.sort_unstable();
     out.inherited.sort_unstable();
     out.lacking.sort_unstable();
+    out.closed = closed::uses(files, &out.edges);
     out.overrides.sort_unstable();
     out.overrides.dedup();
     out
@@ -1143,6 +1146,7 @@ names! {
     GLOBAL_THIS = "globalThis"; WINDOW = "window"; SELF_ = "self"; GLOBAL = "global"; ERROR = "Error";
 }
 
+mod closed;
 mod go;
 pub use go::{qualifiers as go_qualifiers, undeclared as go_undeclared};
 
@@ -1308,6 +1312,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         (self.py, self.go) = (facts.py, facts.go);
         (self.steps, self.spent) = (0, 0);
         let Part::Refs(from, to) = part else {
+            self.link_unfinished(f, out);
             return self.link_shapes(f, out);
         };
         for (i, r) in facts.refs.iter().enumerate().take(to).skip(from) {

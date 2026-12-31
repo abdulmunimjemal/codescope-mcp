@@ -2340,3 +2340,54 @@ fn javascript_modules_and_comments() {
     after("only.mjs", "export function", "function", &["b.mjs:2:"]);
     after("cart.js", "total()", "sum()", &["c.js:7:", "c.js:8:", "c.js:15:"]);
 }
+
+/// Members that TypeScript keeps from others, and classes that must have what they are based on asks for.
+#[test]
+fn typescript_private_abstract_and_too_early() {
+    let r = Repo::with(&[
+        (
+            "a.ts",
+            "export abstract class Store { abstract get(): number; close() {} }\n\
+             export abstract class Mid extends Store { more() {} }\n\
+             export class Disk extends Store { get() { return 1 } }\n\
+             export class Deep extends Mid { get() { return 1 } }\n\
+             export class S { get() { return 1 } static of() { return new S() } both(o: S) { return o.get() } }\n\
+             export class Sub extends S { x() { return this.get() } }\n\
+             export function makeId(s: string) { return s }\n",
+        ),
+        ("b.ts", "import { S, makeId } from './a'\nnew S().get()\nnew S()[\"get\"]()\nconst { get } = new S()\nexport function f() { const id = makeId('a'); return id }\n"),
+    ]);
+    let lines = |t: &str, title: &str| -> Vec<String> {
+        let s = section(t, title);
+        s.lines().filter_map(|l| l.trim().split_once(": ")).filter(|(at, _)| at.contains(".ts:")).map(|(at, _)| at.to_string()).collect()
+    };
+    let after = |from: &str, to: &str, title: &str, want: &[&str]| {
+        r.edit("a.ts", from, to);
+        let t = r.check();
+        assert_eq!(lines(&t, title), want, "{t}");
+        r.undo();
+    };
+    after("abstract get(): number;", "abstract get(): number; abstract put(): void;", "MISSING A MEMBER", &["a.ts:3", "a.ts:4"]);
+    after("class S { get()", "class S { private get()", "NOT ALLOWED HERE", &["a.ts:6", "b.ts:2", "b.ts:4"]);
+    after("class S { get()", "class S { protected get()", "NOT ALLOWED HERE", &["b.ts:2", "b.ts:4"]);
+    after("class S { get()", "class S { private constructor() {} get()", "NOT ALLOWED HERE", &["b.ts:2", "b.ts:3", "b.ts:4"]);
+    after("class S {", "abstract class S {", "NOT ALLOWED HERE", &["a.ts:5", "b.ts:2", "b.ts:3", "b.ts:4"]);
+    r.edit("a.ts", "makeId", "id");
+    r.edit("b.ts", "import { S, makeId }", "import { S, id }");
+    r.edit("b.ts", "= makeId(", "= id(");
+    let t = r.check();
+    assert_eq!(lines(&t, "USED TOO EARLY"), ["b.ts:5"], "{t}");
+}
+
+/// Go: a call that passes too few is one line, not two.
+#[test]
+fn go_says_each_call_once() {
+    let r = Repo::with(&[
+        ("go.mod", "module x\n\ngo 1.22\n"),
+        ("m/a.go", "package m\n\nfunc Throttle(n int) int { return n }\n\nfunc With() int { return Throttle(1) }\n"),
+        ("b.go", "package main\n\nimport \"x/m\"\n\nfunc main() { m.Throttle(2) }\n"),
+    ]);
+    r.edit("m/a.go", "n int)", "k int, n int)");
+    let t = r.check();
+    assert!(t.contains("CALLS THAT DO NOT FIT: 2 places"), "{t}");
+}

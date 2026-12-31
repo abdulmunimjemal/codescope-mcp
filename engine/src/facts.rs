@@ -555,6 +555,12 @@ pub struct FileFacts {
     pub autouse: Vec<DefIx>,
     /// Where a `#name` is used that no class around it declares.
     pub no_private: Vec<u32>,
+    /// TypeScript: members that are `private`, or `protected` (false).
+    pub kept: rustc_hash::FxHashMap<DefIx, bool>,
+    /// TypeScript: abstract classes, and those of their members that are abstract.
+    pub abstracts: rustc_hash::FxHashMap<DefIx, Vec<DefIx>>,
+    /// Where a member is named as text, `x["get"]`: that way private ones may be used.
+    pub quoted: Vec<u32>,
     /// Lines the author marked as errors on purpose: `@ts-expect-error`.
     pub excused: Vec<u32>,
     pub exs: Vec<Ex>,
@@ -637,6 +643,8 @@ pub struct FileFacts {
     pub subs: rustc_hash::FxHashMap<(Str, Name), Str>,
     /// What parses and is wrong all the same, with its line: a name declared twice in one place.
     pub twice: Vec<(u32, String)>,
+    /// `const id = id("a")`: the name stands for the one being declared, which has no value yet.
+    pub early: Vec<(u32, String)>,
     /// Go: a function with a result that can end without a return, `return a, b` where one is
     /// given, `a, b := 1`.
     pub miscounts: Vec<(u32, String)>,
