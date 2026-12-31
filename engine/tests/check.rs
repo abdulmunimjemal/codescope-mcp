@@ -1543,18 +1543,14 @@ fn certain_things_are_not_doubted_and_the_program_comes_before_its_tests() {
     assert!(t.find("src/app.ts").unwrap() < t.find("atest/early").unwrap(), "{t}");
 
     let r = Repo::with(&[
-        ("a.js", "class A {\n  go() { return 1 }\n}\nmodule.exports = { A }\n"),
-        (
-            "b.js",
-            "const { A } = require('./a')\nnew A().go(); (function (x) { return x })(1).go()\nfunction h(x) { return x.go() }\nh(new A())\n",
-        ),
+        ("a.py", "class A:\n    def save(self):\n        return 1\n"),
+        ("b.py", "from a import A\n\ndef both(x):\n    return A().save() + x.save()\n\ndef one(x):\n    return x.save()\n"),
     ]);
-    r.edit("a.js", "go()", "went()");
+    r.edit("a.py", "def save", "def store");
     let t = r.check();
-    let sure = section(&t, "BROKEN");
-    for l in section(&t, "CANNOT TELL").lines().skip(1) {
-        assert!(!sure.contains("b.js:2") || !l.contains("b.js:2"), "{t}");
-    }
+    assert!(section(&t, "BROKEN").contains("b.py:4"), "{t}");
+    let open = section(&t, "CANNOT TELL");
+    assert!(open.contains("b.py:7") && !open.contains("b.py:4"), "{t}");
 }
 
 #[test]
@@ -1601,6 +1597,17 @@ fn a_python_project_without_pytest_gets_unittest() {
     assert!(r.check().contains("python -m pytest tests/test_lib.py"), "{}", r.check());
 }
 
+/// Many keep their home folder in git and ignore everything in it.
+#[test]
+fn ignore_rules_above_the_repository_do_not_count() {
+    let r = Repo::new();
+    r.write(".gitignore", "*\n");
+    let inner = Repo(r.0.join("inner"));
+    inner.write("a.ts", "export const a = 1\n");
+    inner.git(&["init", "-q"]);
+    assert_eq!(project::load(&inner.0, None).own().len(), 1);
+}
+
 #[test]
 fn names_mean_what_people_mean() {
     let r = Repo::with(&[
@@ -1642,6 +1649,17 @@ fn a_base_that_is_not_there_says_how_to_get_it() {
     assert!(change::check(&to, Some("origin/main"), None).is_err());
     r2.git(&["fetch", "-q", "--unshallow", "origin", "+refs/heads/main:refs/remotes/origin/main"]);
     assert!(answer::check(&change::check(&to, Some("origin/main"), None).unwrap(), false).contains("helper"));
+    // A merge names what it merged, as in what GitHub makes of a pull request.
+    r.git(&["checkout", "-q", "main"]);
+    r.write("later.ts", "export const later = 1\n");
+    r.commit();
+    r.git(&["checkout", "-qb", "pr"]);
+    r.git(&["merge", "-q", "--no-ff", "-m", "m", "feat"]);
+    let pr = Repo(r.0.join("pr"));
+    r.git(&["clone", "-q", "--depth", "1", "--branch", "pr", &from, pr.0.to_str().unwrap()]);
+    pr.git(&["fetch", "-q", "--depth", "1", "origin", "+main:refs/remotes/origin/main"]);
+    let t = answer::check(&change::check(&pr.0, Some("origin/main"), None).unwrap(), false);
+    assert!(t.contains("helper") && !t.contains("later"), "{t}");
     let empty = Repo(std::env::temp_dir().join(format!("codescope-empty-{}", std::process::id())));
     std::fs::create_dir_all(&empty.0).unwrap();
     empty.git(&["init", "-q"]);
