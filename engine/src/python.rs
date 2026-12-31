@@ -2474,9 +2474,10 @@ impl<'a> Visitor<'a> for P<'_> {
             Stmt::ClassDef(c) => self.class_def(c),
             Stmt::Assign(a) => {
                 // `sys.modules[__name__] = other`
-                self.f.open |= a.targets.iter().any(
-                    |t| matches!(t, Expr::Subscript(s) if self.origin_of(&s.value).is_some_and(|(m, n)| m == "sys" && n == "modules")),
-                );
+                self.f.open |= a.targets.iter().any(|t| {
+                    matches!(t, Expr::Subscript(s) if matches!(&*s.slice, Expr::Name(n) if n.id.as_str() == "__name__")
+                        && self.origin_of(&s.value).is_some_and(|(m, n)| m == "sys" && n == "modules"))
+                });
                 if a.targets.iter().any(is_all) {
                     self.list_names(&a.value);
                 }

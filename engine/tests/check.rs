@@ -1512,3 +1512,13 @@ fn a_cast_and_a_compared_kind_are_no_mistakes() {
     let t = r.check();
     assert!(section(&t, "BROKEN").is_empty() && section(&t, "MISSING A MEMBER").is_empty(), "{t}");
 }
+
+/// Loading a plugin puts another module in place, not this one.
+#[test]
+fn python_file_that_loads_modules_is_still_known() {
+    let load = "import sys\nfrom base import Base\n\ndef load(name, module):\n    sys.modules[name] = module\n    return Base(module)\n";
+    let r = Repo::with(&[("base.py", "class Base:\n    def __init__(self, m):\n        self.m = m\n"), ("load.py", load)]);
+    r.write("load.py", &load.replace("from base import Base\n", ""));
+    let t = r.check();
+    assert!(section(&t, "BROKEN").contains("load.py:5") || section(&t, "UNDECLARED NAMES").contains("load.py:5"), "{t}");
+}
