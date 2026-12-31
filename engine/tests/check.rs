@@ -1926,3 +1926,64 @@ fn typescript_knows_what_a_check_found() {
     assert!(!t.contains("a.ts:11:"), "{t}");
     assert!(section(&t, "MISSING A MEMBER").contains("a.ts:4"), "{t}");
 }
+
+/// One of several shapes, told apart by a field: what is true on each path is known, and where it is not nothing is said.
+#[test]
+fn typescript_tells_the_shapes_of_a_union_apart() {
+    let types = "export type A = { kind: 'a'; a: number; both: number }\nexport type B = { kind: 'b'; b: number; both: number }\nexport type C = { kind: 'c'; c: number }\nexport type U = A | B | C\nexport type R = { ok: true; value: number } | { ok: false; error: string }\nexport declare function isA(u: U): u is A\nexport declare function fail(m: string): never\n";
+    let uses = "import { U, R, isA, fail } from './types'\nexport function f1(u: U) { if (u.kind === 'a') {\n  return u.a }\n  return 0 }\nexport function f2(u: U) { if (u.kind !== 'a') return 0\n  return u.a }\nexport function f3(u: U) { switch (u.kind) {\n  case 'a': return u.a\n  case 'b': return u.b\n  default: return u.c } }\nexport function f4(u: U) { if (isA(u))\n  return u.a\n  return 0 }\nexport function f5(u: U) { if (u.kind !== 'a') fail('no')\n  return u.a }\nexport function f6(u: U) { return u.kind === 'a'\n  ? u.a : 0 }\nexport function f7(us: U[]) { return us.filter(u => u.kind === 'b')\n  .map(u => u.b) }\nexport function f8(r: R) { if (!r.ok) return r.error\n  return r.value }\nexport function f9(u: U) { const is = u.kind === 'a'\n  return is ? u.a : 0 }\n";
+    let r = Repo::with(&[("tsconfig.json", "{\"compilerOptions\":{\"strict\":true}}"), ("types.ts", types), ("uses.ts", uses)]);
+    let sure = |t: &str| -> Vec<u32> {
+        let s = section(t, "BROKEN");
+        (1..=30).filter(|n| s.contains(&format!("uses.ts:{n}:"))).collect()
+    };
+    r.edit("types.ts", " a: number;", "");
+    let t = r.check();
+    assert_eq!(sure(&t), [3, 6, 8, 12, 15, 17, 23], "{t}");
+    r.undo();
+    r.edit("types.ts", " b: number;", "");
+    let t = r.check();
+    assert_eq!(sure(&t), [9, 19], "{t}");
+    r.undo();
+    r.edit("types.ts", " value: number ", " ");
+    let t = r.check();
+    assert_eq!(sure(&t), [21], "{t}");
+}
+
+/// What a class is made with decides its type, also when the class says it by default or gets it from above.
+#[test]
+fn typescript_classes_made_without_saying_their_type() {
+    let r = Repo::with(&[
+        ("tsconfig.json", "{\"compilerOptions\":{\"strict\":true}}"),
+        (
+            "lib.ts",
+            "export interface Item { name: string; size: number }\nexport class Queue<T = Item> {\n  all: T[] = []\n  constructor(readonly limit = 10) {}\n  first(): T { return this.all[0] }\n}\nexport class Named extends Queue {}\nexport interface Options { retry?: number; wait?: number }\nexport function open(o: Options) { return o }\n",
+        ),
+        (
+            "use.ts",
+            "import { Named, Queue, open } from './lib'\nconst q = new Queue()\nexport const a = q.first().size\nexport const b = new Named().first().size\nexport const c = open({ retry: 1 })\n",
+        ),
+    ]);
+    r.edit("lib.ts", "; size: number", "");
+    r.edit("lib.ts", "retry?: number; ", "");
+    let t = r.check();
+    for at in ["use.ts:3", "use.ts:4", "use.ts:5"] {
+        assert!(t.contains(&format!("{at}:")), "{at}: {t}");
+    }
+}
+
+/// A line whose error is expected stays one, whatever the error is.
+#[test]
+fn typescript_errors_that_are_expected() {
+    let r = Repo::with(&[
+        ("tsconfig.json", "{\"compilerOptions\":{\"strict\":true}}"),
+        ("lib.ts", "export function make(n: number) { return n }\n"),
+        (
+            "use.ts",
+            "import { make } from './lib'\n// @ts-expect-error only numbers\n// prettier-ignore\nexport const a = make('x')\nexport const b = make(1)\n",
+        ),
+    ]);
+    r.edit("use.ts", "import { make } from './lib'\n", "import './lib'\n");
+    let t = r.check();
+    assert!(t.contains("use.ts:5:") && !t.contains("use.ts:4:"), "{t}");
+}

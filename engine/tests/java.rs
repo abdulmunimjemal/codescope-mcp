@@ -148,6 +148,16 @@ fn members_the_library_does_not_have() {
     assert!(!says.contains("A.java:6:") && !says.contains("A.java:7:"), "{says}");
 }
 
+/// `import a.A.Own.*` brings what is inside `Own`, which is no reason to be unsure about `Set`.
+#[test]
+fn an_import_dropped_next_to_one_of_nested_types() {
+    let file = |more: &str| {
+        with(&format!("import a.A.Own.*;\n{more}"), "    static class Own { static class Inner {} }\n    Inner in;\n    Set<Inner> all;")
+    };
+    let says = home(&[]).check(&file("import java.util.Set;\n"), &file(""));
+    assert!(says.contains("`Set` is not declared") && !says.contains("`Inner`"), "{says}");
+}
+
 #[test]
 fn calls_the_library_does_not_take() {
     let body = |call: &str| {

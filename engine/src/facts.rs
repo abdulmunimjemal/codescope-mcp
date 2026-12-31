@@ -96,6 +96,9 @@ pub enum Ex {
     Shown(ExId),
     /// Here it is known to be made by this class: `if (e instanceof Foo) { e }`.
     Narrowed(ExId, ExId),
+    /// A name with a type, and what is known here of its members: `if (x.kind === "a") { x }`.
+    /// Each condition holds, or does not.
+    Sorted(ExId, Box<[(Cond, bool)]>),
     /// One element of an iterable (`for (const x of xs)`).
     Elem(ExId),
     Array(Box<[ExId]>),
@@ -335,6 +338,8 @@ pub struct Func {
     /// How many leading parameters a call must provide.
     pub required: u32,
     pub ctx: Option<CtxIx>,
+    /// `x => x.kind === "a"`: what it says of its first parameter.
+    pub tells: Option<Box<Cond>>,
 }
 
 /// `isFoo(x)`, `x instanceof Foo`, `"a" in x`
@@ -353,6 +358,24 @@ pub enum Checked {
     This(ThisCtx),
 }
 
+/// A condition, as far as it tells the halves of a union apart.
+#[derive(Debug, Clone)]
+pub enum Cond {
+    /// `x.kind === "a"`
+    Is(Name, Name),
+    /// `x.ok === true`
+    Flag(Name, bool),
+    /// `x.kind`
+    Has(Name),
+    Not(Box<Cond>),
+    Both(Box<[Cond; 2]>),
+    Either(Box<[Cond]>),
+    /// It is about something else.
+    Other,
+    /// It may tell something that is not understood here.
+    Unclear,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum By {
     /// The function asked.
@@ -360,6 +383,8 @@ pub enum By {
     Class(ExId),
     /// It has a member of this name, if that is known.
     In(Option<Name>),
+    /// A member of it is something: that may leave less of a union, not more.
+    Member,
 }
 
 #[derive(Debug, Clone)]
@@ -594,6 +619,8 @@ pub struct FileFacts {
     pub call_at: rustc_hash::FxHashMap<ExId, u32>,
     /// Where a value may turn out to be more than its type says.
     pub checks: Vec<Check>,
+    /// The types `true` and `false`.
+    pub truths: rustc_hash::FxHashMap<TyId, bool>,
     /// Object literals that are one way of several, `a ? b : {..}`, and all of those.
     pub either: rustc_hash::FxHashMap<ShapeIx, ExId>,
     /// `f.on = ..`: names of members given to something later.

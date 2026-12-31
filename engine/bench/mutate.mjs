@@ -1,6 +1,7 @@
 // How good is `codescope check` at finding what an edit breaks?
 // Makes one deliberate breaking edit at a time in a scratch copy of a project and
 // compares the reported lines with the new errors the TypeScript compiler finds.
+// With JS=1 the project's JavaScript is edited instead, and the compiler reads it with `checkJs`.
 // usage: TS_FROM=<package.json near typescript> node mutate.mjs <git project> <codescope> [count] [seed]
 import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
@@ -12,10 +13,11 @@ const root = fs.realpathSync(root0);
 let s = Number(seed) * 2654435761 >>> 0;
 const rnd = (n) => ((s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 2 ** 32 * n) | 0;
 const git = (...a) => execFileSync("git", ["-C", root, ...a], { encoding: "utf8", maxBuffer: 1 << 28 });
-const files = git("ls-files", "*.ts", "*.tsx", "*.mts").split("\n").filter((f) => f && !f.endsWith(".d.ts") && !/(^|\/)(node_modules|dist)\//.test(f));
+const js = !!process.env.JS;
+const files = git("ls-files", ...(js ? ["*.js", "*.jsx", "*.mjs", "*.cjs"] : ["*.ts", "*.tsx", "*.mts"])).split("\n").filter((f) => f && !f.endsWith(".d.ts") && !/(^|\/)(node_modules|dist)\//.test(f));
 const cfgPath = path.join(root, "tsconfig.json");
 const cfg = fs.existsSync(cfgPath) ? ts.parseJsonConfigFileContent(ts.readConfigFile(cfgPath, ts.sys.readFile).config, ts.sys, root) : { options: {} };
-const options = { ...cfg.options, noEmit: true, strict: true, skipLibCheck: true, allowJs: false, checkJs: false, noUnusedLocals: false, noUnusedParameters: false, composite: false, incremental: false, allowImportingTsExtensions: true, jsx: cfg.options.jsx ?? ts.JsxEmit.Preserve, lib: undefined, target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, isolatedDeclarations: false };
+const options = { ...cfg.options, noEmit: true, strict: true, skipLibCheck: true, allowJs: false, checkJs: false, noUnusedLocals: false, noUnusedParameters: false, composite: false, incremental: false, allowImportingTsExtensions: true, jsx: cfg.options.jsx ?? ts.JsxEmit.Preserve, ...(js ? { allowJs: true, checkJs: true, strict: false, maxNodeModuleJsDepth: 0 } : {}), lib: undefined, target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, isolatedDeclarations: false };
 // Packages of the same repository are read from their source, not from a build that is not there.
 for (const f of git("ls-files", "package.json", "*/package.json").split("\n").filter(Boolean)) {
   const dir = path.join(root, path.dirname(f)), { name } = JSON.parse(fs.readFileSync(path.join(root, f), "utf8"));
@@ -79,6 +81,18 @@ for (const f of src) {
     if ((ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n)) && n.body && !n.parameters.some((p) => p.questionToken || p.initializer || p.dotDotDotToken || p.name.getText() === "this")) {
       const at = n.parameters.length ? n.parameters.at(-1).end : t.indexOf("(", (n.typeParameters?.end ?? id?.end ?? n.getStart())) + 1;
       put("new parameter", id?.text ?? "?", at, at, `${n.parameters.length ? ", " : ""}added: string`);
+    }
+    // `exports.name = ...`, and `name` in `module.exports = { name }`
+    if (js && ts.isBinaryExpression(n) && n.operatorToken.kind === ts.SyntaxKind.EqualsToken && /^(module\.)?exports(\.\w+)?$/.test(n.left.getText())) {
+      if (ts.isPropertyAccessExpression(n.left) && n.left.name.text !== "exports") put("rename export", n.left.name.text, n.left.name.getStart(), n.left.name.end, n.left.name.text + "Renamed");
+      else if (ts.isObjectLiteralExpression(n.right)) for (const p of n.right.properties)
+        if (ts.isShorthandPropertyAssignment(p)) put("rename export", p.name.text, p.getStart(), p.end, `${p.name.text}Renamed: ${p.name.text}`);
+        else if (ts.isPropertyAssignment(p) && ts.isIdentifier(p.name)) put("rename export", p.name.text, p.name.getStart(), p.name.end, p.name.text + "Renamed");
+    }
+    // `const { a, b } = require("./x")`
+    if (js && ts.isBindingElement(n) && n.parent.elements.length > 1 && ts.isVariableDeclaration(n.parent.parent) && /^require\(/.test(n.parent.parent.initializer?.getText() ?? "")) {
+      const i = n.parent.elements.indexOf(n), last = i === n.parent.elements.length - 1;
+      put("dropped import", n.name.getText(), last ? n.parent.elements[i - 1].end : n.getStart(), last ? n.end : n.parent.elements[i + 1].getStart(), "");
     }
     if (ts.isInterfaceDeclaration(n)) put("new required member", n.name.text, n.end - 1, n.end - 1, "\n  addedMember: string\n");
     if (ts.isPropertyAccessExpression(n)) put("invented member", n.name.text, n.name.getStart(), n.name.end, n.name.text + "Invented");

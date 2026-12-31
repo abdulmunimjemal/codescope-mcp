@@ -839,7 +839,8 @@ fn lost(g: &Graph, at: (u32, u32), word: &str) -> Lost {
     let member = || {
         if g.p.links.absent.binary_search(&at).is_ok() {
             Lost::Yes
-        } else if g.p.links.undeclared.binary_search(&at).is_ok() {
+        } else if g.p.links.undeclared.binary_search(&at).is_ok() || g.p.links.alone.binary_search(&at).is_ok() {
+            // An object with nothing else in it was of that type until now.
             Lost::Yes
         } else if g.p.links.inherited.binary_search(&at).is_ok() {
             // The class had it; its base from outside is unlikely to.
@@ -1104,6 +1105,54 @@ fn strict(g: &Graph, f: u32) -> bool {
     !g.facts(f).is_script() || !g.facts(f).unchecked && !is_script(g.path(f))
 }
 
+/// Plain JavaScript that is a module: nothing but the language, the platform and
+/// what the project says of itself gives it names.
+fn plain(g: &Graph, f: u32) -> bool {
+    let x = g.facts(f);
+    let module = x.is_module || !x.exports.is_empty() || !x.spec_refs.is_empty();
+    x.is_script() && !x.unchecked && is_script(g.path(f)) && module && x.component.is_none()
+}
+
+/// Plain JavaScript can be given a member or a global from anywhere, in ways that cannot
+/// be followed. Of `words`, those that nothing in the project writes, lists or names as text.
+/// `members`: they stand after a dot.
+fn never_made(g: &Graph, mut words: FxHashSet<String>, members: bool) -> FxHashSet<String> {
+    let given = |file: &crate::link::File, text: &str, word: &str| {
+        let setting = file.path.rsplit('/').next().is_some_and(|n| n.contains(".config.") || n.contains("eslint"));
+        text.match_indices(word).any(|(at, _)| {
+            let (before, after) = (&text[..at], &text[at + word.len()..]);
+            let part = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+            if before.ends_with(part) || after.starts_with(part) {
+                return false;
+            }
+            let after = after.trim_start();
+            let set = after.starts_with('=') && !after.starts_with("==") && !after.starts_with("=>")
+                || ["+=", "-=", "||=", "&&=", "??=", "++", "--"].iter().any(|o| after.starts_with(o));
+            let owner = before.trim_end().strip_suffix('.');
+            if members {
+                return set || owner.is_none();
+            }
+            let line = &before[before.rfind('\n').map_or(0, |n| n + 1)..];
+            let of = |o: &str| ["global", "globalThis", "window", "self", "root"].iter().any(|w| o.ends_with(w));
+            setting
+                || set && owner.is_none_or(of)
+                || owner.is_some_and(of)
+                || before.trim_end().ends_with("typeof")
+                || line.contains("/*") && line.contains("global")
+                || line.contains("defineProperty")
+        })
+    };
+    for file in g.p.own().iter().filter(|f| f.facts.is_script()) {
+        if words.is_empty() {
+            break;
+        }
+        if let Ok(text) = std::fs::read_to_string(g.p.root.join(file.path.split('#').next().unwrap_or(""))) {
+            words.retain(|w| !given(file, &text, w));
+        }
+    }
+    words
+}
+
 fn may_be_undeclared(g: &Graph, f: u32, r: &Ref, word: &str) -> bool {
     if g.facts(f).go {
         return crate::link::go_undeclared(&g.p.files, f, r) && !crate::golang::is_builtin(word);
@@ -1174,6 +1223,33 @@ pub fn audit(p: &Project) -> Vec<String> {
         if ok(u.0, r.line) {
             let text = std::fs::read_to_string(p.root.join(g.path(u.0))).unwrap_or_default();
             out.push(format!("member    {}:{} {}", g.path(u.0), r.line, word_at(&text, r.pos)));
+        }
+    }
+    // Plain JavaScript, as if each file were the only new one.
+    let texts = |f: u32| std::fs::read_to_string(p.root.join(g.path(f))).unwrap_or_default();
+    let named = |us: Vec<(u32, u32)>, members: bool| {
+        let us: Vec<_> = us.into_iter().map(|u| (u, word_at(&texts(u.0), g.rf(u).pos).to_string())).collect();
+        let sure = never_made(&g, us.iter().map(|u| u.1.clone()).collect(), members);
+        us.into_iter().filter(move |u| sure.contains(&u.1))
+    };
+    let absent = p.links.absent.iter().copied().filter(|u| plain(&g, u.0) && !g.facts(u.0).excused.contains(&g.rf(*u).line)).collect();
+    out.extend(named(absent, true).map(|(u, w)| format!("member    {}:{} {w}", g.path(u.0), g.rf(u).line)));
+    let mut free: FxHashMap<Name, Vec<(u32, u32)>> = FxHashMap::default();
+    for (f, file) in p.own().iter().enumerate().filter(|(_, f)| f.facts.is_script()) {
+        for (i, r) in file.facts.refs.iter().enumerate() {
+            if let Some(n) = global(&file.facts, r).filter(|_| g.targets(f as u32, i as u32).next().is_none()) {
+                free.entry(n).or_default().push((f as u32, i as u32));
+            }
+        }
+    }
+    let lone = free.into_values().filter(|us| us.iter().all(|u| u.0 == us[0].0) && plain(&g, us[0].0)).flatten();
+    let lone = lone.filter(|u| may_be_undeclared(&g, u.0, g.rf(*u), word_at(&texts(u.0), g.rf(*u).pos))).collect();
+    out.extend(named(lone, false).map(|(u, w)| format!("name      {}:{} {w}", g.path(u.0), g.rf(u).line)));
+    for &u in &p.links.partial {
+        let r = g.rf(u);
+        if ok(u.0, r.line) && !p.links.absent.contains(&u) {
+            let text = std::fs::read_to_string(p.root.join(g.path(u.0))).unwrap_or_default();
+            out.push(format!("half      {}:{} {}", g.path(u.0), r.line, word_at(&text, r.pos)));
         }
     }
     out.extend(lacking(&g).map(|l| {
@@ -1402,7 +1478,7 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
             let at = (f, i as u32);
             let key = || map_key(facts, r).filter(|_| g.p.links.absent.binary_search(&at).is_ok());
             let Some(n) = global(facts, r).or_else(key) else { continue };
-            if told.contains(&at) || g.targets(f, i as u32).next().is_some() {
+            if told.contains(&at) || g.targets(f, i as u32).next().is_some() || facts.excused.contains(&r.line) {
                 continue;
             }
             let known = ambient
@@ -1423,7 +1499,7 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
             // Exported somewhere here, or declared in this file until now.
             let there = fresh(p.change, r.line).then(|| g.find_exported(word)).flatten();
             // In TypeScript a name nobody declares and nobody used before is a mistake.
-            let new = fresh(p.change, r.line) && strict(g, f) && !facts.excused.contains(&r.line);
+            let new = fresh(p.change, r.line) && strict(g, f);
             if there.is_some() || had.contains(word) || new {
                 names.push((at, word.to_string(), there));
             }
