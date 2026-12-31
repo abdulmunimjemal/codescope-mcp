@@ -353,3 +353,58 @@ fn one_name_in_two_units() {
     r.edit("src/Core/Guard.cs", "Positive", "Above");
     quiet(&r.check());
 }
+
+#[test]
+fn what_gets_to_its_end() {
+    let fine = r#"namespace A;
+
+public class Ways
+{
+    const bool Always = true;
+    const bool always = true;
+    bool _open;
+    public int Size { get { if (_open) { return 1; } else { throw new Exception(); } } }
+    public IEnumerable<int> Row(int n) { while (n-- > 0) yield return n; }
+    public async Task Wait() { await Task.Delay(1); }
+    public async Task<int> Late() { using (var c = new CancellationTokenSource()) { await Task.Delay(1); return 1; } }
+    public int For() { for (;;) { if (_open) return 1; } }
+    public int While(int n) { while (true) { switch (n) { case 1: break; default: return 2; } } }
+    public int Named(int n) { while (Always) { n++; if (n > 3) return n; } }
+    public int Small(int n) { do { n++; if (n > 3) return n; } while (always); }
+    public int Local(int n) { return Of(n); int Of(int k) { return k; } }
+    public int Switch(int n) { switch (n) { case 1: return 1; case 2: goto default; default: throw new Exception(); } }
+    public int All(bool b) { switch (b) { case true: return 1; case false: return 2; } }
+    public int Any(object o) { switch (o) { case string s: return s.Length; case var x: return x.GetHashCode(); } }
+    public int Tried() { try { return 1; } catch (IOException) { throw; } finally { _open = true; } }
+    public int Last() { try { _open = true; } finally { throw new Exception(); } }
+    public int Again(int n) { again: n++; if (n > 3) return n; goto again; }
+    public int Dead(int n) { return n; n++; }
+    public int Held() { lock (this) { return 1; } }
+    public int Thrown() => throw new Exception();
+}
+"#;
+    let r = one("", &[("Ways.cs", fine)]);
+    quiet(&r.check());
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+
+    for (from, to, who) in [
+        ("else { throw new Exception(); } } }", "} }", "Size.get"),
+        ("await Task.Delay(1); return 1; }", "await Task.Delay(1); }", "Late"),
+        ("for (;;) { if (_open) return 1; }", "for (;;) { if (_open) break; }", "For"),
+        ("case 1: break; default: return 2; } }", "case 1: break; default: return 2; } if (_open) break; }", "While"),
+        ("int Of(int k) { return k; }", "int Of(int k) { k++; }", "Of"),
+        ("default: throw new Exception();", "default: break;", "Switch"),
+        (
+            "switch (n) { case 1: return 1; case 2: goto default; default: throw new Exception(); }",
+            "switch (n) { case 1: return 1; }",
+            "Switch",
+        ),
+        ("catch (IOException) { throw; }", "catch (IOException) { }", "Tried"),
+        ("lock (this) { return 1; }", "lock (this) { if (_open) return 1; }", "Held"),
+    ] {
+        r.edit("Ways.cs", from, to);
+        let t = r.check();
+        assert!(section(&t, "WRONG NUMBER OF VALUES").contains(&format!("`{who}` gives a value")), "{to}:\n{t}");
+        r.undo();
+    }
+}

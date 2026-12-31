@@ -16,10 +16,10 @@ pub fn read(path: &str, text: &str) -> FileFacts {
     };
     c.has_field = [" field;", " field =", " field,"].iter().any(|w| shown.contains(w));
     c.r.survey(tree.root_node(), |k| matches!(k, "comment" | "documentation_comment"));
-    c.file(tree.root_node(), text.lines().any(|l| l.starts_with("#:")));
-    c.r.n.aims.sort_unstable_by_key(|a| a.0);
     c.r.n.dim = dim(text);
     c.r.n.broken = tree.root_node().has_error();
+    c.file(tree.root_node(), text.lines().any(|l| l.starts_with("#:")));
+    c.r.n.aims.sort_unstable_by_key(|a| a.0);
     c.r.done()
 }
 
@@ -857,6 +857,10 @@ impl<'s> CSharp<'s> {
         for a in accessors.map(children).into_iter().flatten() {
             self.attributes(a);
             let Some(b) = field(a, "body") else { continue };
+            if let Some(get) = field(a, "name").filter(|g| self.r.say(*g) == "get") {
+                let of = a.parent().and_then(|l| field(l.parent()?, "name")).map_or("this", |n| self.r.say(n));
+                self.ends(get, format!("{of}.get"), b);
+            }
             self.block(|c| {
                 if !matches!(field(a, "name").map_or("", |n| c.r.say(n)), "get") {
                     c.r.declare(Var { name: nm("value"), def: None, ty, init: None, how: How::Plain });
@@ -1049,6 +1053,11 @@ impl<'s> CSharp<'s> {
                     }
                 }
                 if let Some(b) = body {
+                    let name = field(n, "name").or_else(|| field(n, "operator")).unwrap_or(n);
+                    if field(n, "returns").or_else(|| field(n, "type")).is_some_and(|t| c.is_owed(t, f)) {
+                        let word = if name == n { "operator" } else { c.r.say(name) }.to_string();
+                        c.ends(name, word, b);
+                    }
                     let e = c.body(b, Some(Wanted::Ret(f)));
                     if b.kind() == "arrow_expression_clause" {
                         c.r.n.funs[f as usize].gives.push(e);
@@ -1056,6 +1065,106 @@ impl<'s> CSharp<'s> {
                 }
             })
         });
+    }
+
+    /// Has a function that is said to give `t` to return one?
+    fn is_owed(&self, t: Node, f: Ix) -> bool {
+        let t = self.r.say(t);
+        // What an `async` one owes depends on how its type is made, but for these two.
+        t != "void" && (!self.r.n.funs[f as usize].is_async || t.ends_with('>') && t.contains("Task<"))
+    }
+
+    /// Notes at `at` if the block `b`, which has to give a value, surely can get to its end without one.
+    fn ends(&mut self, at: Node, name: String, b: Node) {
+        let (from, to) = (b.start_position().row as u32 + 1, b.end_position().row as u32 + 1);
+        let sure = b.kind() == "block" && !self.library && !self.r.n.broken && !self.r.n.dim.iter().any(|d| d.0 <= to && from <= d.1);
+        if sure && self.way(b).ends && !roams(b) {
+            let what = format!("`{name}` gives a value, and can get to its end without a return");
+            self.r.f.miscounts.push((at.start_position().row as u32 + 1, what));
+        }
+    }
+
+    /// Where these lead, one after the other.
+    fn ways(&self, ns: &[Node]) -> Way {
+        let mut all = Way { ends: true, ..Way::default() };
+        for w in ns.iter().map(|n| self.way(*n)) {
+            all = Way { ends: w.ends, ..all.or(w) };
+            if !all.ends {
+                break;
+            }
+        }
+        all
+    }
+
+    /// Where statement `n` leads for sure: where that hangs on what may be a constant, nowhere.
+    fn way(&self, n: Node) -> Way {
+        let on = Way { ends: true, ..Way::default() };
+        let body = || field(n, "body").map_or(on, |b| self.way(b));
+        let varies = || field(n, "condition").is_some_and(|c| self.varies(c));
+        match n.kind() {
+            "return_statement" | "throw_statement" | "goto_statement" | "ERROR" => Way::default(),
+            "break_statement" => Way { breaks: true, ..Way::default() },
+            "continue_statement" => Way { again: true, ..Way::default() },
+            "block" => self.ways(&children(n)),
+            "if_statement" => {
+                let a = field(n, "consequence").map_or(on, |c| self.way(c));
+                let b = field(n, "alternative").map_or(on, |c| self.way(c));
+                if varies() { a.or(b) } else { a.and(b) }
+            }
+            "while_statement" => Way { ends: varies() || body().breaks, ..Way::default() },
+            "for_statement" => Way { ends: varies() || body().breaks, ..Way::default() },
+            "do_statement" => {
+                let b = body();
+                Way { ends: b.breaks || varies() && (b.ends || b.again), ..Way::default() }
+            }
+            "using_statement" => body(),
+            "lock_statement" | "fixed_statement" | "checked_statement" | "unsafe_statement" | "labeled_statement" => {
+                children(n).last().map_or(on, |s| self.way(*s))
+            }
+            "switch_statement" => {
+                let sections = field(n, "body").map(children).unwrap_or_default();
+                let is_part = |x: &Node| x.kind().ends_with("_statement") || x.kind() == "block";
+                let all = sections.iter().map(|s| {
+                    let parts: Vec<Node> = children(*s).into_iter().filter(is_part).collect();
+                    Way { ends: false, ..self.ways(&parts) }
+                });
+                let all = all.fold(Way::default(), Way::or);
+                let mut labels = sections.iter().flat_map(|s| children(*s)).filter(|x| !is_part(x) && x.kind() != "when_clause");
+                // Patterns may cover all there is. A few constants never do.
+                let few = !sections.iter().any(|s| has(*s, "default")) && labels.all(is_constant);
+                Way { ends: all.breaks || few, breaks: false, again: all.again }
+            }
+            "try_statement" => {
+                let parts = children(n);
+                let caught = parts.iter().filter(|c| c.kind() == "catch_clause").filter_map(|c| field(*c, "body"));
+                let all = caught.map(|b| self.way(b)).fold(body(), Way::or);
+                let last = parts.iter().find(|c| c.kind() == "finally_clause").and_then(|c| child(*c, "block"));
+                if last.is_none_or(|b| self.way(b).ends) { all } else { Way::default() }
+            }
+            _ => on,
+        }
+    }
+
+    /// Is this condition surely no constant? `true`, `1 < 2` and `Debug` may be.
+    fn varies(&self, n: Node) -> bool {
+        // Constants are written `Like`, or else `LIKE`, this; or else it is seen here that they are.
+        let small = |n: Node| {
+            let w = self.r.say(n);
+            w.starts_with(|c: char| c.is_lowercase() || c == '_') && !self.r.text.contains(&format!("const bool {w}"))
+        };
+        match n.kind() {
+            "invocation_expression" | "null_literal" | "assignment_expression" | "element_access_expression" | "await_expression" => true,
+            "is_pattern_expression" | "is_expression" | "conditional_access_expression" | "postfix_unary_expression" => true,
+            "identifier" => small(n),
+            "member_access_expression" => {
+                field(n, "expression").is_some_and(|o| matches!(o.kind(), "this" | "this_expression") || self.varies(o))
+            }
+            // Nobody goes on for ever by comparing two constants that have names.
+            "binary_expression" if n.child(1).is_some_and(|o| matches!(o.kind(), "<" | ">" | "<=" | ">=" | "==" | "!=")) => {
+                children(n).iter().any(|c| !c.kind().ends_with("_literal"))
+            }
+            _ => children(n).into_iter().any(|c| self.varies(c)),
+        }
     }
 
     fn constructor(&mut self, n: Node, t: Ix, d: Option<DefIx>) {
@@ -2214,6 +2323,44 @@ impl<'s> CSharp<'s> {
             }
         }
         self.r.ex(E::Query(src, made))
+    }
+}
+
+/// Where a statement leads: to the next one, out of the loop or `switch` around it, or to
+/// the next round of the loop.
+#[derive(Debug, Clone, Copy, Default)]
+struct Way {
+    ends: bool,
+    breaks: bool,
+    again: bool,
+}
+
+impl Way {
+    fn or(self, o: Way) -> Way {
+        Way { ends: self.ends || o.ends, breaks: self.breaks || o.breaks, again: self.again || o.again }
+    }
+
+    fn and(self, o: Way) -> Way {
+        Way { ends: self.ends && o.ends, breaks: self.breaks && o.breaks, again: self.again && o.again }
+    }
+}
+
+/// Does it give one thing after the other, with `yield`, or jump about, with `goto`?
+fn roams(n: Node) -> bool {
+    match n.kind() {
+        "yield_statement" => true,
+        "goto_statement" => !has(n, "case") && !has(n, "default"),
+        "local_function_statement" | "lambda_expression" | "anonymous_method_expression" => false,
+        _ => children(n).into_iter().any(roams),
+    }
+}
+
+/// Is `case n:` for one value out of very many?
+fn is_constant(n: Node) -> bool {
+    match n.kind() {
+        "constant_pattern" => children(n).first().is_some_and(|c| is_constant(*c)),
+        "member_access_expression" => true,
+        k => k.ends_with("_literal") && k != "boolean_literal",
     }
 }
 

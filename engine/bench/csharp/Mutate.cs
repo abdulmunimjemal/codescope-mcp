@@ -17,7 +17,7 @@ static class Mutate {
 
     // Errors that say "this name, member, argument or required member is wrong".
     static readonly HashSet<string> Ours = [.. ("CS0103 CS0246 CS0234 CS0117 CS1061 CS0426 CS0400 CS0535 CS0534 CS0737 CS0738 CS0115 CS0122 CS0506 CS0507 CS0539 CS0540 CS0550 CS0551 "
-        + "CS1501 CS7036 CS1503 CS1502 CS1739 CS1729 CS1955 CS1929 CS0123 CS0272 CS0271 CS1935 CS1593 CS1620 CS1615 CS1744 CS1746 CS8129 CS1579 CS0305 CS0308 CS0407 CS1660 CS8917 CS0104 CS0111").Split(' ')];
+        + "CS1501 CS7036 CS1503 CS1502 CS1739 CS1729 CS1955 CS1929 CS0123 CS0272 CS0271 CS1935 CS1593 CS1620 CS1615 CS1744 CS1746 CS8129 CS1579 CS0305 CS0308 CS0407 CS1660 CS8917 CS0104 CS0111 CS0161").Split(' ')];
 
     public static void Run(string[] a) {
         var s = new Solution(a[0], a.ElementAtOrDefault(4));
@@ -206,6 +206,7 @@ static class Mutate {
                     break;
                 case MethodDeclarationSyntax m:
                     Rename(m.Identifier); Delete(m, m.Identifier.ValueText); Private(m.Modifiers, m.Identifier.ValueText); Parameter(m.ParameterList, m.Identifier.ValueText);
+                    if (m.Body?.Statements.LastOrDefault() is ReturnStatementSyntax { Expression: { } } r) Put("lost return", m.Identifier.ValueText, r.SpanStart, r.Span.End, "");
                     Put("harmless: comment", m.Identifier.ValueText, m.SpanStart, m.SpanStart, "// A note on what comes next.\n");
                     if (m.ParameterList.Parameters.LastOrDefault() is { } p) {
                         var x = new StringBuilder(t[m.SpanStart..m.Span.End]);
