@@ -127,6 +127,8 @@ pub struct Got {
     pub libs: Vec<Name>,
     /// The packages of which not all is known.
     pub lost: Vec<Str>,
+    /// The assemblies that were read as they are in a version far from the one it uses.
+    pub other: Vec<Name>,
     /// Of some it is not even known what else they bring.
     pub blind: bool,
     /// Those that add code of their own while it is built.
@@ -356,12 +358,14 @@ pub fn find(root: &Path, units: &[Needs], kept: &Kept) -> Found {
     rest.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     for ((seen, mut got), u) in all.into_iter().zip(units) {
         got.known = version > 0 && For::least(&u.targets).is_some_and(|v| v <= version);
-        // What is read of another version may not be all there is in this one.
-        let other = |s: &&Seen| match chosen.get(&stem(&s.path)) {
-            Some((v, p)) => *p != s.path && !is_alike(&s.id, v, &s.version),
-            None => s.version.parts[0] * 100 > version,
-        };
-        got.lost.extend(seen.iter().filter(other).map(|s| s.id.clone()));
+        for s in seen {
+            // What is read of another version may not be all there is in this one.
+            match chosen.get(&stem(&s.path)) {
+                Some((v, p)) if *p != s.path && !is_alike(&s.id, v, &s.version) => got.other.push(stem(&s.path)),
+                None if s.version.parts[0] * 100 > version => got.lost.push(s.id),
+                _ => {}
+            }
+        }
         out.units.push(got);
     }
     out.libs.extend(rest);
@@ -601,11 +605,19 @@ fn read(id: &str, dir: &Path, target: For) -> Pack {
                 continue;
             }
             let text = std::fs::read_to_string(&f).unwrap_or_default();
-            if !text.contains("<Using ") && !text.contains("<Compile ") {
+            if !text.contains("<Using ") && !text.contains("<Compile ") && !text.contains("<Reference ") {
                 continue;
             }
             for t in tags(&text) {
                 p.adds |= t.name == "Compile" && t.get("Include").is_some();
+                // Some have an assembly next to what is done with it.
+                if t.name == "Reference"
+                    && let Some(d) = t.get("Include").and_then(|i| Some(f.parent()?.join(i.split(',').next()?.to_owned() + ".dll")))
+                    && !p.dlls.iter().any(|o| o.file_name() == d.file_name())
+                    && d.is_file()
+                {
+                    p.dlls.push(d);
+                }
                 if t.name == "Using" {
                     p.uses.extend(t.get("Include").filter(|i| !i.contains('$')).map(Str::from));
                 }

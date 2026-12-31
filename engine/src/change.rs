@@ -409,8 +409,12 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     let mut bad_calls = bad_calls(&g, &og, &changed, &pairs);
     let mut lacks = lacks(&g, &og, &pairs, &now_ix);
     let (mut broken, mut retargeted) = broken(&g, &og, &pairs, &now_ix, &survives, &changed, &bad_calls);
-    let (no_member, undeclared) = invented(&g, &og, &pairs, &broken);
-    let doubtful = no_members(&g, &og, &pairs, &broken, |l| &l.doubtful);
+    let far = elsewhere(&g, &og, &root, &pairs, &old_ix);
+    let more = far.iter().map(|(o, n, text, change)| Pair { old: Some((*o, text)), new: Some((*n, text)), change });
+    let every: Vec<Pair> = pairs.iter().map(|p| Pair { ..*p }).chain(more).collect();
+    let (no_member, undeclared) = invented(&g, &og, &every, &broken);
+    let doubtful = no_members(&g, &og, &every, &broken, |l| &l.doubtful);
+    drop(every);
     prune(&g, &og, &mut changed);
     crate::project::trace("compared");
     let bad_imports = bad_imports(&g, &og, &pairs, &broken);
@@ -1464,6 +1468,30 @@ fn idle_imports<'g>(g: &'g Graph, f: u32) -> Vec<(u32, &'g str)> {
 
 pub type Undeclared = ((u32, u32), String, Option<Gid>);
 
+/// C#: when what every file imports has become less, the files that did not change.
+fn elsewhere(g: &Graph, og: &Graph, root: &Path, pairs: &[Pair], old: &FxHashMap<String, u32>) -> Vec<(u32, u32, String, FileChange)> {
+    let common = |g: &Graph| -> FxHashSet<Name> {
+        let all = g.p.files.iter().filter_map(|f| Some((&f.path, f.facts.nom.as_ref()?)));
+        let of = |(p, n): (&String, &crate::nom::Nom)| -> Vec<Name> {
+            n.common.iter().filter(|i| i.name.is_none()).map(|i| name(&format!("{p}:{}", i.path))).collect()
+        };
+        all.flat_map(|(p, n)| of((p, n))).collect()
+    };
+    let is = common(g);
+    if common(og).is_subset(&is) {
+        return vec![];
+    }
+    let told: FxHashSet<u32> = pairs.iter().filter_map(|p| Some(p.new?.0)).collect();
+    let sharp = |f: &u32| !told.contains(f) && g.facts(*f).nom.as_ref().is_some_and(|n| n.lang.extends());
+    let all = (0..g.p.own().len() as u32).filter(sharp).filter_map(|f| {
+        let path = g.path(f).to_string();
+        let text = std::fs::read(root.join(&path)).ok()?;
+        let text = String::from_utf8_lossy(&text).into_owned();
+        Some((*old.get(&path)?, f, text, FileChange { old: Some(path.clone()), new: Some(path), hunks: vec![] }))
+    });
+    all.collect()
+}
+
 /// Members and names that do not exist, on lines the change wrote. A name that
 /// already looked missing before the change is one this engine cannot follow.
 fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((u32, u32), String)>, Vec<Undeclared>) {
@@ -1537,7 +1565,9 @@ fn taken_away(g: &Graph, og: &Graph, p: &Pair) -> Vec<Undeclared> {
         all.flat_map(|s| s.imports.iter().map(|i| (i.path.to_string(), i.name))).collect()
     };
     let (was, is) = (imports(og, of), imports(g, nf));
-    if is.len() >= was.len() || !is.iter().all(|i| was.contains(i)) {
+    // One that did not change is here for what every file imports.
+    let here = p.change.old != p.change.new || !p.change.hunks.is_empty();
+    if here && (is.len() >= was.len() || !is.iter().all(|i| was.contains(i))) {
         return vec![];
     }
     let given = |g: &Graph, f: u32| -> Vec<u32> {

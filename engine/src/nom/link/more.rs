@@ -94,6 +94,8 @@ struct At {
     known: bool,
     /// Nor is what some of those packages bring with them.
     blind: bool,
+    /// Spaces of which another version was read, each with its first name.
+    vague: FxHashMap<u64, Name>,
     /// The assemblies it sees, besides .NET itself.
     libs: FxHashSet<Name>,
     /// Packages that add something to it alone.
@@ -170,6 +172,7 @@ impl More {
             to.also |= u.also;
             (to.read, to.known) = (u.read, u.known);
             to.blind |= u.blind;
+            to.vague.extend(u.vague.iter().copied());
             to.libs.extend(&u.libs);
             to.adds.extend(u.adds.iter().cloned());
             to.named.extend(u.packages.iter().cloned());
@@ -249,6 +252,8 @@ impl More {
             m.units[i].packages = all.iter().chain(own).flat_map(words).collect();
             let libs: FxHashSet<Name> = from.iter().flat_map(|u| &m.units[*u as usize].libs).copied().collect();
             m.units[i].libs = libs;
+            let vague = from.iter().flat_map(|u| m.units[*u as usize].vague.iter().map(|(k, n)| (*k, *n))).collect();
+            m.units[i].vague = vague;
             m.units[i].blind = from.iter().any(|u| m.units[*u as usize].blind);
             let all: FxHashSet<Str> = from.iter().flat_map(|u| m.units[*u as usize].named.iter().cloned()).collect();
             m.units[i].roots = all
@@ -501,7 +506,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             let shared = path.first().is_some_and(|n| *n != name("System"));
             let known = |p: &Vec<Name>| APART.contains(&key(p)) || p.first() != path.first();
             let unseen = shared && u.blind && !self.w.more.own_ways.contains(&at);
-            return !unseen && u.packages.iter().all(|p| clear(p) && (!shared || known(p)));
+            return !unseen && !u.vague.contains_key(&at) && u.packages.iter().all(|p| clear(p) && (!shared || known(p)));
         }
         if LISTED.contains_key(&at) {
             // Many packages put `services.AddThis()` where .NET has its own.
@@ -554,7 +559,9 @@ impl<'w, 'g> Eval<'w, 'g> {
                 let mut l = Level { path: path.clone(), ..Default::default() };
                 l.open = !path.is_empty()
                     && !LEADING.contains(&key(&path))
-                    && unit.is_some_and(|u| u.packages.iter().any(|p| p.iter().zip(&path).all(|(a, b)| a == b)));
+                    && unit.is_some_and(|u| {
+                        u.vague.contains_key(&key(&path)) || u.packages.iter().any(|p| p.iter().zip(&path).all(|(a, b)| a == b))
+                    });
                 // Who compiles a file of no unit is not known, nor what else it sees.
                 if path.is_empty() && (f as usize) < self.w.own && unit.map_or(!more.units.is_empty(), |u| u.loose) {
                     l.stars.push((0, false));
@@ -707,7 +714,9 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
         !(0..=l.path.len()).any(|k| self.w.ways.contains(&at(k)))
             && !LISTED.contains_key(&key(&path))
-            && !unit.is_some_and(|u| u.packages.iter().any(|p| p.first() == path.first()))
+            && !unit.is_some_and(|u| {
+                u.packages.iter().any(|p| p.first() == path.first()) || path.first().is_some_and(|n| u.vague.values().any(|v| v == n))
+            })
             && (whole || more.own_ways.contains(&key(&path[..1])))
             && unit.is_some_and(|u| !u.written)
     }

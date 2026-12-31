@@ -204,6 +204,19 @@ fn across_units() {
 }
 
 #[test]
+fn what_every_file_imports() {
+    let made = "namespace A;\n\nclass Made\n{\n    public string All()\n    {\n        var b = new StringBuilder();\n        return b.Append(1).ToString();\n    }\n}\n";
+    let r = one("", &[("Usings.cs", "global using System.Text;\nglobal using System.IO;\n"), ("Made.cs", made)]);
+    // It is missed in files that did not change.
+    r.edit("Usings.cs", "global using System.Text;\n", "");
+    let t = r.check();
+    assert!(section(&t, "UNDECLARED").contains("Made.cs:7:"), "{t}");
+    // Said elsewhere it is there as before.
+    r.write("More.cs", "global using System.Text;\n");
+    quiet(&r.check());
+}
+
+#[test]
 fn names_of_the_library() {
     let r = Repo::with(&[
         (

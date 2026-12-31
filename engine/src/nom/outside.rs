@@ -598,6 +598,12 @@ pub fn csharp(root: &Path, files: &[(&str, &Arc<FileFacts>)], disk: &Disk, kept:
     // One of ours that comes as a package too may not be as it is here.
     let names: Vec<Str> = units.iter().filter_map(|u| Some(u.1.nom.as_ref()?.unit.as_ref()?.name.clone())).collect();
     let made: FxHashSet<Name> = names.iter().map(|n| super::packages::stem_of(n)).collect();
+    let rack = whole.then(|| Rack::new(&found, &made, kept));
+    let spaces = |lib: &Name| -> Vec<(u64, Name)> {
+        let Some(r) = &rack else { return vec![] };
+        let all = r.libs.iter().zip(&r.dlls).filter(|(l, _)| l.stem == *lib).filter_map(|(_, d)| d.as_ref());
+        all.flat_map(|d| &d.spaces).map(|s| parts(s)).filter_map(|p| Some((key(&p), *p.first()?))).collect()
+    };
     for ((_, f), got) in units.iter_mut().zip(&found.units) {
         let Some(n) = &mut f.nom else { continue };
         let old = n.unit.as_ref().is_some_and(|u| u.old);
@@ -608,15 +614,15 @@ pub fn csharp(root: &Path, files: &[(&str, &Arc<FileFacts>)], disk: &Disk, kept:
         if let Some(u) = &mut n.unit {
             (u.read, u.known, u.libs) = (whole, got.known && !old, got.libs.clone());
             (u.lost, u.adds, u.blind) = (got.lost.clone(), got.adds.clone(), got.blind);
+            u.vague = got.other.iter().flat_map(spaces).collect();
+            u.vague.sort_unstable();
+            u.vague.dedup();
             u.lost.extend(names.iter().filter(|n| got.libs.contains(&super::packages::stem_of(n))).cloned());
         }
     }
     let units = units.into_iter().map(|(p, f)| (p, Arc::new(f)));
-    if !whole {
-        return units.chain(library(Lang::CSharp)).collect();
-    }
+    let Some(rack) = rack else { return units.chain(library(Lang::CSharp)).collect() };
     let units: Vec<(String, Arc<FileFacts>)> = units.collect();
-    let rack = Rack::new(&found, &made, kept);
     crate::project::trace("assemblies");
     // What every file of some unit imports.
     let all = units.iter().map(|u| &u.1).chain(ours.iter().map(|f| f.1)).filter_map(|f| f.nom.as_deref());

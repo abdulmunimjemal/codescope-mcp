@@ -669,6 +669,8 @@ pub struct Unit {
     pub libs: Vec<Name>,
     /// Of the packages, those of which not all is known, and those that add code to it.
     pub lost: Vec<Str>,
+    /// Spaces that may have more here than was read, as another version was, each with its first name.
+    pub vague: Vec<(u64, Name)>,
     /// Of some of them not even what else they bring.
     pub blind: bool,
     pub adds: Vec<Str>,
