@@ -839,7 +839,8 @@ fn lost(g: &Graph, at: (u32, u32), word: &str) -> Lost {
     let member = || {
         if g.p.links.absent.binary_search(&at).is_ok() {
             Lost::Yes
-        } else if g.p.links.undeclared.binary_search(&at).is_ok() {
+        } else if g.p.links.undeclared.binary_search(&at).is_ok() || g.p.links.alone.binary_search(&at).is_ok() {
+            // An object with nothing else in it was of that type until now.
             Lost::Yes
         } else if g.p.links.inherited.binary_search(&at).is_ok() {
             // The class had it; its base from outside is unlikely to.
@@ -1174,6 +1175,13 @@ pub fn audit(p: &Project) -> Vec<String> {
         if ok(u.0, r.line) {
             let text = std::fs::read_to_string(p.root.join(g.path(u.0))).unwrap_or_default();
             out.push(format!("member    {}:{} {}", g.path(u.0), r.line, word_at(&text, r.pos)));
+        }
+    }
+    for &u in &p.links.partial {
+        let r = g.rf(u);
+        if ok(u.0, r.line) && !p.links.absent.contains(&u) {
+            let text = std::fs::read_to_string(p.root.join(g.path(u.0))).unwrap_or_default();
+            out.push(format!("half      {}:{} {}", g.path(u.0), r.line, word_at(&text, r.pos)));
         }
     }
     out.extend(lacking(&g).map(|l| {
