@@ -250,7 +250,14 @@ fn mentions(p: &Project, word: &str, skip: Option<(&str, u32)>) -> Vec<String> {
 /// Who uses this, and how sure is that?
 pub fn uses_of(p: &Project, what: &str, all: bool) -> String {
     let g = Graph::new(p);
-    let found = g.find(what);
+    let mut found = g.find(what);
+    // `Cart total` for `Cart.total`, and a question where a name belongs.
+    if found.is_empty() && what.contains(' ') {
+        found = g.find(&what.split_whitespace().collect::<Vec<_>>().join("."));
+        if found.is_empty() {
+            return find_in(&g, what, all);
+        }
+    }
     if found.is_empty() {
         return not_found(&g, what);
     }
@@ -299,6 +306,25 @@ pub fn uses_of(p: &Project, what: &str, all: bool) -> String {
     let names: Vec<&str> = found.iter().map(|d| &*g.def(*d).name).take(1).collect();
     out += &unseen(p, &names, &format!("`{}`", names[0]), if all { usize::MAX } else { 6 });
     out + &blind_spots(p, &[])
+}
+
+/// Where in this project is that? By the words in names, comments and code.
+pub fn find(p: &Project, question: &str, all: bool) -> String {
+    let g = Graph::new(p);
+    find_in(&g, question, all)
+}
+
+fn find_in(g: &Graph, question: &str, all: bool) -> String {
+    let (found, asked) = crate::find::find(g, question, if all { 40 } else { 12 }, &crate::find::WEIGHTS);
+    if found.is_empty() {
+        return format!("{NOTHING}{question}`, and none of its words are in the {} read.\n", plural(g.p.own().len(), "file"));
+    }
+    let mut out = String::from("Likeliest places, by the words in names, comments and code:\n");
+    for (d, n) in &found {
+        let some = if asked > 2 { format!(", {n} of {asked} words") } else { String::new() };
+        let _ = writeln!(out, "  {}: {}{some}", describe(g, *d), plural(uses(g, *d).all.len(), "use"));
+    }
+    out + "`show` gives the source of one, with what it uses and who uses it.\n"
 }
 
 /// "No uses" is three different answers. Say which.

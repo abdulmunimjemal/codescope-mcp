@@ -1638,8 +1638,10 @@ fn a_base_that_is_not_there_says_how_to_get_it() {
     r.git(&["checkout", "-qb", "feat"]);
     r.edit("src/store.ts", "n * 2", "n * 3");
     r.commit();
-    let to = r.0.join("shallow");
-    let from = format!("file://{}", r.0.display());
+    // The full path as Windows says it is nothing git can clone from or to.
+    let plain = |p: PathBuf| p.to_str().unwrap().trim_start_matches(r"\\?\").replace('\\', "/");
+    let to = PathBuf::from(plain(r.0.join("shallow")));
+    let from = format!("file://{}{}", if cfg!(windows) { "/" } else { "" }, plain(r.0.clone()));
     r.git(&["clone", "-q", "--depth", "1", "--branch", "feat", &from, to.to_str().unwrap()]);
     let r2 = Repo(to.clone());
     let why = change::check(&to, Some("origin/main"), None).err().unwrap();
@@ -1655,7 +1657,7 @@ fn a_base_that_is_not_there_says_how_to_get_it() {
     r.commit();
     r.git(&["checkout", "-qb", "pr"]);
     r.git(&["merge", "-q", "--no-ff", "-m", "m", "feat"]);
-    let pr = Repo(r.0.join("pr"));
+    let pr = Repo(PathBuf::from(plain(r.0.join("pr"))));
     r.git(&["clone", "-q", "--depth", "1", "--branch", "pr", &from, pr.0.to_str().unwrap()]);
     pr.git(&["fetch", "-q", "--depth", "1", "origin", "+main:refs/remotes/origin/main"]);
     let t = answer::check(&change::check(&pr.0, Some("origin/main"), None).unwrap(), false);
@@ -2575,7 +2577,11 @@ fn python_objects_that_come_from_outside() {
     r.edit("shop.py", "    def variant_axes(self): ...\n    def get(self): ...\n", "    size = 1\n");
     let a = r.check();
     // Only this project had such a name. `get` is what anything may have.
-    assert!(section(&a, "NEEDS A LOOK").contains("1 use of `.variant_axes`, which was Item.variant_axes, and nothing here has that name now: use.py:4"), "{a}");
+    assert!(
+        section(&a, "NEEDS A LOOK")
+            .contains("1 use of `.variant_axes`, which was Item.variant_axes, and nothing here has that name now: use.py:4"),
+        "{a}"
+    );
     assert!(!a.contains("use.py:5") && !a.contains("BROKEN"), "{a}");
 }
 
@@ -2623,4 +2629,23 @@ fn django_that_is_installed() {
     r.edit("a.py", "\nOrder.obj", "\nprint(django.db)\nOrder.obj");
     let a = r.check();
     assert!(section(&a, "BROKEN").contains("a.py:10") && !a.contains("NO SUCH MEMBER"), "{a}");
+}
+
+#[test]
+fn finds_a_place_by_a_question() {
+    let r = Repo::with(&[
+        (
+            "cart.ts",
+            "/** Money back for what was returned. */\nexport function refund(n: number) { return -n }\nexport class Cart { total() { return 1 } }\n",
+        ),
+        ("mail.ts", "import { refund } from './cart'\nexport function sendInvoice(to: string) { return to + refund(1) }\n"),
+        ("mail.test.ts", "import { sendInvoice } from './mail'\ntest('sends the invoice', () => { sendInvoice('a') })\n"),
+    ]);
+    let p = project::load(&r.0, None);
+    let first = |q: &str| answer::find(&p, q, false).lines().nth(1).unwrap_or("").to_string();
+    assert!(first("how are invoices sent?").contains("mail.ts:2 sendInvoice"), "{}", first("how are invoices sent?"));
+    assert!(first("where is money given back").contains("cart.ts:2 refund"));
+    assert!(first("Cart total").contains("Cart.total"));
+    assert!(answer::uses_of(&p, "Cart total", false).starts_with("cart.ts:3 Cart.total"));
+    assert!(answer::is_missing(&answer::find(&p, "kubernetes", false)));
 }

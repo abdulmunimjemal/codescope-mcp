@@ -6,6 +6,7 @@ pub mod change;
 pub mod disk;
 pub mod extract;
 pub mod facts;
+pub mod find;
 pub mod git;
 pub mod gobuild;
 pub mod goimport;

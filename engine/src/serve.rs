@@ -25,14 +25,15 @@ fn tool() -> Value {
     wrong imports, members that do not exist, wrong numbers of arguments or values, names declared twice, missing returns), what they affect, and which tests to run. Use after editing.\n\
     - uses: everything that uses a function, method, type, field or constant, with the code of each line. \
     Use before changing it, instead of grep.\n\
+    - find: the likeliest definitions for a question in words, when you do not know the name.\n\
     - show: source of one or more definitions with what they use and who uses them; or the outline of a file.\n\
     - tests: the test files that run a definition, likeliest first.\n\
     Answers say when something could not be determined.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "do": { "type": "string", "enum": ["check", "uses", "show", "tests"] },
-                "what": { "type": "string", "description": "For uses, show, tests: `name`, `Owner.name`, `file:name` or `file:line`. For show also a file, or several names separated by commas." },
+                "do": { "type": "string", "enum": ["check", "uses", "find", "show", "tests"] },
+                "what": { "type": "string", "description": "For find: the words to look for. For uses, show, tests: `name`, `Owner.name`, `file:name` or `file:line`. For show also a file, or several names separated by commas." },
                 "base": { "type": "string", "description": "For check: branch or commit to compare with. Default: the last commit, or the branch point if nothing is uncommitted." },
                 "all": { "type": "boolean", "description": "Do not shorten long lists." },
                 "root": { "type": "string", "description": "Project directory, if it is not the one this server was started in (for example another worktree)." }
@@ -59,6 +60,7 @@ pub fn ask(args: &Value, dir: &Path, cache: &Cache) -> Result<String, String> {
     };
     match text("do") {
         Some("check") => Ok(answer::check(&change::check(&root, text("base"), Some(cache))?, all)),
+        Some("find") => what().map(|w| answer::find(&load(&root, Some(cache)), &w, all)),
         Some("uses") => what().map(|w| answer::uses_of(&load(&root, Some(cache)), &w, all)),
         Some("show") => what().map(|w| answer::show(&load(&root, Some(cache)), &w, all)),
         Some("tests") => what().map(|w| answer::tests_of(&load(&root, Some(cache)), &w, all)),

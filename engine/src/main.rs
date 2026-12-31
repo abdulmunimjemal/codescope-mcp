@@ -13,6 +13,7 @@ codescope: what does a change to this code really affect?
   codescope check [--base BRANCH]   what your edits broke, what they affect, which tests to run
   codescope uses NAME               everything that uses a function, type, field or constant
   codescope show NAME|FILE ...      source, what it uses, who uses it; or a file's outline
+  codescope find WORDS ...           where something is, when you do not know its name
   codescope tests [NAME]            the tests that reach NAME, or that can notice your edits
 
   codescope install AGENT           set up claude, codex, cursor or vscode in this project
@@ -141,6 +142,7 @@ fn run() -> Result<(String, i32), String> {
             Ok(if t.is_empty() { "Nothing changed, so there is nothing to test.\n".into() } else { t.trim_start().into() })
         }
         "uses" => need("uses").map(|_| answer::uses_of(&project::load(&root, None), &rest, a.all)),
+        "find" => need("find").map(|_| answer::find(&project::load(&root, None), &rest, a.all)),
         "show" => need("show").map(|_| answer::show(&project::load(&root, None), &rest, a.all)),
         "version" => Ok(format!("codescope {}\n", env!("CARGO_PKG_VERSION"))),
         "help" => Ok(HELP.into()),
@@ -170,6 +172,43 @@ fn main() {
 }
 
 /// `debug ROOT`, `debug ROOT --dump FILE`, `debug ROOT --explain FILE:LINE`
+/// Where in the list the right answer stands, over many questions: `[{"q", "file", "name"}]`.
+fn find_debug(p: &Project, file: &str, set: &[String]) -> Result<String, String> {
+    let all: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(file).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let (g, mut by) = (Graph::new(p), codescope::find::WEIGHTS);
+    for s in set {
+        let (k, v) = s.split_once('=').ok_or("NAME=NUMBER")?;
+        let v: f32 = v.parse().map_err(|_| "NAME=NUMBER")?;
+        *match k {
+            "name" => &mut by.name,
+            "around" => &mut by.around,
+            "above" => &mut by.above,
+            "body" => &mut by.body,
+            "enough" => &mut by.enough,
+            "met" => &mut by.met,
+            "apt" => &mut by.apt,
+            "used" => &mut by.used,
+            "long" => &mut by.long,
+            "class" => &mut by.class,
+            "value" => &mut by.value,
+            _ => return Err(format!("no weight `{k}`")),
+        } = v;
+    }
+    let (mut sum, mut one, mut ten) = (0.0, 0, 0);
+    for q in &all {
+        let (found, _) = codescope::find::find(&g, q["q"].as_str().unwrap_or(""), 10, &by);
+        let at = found.iter().position(|(d, _)| Some(&*g.def(*d).name) == q["name"].as_str() && Some(g.path(d.file)) == q["file"].as_str());
+        if let Some(at) = at {
+            sum += 1.0 / (at + 1) as f64;
+            one += usize::from(at == 0);
+            ten += 1;
+        }
+    }
+    let n = all.len() as f64;
+    Ok(format!("{} mrr {:.3} first {:.1}% in ten {:.1}%\n", all.len(), sum / n, 100.0 * one as f64 / n, 100.0 * ten as f64 / n))
+}
+
 fn debug(a: &[String]) -> Result<String, String> {
     let root = a.first().ok_or("debug what?")?;
     let p = project::load(Path::new(root), None);
@@ -181,6 +220,7 @@ fn debug(a: &[String]) -> Result<String, String> {
         (Some("--audit"), _) => {
             return Ok(change::audit(&p).iter().map(|l| format!("{l}\n")).collect());
         }
+        (Some("--find"), Some(file)) => return find_debug(&p, file, &a[3..]),
         (Some("--reach"), _) => return Ok(reach(&p)),
         (Some("--dump"), Some(file)) => std::fs::write(file, dump(&p)).map_err(|e| e.to_string())?,
         _ => {}
