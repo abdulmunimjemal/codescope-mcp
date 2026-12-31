@@ -278,13 +278,31 @@ impl Said<'_> {
             let more = [COMMON, if host { HOST } else { "" }, if web { WEB } else { "" }];
             common.extend(more.iter().flat_map(|m| m.split_whitespace()).map(|p| import(p, None, false)));
         }
-        let (mut sees, mut packages) = (vec![], vec![]);
+        let (mut sees, mut packages, mut drops) = (vec![], vec![], vec![]);
+        let yes = |p: &str| self.props.get(p).is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let sdks: Vec<&str> =
+            self.parts.iter().flat_map(|p| p.0.split("Sdk=\"").skip(1).filter_map(|s| s.split(['"', '/']).next())).collect();
+        const KNOWN: [&str; 5] = ["", ".Web", ".Worker", ".Razor", ".BlazorWebAssembly"];
+        let mut loose = sdks.iter().any(|s| s.strip_prefix("Microsoft.NET.Sdk").is_none_or(|r| !KNOWN.contains(&r)))
+            || ["usemaui", "usewpf", "usewindowsforms", "isaspirehost"].into_iter().any(yes)
+            || self.parts.iter().any(|p| p.0.contains("<Sdk "));
         for (text, path) in std::mem::take(&mut self.parts) {
             self.each(&text, &path, "ItemGroup", |s, t, inside| {
                 if !inside {
                     return;
                 }
                 let list = |a: &str| t.get(a).map(|v| s.fill(v)).unwrap_or_default();
+                if t.name == "Compile" {
+                    let gone = list("Remove").replace('\\', "/");
+                    let gone = gone
+                        .split(';')
+                        .map(|g| g.trim().split('*').next().unwrap_or("").to_owned())
+                        .filter(|g| !g.is_empty() && !g.contains("$("));
+                    drops.extend(
+                        gone.map(|g| plain(&root.join(dir).join(&g)))
+                            .filter_map(|g| Some(Str::from(g.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/")))),
+                    );
+                }
                 let all = list("Include");
                 let all = all.split(';').map(str::trim).filter(|i| !i.is_empty());
                 match t.name {
@@ -301,7 +319,17 @@ impl Said<'_> {
                             common.push(import(i, alias, members));
                         }
                     }
-                    "PackageReference" => packages.extend(all.map(Str::from)),
+                    // One of a given version is not what is made here, whatever its name.
+                    "PackageReference" => {
+                        let given = t.get("Version").or(t.get("VersionOverride")).is_some();
+                        packages.extend(all.map(|p| if given { format!("{p}@").into() } else { Str::from(p) }))
+                    }
+                    "ProjectReference"
+                        if t.get("OutputItemType").is_some()
+                            || t.get("ReferenceOutputAssembly").is_some_and(|v| v.eq_ignore_ascii_case("false")) =>
+                    {
+                        loose |= t.get("OutputItemType").is_some_and(|v| v == "Analyzer");
+                    }
                     "Reference" => packages.extend(all.map(|p| Str::from(p.split(',').next().unwrap_or(p)))),
                     "ProjectReference" | "Compile" => {
                         for p in all {
@@ -328,7 +356,8 @@ impl Said<'_> {
         let is_old = |t: &str| t.trim().strip_prefix("net").is_some_and(|v| v.chars().all(|c| c.is_ascii_digit()));
         let old = targets.split(';').filter(|t| !t.trim().is_empty()).all(is_old)
             || targets == NEWEST && said("targetframeworkversion").starts_with('v');
-        r.n.unit = Some(Unit { dir: dir.into(), name: name_of.into(), sees, packages, old });
+        let sets = said("defineconstants").split([';', ',']).map(|s| name(s.trim())).collect();
+        r.n.unit = Some(Unit { dir: dir.into(), name: name_of.into(), sees, packages, old, loose, drops, sets });
         r.done()
     }
 }

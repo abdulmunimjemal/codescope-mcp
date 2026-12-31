@@ -325,10 +325,12 @@ impl<'w, 'g> Eval<'w, 'g> {
                 };
                 let word = if let Target::Nom(_, w) = r.target { w } else { 0 };
                 if self.is_undeclared(f, what) || alone && found.absent && self.steps < MAX_STEPS && !self.supplied(f, word) {
-                    out.undeclared.push((f, i));
+                    if !self.w.lang.extends() || !self.is_half(f, what, word) {
+                        out.undeclared.push((f, i));
+                    }
                 } else if found.unknown {
                     out.possible.push((f, i));
-                } else if found.absent && !alone && self.steps < MAX_STEPS {
+                } else if found.absent && !alone && self.steps < MAX_STEPS && !(self.w.lang.extends() && self.may_be_member(f, what)) {
                     out.absent.push((f, i));
                 } else {
                     out.inherited.push((f, i));
@@ -345,6 +347,9 @@ impl<'w, 'g> Eval<'w, 'g> {
         for t in 0..n.types.len() as u32 {
             self.steps = 0;
             self.contract((f, t), out);
+        }
+        if self.w.lang.extends() {
+            self.calm(f, out);
         }
     }
 
@@ -448,6 +453,12 @@ impl<'w, 'g> Eval<'w, 'g> {
             if let Some(to) = all.clone().find_map(|h| self.def_of(h)).filter(|g| (g.file as usize) < self.w.own) {
                 out.misfits.push(Misfit { at: (f, r), to, why: "is private to its class".into(), line: None });
             }
+            return;
+        }
+        // `new D(f)` of a type of functions.
+        if let E::New(t, _) = &n.exs[e as usize]
+            && matches!(self.ty(f, *t), V::Inst(t, _) if self.typ(t).delegate)
+        {
             return;
         }
         // A property that holds a function.
@@ -1003,6 +1014,8 @@ impl<'w, 'g> Eval<'w, 'g> {
         parts.iter().filter(|p| **p != t).for_each(|p| all.push((*p, all[0].1.clone())));
         let bases = parts.iter().flat_map(|p| w.nom(p.0).types[p.1 as usize].bases.iter().map(|b| (p.0, *b)));
         let mut bases: Vec<V> = bases.map(|(p, b)| self.ty(p, b)).collect();
+        // `.xaml` and `.razor` say what the class beside them is based on.
+        kin &= !parts.iter().any(|p| [".xaml.cs", ".razor.cs", ".axaml.cs"].iter().any(|e| w.files[p.0 as usize].path.ends_with(e)));
         if w.lang.extends() {
             // A part may say the interfaces, and another the class.
             bases.sort_by_key(|b| matches!(b, V::Inst(t, _) if self.typ(*t).sort == Sort::Interface));
@@ -1257,6 +1270,8 @@ impl<'w, 'g> Eval<'w, 'g> {
                     said.map_or((t.0, None), |b| (b.0, Some(b.1)))
                 }
                 Own::T(t) | Own::W(t) => (t.0, self.typ(t).tparams.get(i as usize)),
+                // What it overrides says what they are.
+                Own::F(t) if self.w.lang.extends() && self.fun(t).instead > 0 => return V::Unknown,
                 Own::F(t) => (t.0, self.fun(t).tparams.get(i as usize)),
             };
             match b {

@@ -18,6 +18,8 @@ pub fn read(path: &str, text: &str) -> FileFacts {
     c.r.survey(tree.root_node(), |k| matches!(k, "comment" | "documentation_comment"));
     c.file(tree.root_node(), text.lines().any(|l| l.starts_with("#:")));
     c.r.n.aims.sort_unstable_by_key(|a| a.0);
+    c.r.n.dim = dim(text);
+    c.r.n.broken = tree.root_node().has_error();
     c.r.done()
 }
 
@@ -125,6 +127,35 @@ fn holds(cond: &str) -> bool {
     }
     parts.retain(|p| !p.is_empty());
     any(&mut At(parts, 0))
+}
+
+/// The lines around which an `#if` asks for something only the project can say.
+fn dim(text: &str) -> Vec<(u32, u32, Name)> {
+    const PLAIN: [&str; 8] = ["NET", "DEBUG", "TRACE", "RELEASE", "true", "false", "__", "WINDOWS"];
+    let (mut out, mut around): (Vec<(u32, u32, Name)>, Vec<Vec<usize>>) = Default::default();
+    let mut here: Vec<&str> = vec![];
+    for (i, l) in text.lines().enumerate().filter(|l| l.1.trim_start().starts_with('#')) {
+        let rest = l.trim_start()[1..].trim();
+        let (w, cond) = rest.split_at(rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len()));
+        match w {
+            "define" => here.push(cond.trim()),
+            "if" | "elif" => {
+                let words =
+                    cond.split("//").next().unwrap_or("").split(|c: char| !c.is_alphanumeric() && c != '_').filter(|w| !w.is_empty());
+                let words = words.filter(|w| !here.contains(w) && !PLAIN.iter().any(|p| w.starts_with(p)) && is_set(w));
+                if w == "if" {
+                    around.push(vec![]);
+                }
+                for w in words {
+                    around.last_mut().into_iter().for_each(|a| a.push(out.len()));
+                    out.push((i as u32 + 1, u32::MAX, nm(w)));
+                }
+            }
+            "endif" => around.pop().into_iter().flatten().for_each(|k| out[k].1 = i as u32 + 1),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The text with only one branch of each `#if`, everything where it was.
@@ -289,6 +320,7 @@ struct Mods {
     /// Only for types based on its own, unless `shared` with all of the unit.
     kept: bool,
     shared: bool,
+    public: bool,
 }
 
 /// The children that say something, `this` and `base` among them.
@@ -490,7 +522,7 @@ impl<'s> CSharp<'s> {
                     "override" => m.is_override = true,
                     "new" => m.is_new = true,
                     "protected" => (m.seen, m.kept) = (true, !m.shared),
-                    "public" | "internal" => (m.seen, m.kept, m.shared) = (true, false, true),
+                    w @ ("public" | "internal") => (m.seen, m.kept, m.shared, m.public) = (true, false, true, w == "public"),
                     "private" => m.private = true,
                     _ => {}
                 },
@@ -602,6 +634,7 @@ impl<'s> CSharp<'s> {
         let ty = &mut self.r.n.types[t as usize];
         ty.open = self.library && !mods.whole || mods.is_partial && mods.written || n.kind() == "union_declaration";
         ty.partial = mods.is_partial;
+        ty.inner = owner.is_none() && !mods.public && !self.library;
         ty.delegate = n.kind() == "delegate_declaration";
         ty.value = matches!(n.kind(), "struct_declaration" | "enum_declaration" | "union_declaration") || is_record && has(n, "struct");
         let scope = Scope { ty: Some(t), fun: None, head: false, ..self.r.at() };
@@ -1622,6 +1655,11 @@ impl<'s> CSharp<'s> {
                 return self.call(on, list, vec![]).0;
             }
             if self.r.say(f) == "nameof" {
+                // On a member, it may be one of its parameters.
+                let word = child(list, "argument").and_then(|a| child(a, "identifier"));
+                if word.is_some() && std::iter::successors(n.parent(), |p| p.parent()).any(|p| p.kind() == "attribute") {
+                    return self.r.ex(E::Prim(P::Str));
+                }
                 if let Some(g) = child(list, "argument").and_then(|a| child(a, "generic_name")) {
                     _ = self.type_(g);
                 } else {
@@ -1981,7 +2019,7 @@ impl<'s> CSharp<'s> {
                 }
                 let l = self.expr(l);
                 self.value(r, Wanted::Like(l));
-                l
+                if has(n, "??=") { self.r.ex(E::Or(l, 0)) } else { l }
             }
             "prefix_unary_expression" | "postfix_unary_expression" => {
                 let x = kids(n).into_iter().last().map_or(0, |c| self.expr(c));

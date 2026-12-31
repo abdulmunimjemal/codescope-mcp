@@ -40,12 +40,22 @@ JetBrains.Annotations Microsoft.CodeAnalysis.NetAnalyzers Microsoft.CodeAnalysis
 
 const NONE: u32 = u32::MAX;
 
+/// Packages whose names every file sees, without a word about it.
+const ADDING: [&str; 5] = ["Aspire.", "MSTest", "Microsoft.Maui", "Avalonia", "Uno."];
+
+/// Words that are more than a name in some places, not all of which are understood.
+const HALF: [&str; 10] = ["and", "or", "not", "field", "value", "async", "await", "when", "var", "with"];
+
 #[derive(Default)]
 pub struct More {
     /// The part that stands for all of a type, by its other parts.
     whole: FxHashMap<Id, Id>,
     parts: FxHashMap<Id, Vec<Id>>,
     twins: FxHashSet<Id>,
+    /// Types only their own unit sees, unless it says otherwise.
+    inner: FxHashSet<Id>,
+    /// Types in parts of which one alone is here, or read from a file that was not understood.
+    lone: FxHashSet<Id>,
     /// Functions called as members of a type that is there already, and the space they are in.
     added: FxHashMap<Name, Vec<(Id, u64)>>,
     /// The unit of each file.
@@ -70,6 +80,10 @@ struct At {
     said: Vec<Str>,
     packages: Vec<Vec<Name>>,
     old: bool,
+    loose: bool,
+    /// Tools write some of its spaces.
+    written: bool,
+    sets: FxHashSet<Name>,
     /// Each word of those, as a space may be called.
     roots: FxHashSet<Name>,
 }
@@ -123,6 +137,7 @@ impl More {
         let noms = || w.files.iter().enumerate().filter_map(|(i, f)| Some((i as u32, nom(f)?))).filter(|(_, n)| n.lang == w.lang);
         // Two project files in one folder share its files.
         let mut dirs: Vec<(&Str, u32)> = vec![];
+        let mut drops: Vec<Str> = vec![];
         for (i, n) in noms() {
             let Some(u) = &n.unit else { continue };
             let at = dirs.iter().position(|d| d.0 == &u.dir).unwrap_or_else(|| {
@@ -134,9 +149,19 @@ impl More {
             to.common.extend(n.common.iter().map(|c| (i, c.clone())));
             to.said.extend(u.packages.iter().cloned());
             to.old |= u.old;
+            to.loose |= u.loose || u.packages.iter().any(|p| ADDING.iter().any(|a| p.starts_with(a)));
+            to.sets.extend(u.sets.iter().copied());
+            let web = |p: &Str| p.starts_with("Grpc.") || p.starts_with("Microsoft.AspNetCore.Components") || p.starts_with("Refit");
+            to.written |= u.loose
+                || u.packages.iter().any(web)
+                || !n.common.is_empty() && n.common.iter().any(|c| &*c.path == "Microsoft.AspNetCore.Builder");
+            drops.extend(u.drops.iter().cloned());
         }
         let under = |dir: &str, path: &str| dir.is_empty() || path.strip_prefix(dir).is_some_and(|r| r.starts_with('/') || r.is_empty());
         let unit = |units: &[At], path: &str| {
+            if drops.iter().any(|d| path == &**d || under(d, path)) {
+                return NONE;
+            }
             let all = units.iter().enumerate().filter(|(_, u)| under(&u.dir, path));
             all.max_by_key(|(_, u)| u.dir.len()).map_or(NONE, |(i, _)| i as u32)
         };
@@ -183,9 +208,12 @@ impl More {
             let from: Vec<u32> = m.units[i].sees.iter().flatten().copied().chain([i as u32]).collect();
             let all: FxHashSet<Str> =
                 from.iter().flat_map(|u| m.units[*u as usize].said.iter().filter(|p| !made.contains_key(*p)).cloned()).collect();
-            m.units[i].packages = all.iter().map(|p| parts(p)).collect();
-            m.units[i].roots =
-                all.iter().flat_map(|p| p.split('.')).flat_map(|w| [name(w), name(&(w[..1].to_uppercase() + &w[1..]))]).collect();
+            m.units[i].packages = all.iter().map(|p| parts(p.trim_end_matches('@'))).collect();
+            m.units[i].roots = all
+                .iter()
+                .flat_map(|p| p.trim_end_matches('@').split('.'))
+                .flat_map(|w| [name(w), name(&(w[..1].to_uppercase() + &w[1..]))])
+                .collect();
         }
         let of = |f: &File| if nom(f).is_some_and(|n| n.unit.is_none()) { unit(&m.units, &f.path) } else { NONE };
         m.unit_of = w.files.iter().enumerate().map(|(i, f)| if i < w.own { of(f) } else { NONE }).collect();
@@ -214,9 +242,16 @@ impl More {
                 path.reverse();
                 [parts(&n.spaces[at.space as usize].path), path].concat()
             };
-            for (t, ty) in n.types.iter().enumerate().filter(|(_, t)| !mine || t.partial) {
+            for (t, ty) in n.types.iter().enumerate() {
                 let id = (i, t as Ix);
-                if mine {
+                if mine && n.broken {
+                    m.lone.insert(id);
+                }
+                if mine && ty.inner {
+                    m.inner.insert(id);
+                }
+                if mine && !ty.partial {
+                } else if mine {
                     groups.entry((to, key(&full(ty)))).or_default().push(id);
                 } else if let Some(all) = MEMBERS.get(&key(&full(ty))) {
                     m.has.insert(id, all);
@@ -228,8 +263,12 @@ impl More {
                 m.added.entry(n.funs[*f as usize].name).or_default().push(((i, *f), at));
             }
         }
+        m.lone.extend(groups.values().filter(|g| g.len() == 1).map(|g| g[0]));
         for (_, all) in groups.into_iter().filter(|g| g.1.len() > 1) {
             all.iter().skip(1).for_each(|p| _ = m.whole.insert(*p, all[0]));
+            if !all.iter().all(|p| m.inner.contains(p)) {
+                all.iter().for_each(|p| _ = m.inner.remove(p));
+            }
             m.parts.insert(all[0], all);
         }
         m
@@ -266,6 +305,7 @@ impl More {
             match self.units.get(me as usize) {
                 _ if there == me && me != NONE => Some(3),
                 _ if there == NONE => Some(1),
+                Some(At { sees: Some(s), .. }) if self.inner.contains(t) => s.contains(&there).then_some(0),
                 Some(At { sees: Some(s), .. }) => s.contains(&there).then_some(2),
                 _ => Some(2),
             }
@@ -347,7 +387,7 @@ impl<'w, 'g> Eval<'w, 'g> {
     pub fn may_have(&self, t: Id, n: Name) -> bool {
         let more = &self.w.more;
         let old = || more.unit_of.get(self.f as usize).and_then(|u| more.units.get(*u as usize)).is_some_and(|u| u.old);
-        self.typ(t).open && more.has.get(&t).is_none_or(|all| all.contains(&n) || old())
+        (self.typ(t).open || more.lone.contains(&t)) && more.has.get(&t).is_none_or(|all| all.contains(&n) || old())
     }
 
     /// Is all that is not known of what a class is based on interfaces, which add nothing to call it by?
@@ -423,6 +463,11 @@ impl<'w, 'g> Eval<'w, 'g> {
                 l.open = !path.is_empty()
                     && !LEADING.contains(&key(&path))
                     && unit.is_some_and(|u| u.packages.iter().any(|p| p.iter().zip(&path).all(|(a, b)| a == b)));
+                // Who compiles a file of no unit is not known, nor what else it sees.
+                if path.is_empty() && (f as usize) < self.w.own && unit.map_or(!more.units.is_empty(), |u| u.loose) {
+                    l.stars.push((0, false));
+                    l.open_static = true;
+                }
                 if std::mem::take(&mut first) {
                     let common = unit.into_iter().flat_map(|u| &u.common).filter(|_| path.is_empty()).map(|(_, i)| i);
                     for im in sp.imports.iter().chain(common) {
@@ -542,7 +587,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             && !LISTED.contains_key(&key(&path))
             && !unit.is_some_and(|u| u.packages.iter().any(|p| p.first() == path.first()))
             && more.own_ways.contains(&key(&path[..1]))
-            && unit.is_some()
+            && unit.is_some_and(|u| !u.written)
     }
 
     /// A name on its own that no type around has.
@@ -647,7 +692,11 @@ impl<'w, 'g> Eval<'w, 'g> {
                 self.sure(v)
             }
             T::Or(a, b) => match self.ty(f, *a) {
-                V::Out(_) => self.ty(f, *b),
+                // `[Range]` does not mean something else of that name.
+                V::Out(_) => match self.ty(f, *b) {
+                    V::Inst(t, _) if !self.supers(t).0.iter().any(|s| self.name_is(s.0, &["Attribute"])) => V::Unknown,
+                    v => v,
+                },
                 v => v,
             },
             _ => V::Unknown,
@@ -715,9 +764,11 @@ impl<'w, 'g> Eval<'w, 'g> {
             E::Index(o, args) => {
                 let v = self.ex(f, *o);
                 let given: Vec<V> = args.iter().map(|a| self.ex(f, *a)).collect();
+                let part = given.iter().any(|g| *g == V::Unknown || matches!(g, V::Inst(t, _) if self.name_is(*t, &["Range"])));
                 match &v {
+                    V::Inst(t, _) if part && t.0 as usize >= self.w.own => V::Unknown,
                     // `x[1..]` is another of the same.
-                    V::Array(_) | V::Prim(P::Str) if given.contains(&V::Unknown) => V::Unknown,
+                    V::Array(_) | V::Prim(P::Str) if part => V::Unknown,
                     V::Array(_) | V::Prim(P::Str) => self.element(&v),
                     _ => {
                         let found = self.member(&v, name("this[]"));
@@ -888,6 +939,59 @@ impl<'w, 'g> Eval<'w, 'g> {
         let E::Call(c, ..) = &n.exs[e as usize] else { return None };
         let E::Member(o, _) = &n.exs[*c as usize] else { return None };
         Some(self.ex(f, *o))
+    }
+
+    /// Leaves out what is said of lines that not every build has, or of a file that was not understood.
+    pub fn calm(&self, f: u32, out: &mut Links) {
+        let n = self.w.nom(f);
+        let more = &self.w.more;
+        let unit = more.unit_of.get(f as usize).and_then(|u| more.units.get(*u as usize));
+        let dim: Vec<_> = n.dim.iter().filter(|d| !unit.is_some_and(|u| u.sets.contains(&d.2))).collect();
+        if !n.broken && dim.is_empty() {
+            return;
+        }
+        let facts = &self.w.files[f as usize].facts;
+        let ok = |l: u32| !n.broken && !dim.iter().any(|d| d.0 <= l && l <= d.1);
+        let at = |r: u32| ok(facts.refs[r as usize].line);
+        out.undeclared.retain(|r| at(r.1));
+        out.absent.retain(|r| at(r.1));
+        out.misfits.retain(|m| at(m.at.1));
+        out.doubts.retain(|m| at(m.at.1));
+        let def = |g: &Gid| ok(self.w.files[g.file as usize].facts.defs[g.def as usize].line);
+        out.strays.retain(|s| def(&s.0));
+        out.shut.retain(|s| def(&s.0));
+        out.lacking.retain(|l| ok(l.line));
+    }
+
+    /// `User.Name` in a class based on something unknown: `User` may be a member it has from there.
+    pub fn may_be_member(&mut self, f: u32, r: R) -> bool {
+        let n = self.w.nom(f);
+        let e = match r {
+            R::Ex(e) => e,
+            R::Call(e) => match n.exs[e as usize] {
+                E::Call(c, ..) => c,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let E::Member(o, _) = n.exs[e as usize] else { return false };
+        let E::Name(_, scope) = n.exs[o as usize] else { return false };
+        let around = self.around(f, scope);
+        around.iter().any(|a| matches!(a, What::Type(t) if !self.supers((f, *t)).2))
+    }
+
+    /// May the word mean something no declaration has?
+    pub fn is_half(&self, f: u32, r: R, n: Name) -> bool {
+        let nom = self.w.nom(f);
+        // `A.B.C` may start with the space of a package.
+        let long = |e: Ix| {
+            let after = |e: Ix| matches!(nom.exs.get(e as usize + 1), Some(E::Member(o, _)) if *o == e);
+            after(e) && after(e + 1)
+        };
+        let alias = |l: &Level| l.alias.iter().any(|a| a.0 == n);
+        HALF.iter().any(|h| name(h) == n)
+            || matches!(r, R::Ex(e) if long(e))
+            || self.views.iter().any(|(at, v)| at.0 == f && v.levels.iter().any(alias))
     }
 
     /// Is a function that is in space `at` seen in file `f`?
@@ -1801,6 +1905,10 @@ impl<'w, 'g> Eval<'w, 'g> {
                 }
                 // `void IFoo.Bar()`: only of that one.
                 let only = m.of.map(|o| self.ty(p.0, o));
+                // Those of a record nobody writes.
+                if ["PrintMembers", "EqualityContract"].iter().any(|n| m.name == name(n)) {
+                    continue;
+                }
                 let mut stray = instead > 0 && supers.2 && !supers.0.iter().any(|s| self.may_have(s.0, m.name));
                 if let Some(V::Inst(i, _)) = &only {
                     let up = self.supers(*i);
@@ -1845,7 +1953,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
         }
         let ty = self.typ(t);
-        let open = supers.0.iter().any(|s| s.0.0 < own && self.typ(s.0).open);
+        let open = supers.0.iter().any(|s| s.0.0 < own && (self.typ(s.0).open || w.more.lone.contains(&s.0)));
         if !supers.2 || open || !matches!(ty.sort, Sort::Class | Sort::Abstract) {
             return;
         }

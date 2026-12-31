@@ -441,6 +441,8 @@ pub struct Type {
     pub delegate: bool,
     /// Of plain values: never `null`.
     pub value: bool,
+    /// Shown to its own unit alone, unless that says otherwise.
+    pub inner: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -570,6 +572,10 @@ pub struct Nom {
     pub added: Vec<Ix>,
     /// Of a file that stands for a unit of the project, such as a `.csproj`.
     pub unit: Option<Unit>,
+    /// Lines kept only where a symbol is set that not every build has: from, to, and which.
+    pub dim: Vec<(u32, u32, Name)>,
+    /// Some of it was not understood.
+    pub broken: bool,
 }
 
 /// Files that are compiled together.
@@ -585,6 +591,12 @@ pub struct Unit {
     pub packages: Vec<Str>,
     /// It is for the old .NET Framework alone, which has more than .NET has now.
     pub old: bool,
+    /// Something besides its packages adds to it: another SDK, or code written while it is built.
+    pub loose: bool,
+    /// Files and folders of its own that it leaves out.
+    pub drops: Vec<Str>,
+    /// The symbols it sets.
+    pub sets: Vec<Name>,
 }
 
 /// What the readers of all these languages share.
@@ -705,6 +717,7 @@ impl<'s> Reader<'s> {
             partial: false,
             delegate: false,
             value: false,
+            inner: false,
         });
         self.n.types.len() as u32 - 1
     }
