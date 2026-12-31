@@ -113,6 +113,8 @@ pub enum Ex {
     // Python only, from here on.
     /// What iterating over it gives.
     Iter(ExId),
+    /// The same with `async for`.
+    LateIter(ExId),
     /// What `with x as y` (or `async with`) binds.
     Enter(ExId, bool),
     /// `x[2]`, `x[-1]`
@@ -164,6 +166,8 @@ pub enum Ty {
     Typeof(ExId),
     /// Python: the value, but none of these types: after `if isinstance(x, A): return`.
     Without(ExId, TyId),
+    /// Python: the value once it proved to be one of these types.
+    Within(ExId, TyId),
     /// Python: `TypeGuard[T]`
     Guard(TyId),
     /// Python: the value `.1` once `.0(value)` was true.
@@ -421,6 +425,8 @@ pub struct PyParam {
     pub required: bool,
     pub by_place: bool,
     pub by_name: bool,
+    /// `Literal[True]`: the values it takes, if they are listed.
+    pub only: Vec<Name>,
 }
 
 /// Python: what a function takes, `self` left out.
@@ -440,6 +446,8 @@ pub struct Passed {
     pub by_place: u32,
     /// Each with its line.
     pub by_name: Vec<(Str, u32)>,
+    /// What is written out, `True`, `2` or `"rb"`: first those by place, then those by name.
+    pub said: Vec<Option<Name>>,
     /// `*args`, `**kwargs`: any number more.
     pub star: bool,
     pub stars: bool,
@@ -535,6 +543,8 @@ pub struct FileFacts {
     pub parts: Vec<(Name, DefIx)>,
     /// Go: `type A = B`.
     pub aliases: Vec<DefIx>,
+    /// Python: where `passed` has what a call gives.
+    pub call_at: rustc_hash::FxHashMap<ExId, u32>,
     /// `this instanceof Foo`: where `this` may be more than its class says.
     pub narrowed_this: Vec<ThisCtx>,
     /// Object literals that are one way of several, `a ? b : {..}`, and all of those.

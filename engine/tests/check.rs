@@ -1018,6 +1018,20 @@ fn go_named_types_and_methods() {
     assert!(t.contains("b.go:3"), "{t}");
 }
 
+/// What is passed by name decides between signatures too; and other things pyright accepts.
+#[test]
+fn python_calls_that_say_which_signature() {
+    let lib = "from typing import Any, Literal, overload\n\n\nclass Flat:\n    flat = 1\n\n\nclass Deep(Flat):\n    deep = 1\n\n\n@overload\ndef add(*args: Any, kind: Literal[\"3d\"], **kw: Any) -> Deep: ...\n@overload\ndef add(n: Literal[1] = ..., *, one: Literal[True] = ..., **kw: Any) -> Flat: ...\n@overload\ndef add(n: int = ..., *, one: Literal[False], **kw: Any) -> list[Flat]: ...\n@overload\ndef add(n: int = ..., **kw: Any) -> Any: ...\ndef add(*args: Any, **kw: Any) -> Any:\n    return args\n\n\ndef fill(x: Any, kw: Any) -> None: ...\n\n\nclass Slotted:\n    __slots__ = (\"left\", \"right\")\n\n    def __init__(self, **kw: Any) -> None:\n        fill(self, kw)\n\n\nclass Message:\n    text = \"\"\n\n\nclass Socket(dict[str, int]):\n    def __aiter__(self) -> \"Socket\":\n        return self\n\n    async def __anext__(self) -> Message:\n        return Message()\n";
+    let good = "from lib import Deep, Flat, Message, Slotted, Socket, add\n\nadd(111, kind=\"3d\").deep\nadd(1).flat\nadd().flat\nadd(2).whatever\nadd(2, one=False).append(Flat())\ns = Slotted(left=1)\ns.left\n\n\nasync def read(w: Socket, d: Deep):\n    async for m in w:\n        m.text\n    assert isinstance(d, Flat)\n    d.deep\n";
+    let r = Repo::with(&[("lib.py", lib), ("use.py", good)]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    for line in ["add(111, kind=\"3d\").nothing", "add(1).nothing", "add(2, one=False).nothing", "s.nothing"] {
+        r.write("use.py", &format!("{good}\n\n{line}\n"));
+        let said = change::audit(&project::load(&r.0, None));
+        assert!(said.len() == 1 && said[0].contains("nothing"), "{line}: {said:?}");
+    }
+}
+
 /// `type Config = Base` and `func (*Config) Check()`: it is `Base` that has `Check`.
 #[test]
 fn go_methods_on_an_alias() {

@@ -582,6 +582,7 @@ pub fn explain(files: &[File], own: usize, complete: bool, path: &str, line: u32
         return format!("no file {path}");
     };
     let facts = &files[f].facts;
+    (ev.py, ev.go) = (facts.py, facts.go);
     for r in facts.refs.iter().filter(|r| r.line == line) {
         ev.start();
         let (defs, unknown) = ev.resolve(f as u32, r.target);
@@ -698,6 +699,19 @@ fn mismatch(a: &Accepts, p: &Passed, given_self: bool) -> Option<Why> {
         }
     }
     (!missing.is_empty()).then(|| (format!("does not pass {}", quote(missing)), None))
+}
+
+/// Python: does `p` give each parameter that lists its values one of them? `None`: it may.
+fn says(a: &Accepts, p: &Passed) -> Option<bool> {
+    let mut all = Some(true);
+    let (by_place, by_name) = p.said.split_at((p.by_place as usize).min(p.said.len()));
+    let places = a.params.iter().filter(|x| x.by_place).map(|x| Some(&x.only));
+    let names = p.by_name.iter().map(|k| a.params.iter().find(|x| *x.name == *k.0).map(|x| &x.only));
+    for (only, said) in places.zip(by_place).chain(names.zip(by_name)) {
+        let Some(only) = only.filter(|o| !o.is_empty()) else { continue };
+        all = both(all, said.map(|s| only.contains(&s)));
+    }
+    all
 }
 
 // ── Values ────────────────────────────────────────────────────────────────
@@ -1002,6 +1016,8 @@ struct Eval<'g, 'a> {
     on_any_object: FxHashSet<Name>,
     /// How many type arguments the call says, for the next [`Self::pick_among`].
     told: usize,
+    /// Python: where the call being worked out says what it passes.
+    site: Option<(u32, u32)>,
     /// Methods of a JavaScript string: do they give a string?
     text_methods: FxHashMap<Name, bool>,
 }
@@ -1080,6 +1096,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                 text.split(' ').map(|n| (nm(n), true)).chain(other.split(' ').map(|n| (nm(n), false))).collect()
             },
             told: 0,
+            site: None,
             on_any_object: [
                 "constructor",
                 "hasOwnProperty",
@@ -2424,7 +2441,11 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             Ex::Iter(o) => {
                 let v = self.ex(f, *o);
-                self.iter(v)
+                self.iter(v, false)
+            }
+            Ex::LateIter(o) => {
+                let v = self.ex(f, *o);
+                self.iter(v, true)
             }
             Ex::Enter(o, is_async) => {
                 let v = self.ex(f, *o);
@@ -2606,7 +2627,10 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             Ex::Call(c, args, targs) => {
                 let v = self.ex(f, *c);
-                self.call(v, f, args, targs)
+                self.site = if facts.py { facts.call_at.get(&e).map(|at| (f, *at)) } else { None };
+                let v = self.call(v, f, args, targs);
+                self.site = None;
+                v
             }
             Ex::New(c, args, targs) => self.construct(f, *c, args, targs),
             Ex::Array(xs) => {
@@ -2921,6 +2945,11 @@ impl<'g, 'a> Eval<'g, 'a> {
                     return self.ty(g.file, t, &[]);
                 }
                 self.ex(f, *e)
+            }
+            Ty::Within(e, t) => {
+                let v = self.ex(f, *e);
+                let t = self.ty(f, *t, env);
+                self.within(v, t)
             }
             Ty::Without(e, t) => {
                 let v = self.ex(f, *e);
@@ -3557,7 +3586,8 @@ impl<'g, 'a> Eval<'g, 'a> {
             N::Std(Std::Map, _) => ".map",
             _ => return None,
         };
-        Some(!PY_STD[&nm(list)].contains(&name) && !self.on_py_object.contains(&name))
+        // A generator, late or not, is seen as a list.
+        Some(!PY_STD[&nm(list)].contains(&name) && !self.on_py_object.contains(&name) && name != AITER)
     }
 
     /// Python: may something have made another class of `c`?
@@ -5171,11 +5201,11 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     /// `for x in v` in Python.
-    fn iter(&mut self, v: V<'a>) -> V<'a> {
+    fn iter(&mut self, v: V<'a>, late: bool) -> V<'a> {
         match *v.0 {
             N::Std(Std::Map, a) => a.first().copied().unwrap_or(self.unknown),
             N::Inst(..) => {
-                for m in [ITER, AITER] {
+                for m in if late { [AITER, ITER] } else { [ITER, AITER] } {
                     let f = self.member_value(v, m);
                     if f != self.unknown && f != self.ext {
                         let r = self.returns(f);
@@ -5200,7 +5230,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                 self.index(v)
             }
             N::Union(u) => {
-                let vs: Vec<_> = u.iter().map(|v| self.iter(*v)).collect();
+                let vs: Vec<_> = u.iter().map(|v| self.iter(*v, late)).collect();
                 self.union(vs)
             }
             // `for color in Color`
@@ -5408,7 +5438,7 @@ impl<'g, 'a> Eval<'g, 'a> {
     fn pick_among(
         &mut self,
         cf: u32,
-        fs: &'g [FnIx],
+        fs: &[FnIx],
         env: Env<'a>,
         f: u32,
         args: &'g [ExId],
@@ -5419,6 +5449,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             return None;
         }
         let told = std::mem::take(&mut self.told);
+        let site = std::mem::take(&mut self.site);
         if fs.len() < 2 {
             return fs.first().copied();
         }
@@ -5429,6 +5460,23 @@ impl<'g, 'a> Eval<'g, 'a> {
             let fun = &funcs[**fx as usize];
             fun.tparams.len() >= told && args.len() >= fun.required as usize && (fun.rest || args.len() <= fun.params.len())
         };
+        // Python: what is passed by name counts, and so do the values a signature lists.
+        let given = site.filter(|_| self.py).and_then(|(f, at)| self.facts(f).passed.get(&at));
+        let mut told_apart = false;
+        let kept: Vec<FnIx>;
+        let mut fs = fs;
+        if let Some(p) = given.filter(|p| !p.star && !p.stars) {
+            let there = self.facts(cf);
+            let ok = |fx: &&FnIx| there.accepts.get(fx).is_none_or(|a| mismatch(a, p, false).is_none() && says(a, p) != Some(false));
+            kept = fs.iter().filter(ok).copied().collect();
+            if !kept.is_empty() {
+                told_apart = kept.len() < fs.len();
+                fs = &kept;
+            }
+        }
+        if told_apart && fs.len() == 1 {
+            return fs.first().copied();
+        }
         let mut maybe = None;
         // Declarations of others often differ only in what a string or option says.
         let outside = cf as usize >= self.amb.own && !self.py;
@@ -5606,7 +5654,7 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     /// Do all signatures that take this many arguments give the same?
-    fn same_result(&mut self, cf: u32, fs: &'g [FnIx], env: Env<'a>, n: usize) -> bool {
+    fn same_result(&mut self, cf: u32, fs: &[FnIx], env: Env<'a>, n: usize) -> bool {
         let mut one = None;
         for fx in fs {
             let fun = &self.facts(cf).funcs[*fx as usize];
@@ -5763,6 +5811,28 @@ impl<'g, 'a> Eval<'g, 'a> {
             _ => true,
         };
         Some(ok)
+    }
+
+    /// Python: `v` after it turned out to be a `t`.
+    fn within(&mut self, v: V<'a>, t: V<'a>) -> V<'a> {
+        let parts = |v: V<'a>| if let N::Union(u) = *v.0 { u.to_vec() } else { vec![v] };
+        let ts = parts(t);
+        let mut closer = vec![];
+        for p in parts(v) {
+            if !matches!(p.0, N::Inst(..)) {
+                continue;
+            }
+            for t in ts.iter().filter(|t| matches!(t.0, N::Inst(..))) {
+                match self.fits_class(p, *t) {
+                    // It says more than what was asked: `assert isinstance(dog, Animal)`.
+                    Some(true) => closer.push(p),
+                    // It may be both.
+                    None => self.tainted = true,
+                    Some(false) => {}
+                }
+            }
+        }
+        if closer.is_empty() { t } else { self.union(closer) }
     }
 
     /// Python: `v` after it turned out not to be a `t`.

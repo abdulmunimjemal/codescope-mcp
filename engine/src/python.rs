@@ -52,6 +52,17 @@ fn redefined(body: &[Stmt], text: &str) -> Vec<(u32, String)> {
     out
 }
 
+/// A value written out: `True`, `2`, `"rb"`.
+fn written(e: &Expr) -> Option<Name> {
+    Some(match e {
+        Expr::BooleanLiteral(b) => nm(if b.value { "True" } else { "False" }),
+        Expr::NoneLiteral(_) => nm("None"),
+        Expr::NumberLiteral(n) => nm(&n.value.as_int()?.to_string()),
+        Expr::StringLiteral(s) => nm(&format!("'{}'", s.value.to_str())),
+        _ => return None,
+    })
+}
+
 pub fn line_at(text: &str, pos: u32) -> u32 {
     1 + text.bytes().take(pos as usize).filter(|b| *b == b'\n').count() as u32
 }
@@ -89,6 +100,12 @@ fn read(path: &str, text: &str, outside: bool, stub: bool) -> FileFacts {
     p.enter(ScopeKind::Module);
     p.declare(body);
     p.block(body);
+    for (class, name, pos, range) in std::mem::take(&mut p.slots) {
+        let shape = p.shape_of(class);
+        if !p.f.shapes[shape as usize].members.iter().any(|m| m.name == nm(&name)) {
+            p.member(class, &name, Kind::Property, pos, range);
+        }
+    }
     p.finish()
 }
 
@@ -123,6 +140,8 @@ struct P<'t> {
     outside: bool,
     /// Only signatures: what is not said is not known.
     stub: bool,
+    /// `__slots__ = ("a", "b")`: attributes, whoever sets them.
+    slots: Vec<(DefIx, String, u32, TextRange)>,
     lines: Vec<u32>,
     f: FileFacts,
     is_test: bool,
@@ -884,7 +903,7 @@ impl<'t> P<'t> {
         self.enter(ScopeKind::Comp);
         for g in gens {
             let it = first.take().unwrap_or_else(|| self.lower(&g.iter));
-            let v = self.ex(Ex::Iter(it));
+            let v = self.ex(if g.is_async { Ex::LateIter(it) } else { Ex::Iter(it) });
             self.unpack_new(&g.target, v);
             for i in &g.ifs {
                 let (yes, _) = self.narrowings(i);
@@ -1018,6 +1037,12 @@ impl<'t> P<'t> {
             out.push(v);
         }
         self.f.exs[call as usize] = Ex::Call(callee, out.into(), [].into());
+        let at = match &*c.func {
+            Expr::Name(n) => n.range.start(),
+            Expr::Attribute(a) => a.attr.range.start(),
+            _ => return call,
+        };
+        self.f.call_at.insert(call, at.to_u32());
         call
     }
 
@@ -1194,6 +1219,16 @@ impl<'t> P<'t> {
         }
     }
 
+    /// The values in `Literal[1, "a"]`.
+    fn listed_values(&mut self, e: &Expr) -> Vec<Name> {
+        let Expr::Subscript(s) = e else { return vec![] };
+        if self.known(&s.value).as_deref() != Some("Literal") {
+            return vec![];
+        }
+        let all = if let Expr::Tuple(t) = &*s.slice { &t.elts[..] } else { std::slice::from_ref(&*s.slice) };
+        all.iter().map(written).collect::<Option<_>>().unwrap_or_default()
+    }
+
     /// Binds parameters in the current scope. `me` is what the first one stands for.
     fn params(&mut self, fx: FnIx, ps: &ast::Parameters, me: Option<ThisCtx>) {
         let places = ps.posonlyargs.len() + ps.args.len();
@@ -1209,8 +1244,14 @@ impl<'t> P<'t> {
                 by_place: i < places,
                 // `__x` is the old way to say "by place only".
                 by_name: i >= ps.posonlyargs.len() && !(p.parameter.name.starts_with("__") && !p.parameter.name.ends_with("__")),
+                only: vec![],
             })
             .collect();
+        for (x, p) in all.iter_mut().zip(ps.posonlyargs.iter().chain(&ps.args).chain(&ps.kwonlyargs)) {
+            if let Some(a) = &p.parameter.annotation {
+                x.only = self.listed_values(a);
+            }
+        }
         if me.is_some() && places > 0 {
             all.remove(0);
         }
@@ -1621,7 +1662,7 @@ impl<'t> P<'t> {
             self.by_name_only = true;
             return;
         }
-        let mut f = PyParam { name: name.into(), required: a.value.is_none(), by_place: !self.by_name_only, by_name: true };
+        let mut f = PyParam { name: name.into(), required: a.value.is_none(), by_place: !self.by_name_only, by_name: true, only: vec![] };
         if let Some(Expr::Call(v)) = a.value.as_deref()
             && self.origin_of(&v.func).is_some_and(|(m, n)| m == "dataclasses" && n == "field")
         {
@@ -1641,6 +1682,27 @@ impl<'t> P<'t> {
         match k.fields.iter_mut().find(|x| x.name == f.name) {
             Some(x) => *x = f,
             None => k.fields.push(f),
+        }
+    }
+
+    fn find_slots(&mut self, class: DefIx, body: &[Stmt]) {
+        for s in body {
+            let Stmt::Assign(a) = s else { continue };
+            if !matches!(&a.targets[..], [Expr::Name(n)] if n.id.as_str() == "__slots__") {
+                continue;
+            }
+            let names = match &*a.value {
+                Expr::Tuple(t) => &t.elts,
+                Expr::List(l) => &l.elts,
+                _ => continue,
+            };
+            for e in names {
+                if let Expr::StringLiteral(x) = e
+                    && !x.value.to_str().starts_with("__")
+                {
+                    self.slots.push((class, x.value.to_str().to_string(), x.range.start().to_u32() + 1, x.range));
+                }
+            }
         }
     }
 
@@ -1755,6 +1817,7 @@ impl<'t> P<'t> {
         self.enter(ScopeKind::Class(d));
         self.declare(&c.body);
         self.block(&c.body);
+        self.find_slots(d, &c.body);
         self.by_name_only = by_name_only;
         self.scopes.pop();
         self.scopes.pop();
@@ -2141,6 +2204,7 @@ impl<'t> P<'t> {
                         return (vec![(s, t)], vec![]);
                     }
                     let not = self.ty(Ty::Without(v, t));
+                    let t = self.ty(Ty::Within(v, t));
                     return (vec![(s, t)], vec![(s, not)]);
                 }
                 // `is_call(x)`, which may promise a type.
@@ -2360,6 +2424,12 @@ impl<'t> P<'t> {
             Passed {
                 by_place: args.iter().filter(|a| !a.is_starred_expr()).count() as u32,
                 by_name: keys.iter().filter_map(|k| Some((k.arg.as_ref()?.as_str().into(), self.line(k.range.start().to_u32())))).collect(),
+                said: args
+                    .iter()
+                    .filter(|a| !a.is_starred_expr())
+                    .map(written)
+                    .chain(keys.iter().filter(|k| k.arg.is_some()).map(|k| written(&k.value)))
+                    .collect(),
                 star: args.iter().any(|a| a.is_starred_expr()),
                 stars: keys.iter().any(|k| k.arg.is_none()),
             },
@@ -2532,7 +2602,7 @@ impl<'a> Visitor<'a> for P<'_> {
             Stmt::For(f) => {
                 self.visit_expr(&f.iter);
                 let it = self.lower(&f.iter);
-                let v = self.ex(Ex::Iter(it));
+                let v = self.ex(if f.is_async { Ex::LateIter(it) } else { Ex::Iter(it) });
                 self.loop_body(&f.body, |x| {
                     x.store(&f.target, v, f.target.range());
                 });
