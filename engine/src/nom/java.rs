@@ -998,8 +998,7 @@ impl<'s> Java<'s> {
                         let Some(b) = n.child_by_field_name("body") else { return };
                         if b.kind() == "block" {
                             j.r.n.funs[f as usize].has_body = true;
-                            j.r.n.funs[f as usize].throws =
-                                children(b).last().is_some_and(|l| matches!(l.kind(), "throw_statement" | "while_statement"));
+                            j.r.n.funs[f as usize].throws = leaves(b) && !has(b, "return_statement");
                             j.stmt(b);
                         } else {
                             let e = j.expr(b);
@@ -1131,6 +1130,47 @@ impl<'s> Java<'s> {
 }
 
 /// `a . b` as `a.b`.
+/// Is there one of these in the statement, whatever functions and classes it holds?
+fn has(n: Node, kind: &str) -> bool {
+    n.kind() == kind || !matches!(n.kind(), "lambda_expression" | "class_body") && children(n).into_iter().any(|c| has(c, kind))
+}
+
+/// Does what follows this statement never run: does it always throw, return or go on for ever?
+fn leaves(n: Node) -> bool {
+    let part = |f: &str| n.child_by_field_name(f);
+    match n.kind() {
+        "throw_statement" | "return_statement" => true,
+        "block" | "switch_block_statement_group" => children(n).last().is_some_and(|l| leaves(*l)),
+        "if_statement" => part("consequence").is_some_and(leaves) && part("alternative").is_some_and(leaves),
+        "while_statement" | "do_statement" => {
+            part("condition").is_some_and(|c| children(c).iter().any(|c| c.kind() == "true")) && !has(n, "break_statement")
+        }
+        "for_statement" => part("condition").is_none() && !has(n, "break_statement"),
+        "synchronized_statement" | "labeled_statement" => children(n).last().is_some_and(|l| leaves(*l)),
+        "expression_statement" => children(n).first().is_some_and(|e| e.kind() == "switch_expression" && leaves(*e)),
+        "switch_expression" | "switch_statement" => {
+            let Some(b) = part("body") else { return false };
+            let ways = children(b);
+            let any =
+                |c: &Node| children(*c).iter().any(|l| l.kind() == "switch_label" && l.child(0).is_some_and(|w| w.kind() == "default"));
+            // One group of statements runs on into the next.
+            let all = match ways.first().map(|w| w.kind()) {
+                Some("switch_rule") => ways.iter().all(|w| children(*w).last().is_some_and(|l| leaves(*l))),
+                _ => ways.last().is_some_and(|w| leaves(*w)),
+            };
+            all && ways.iter().any(any) && !has(b, "break_statement")
+        }
+        "try_statement" | "try_with_resources_statement" => {
+            let cs = children(n);
+            let last = cs.iter().find(|c| c.kind() == "finally_clause").and_then(|c| children(*c).last().copied());
+            last.is_some_and(leaves)
+                || part("body").is_some_and(leaves)
+                    && cs.iter().filter(|c| c.kind() == "catch_clause").all(|c| c.child_by_field_name("body").is_some_and(leaves))
+        }
+        _ => false,
+    }
+}
+
 fn path(s: &str) -> Str {
     s.split_whitespace().collect::<String>().into()
 }

@@ -56,6 +56,8 @@ if (process.env.DETAIL) {
   for (const v of base.values()) for (const [c, m] of v) if (c === 2307) { const k = /'([^']+)'/.exec(m)?.[1]; lost[k] = (lost[k] ?? 0) + 1; }
   console.log("NOT FOLLOWED " + JSON.stringify(lost));
 }
+// Nor is it one in a file with such an import.
+const blind = new Set([...base].filter(([, v]) => v.some((e) => e[0] === 2307)).map(([k]) => k.replace(/:\d+$/, "")));
 const src = files.filter((f) => !/(^|\/)(tests?|__tests__|examples?|docs|bench\w*|perf-testing)\/|\.test|\.spec|\.config\./.test(f));
 const edits = [];
 for (const f of src) {
@@ -123,7 +125,7 @@ for (let i = 0; i < Number(count); i++) {
   // The compiler does not look at JavaScript here, so it cannot judge claims there.
   const said = new Map([...r.problems, ...r.syntax_errors.map((e) => ({ ...e, problem: "syntax" }))].filter((p) => p.problem !== "follows" && text.has(abs(p.file))).map((p) => [`${p.file}:${p.line}`, p]));
   // One statement, one complaint: the compiler names the call or the first of its arguments.
-  const got = new Map([...said].filter(([k]) => all.has(k) || !shares(k, all)));
+  const got = new Map([...said].filter(([k]) => all.has(k) || !shares(k, all) && !blind.has(k.replace(/:\d+$/, ""))));
   const soft = new Set([...r.problems, ...r.unsure].map((p) => `${p.file}:${p.line}`));
   const st = (score[e.kind] ??= { edits: 0, broke: 0, noticed: 0, want: 0, hit: 0, told: 0, said: 0, right: 0, quiet: 0, cried: 0 });
   st.edits++; st.want += want.size; st.said += got.size;

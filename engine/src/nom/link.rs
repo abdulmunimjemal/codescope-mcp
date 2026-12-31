@@ -535,6 +535,11 @@ impl<'w, 'g> Eval<'w, 'g> {
             if up.0 >= own || abst.sort == Sort::Class {
                 continue;
             }
+            // The first real class that owes it is the one to say so.
+            let owed = |s: &Id| self.typ(*s).sort == Sort::Class && self.supers(*s).0.iter().any(|(x, _)| x == up);
+            if supers.0.iter().skip(1).map(|(s, _)| *s).collect::<Vec<_>>().iter().any(owed) {
+                continue;
+            }
             for b in abst.members.iter().filter(|b| !b.is_static) {
                 let What::Fun(j) = b.what else { continue };
                 let need = self.fun((up.0, j));
