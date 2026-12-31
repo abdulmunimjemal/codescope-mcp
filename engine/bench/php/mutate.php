@@ -242,6 +242,12 @@ foreach ($pick as [$kind, $name, $file, $a, $b, $new]) {
         while (preg_match('~^\s*(/\*\*|\*|#\[|$)~', $lines("$f:$l")) && $l < 100000 && $lines("$f:" . ($l + 1)) !== '') $l++;
         for ($near = $l; $near < $l + 8; $near++) if (isset($all["$f:$near"])) { $got[$i] = "$f:$near"; break; }
     }
+    // And of a class at the attributes above it.
+    foreach ($got as $i => $k) if (!isset($all[$k]) && ($how[$k] ?? '') === 'lacks') {
+        [$f, $l] = [substr($k, 0, strrpos($k, ':')), (int) substr($k, strrpos($k, ':') + 1)];
+        for ($up = $l - 1; $up > max(0, $l - 12) && !preg_match('/[;{}]\s*$|\*\/\s*$/', $lines("$f:$up")); $up--)
+            if (isset($all["$f:$up"]) && str_starts_with(ltrim($lines("$f:$up")), '#[')) { $got[$i] = "$f:$up"; break; }
+    }
     $got = array_values(array_unique($got));
     $n = &$score[$kind];
     $n ??= array_fill(0, 10, 0);
