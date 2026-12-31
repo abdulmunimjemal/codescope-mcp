@@ -124,7 +124,10 @@ struct Group {
     ids: Vec<u32>,
     /// The question as such, and whether the branch is there on a yes.
     said: Vec<(u64, bool)>,
+    words: Vec<String>,
     guard: bool,
+    /// `#ifndef X` and then `#define X`: it is so from here on in every build.
+    given: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -142,6 +145,8 @@ pub struct Lexed {
     pub toks: Vec<Tok>,
     /// What each branch asks about, with those around it and beside it, as words.
     pub about: Vec<Vec<Name>>,
+    /// What is so in each branch: a question, and the answer.
+    pub holds: Vec<Vec<(u64, bool)>>,
     /// The first branch of the `#if` each belongs to, and how many it has, if one of them is always there.
     pub fork: Vec<(u32, u32)>,
     /// Left out of `toks`: another branch stands there in its place.
@@ -373,7 +378,7 @@ impl<'s> Lexer<'s> {
 }
 
 pub fn lex(text: &str, cpp: bool) -> Lexed {
-    let mut l = Lexer { t: text, b: text.as_bytes(), i: 0, line: 1, nl: true, cpp, out: Lexed { soft: vec![false], up: vec![0], about: vec![vec![]], fork: vec![(0, 0)], ..Lexed::default() } };
+    let mut l = Lexer { t: text, b: text.as_bytes(), i: 0, line: 1, nl: true, cpp, out: Lexed { soft: vec![false], up: vec![0], about: vec![vec![]], holds: vec![vec![]], fork: vec![(0, 0)], ..Lexed::default() } };
     if text.starts_with('\u{feff}') {
         l.i = 3;
     }
@@ -404,7 +409,7 @@ pub fn lex(text: &str, cpp: bool) -> Lexed {
                     if matches!(l.at(0), b'"' | b'<') {
                         let end = l.b[from.min(l.b.len())..].iter().position(|c| *c == close || *c == b'\n').map_or(l.b.len(), |n| from + n);
                         l.out.includes.push((text[from..end].to_string(), q, line, from as u32, cond));
-                        l.i = end;
+                        l.i = (end + 1).min(l.b.len());
                     } else {
                         // `#include FILE`: anything.
                         let r = l.rest(cond);
@@ -458,6 +463,9 @@ pub fn lex(text: &str, cpp: bool) -> Lexed {
                             d.params = Some(ps);
                             d.head = l.i as u32;
                         }
+                        if let Some(g) = open.last_mut().filter(|g| g.parts.len() == 1 && g.parts[0].0 == n && g.words[0].strip_prefix("! defined ").is_some_and(|w| w.trim_matches(['(', ')', ' ']) == say(&d.name))) {
+                            g.given = true;
+                        }
                         d.body = l.rest(cond);
                         d.end = l.i as u32;
                         d.end_line = l.line;
@@ -473,6 +481,8 @@ pub fn lex(text: &str, cpp: bool) -> Lexed {
                         ("if" | "elif", ["1"]) => Ask::Always,
                         ("ifdef", ["__cplusplus"]) => Ask::Cpp,
                         ("ifndef", ["__cplusplus"]) => Ask::NotCpp,
+                        // Not when all of it is put together in one file, which is made from these.
+                        ("ifndef", [x]) | ("if", ["!", "defined", "(", x, ")"]) if x.contains("AMALG") => Ask::Always,
                         ("if", ["defined", "__cplusplus"] | ["defined", "(", "__cplusplus", ")"]) => Ask::Cpp,
                         ("if", ["!", "defined", "__cplusplus"] | ["!", "defined", "(", "__cplusplus", ")"]) => Ask::NotCpp,
                         _ => Ask::Some,
@@ -490,10 +500,23 @@ pub fn lex(text: &str, cpp: bool) -> Lexed {
                     let mut about = l.out.about[*beside.unwrap_or(&above) as usize].clone();
                     about.extend(words.iter().filter(|t| t.k == k::ID).flat_map(|t| topics(say(t))));
                     l.out.about.push(about);
+                    let mut holds = l.out.holds[above as usize].clone();
+                    if let (false, Some(g)) = (what.starts_with("if"), open.last()) {
+                        g.words.iter().for_each(|w| holds.extend(answers(w, false)));
+                    }
+                    let whole = match (what.trim_start_matches("el"), &said[..]) {
+                        ("ifdef", [x]) => format!("defined {x}"),
+                        ("ifndef", [x]) => format!("! defined {x}"),
+                        _ => said.join(" "),
+                    };
+                    if what != "else" {
+                        holds.extend(answers(&whole, true));
+                    }
+                    l.out.holds.push(holds);
                     l.out.fork.push((0, 0));
                     if what.starts_with("if") {
                         let guard = first && matches!(what, "ifndef" | "if");
-                        open.push(Group { parts: vec![(n, n)], asks: vec![ask], ids: vec![id], said: vec![question], guard });
+                        open.push(Group { parts: vec![(n, n)], asks: vec![ask], ids: vec![id], said: vec![question], words: vec![whole], guard, given: false });
                     } else if let Some(g) = open.last_mut() {
                         g.parts.last_mut().expect("a branch").1 = n;
                         g.parts.push((n, n));
@@ -505,6 +528,7 @@ pub fn lex(text: &str, cpp: bool) -> Lexed {
                             (Ask::Else, [Ask::Always]) => Ask::Never,
                             _ => ask,
                         };
+                        g.words.push(whole);
                         g.said.push(match (what, &g.said[..]) {
                             ("else", [(q, yes)]) => (*q, !yes),
                             _ => question,
@@ -521,7 +545,7 @@ pub fn lex(text: &str, cpp: bool) -> Lexed {
                         let mut left = Lexer { t: text, b: text.as_bytes(), i: l.i, line: 0, nl: true, cpp, out: Lexed::default() };
                         left.blanks(false);
                         let blank = left.i >= text.len();
-                        if g.guard && blank && g.parts.len() == 1 {
+                        if (g.guard && blank || g.given) && g.parts.len() == 1 {
                             l.out.soft[g.ids[0] as usize] = false;
                         }
                         for (a, id) in g.asks.iter().zip(&g.ids) {
@@ -571,6 +595,27 @@ fn topics(word: &str) -> impl Iterator<Item = Name> + '_ {
     let system = ["WIN", "MSC", "MINGW", "CYGWIN"].iter().any(|w| low.contains(w));
     let parts: Vec<Name> = low.split('_').filter(|w| w.len() > 2 && !PLAIN.contains(w)).map(name).collect();
     parts.into_iter().chain(system.then(|| name("WINDOWS")))
+}
+
+/// What a condition says about each thing it asks, if it is so, or is not.
+fn answers(whole: &str, yes: bool) -> Vec<(u64, bool)> {
+    let whole = whole.replace("( ", "").replace(" )", "");
+    let parts = |by: &str| whole.split(by).map(|p| p.trim()).collect::<Vec<_>>();
+    let one = |p: &str| {
+        let (p, no) = p.strip_prefix("! ").map_or((p, false), |p| (p, true));
+        let word = p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        (name(&if word { format!("defined {p}") } else { p.into() }), yes != no)
+    };
+    let mut out = vec![(name(&whole), yes)];
+    // All of `a && b`, none of `a || b`.
+    match (whole.contains("&&"), whole.contains("||")) {
+        (a, o) if a && o => {}
+        (true, _) if yes => out.extend(parts("&&").into_iter().map(one)),
+        (_, true) if !yes => out.extend(parts("||").into_iter().map(one)),
+        (false, false) => out.push(one(&whole)),
+        _ => {}
+    }
+    out
 }
 
 /// `#ifndef X` asks what `#ifdef X` does, the other way round.

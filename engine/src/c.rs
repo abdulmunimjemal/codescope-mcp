@@ -323,6 +323,8 @@ pub struct C {
     pub words: rustc_hash::FxHashMap<Name, Str>,
     /// What each branch of an `#if` has to do with.
     pub about: Vec<Vec<Name>>,
+    /// And what is so in it: a question, and the answer.
+    pub holds: Vec<Vec<(u64, bool)>>,
     /// A test program: it has `main`.
     pub main: bool,
     /// Not all of it is C or C++.

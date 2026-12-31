@@ -72,12 +72,41 @@ fn slashed(p: &Path) -> String {
 }
 
 /// Folders and words a build file speaks of.
+/// `LIB = ../lib`, `set(LIB lib)`: what `$(LIB)` stands for.
+fn values(text: &str) -> FxHashMap<&str, &str> {
+    let mut out = FxHashMap::default();
+    for l in text.lines() {
+        let l = l.trim();
+        let (n, v) = match l.split_once('=') {
+            Some((n, v)) if !l.starts_with(['#', '-', '$']) => (n.trim_end_matches([':', '?', '+', ' ', '\t']), v),
+            _ => match l.strip_prefix("set(").and_then(|r| r.strip_suffix(')')?.split_once(' ')) {
+                Some(x) => x,
+                None => continue,
+            },
+        };
+        let v = v.trim().trim_matches('"');
+        if !v.is_empty() && !v.contains([' ', '\t']) && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            out.entry(n).or_insert(v);
+        }
+    }
+    out
+}
+
 fn read_build(at: &Path, text: &str, dirs: &mut Vec<(PathBuf, PathBuf)>, words: &mut FxHashSet<Name>, made: &mut FxHashSet<String>) {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     words.extend(text.split(|c| !word(c)).filter(|w| w.len() > 1 && !w.starts_with(|c: char| c.is_ascii_digit())).map(name));
     let part = |c: char| word(c) || c == '-' || c == '.';
     made.extend(text.split(|c| !part(c)).filter(|w| w.ends_with(".h") && w.contains("config")).map(str::to_string));
+    let values = values(text);
     let mut add = |d: &str| {
+        let mut d = d.to_string();
+        for _ in 0..4 {
+            let Some((a, rest)) = d.split_once("$(").or_else(|| d.split_once("${")) else { break };
+            let Some((n, z)) = rest.split_once([')', '}']) else { break };
+            let Some(v) = values.get(n) else { break };
+            d = format!("{a}{v}{z}");
+        }
+        let d = d.as_str();
         let mut d = d.trim_matches(['"', '\'', ',', ')', '(', ']', '[']);
         for v in ["CMAKE_CURRENT_SOURCE_DIR", "PROJECT_SOURCE_DIR", "CMAKE_SOURCE_DIR", "CMAKE_CURRENT_LIST_DIR", "srcdir", "top_srcdir"] {
             for (a, b) in [("${", "}"), ("$(", ")")] {

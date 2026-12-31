@@ -50,7 +50,22 @@ pub fn header(path: &str) -> Option<u16> {
 }
 
 pub fn is_known(path: &str) -> bool {
-    header(path).is_some() || is_cpp(path)
+    header(path).is_some() || is_cpp(path) || is_of_compiler(path)
+}
+
+/// Instructions of a processor as functions: what they declare can be told by its look.
+pub fn is_of_compiler(path: &str) -> bool {
+    const HEADS: &str = " intrin.h x86intrin.h x86gprintrin.h ia32intrin.h arm_neon.h arm_sve.h arm_sme.h arm_acle.h arm_fp16.h arm64_neon.h arm64intr.h armintr.h \
+wasm_simd128.h altivec.h riscv_vector.h riscv_bitmanip.h riscv_crypto.h cet.h cpuid.h s390intrin.h vecintrin.h intrinsics.h msa.h lsxintrin.h lasxintrin.h ";
+    !path.is_empty() && HEADS.contains(&format!(" {path} ")) || path.ends_with("mmintrin.h")
+}
+
+/// `vld1q_u8`, `uint8x16_t`, `vec_xl`: from one of those.
+fn is_instruction(word: &str) -> bool {
+    let wide = |w: &str| ["8", "16", "32", "64"].iter().any(|n| w.ends_with(n));
+    let short = word.starts_with('_') && word.contains(|c: char| c.is_ascii_digit()) || word.starts_with("_mm");
+    let lanes = |w: &str| w.strip_suffix("_t").and_then(|w| w.split_once('x')).is_some_and(|(a, b)| wide(a) && b.starts_with(|c: char| c.is_ascii_digit()));
+    short || ["vec_", "wasm_", "v128", "cpuid", "HWCAP_", "HWCAP2_"].iter().any(|p| word.starts_with(p)) || word.starts_with(['v', 's']) && word.contains('_') && (wide(word) || word.ends_with("_t")) || lanes(word)
 }
 
 pub fn is_cpp(path: &str) -> bool {
@@ -80,7 +95,7 @@ fn is_kept(word: &str) -> bool {
 pub fn may_have(word: &str) -> bool {
     let known = |w: &str| sources(name(w)).is_some() || MORE.contains(&format!(" {w} "));
     // `_popen`: the same, on Windows.
-    is_kept(word) || word.ends_with("_np") || known(word) || word.strip_prefix('_').is_some_and(known)
+    is_kept(word) || is_instruction(word) || word.ends_with("_np") || known(word) || word.strip_prefix('_').is_some_and(known)
 }
 
 /// The header a person would take for it.

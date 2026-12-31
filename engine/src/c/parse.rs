@@ -95,7 +95,11 @@ fn is_cpp(path: &str, text: &str) -> bool {
             let l = lex(text, true);
             let w = |i: usize| l.toks.get(i).map_or("", |t: &Tok| &text[t.s as usize..t.e as usize]);
             let kind = |i: usize| l.toks.get(i).map_or(0, |t| t.k);
-            (0..l.toks.len()).any(|i| match kind(i) {
+            // `#ifdef __cplusplus namespace foo { #endif` around what is C for the rest.
+            let apart = (name("defined __cplusplus"), true);
+            let only = |i: usize| l.holds[l.toks[i].cond as usize].contains(&apart);
+            let more = (0..l.toks.len()).any(|i| only(i) && matches!(kind(i), k::CLASS | k::STRUCT | k::TEMPLATE | k::OPERATOR | OPEN));
+            (0..l.toks.len()).any(|i| (more || !only(i)) && match kind(i) {
                 k::NAMESPACE => matches!(kind(i + 1), k::ID | CURL),
                 k::TEMPLATE => kind(i + 1) == LT,
                 k::CLASS => kind(i + 1) == k::ID && matches!(kind(i + 2), CURL | COLON | SEMI | k::ID),
@@ -107,7 +111,8 @@ fn is_cpp(path: &str, text: &str) -> bool {
                 _ => false,
             })
         }
-        _ => true,
+        // `config.h.in`
+        _ => !path.contains(".h."),
     }
 }
 
@@ -186,6 +191,7 @@ impl<'s> Px<'s> {
         }
         self.f.quiet = std::mem::take(&mut l.quiet);
         self.c.about = std::mem::take(&mut l.about);
+        self.c.holds = std::mem::take(&mut l.holds);
         for t in std::mem::take(&mut l.asked) {
             let n = name(self.said(&t));
             self.push(RefKind::Use, t, R::Cond(n), n);
@@ -496,7 +502,7 @@ impl<'s> Px<'s> {
                     (DOT | k::ARROW, n) if n != k::GLUE => Role::Member,
                     (35 | k::GLUE, _) | (_, k::GLUE) => Role::Other,
                     // Given on to what may be a macro itself, or in the place of a type.
-                    (_, k::ID) | (k::STRUCT | k::UNION | k::ENUM | k::ID | k::TYPE, _) => Role::Other,
+                    (_, k::ID) | (k::STRUCT | k::UNION | k::ENUM | k::ID | k::TYPE | k::GOTO, _) => Role::Other,
                     (OPEN | COMMA, CLOSE | COMMA) => {
                         let mut depth = 0;
                         let open = (0..i).rev().find(|j| {
@@ -680,8 +686,12 @@ impl<'s> Px<'s> {
         // `JSON_PUBLIC(char *)` above the function it belongs to.
         let typed = matches!(self.k(2), k::TYPE | k::STRUCT | k::QUAL | k::ENUM | k::UNION) || self.k(2) == k::ID && self.at(self.i + 3) == STAR;
         // And not the same one again.
-        let named = after == k::ID && self.at(end + 2) == OPEN && self.say(end + 1) != word;
-        let whole = || matches!(self.at(self.end_of(end + 2) + 1), SEMI | CURL) && !self.loud(end + 1);
+        let mut next = end + 1;
+        while self.at(next) == k::ID && self.loud(next) && (self.at(next + 1) == k::ID || self.at(next + 1) == OPEN && self.at(self.end_of(next + 1) + 1) == k::ID) {
+            next = if self.at(next + 1) == OPEN { self.end_of(next + 1) + 1 } else { next + 1 };
+        }
+        let named = after == k::ID && self.at(next + 1) == OPEN && self.say(end + 1) != word;
+        let whole = || matches!(self.at(self.end_of(next + 1) + 1), SEMI | CURL) && !self.loud(next);
         let goes_on = named && (typed || whole());
         // `BENCHMARK(foo)->Arg(1);`, `FIXTURE(Foo, bar)(int x) {`
         if self.cpp && matches!(after, k::ARROW | DOT) {
@@ -710,11 +720,15 @@ impl<'s> Px<'s> {
             }
             self.suite = (self.i + 2..end).rev().find(|_| word.contains("FIXTURE")).filter(|i| self.t[*i].k == k::ID);
         }
-        let words = (self.i + 2..end).filter(|i| self.t[*i].k == k::ID).map(|i| self.say(i).into()).collect();
-        self.c.makers.push((name(word), words));
+        let words: Vec<Str> = (self.i + 2..end).filter(|i| self.t[*i].k == k::ID).map(|i| self.say(i).into()).collect();
         if let At::Rec(r) = at {
-            self.c.recs[r as usize].open = true;
+            // `DEPRECATED("use the other one")` makes nothing of its own but what is in the macro.
+            match words.is_empty() {
+                true => self.c.recs[r as usize].macros.push(name(word)),
+                false => self.c.recs[r as usize].open = true,
+            }
         }
+        self.c.makers.push((name(word), words));
         let soft = std::mem::replace(&mut self.soft, true);
         self.postfix();
         self.soft = soft;
@@ -976,7 +990,7 @@ impl<'s> Px<'s> {
             let after = if self.at(start) == k::TEMPLATE { self.angle(start + 1).unwrap_or(start) } else { start };
             let mut names = (after..next).filter(|i| self.t[*i].k == k::ID && matches!(self.at(i + 1), COMMA | GT | IS));
             // `int (*F)(int)`
-            let pointer = (after..next).find(|i| self.at(*i) == OPEN && self.at(i + 1) == STAR && self.at(i + 2) == k::ID).map(|i| i + 2);
+            let pointer = (after..next).find(|i| self.at(*i) == OPEN && self.at(self.path_end(i + 1)) == k::SCOPE && self.at(self.path_end(i + 1) + 1) == STAR || self.at(*i) == OPEN && self.at(i + 1) == STAR).and_then(|i| (i..next).find(|j| self.at(*j) == STAR)).map(|i| i + 1).filter(|i| self.at(*i) == k::ID);
             let named = pointer.or_else(|| names.next());
             if let Some(i) = named {
                 self.soup(start, i);
@@ -1335,11 +1349,16 @@ impl<'s> Px<'s> {
                         continue;
                     }
                     Lead::Inside(end) => {
+                        let loud = self.loud(self.i);
                         self.word_ref();
                         self.i += 1;
                         s.ty = self.type_name();
                         s.typed = true;
                         self.skip(end + 1);
+                        // `API(char *) foo(void)` is a `char *`, but `array_of(char *) foo` is anything.
+                        if !loud || self.k(0) != k::ID || self.k(1) != OPEN && self.k(1) != k::ID {
+                            s.ty = 0;
+                        }
                         continue;
                     }
                     Lead::Call(end) => {
@@ -1411,7 +1430,7 @@ impl<'s> Px<'s> {
                     // `foo_t FAR x;`, and not `static_ INLINE int f(`.
                     k::ID if other && !me && !matches!(self.at(next + 1), k::ID | STAR) => Lead::Type,
                     // `FOO_T foo ALIGNED(8);`
-                    k::ID if self.loud(next) && !other && !self.macs.contains(&name(self.say(i))) && matches!(self.at(next + 1), OPEN | SEMI | IS) => Lead::Type,
+                    k::ID if self.loud(next) && !other && !self.macs.contains(&name(self.say(i))) && matches!(self.at(next + 1), OPEN | SEMI | IS) && !self.say(end).ends_with("_t") => Lead::Type,
                     k::ID | k::OPERATOR => Lead::Word,
                     // `int32_t x alignas(16)`
                     k::ATTR if !me => Lead::Type,
@@ -1960,6 +1979,7 @@ impl<'s> Px<'s> {
             let me = if s.friend { None } else { Some(self.put(v, place)) };
             if let (Some(x), Some(me)) = (def, me)
                 && self.c.decls[me as usize].of.is_some()
+                && self.at(ni) != k::OPERATOR
             {
                 let from = self.from.replace(x);
                 self.refer(RefKind::Use, ni, R::Out(me));
@@ -2160,7 +2180,16 @@ impl<'s> Px<'s> {
                 }
                 k::QUAL | k::EXTENSION | k::ATOMIC | k::SPEC => self.i += 1,
                 k::ATTR => self.attributes(),
-                k::ID if matches!(self.k(1), k::ID | STAR) && self.loud(self.i) && !self.loud(self.i + 1) => self.word_ref(),
+                k::ID if matches!(self.k(1), k::ID | STAR) && self.loud(self.i) && (!self.loud(self.i + 1) || self.k(2) == OPEN && self.at(self.end_of(self.i + 2) + 1) == k::ID) => self.word_ref(),
+                // `void PRINTF_LIKE(1, 2) foo(const char *, ...)`
+                k::ID if self.k(1) == OPEN && self.loud(self.i) && self.at(self.end_of(self.i + 1) + 1) == k::ID => {
+                    let end = self.end_of(self.i + 1);
+                    if !matches!(self.at(end + 2), OPEN | k::ID) {
+                        break;
+                    }
+                    self.word_ref();
+                    self.i = end + 1;
+                }
                 k::ID if self.cpp && self.at(self.path_end(self.i)) == k::SCOPE && self.at(self.path_end(self.i) + 1) == STAR => {
                     // `int Foo::*p`
                     self.type_path(false);
@@ -2218,7 +2247,7 @@ impl<'s> Px<'s> {
     fn names(&mut self, d: &mut Named) {
         // `static int IN_RAM(foo)(int x)`
         let wrapped = self.k(0) == k::ID && self.k(1) == OPEN && self.k(2) == k::ID && self.k(3) == CLOSE;
-        if wrapped && (self.k(4) == OPEN && !self.cpp || self.loud(self.i) && matches!(self.k(4), OPEN | SQUARE | IS)) {
+        if wrapped && (self.k(4) == OPEN && !self.cpp || self.loud(self.i) && (matches!(self.k(4), OPEN | SQUARE | IS) || matches!(self.k(4), SEMI | COLON) && !self.cpp)) {
             self.word_ref();
             d.name = Some(self.i + 1);
             self.i += 3;
@@ -2305,7 +2334,7 @@ impl<'s> Px<'s> {
             k::ID => {
                 let loud = self.loud(a) && self.at(a + 1) == STAR;
                 let member = self.cpp && self.at(self.path_end(a)) == k::SCOPE && self.at(self.path_end(a) + 1) == STAR;
-                loud || member || self.at(a + 1) == CLOSE && self.at(end + 1) == OPEN || bare && loud
+                loud || member || bare && self.at(a + 1) == OPEN && self.end_of(a + 1) + 1 == end || self.at(a + 1) == CLOSE && self.at(end + 1) == OPEN || bare && loud
             }
             OPEN => !bare && self.at(end + 1) == OPEN,
             k::ATTR => self.at(self.end_of(a + 1) + 1) == STAR,
@@ -2894,9 +2923,9 @@ impl<'s> Px<'s> {
                             || next == k::ID && self.loud(j + 1)
                     }
                     // `foo (*bar)(int)`
-                    OPEN if j == end && matches!(self.at(j + 1), STAR) && self.at(j + 2) == k::ID => {
-                        let e = self.end_of(j);
-                        matches!(self.at(j + 3), CLOSE | SQUARE | OPEN) && self.at(e + 1) == OPEN && matches!(self.at(self.end_of(e + 1) + 1), SEMI | IS)
+                    OPEN if self.at(j + 1) == STAR && (self.at(j + 2) == k::ID && j == end || self.at(j + 2) == k::QUAL && self.at(j + 3) == k::ID) => {
+                        let (e, n) = (self.end_of(j), if self.at(j + 2) == k::QUAL { j + 3 } else { j + 2 });
+                        matches!(self.at(n + 1), CLOSE | SQUARE | OPEN) && self.at(e + 1) == OPEN && matches!(self.at(self.end_of(e + 1) + 1), SEMI | IS)
                     }
                     SQUARE if self.cpp && j == end && self.at(j + 1) == k::ID => false,
                     _ => false,
