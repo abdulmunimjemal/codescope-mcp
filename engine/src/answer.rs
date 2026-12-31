@@ -70,7 +70,8 @@ struct Uses {
 fn uses(g: &Graph, d: Gid) -> Uses {
     // `res.send = function () {}` makes it, and is no use of it.
     let itself = |u: &(u32, u32)| u.0 == d.file && g.rf(*u).pos == g.def(d).name_pos;
-    let mut all: Vec<_> = g.uses(d).filter(|u| !matches!(g.rf(*u).kind, RefKind::Import | RefKind::Export) && !itself(u)).collect();
+    let mut all: Vec<_> =
+        g.uses(g.meant(d)).filter(|u| !matches!(g.rf(*u).kind, RefKind::Import | RefKind::Export) && !itself(u)).collect();
     all.sort_by_key(|u| (g.is_test(u.0), u.0, g.rf(*u).pos));
     all.dedup_by_key(|u| (u.0, g.rf(*u).line));
     let mut files: Vec<u32> = all.iter().map(|u| u.0).collect();
@@ -647,7 +648,8 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
         };
         lacks.add_line(why, l.at, what);
     }
-    let [mut twice, mut counts, mut uneven, mut unused, mut stray, mut closed, mut early, mut placed] = std::array::from_fn(|_| section());
+    let [mut twice, mut counts, mut uneven, mut unused, mut stray, mut closed, mut early, mut placed, mut odd, mut bare] =
+        std::array::from_fn(|_| section());
     for f in &c.faults {
         let to = match f.kind {
             FaultKind::Twice => &mut twice,
@@ -658,6 +660,8 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
             FaultKind::Closed => &mut closed,
             FaultKind::Early => &mut early,
             FaultKind::Misplaced => &mut placed,
+            FaultKind::Odd => &mut odd,
+            FaultKind::Undefined => &mut bare,
         };
         to.add_line(f.what.clone(), f.at, String::new());
     }
@@ -669,6 +673,8 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
         ("NOT ALLOWED HERE", closed),
         ("USED TOO EARLY", early),
         ("COMPOSER WILL NOT FIND IT", placed),
+        ("DECLARED ANOTHER WAY", odd),
+        ("DECLARED, NOT DEFINED", bare),
         (UNUSED, unused),
         ("BROKEN", gone),
         ("BROKEN IMPORTS", imports),
@@ -995,12 +1001,13 @@ fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
         let (classes, rest): (Vec<_>, Vec<_>) = first.iter().copied().partition(|h| g.facts(h.file).nom.is_some());
         let (java, dotnet): (Vec<_>, Vec<_>) = classes.into_iter().partition(|h| g.path(h.file).ends_with(".java"));
         let (php, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).php.is_some());
+        let (c, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).c.is_some());
         let (go, rest): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).go);
         let (py, js): (Vec<_>, Vec<_>) = rest.into_iter().partition(|h| g.facts(h.file).py);
         let (django, py) = if has_pytest(g) { (vec![], py) } else { django_test(g, &py) };
         let cmds = crate::runner::javascript(g, &js).into_iter().chain(django).chain((!py.is_empty()).then(|| pytest(g, &py)));
         let classes = java_test(g, &java).into_iter().chain(dotnet_test(g, &dotnet));
-        cmds.chain(go_test(g, &go)).chain(php_test(g, &php)).chain(classes).for_each(|c| {
+        cmds.chain(go_test(g, &go)).chain(php_test(g, &php)).chain(classes).chain(c_test(g, &c)).for_each(|c| {
             let _ = writeln!(out, "  {c}");
         });
     }
@@ -1301,6 +1308,23 @@ fn dotnet_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Vec<String> {
     out
 }
 
+/// `ctest` by name where a `CMakeLists.txt` says which test a file belongs to.
+fn c_test(g: &Graph, tests: &[&crate::change::TestHit]) -> Option<String> {
+    let mut names: Vec<String> = vec![];
+    for h in tests {
+        let p = g.path(h.file);
+        let file = p.rsplit('/').next().unwrap_or(p);
+        let said = Path::new(p).ancestors().skip(1).find_map(|d| {
+            let text = std::fs::read_to_string(g.p.root.join(d).join("CMakeLists.txt")).ok()?;
+            crate::c::paths::ctest(&text, file, &h.names)
+        });
+        names.extend(said?);
+    }
+    names.sort_unstable();
+    names.dedup();
+    (1..=12).contains(&names.len()).then(|| format!("ctest --test-dir build -R '^({})$'", names.join("|")))
+}
+
 /// Each problem as a line that stays the same while other lines move.
 fn keys_of(s: &Section) -> Vec<String> {
     s.groups
@@ -1399,6 +1423,8 @@ pub fn check_json(c: &Check) -> String {
             FaultKind::Closed => "not allowed here",
             FaultKind::Early => "used too early",
             FaultKind::Misplaced => "composer will not find it",
+            FaultKind::Odd => "declared another way",
+            FaultKind::Undefined => "not defined",
         };
         json!({"file": g.path(f.at.0), "line": f.at.1, "problem": problem, "about": f.what})
     }));

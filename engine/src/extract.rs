@@ -124,6 +124,9 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
     if crate::php::is_php(path) {
         return crate::php::read::read(path, text, false);
     }
+    if crate::c::is_c(path) {
+        return crate::c::read(path, text);
+    }
     if let Some(lang) = crate::nom::Lang::of(path) {
         return lang.read(path, text);
     }
@@ -2308,6 +2311,7 @@ pub fn is_test_path(p: &str) -> bool {
         || file.ends_with("_test.py")
         || file == "conftest.py"
         || dirs.split('/').any(|d| matches!(d, "test" | "tests" | "__tests__" | "e2e" | "spec" | "testing"))
+        || crate::c::is_c(file) && crate::c::is_test(file, dirs)
         || file.ends_with(".cs") && (file.ends_with("Tests.cs") || dirs.split('/').any(|d| d.ends_with("Tests") || d.ends_with(".Test")))
         || crate::php::is_php(file) && (file.ends_with("Test.php") || dirs.split('/').any(|d| d == "Tests"))
 }

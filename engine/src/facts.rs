@@ -224,6 +224,8 @@ pub enum Kind {
     Variable,
     Property,
     Namespace,
+    /// C: `#define`
+    Macro,
     /// `test("name", ...)`, named by its title.
     Test,
 }
@@ -241,6 +243,7 @@ impl Kind {
             Kind::Variable => "variable",
             Kind::Property => "property",
             Kind::Namespace => "namespace",
+            Kind::Macro => "macro",
             Kind::Test => "test",
         }
     }
@@ -616,6 +619,8 @@ pub struct FileFacts {
     pub specs: Vec<Str>,
     pub py: bool,
     pub go: bool,
+    /// Of a file of C or C++: what it says.
+    pub c: Option<Box<crate::c::C>>,
     /// Of a language in `nom`: what it says.
     pub nom: Option<Box<crate::nom::Nom>>,
     pub php: Option<Box<crate::php::Php>>,
@@ -714,7 +719,7 @@ impl Shared {
 impl FileFacts {
     /// Is it TypeScript or JavaScript, alone or in markup?
     pub fn is_script(&self) -> bool {
-        !self.py && !self.go && self.nom.is_none() && self.php.is_none()
+        !self.py && !self.go && self.nom.is_none() && self.php.is_none() && self.c.is_none()
     }
 
     /// Gives back what the vectors took for growing.

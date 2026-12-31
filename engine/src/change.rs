@@ -124,6 +124,10 @@ pub enum FaultKind {
     Closed,
     /// Used before it has a value.
     Early,
+    /// C: a declaration that says something else than the definition.
+    Odd,
+    /// C: declared and used, and defined no more.
+    Undefined,
     /// Declared or imported and not used. While work goes on this is no mistake.
     Unused,
     /// PHP: a class whose file has another name than Composer will look for.
@@ -327,6 +331,7 @@ fn says(p: &str) -> bool {
     [".json", ".csproj", ".props", ".targets"].iter().any(|e| p.ends_with(e))
         || matches!(name, "go.mod" | "go.work")
         || crate::nom::depends::says(name)
+        || crate::c::paths::says(name)
 }
 
 /// Can an answer change when this file does?
@@ -428,8 +433,13 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     let set_aside = |c: &FileChange| {
         let Some(f) = c.new.as_deref().and_then(|p| files.iter_mut().find(|f| f.path == p)) else { return false };
         let Some((line, what)) = f.facts.first_error.clone() else { return false };
+        let was = c.old.as_deref().and_then(|p| Some(parse_text(&f.path, old_texts.get(p)?)));
+        // In C a macro may have the brace that is missing: then it was so before.
+        if f.facts.c.is_some() && was.as_ref().is_some_and(|w| w.facts.parse_errors > 0) {
+            return false;
+        }
         syntax.push((f.path.clone(), line, what));
-        let Some(was) = c.old.as_deref().and_then(|p| Some(parse_text(&f.path, old_texts.get(p)?))) else { return false };
+        let Some(was) = was else { return false };
         if was.facts.parse_errors > 0 {
             return false;
         }
@@ -834,6 +844,16 @@ fn prune(g: &Graph, og: &Graph, out: &mut Vec<Changed>) {
             drop.insert((side(c), c.def));
         }
     }
+    // C: a function is named once, not again where a header declares it.
+    for c in out.iter() {
+        let graph = if side(c) { og } else { g };
+        if graph.facts(c.def.file).c.is_some()
+            && let Some(to) = graph.p.links.parts.get(&c.def)
+            && set.contains_key(&(side(c), *to))
+        {
+            drop.insert((side(c), c.def));
+        }
+    }
     out.retain(|c| !drop.contains(&(side(c), c.def)));
 }
 
@@ -995,6 +1015,8 @@ fn broken(
                 && (!member(first) || g.def(first).kind == Kind::Method)
                 // One that does not fit means nothing.
                 && !(misfit.contains(&(nf, nr)) && g.path(nf).ends_with(".cs"))
+                // C: a declaration, and now its definition.
+                && !(g.facts(nf).c.is_some() && og.def(e.to).kind == g.def(first).kind && (og.p.links.parts.contains_key(&e.to) || g.p.links.parts.len() != og.p.links.parts.len()))
                 && seen.insert((nf, nr))
             {
                 other.push(Retargeted { at: (nf, nr), was: e.to, now: first });
@@ -1567,6 +1589,11 @@ fn may_be_undeclared(g: &Graph, f: u32, r: &Ref, word: &str) -> bool {
     !is_builtin(word) && word != "const"
 }
 
+/// C: in a branch that is perhaps never built.
+fn is_soft(g: &Graph, at: (u32, u32)) -> bool {
+    g.facts(at.0).c.as_ref().is_some_and(|c| c.refs[at.1 as usize].soft)
+}
+
 /// Everything this engine would object to if the whole project were new. In a
 /// project that compiles, each of these is a mistake of the engine.
 pub fn audit(p: &Project) -> Vec<String> {
@@ -1578,7 +1605,8 @@ pub fn audit(p: &Project) -> Vec<String> {
     out.extend(faults(&g, None, &new).iter().map(|f| format!("fault     {}:{} {}", g.path(f.at.0), f.at.1, f.what)));
     for m in &p.links.misfits {
         let r = g.rf(m.at);
-        if ok(m.at.0, r.line) {
+        // In a branch that is perhaps never built, nobody would have noticed.
+        if ok(m.at.0, r.line) && !is_soft(&g, m.at) {
             out.push(format!("arguments {}:{} {}: {}", g.path(m.at.0), m.line.unwrap_or(r.line), g.title(m.to), m.why));
         }
     }
@@ -1616,11 +1644,11 @@ pub fn audit(p: &Project) -> Vec<String> {
             }
         }
     }
-    for &u in &p.links.undeclared {
+    for &u in p.links.undeclared.iter().filter(|u| !is_soft(&g, **u)) {
         let text = std::fs::read_to_string(p.root.join(g.path(u.0))).unwrap_or_default();
         out.push(format!("name      {}:{} {}", g.path(u.0), g.rf(u).line, word_at(&text, g.rf(u).pos)));
     }
-    for &u in &p.links.absent {
+    for &u in p.links.absent.iter().filter(|u| !is_soft(&g, **u)) {
         let r = g.rf(u);
         if ok(u.0, r.line) {
             let text = std::fs::read_to_string(p.root.join(g.path(u.0))).unwrap_or_default();
@@ -1809,6 +1837,18 @@ fn faults(g: &Graph, og: Option<&Graph>, pairs: &[Pair]) -> Vec<Fault> {
     }
     let unit = |g: &Graph| -> Option<usize> { g.p.files.iter().rposition(|f| f.facts.php.as_ref().is_some_and(|n| n.unit.is_some())) };
     let units = og.and_then(|og| Some((unit(g)?, unit(og)?)));
+    let before: FxHashSet<&str> = og.map(|g| g.p.links.odd.iter().map(|o| &*o.2).collect()).unwrap_or_default();
+    for (f, line, what) in g.p.links.odd.iter().filter(|o| !before.contains(&*o.2)) {
+        out.push(Fault { at: (*f, *line), what: what.clone(), kind: FaultKind::Odd });
+    }
+    if let Some(og) = og.filter(|_| !g.p.links.orphans.is_empty()) {
+        let had: FxHashSet<(String, String)> =
+            og.p.links.parts.keys().filter(|d| og.facts(d.file).c.is_some()).map(|d| called(og, d)).collect();
+        for d in g.p.links.orphans.iter().filter(|d| had.contains(&called(g, d))) {
+            let what = format!("`{}` is still declared and used, but nothing defines it any more", g.title(*d));
+            out.push(Fault { at: (d.file, g.def(*d).line), what, kind: FaultKind::Undefined });
+        }
+    }
     for p in pairs {
         let Some((f, _)) = p.new else { continue };
         let (facts, was) = (g.facts(f), p.old.and_then(|o| Some(og?.facts(o.0))));
@@ -2003,9 +2043,41 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
             names.push((at, word.to_string(), g.find_exported(word)));
         }
     }
+    names.extend(
+        since(g, og, pairs, |l| &l.undeclared)
+            .filter(|u| !told.contains(u) && nom_word(g.rf(*u)).is_some_and(|n| !usual.contains(&n)))
+            .map(|u| {
+                let word = g.facts(u.0).c.as_ref().and_then(|c| c.words.get(&nom_word(g.rf(u))?)).map_or(String::new(), |w| w.to_string());
+                let there = g.find_exported(&word);
+                (u, word, there)
+            }),
+    );
     names.sort_by_key(|n| (n.0.0, g.rf(n.0).line));
     names.dedup_by(|a, b| (a.0.0, g.rf(a.0).line, &a.1) == (b.0.0, g.rf(b.0).line, &b.1));
     (no_members(g, og, pairs, broken, |l| &l.absent), names)
+}
+
+/// C: what is wrong now in files the change did not touch, and was not before.
+fn since<'a>(
+    g: &'a Graph,
+    og: &'a Graph,
+    pairs: &'a [Pair],
+    list: impl Fn(&crate::link::Links) -> &Vec<(u32, u32)> + Copy + 'a,
+) -> impl Iterator<Item = (u32, u32)> + 'a {
+    let touched: FxHashSet<u32> = pairs.iter().filter_map(|p| Some(p.new?.0)).collect();
+    let any = pairs
+        .iter()
+        .any(|p| p.new.or(p.old).is_some_and(|_| crate::c::is_c(p.change.new.as_deref().or(p.change.old.as_deref()).unwrap_or(""))));
+    let old_ix: FxHashMap<&str, u32> = match any {
+        true => og.p.own().iter().enumerate().map(|(i, f)| (f.path.as_str(), i as u32)).collect(),
+        false => FxHashMap::default(),
+    };
+    let all = if any { &list(&g.p.links)[..] } else { &[] };
+    all.iter().copied().filter(move |u| {
+        g.facts(u.0).c.is_some()
+            && !touched.contains(&u.0)
+            && old_ix.get(g.path(u.0)).is_some_and(|o| list(&og.p.links).binary_search(&(*o, u.1)).is_err())
+    })
 }
 
 /// C#: what a dropped `using` gave. Something else that is not known here might give
@@ -2086,7 +2158,7 @@ fn no_members(
     og: &Graph,
     pairs: &[Pair],
     broken: &[Broken],
-    list: impl Fn(&crate::link::Links) -> &Vec<(u32, u32)>,
+    list: impl Fn(&crate::link::Links) -> &Vec<(u32, u32)> + Copy,
 ) -> Vec<((u32, u32), String)> {
     let told: FxHashSet<(u32, u32)> = broken.iter().map(|b| b.at).collect();
     let named = |g: &Graph, u: &(u32, u32)| ref_name(g.facts(u.0), g.rf(*u));
@@ -2113,6 +2185,10 @@ fn no_members(
             }
         }
     }
+    let new = since(g, og, pairs, list).filter(|u| !told.contains(u) && named(g, u).is_some_and(|n| !usual.contains(&n)));
+    out.extend(
+        new.map(|u| (u, g.facts(u.0).c.as_ref().and_then(|c| c.words.get(&named(g, &u)?)).map_or(String::new(), |w| w.to_string()))),
+    );
     out.dedup_by_key(|u| (u.0.0, g.rf(u.0).line));
     let loose = |u: &((u32, u32), String)| !strict(g, u.0.0);
     // A comment that says `Cart` where it means a list of them.
@@ -2309,5 +2385,6 @@ fn name_words(n: &str) -> Vec<String> {
 pub fn has_tests(g: &Graph, f: u32) -> bool {
     let p = g.path(f);
     let n = p.rsplit('/').next().unwrap_or(p);
-    g.facts(f).defs.iter().any(|d| d.kind == Kind::Test) || n.contains(".test.") || n.contains(".spec.")
+    let main = || g.facts(f).c.as_ref().is_some_and(|c| c.main || crate::c::is_source(p));
+    g.facts(f).defs.iter().any(|d| d.kind == Kind::Test) || n.contains(".test.") || n.contains(".spec.") || main()
 }

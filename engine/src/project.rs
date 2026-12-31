@@ -28,8 +28,6 @@ fn language(ext: &str) -> Option<&'static str> {
         "kt" | "kts" => "Kotlin",
         "rb" => "Ruby",
         "swift" => "Swift",
-        "c" | "h" => "C",
-        "cc" | "cpp" | "cxx" | "hpp" | "hh" => "C++",
         "m" | "mm" => "Objective-C",
         "scala" => "Scala",
         "ex" | "exs" => "Elixir",
@@ -43,8 +41,10 @@ fn language(ext: &str) -> Option<&'static str> {
     })
 }
 
-pub const EXTS: &[&str] =
-    &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte", "astro", "py", "go", "java", "cs", "php", "phtml"];
+pub const EXTS: &[&str] = &[
+    "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte", "astro", "py", "go", "java", "cs", "php", "phtml", "c", "h",
+    "cc", "cpp", "cxx", "hh", "hpp", "hxx", "ipp", "tpp", "tcc", "inl",
+];
 /// Bigger files are bundles or generated data, and are reported as skipped.
 const MAX_BYTES: u64 = 2_000_000;
 
@@ -79,6 +79,9 @@ impl Project {
     /// Does `(module, name)` in file `f` ask a project file for something it does not export?
     pub fn is_missing(&self, f: u32, (spec, name): &(Str, Name)) -> bool {
         let file = &self.files[f as usize];
+        if file.facts.c.is_some() {
+            return false;
+        }
         if file.facts.go {
             return matches!(file.dests.get(spec), Some(Dest::Missing));
         }
@@ -213,6 +216,7 @@ fn is_output(p: &Path) -> bool {
         Some("py" | "pyi") => p.components().zip(p.components().skip(1)).any(|(a, b)| {
             a.as_os_str() == "build" && b.as_os_str().to_str().is_some_and(|b| b.starts_with("lib") || b.starts_with("bdist"))
         }),
+        Some(_) if crate::c::is_c(&p.to_string_lossy()) => has(&["dist", "build", "out"]) || crate::c::paths::is_vendored(p),
         _ => !is_typescript(p) && has(&["dist", "build", "coverage", "out", "vendor"]),
     }
 }
@@ -486,6 +490,9 @@ pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, 
     let dests: Vec<Found> = files
         .par_iter()
         .map(|f| {
+            if f.facts.c.is_some() {
+                return Default::default();
+            }
             if let (true, Some(m)) = (f.facts.py, &python) {
                 return (f.facts.specs.iter().map(|s| (s.clone(), m.resolve(&f.path, s))).collect(), None, vec![], vec![]);
             }
@@ -531,6 +538,7 @@ pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, 
         (f.dests, f.jsx, f.lost, f.nowhere) = d;
     }
     let own = files.len();
+    crate::c::paths::resolve(root, &mut files, own, disk);
     let complete = files.iter().any(|f| f.facts.is_script()) && crate::outside::Node::default().add(root, &mut files, &cache.installed);
     let wanted: Vec<(String, Vec<String>)> =
         packages.wanted.iter().map(|(d, w)| (rel(root, d), w.iter().map(|(n, _)| n.clone()).collect())).collect();
