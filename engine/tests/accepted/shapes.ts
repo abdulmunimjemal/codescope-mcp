@@ -97,3 +97,10 @@ export function held<Data>(all: Map<string, any>) {
   set({ data: get().data, _c: get()._c, error: plain().error })
   return get().error?.length
 }
+
+interface Client { a: number }
+interface Srv<C extends Client = Client> { clients: ReadonlySet<C> }
+type Of<S extends Srv<Client>> = S['clients'] extends ReadonlySet<infer C extends Client> ? C : never
+declare function serve<S extends Srv<Client>>(o: { on: S; cb: (c: Of<S>) => void }): void
+declare const listening: Srv<Client & { b: string }>
+serve({ on: listening, cb: (c) => [c.a, c.b] })

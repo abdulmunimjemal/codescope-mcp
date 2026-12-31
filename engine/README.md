@@ -1,0 +1,123 @@
+# codescope
+
+**Your coding agent just changed a function. What did it break?**
+
+codescope answers that in a fraction of a second, before anything is run. It
+follows the code the way the language does (imports, scopes, types), compares your
+working tree with git, and says exactly which lines are wrong now, what else is
+affected, and which tests to run.
+
+For TypeScript, JavaScript, Python and Go, including the scripts in Vue, Svelte
+and Astro files. It works through MCP, as a hook, or from the command line. No
+index to build, no server to keep warm, no network, no telemetry.
+
+```console
+$ codescope check
+Compared with the last commit: 1 source file changed.
+
+BROKEN: 4 places
+  Line.count (src/cart.ts:1): renamed to `quantity`, src/cart.ts:1
+    src/receipt.ts:4: cart.lines.map((l) => `${l.count} x ${l.sku}: ${l.price}`).join('\n') + `\n${cart.total()}`
+    test/checkout.test.ts:5: cart.add({ sku: 'tea', price: 5, count: 2 })
+  Cart.total (src/cart.ts:6): removed, probably renamed to `sum`, src/cart.ts:6
+    src/checkout.ts:4: const total = cart.total()
+    src/receipt.ts:4: cart.lines.map((l) => `${l.count} x ${l.sku}: ${l.price}`).join('\n') + `\n${cart.total()}`
+
+CALLS THAT DO NOT FIT: 1 place
+  discount takes 3 (src/cart.ts:9)
+    src/checkout.ts:5: return member ? discount(total, 10) : total  passes 2
+
+TESTS TO RUN: 2 files, likeliest first
+  test/checkout.test.ts  (through checkout, 1 step)
+  test/receipt.test.ts  (through receipt, 1 step)
+```
+
+(Shortened: it also lists the missing member and what changed.)
+
+## Set it up
+
+```bash
+npm install -g codescope-mcp
+cd your-project
+codescope install claude      # or codex, cursor, vscode
+```
+
+For Claude Code this adds the MCP server and a hook. The hook runs after each edit
+and says nothing at all unless the edit left something broken. For the others it
+adds the MCP server. `codescope uninstall claude` takes it out again and leaves your other settings alone.
+
+`npx -y codescope-mcp install claude` works too; the hook then starts more slowly.
+
+## What it answers
+
+| | |
+|---|---|
+| `check` | What did my edits break? Renamed or removed things still in use, imports that lead nowhere, members that do not exist, calls that do not fit, missing required members, names declared twice. Then what the edits affect and which tests to run. |
+| `uses NAME` | Everything that uses a function, method, type, field or constant, each with its line of code. |
+| `show NAME` | The source of a definition, what it uses and who uses it. Or the outline of a file. |
+| `tests NAME` | The test files that run a definition, likeliest first. |
+
+A name can be `name`, `Owner.name`, `file:name` or `file:line`. The agent gets one
+MCP tool with these four actions, which only reads.
+
+## Is it right?
+
+Tools like this are easy to claim things about, so every answer was compared with
+the language's own judge: the TypeScript compiler, pyright, and Go's type checker.
+
+**Finding who calls what.** 14 projects that were picked after the engine was
+written, and scored with a build that was frozen before it saw them: redux, msw,
+vite, unstorage, solid, trpc, aiohttp, networkx, textual, attrs, gorm, restic,
+colly and prometheus.
+
+| | calls found | functions with every caller found | other uses and types found |
+|---|---:|---:|---:|
+| TypeScript, 126,705 calls | **98.6%** | **99.4%** | **97.4%** |
+| Python, 4,138 calls | **99.3%** | **98.8%** | **98.4%** |
+| Go, 74,727 calls | **100.0%** | **99.9%** | **100.0%** |
+| [codegraph](https://github.com/colbymchenry/codegraph) 1.6.7, TypeScript | 77.8% | 80.7% | 21.4% |
+| codegraph 1.6.7, Python | 85.4% | 86.2% | 11.6% |
+| codegraph 1.6.7, Go | 93.8% | 86.0% | 22.2% |
+
+One of the 14, msw, crashed the frozen build. The figures use a build with that
+crash fixed. codegraph reads far more languages than codescope and is the better
+choice for those.
+
+**Finding what an edit broke.** @@BROKE@@
+
+**Speed.** @@SPEED@@
+
+The harnesses are in [`bench/`](./bench). Each takes any project you have.
+
+## What it does not do
+
+- It reads three languages. When you change a file it cannot read, it says so.
+- It is not a type checker. It reports names, members, imports, calls and required
+  members that no longer fit, and leaves the rest to `tsc`, pyright or `go build`.
+- Where types cannot be followed (`any`, `eval`, `getattr`, untyped libraries) it
+  says "possible" or stays silent. It does not guess and call it a fact.
+- `probably renamed to` is a guess from similar code, and is worded as one.
+- Go code is read for all build tags and systems, so an answer may point at a file
+  your own build leaves out.
+
+## Coming from 0.5
+
+This is a new program under the same name. Settings that start `codescope mcp .`
+keep working. What is different:
+
+- It reads three languages properly instead of 21 by name.
+- One MCP tool, `codescope`, instead of eleven.
+- There is no `.codescope/` folder any more; you can delete it.
+- There is no JavaScript API. `codescope check --json` gives programs the same answers.
+
+If you need the old one: `npm install -g codescope-mcp@0.5`.
+
+## Build it
+
+```bash
+cargo build --release     # in engine/
+cargo test
+```
+
+MIT. The types and names of the standard libraries come from TypeScript and
+typeshed (Apache 2.0), see [`licenses/`](./licenses).

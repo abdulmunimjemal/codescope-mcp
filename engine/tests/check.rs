@@ -120,6 +120,48 @@ fn nothing_changed() {
     assert!(section(&t, "TESTS").lines().count() <= 1, "a comment needs no tests:\n{t}");
 }
 
+/// Nothing is installed here, so what Node's types add is not known, only that it is little.
+#[test]
+fn invented_members_of_the_language() {
+    let r = Repo::with(&[
+        ("a.ts", "export const a = 1\n"),
+        (
+            "ok.ts",
+            "Error.captureStackTrace({}); console.profile(); console.log(Object.groupBy([1], (x) => x), Array.fromAsync([]), Promise.try(() => 1), Promise.withResolvers(), Symbol.dispose)\nexport class E extends Error { static make() { return E.captureStackTrace(this) } }\n",
+        ),
+    ]);
+    quiet(&r.check());
+    r.edit("ok.ts", "export class E", "export const m = 1\nexport class E");
+    quiet(&r.check());
+    let calls = [
+        "Array.isArrayy(1)",
+        "Object.iss(1, 1)",
+        "Promise.alll([])",
+        "Number.isInt(1)",
+        "Date.today()",
+        "console.logg(1)",
+        "String.raww",
+        "Error.capture()",
+    ];
+    r.edit("a.ts", "export const a = 1\n", &calls.iter().map(|c| format!("export const x{} = {c}\n", c.len())).collect::<String>());
+    let t = r.check();
+    for (i, c) in calls.iter().enumerate() {
+        assert!(t.contains(&format!("a.ts:{}: ", i + 1)), "{c}: {t}");
+    }
+}
+
+/// `Server` comes from a package that is not there, so its clients may have anything.
+#[test]
+fn a_type_that_could_not_be_inferred() {
+    let r = Repo::with(&[(
+        "a.ts",
+        "import type { Server } from 'gone'\ninterface Client { a: number }\ninterface Srv<C extends Client = Client> { clients: ReadonlySet<C> }\ntype Of<S extends Srv<Client>> = S['clients'] extends ReadonlySet<infer C extends Client> ? C : never\ndeclare function f<S extends Srv<Client> = Server>(o: { cb: (c: Of<S>) => void }): void\nexport const x = 1\n",
+    )]);
+    r.edit("a.ts", "export const x = 1", "f({ cb: (c) => c.ping() })\nf<Srv>({ cb: (c) => c.pong() })");
+    let t = r.check();
+    assert!(!t.contains("ping") && t.contains("pong"), "{t}");
+}
+
 #[test]
 fn the_last_member_of_a_type() {
     let r = Repo::with(&[(

@@ -109,6 +109,8 @@ struct Ambient {
     /// Nothing that declares globals is missing.
     /// Platform types something that is not installed may add to.
     added_to: FxHashSet<Gid>,
+    /// `ArrayConstructor`, `Console`: more is declared of these too, but only `CORE_MORE`.
+    core: FxHashSet<Gid>,
     /// Outside files -> the global namespaces they add to.
     spaces: FxHashMap<u32, Vec<Name>>,
     /// `declare module "x"` for a module outside the project.
@@ -346,7 +348,9 @@ fn ambient(files: &[File], own: usize, complete: bool) -> Ambient {
     if !complete {
         let is_lib = |g: &Gid| files[g.file as usize].path.rsplit('/').next().is_some_and(|n| n.starts_with("lib."));
         let shared = |g: &&Gid| is_lib(g) && is_shared(&files[g.file as usize].facts.defs[g.def as usize].name);
-        out.added_to = out.lib.values().flatten().filter(shared).copied().collect();
+        let (core, open) =
+            out.lib.values().flatten().filter(shared).partition(|g| is_core(&files[g.file as usize].facts.defs[g.def as usize].name));
+        (out.core, out.added_to) = (core, open);
     }
     if files[..own].iter().any(|f| !f.facts.py && !f.facts.go) {
         let far = files[own..].par_iter().filter(|f| !f.facts.py && !f.facts.go);
@@ -424,6 +428,29 @@ enum Part {
     Refs(usize, usize),
     /// Do the values and classes of the file fit?
     Shapes,
+}
+
+/// What the types of Node, Bun and others add to the types of the language itself.
+const CORE_MORE: [&str; 12] = [
+    "captureStackTrace",
+    "prepareStackTrace",
+    "stackTraceLimit",
+    "Console",
+    "profile",
+    "profileEnd",
+    "timeStamp",
+    "context",
+    "write",
+    "allKeyed",
+    "allSettledKeyed",
+    // rxjs
+    "observable",
+];
+
+/// `Array`, `Object`, `console`: the same wherever the code runs, save for `CORE_MORE`.
+fn is_core(name: &str) -> bool {
+    const ALL: &str = " Array Object Promise Number Date String Symbol Boolean RegExp Map Set WeakMap WeakSet BigInt Proxy Error ";
+    name == "Console" || name.strip_suffix("Constructor").is_some_and(|n| ALL.contains(&format!(" {n} ")))
 }
 
 /// Platform types that Node, Bun, Deno, Workers or a bundler declare more of.
@@ -3141,10 +3168,44 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     // ── Type-level evaluation ─────────────────────────────────────────────
 
+    /// The type parameters that a pattern says to `infer`.
+    fn params_in(&self, f: u32, t: TyId, out: &mut Vec<SymIx>, d: u32) {
+        if d > 8 {
+            return;
+        }
+        let facts = self.facts(f);
+        match &facts.tys[t as usize] {
+            Ty::Infer(s) => out.push(*s),
+            Ty::Sym(_, a) | Ty::Qual(_, _, a) | Ty::Global(_, a) | Ty::Tuple(a) | Ty::Union(a) | Ty::Inter(a) => {
+                a.iter().for_each(|t| self.params_in(f, *t, out, d + 1));
+            }
+            Ty::Array(t) | Ty::Spread(t) => self.params_in(f, *t, out, d + 1),
+            Ty::Fn(fx) => {
+                let func = &facts.funcs[*fx as usize];
+                func.params.iter().filter_map(|p| p.1).chain(func.ret).for_each(|t| self.params_in(f, t, out, d + 1));
+            }
+            Ty::Shape(s) => {
+                let sh = &facts.shapes[*s as usize];
+                sh.members.iter().filter_map(|m| m.ty).for_each(|t| self.params_in(f, t, out, d + 1));
+            }
+            _ => {}
+        }
+    }
+
     /// `check extends pattern ? yes : no`. Both branches when it cannot be decided.
     fn cond(&mut self, f: u32, v: V<'a>, [_, pat, yes, no]: [TyId; 4], env: Env<'a>) -> V<'a> {
         let mut binds = env.to_vec();
         let r = self.matches(v, f, pat, env, &mut binds, 0);
+        if r != Some(false) {
+            // `infer C extends Client`, and nothing told what `C` is: not merely a `Client`.
+            let mut named = vec![];
+            self.params_in(f, pat, &mut named, 0);
+            for s in named {
+                if !binds.iter().any(|(k, _)| *k == (f, s)) {
+                    binds.push(((f, s), self.unknown));
+                }
+            }
+        }
         let binds: Env<'a> = self.arena.alloc_slice_copy(&binds);
         match r {
             Some(true) => self.ty(f, yes, binds),
@@ -4397,7 +4458,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             N::Shape(f, s, _) => own(self, f, s)?,
             N::Inst(g, _) if self.amb.added_to.contains(&g) => return None,
             N::Inst(g, a) => {
-                let mut ks = vec![];
+                let mut ks = if self.amb.core.contains(&g) { CORE_MORE.map(nm).to_vec() } else { vec![] };
                 let more = self.amb.adds.get(&g).map_or(&[][..], |a| a);
                 for g in std::iter::once(g).chain(more.iter().copied()) {
                     if let Some(s) = self.def(g).shape {
