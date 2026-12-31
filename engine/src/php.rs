@@ -333,10 +333,10 @@ pub fn placed(unit: &Unit, path: &str, n: &Php) -> Option<Result<(), (u32, Strin
     wrong.map(Err)
 }
 
-/// Is reference `r` the call of a function that is in no class?
-pub fn is_function(f: &FileFacts, r: u32) -> bool {
+/// Is reference `r` the name of a class or function, and not of what is in one?
+pub fn is_global(f: &FileFacts, r: u32) -> bool {
     let Target::Nom(i, _) = f.refs[r as usize].target else { return false };
-    f.php.as_ref().is_some_and(|n| matches!(n.refs[i as usize], R::Fun(..)))
+    f.php.as_ref().is_some_and(|n| matches!(n.refs[i as usize], R::Fun(..) | R::Class(..) | R::New(..)))
 }
 
 /// Is reference `r` only a text that may name a function?
@@ -364,6 +364,8 @@ pub struct Unit {
     pub modern: bool,
     /// Classes that are not in the folder of an installed package where they would be.
     pub gone: FxHashSet<u64>,
+    /// `amp\`, of packages of which more than one version will do: the code may be for another.
+    pub several: Vec<String>,
     /// Where paths begin.
     pub root: std::path::PathBuf,
 }

@@ -673,7 +673,7 @@ fn a_package_that_is_not_installed() {
     r.edit("src/A.php", "return 1;", "return strlenn('a') + new \\Other\\Tool();");
     let all = r.check();
     quiet(&all);
-    assert!(section(&all, "CANNOT TELL").contains("`strlenn`, but not every package"), "{all}");
+    assert!(section(&all, "CANNOT TELL").contains("`strlenn`, but it may be of a package"), "{all}");
     r.undo();
     r.edit("src/A.php", "return 1;", "return new \\Acme\\Tol();");
     let all = r.check();
@@ -760,4 +760,26 @@ fn an_example_with_packages_of_its_own() {
     r.edit("examples/run.php", "return 1;", "return strlenn('a');");
     let all = r.check();
     assert!(section(&all, "UNDECLARED").contains("src/A.php") && section(&all, "CANNOT TELL").contains("examples/run.php"), "{all}");
+}
+
+#[test]
+fn a_package_in_more_than_one_version() {
+    let r = Repo::with(&[
+        ("composer.json", r#"{"require": {"amp/amp": "^2 || ^3"}, "autoload": {"psr-4": {"Acme\\": "src/"}}}"#),
+        (
+            "vendor/composer/installed.json",
+            r#"{"packages": [{"name": "amp/amp", "install-path": "../amp/amp", "autoload": {"psr-4": {"Amp\\": "src"}}}]}"#,
+        ),
+        ("vendor/amp/amp/src/Future.php", "<?php\nnamespace Amp;\nclass Future { public function await() {} }\n"),
+        ("src/A.php", "<?php\nnamespace Acme;\n\nfunction one() { return new \\Amp\\Loop(); }\n"),
+    ]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    r.edit("src/A.php", "\\Amp\\Loop", "\\Amp\\Futur");
+    let all = r.check();
+    quiet(&all);
+    assert!(section(&all, "CANNOT TELL").contains("Futur"), "{all}");
+    r.edit("composer.json", "^2 || ^3", "^3");
+    r.commit();
+    r.edit("src/A.php", "\\Amp\\Futur", "\\Amp\\Futre");
+    says(&r, "UNDECLARED", &["Futre"]);
 }

@@ -35,6 +35,8 @@ struct Autoload {
     /// `phpstan\`: of packages that have a way of their own to find classes, as those that
     /// are one big archive.
     odd: Vec<String>,
+    /// Package -> its namespaces.
+    by: FxHashMap<String, Vec<String>>,
 }
 
 /// `a/./b/../c` -> `a/c`
@@ -137,7 +139,7 @@ pub fn add(root: &Path, files: &[File], disk: &Disk, kept: &Kept) -> Vec<(String
     dirs.dedup();
     let (mut ours, mut theirs) = (Autoload::default(), Autoload::default());
     let (mut asked, mut there): (Vec<(String, Vec<String>)>, FxHashSet<String>) = Default::default();
-    let (mut any, mut modern, mut vendors) = (false, false, vec![]);
+    let (mut any, mut modern, mut vendors, mut many) = (false, false, vec![], vec![]);
     for d in &dirs {
         let Some(v) = json(disk, &d.join("composer.json")) else { continue };
         any = true;
@@ -153,6 +155,11 @@ pub fn add(root: &Path, files: &[File], disk: &Disk, kept: &Kept) -> Vec<(String
                     .map(|n| n.parse::<u32>().unwrap_or(0));
                 (n.next(), n.next().unwrap_or(0)) >= (Some(8), 2) && !p.starts_with('<')
             });
+        for (k, what) in ["require", "require-dev"].iter().filter_map(|k| v.get(k)?.as_object()).flatten() {
+            if what.as_str().is_some_and(|w| w.contains('|')) {
+                many.push(k.to_ascii_lowercase());
+            }
+        }
         asked.push((slashed(d.strip_prefix(root).unwrap_or(d)).into_owned(), keys(&v, "require").chain(keys(&v, "require-dev")).collect()));
         there.extend(v.get("name").and_then(|n| n.as_str()).map(|n| n.to_ascii_lowercase()));
         there.extend(keys(&v, "replace").chain(keys(&v, "provide")));
@@ -242,6 +249,7 @@ pub fn add(root: &Path, files: &[File], disk: &Disk, kept: &Kept) -> Vec<(String
             ours: ours.psr4.iter().chain(&ours.psr0).map(|p| p.0.clone()).collect(),
             theirs: theirs.psr4.iter().chain(&theirs.psr0).map(|p| p.0.clone()).collect(),
             homes,
+            several: many.iter().filter_map(|m| theirs.by.get(m)).flatten().cloned().collect(),
             short: if read < MOST { short } else { vec![String::new()] },
             modern,
             root: root.to_path_buf(),
@@ -337,7 +345,11 @@ fn one(p: &Path, root: &Path, disk: &Disk, kept: &Kept) -> Option<Arc<FileFacts>
 /// The packages in a `vendor` folder.
 fn installed(vendor: &Path, to: &mut Autoload, there: &mut FxHashSet<String>) {
     let mut note = |v: &Value, dir: &Path, to: &mut Autoload| {
+        let had = to.psr4.len();
         to.add(dir, v.get("autoload"));
+        if let Some(n) = v.get("name").and_then(|n| n.as_str()) {
+            to.by.insert(n.to_ascii_lowercase(), to.psr4[had..].iter().map(|p| p.0.clone()).filter(|p| !p.is_empty()).collect());
+        }
         let by = |k: &str| v.get("autoload").and_then(|a| a.get(k)).is_some();
         if by("files") && !["psr-4", "psr-0", "classmap"].iter().any(|k| by(k)) {
             let name = v.get("name").and_then(|n| n.as_str()).unwrap_or("");

@@ -272,12 +272,21 @@ impl<'g> World<'g> {
         all.contains(&n)
     }
 
+    /// Is it of a package of which the code may want another version than the one installed?
+    fn several(&self, f: u32, k: u64) -> bool {
+        let Some(n) = self.nom(f).names.get(&k).map(|n| n.to_ascii_lowercase()) else { return false };
+        self.unit.is_some_and(|u| u.several.iter().any(|p| n.starts_with(p.as_str())))
+    }
+
     /// Is it certain that no such class is anywhere?
     fn no_class(&self, f: u32, k: u64) -> bool {
         if self.asked.contains(&k) || self.aliases.contains_key(&k) || self.classes.contains_key(&k) {
             return false;
         }
         let Some(whole) = self.nom(f).names.get(&k) else { return false };
+        if self.several(f, k) {
+            return false;
+        }
         let low = whole.to_ascii_lowercase();
         let all_here = self.unit.is_none_or(|u| u.whole(&self.files[f as usize].path));
         let Some((space, _)) = low.rsplit_once('\\') else {
@@ -302,7 +311,8 @@ impl<'g> World<'g> {
         // `Foo\bar()` of a namespace that is not ours.
         let far =
             a == b && self.nom(f).names.get(&a).and_then(|n| n.rsplit_once('\\')).is_some_and(|(s, _)| !self.spaces.contains(&key(s)));
-        !far && !self.asked.contains(&a)
+        !far && !self.several(f, a)
+            && !self.asked.contains(&a)
             && !self.asked.contains(&b)
             && self.unit.is_none_or(|u| u.whole(&self.files[f as usize].path))
             && !self.strange[0]
@@ -311,7 +321,8 @@ impl<'g> World<'g> {
     fn no_const(&self, a: u64, b: u64, f: u32) -> bool {
         let far =
             a == b && self.nom(f).names.get(&a).and_then(|n| n.rsplit_once('\\')).is_some_and(|(s, _)| !self.spaces.contains(&key(s)));
-        !far && !self.open
+        !far && !self.several(f, a)
+            && !self.open
             && !self.asked.contains(&a)
             && !self.asked.contains(&b)
             && self.unit.is_none_or(|u| u.whole(&self.files[f as usize].path))
@@ -540,7 +551,12 @@ impl<'w, 'g> Eval<'w, 'g> {
                     edge(out, w.gid(c.0, w.def(c).def));
                 }
                 None if sure == Sure::Yes && w.no_class(f, k) => out.undeclared.push(u),
-                None => out.inherited.push(u),
+                None => {
+                    out.inherited.push(u);
+                    if sure == Sure::Yes && w.several(f, k) && !w.asked.contains(&k) {
+                        out.doubtful.push(u);
+                    }
+                }
             },
             R::New(e, call) => {
                 let known = if let E::Class(k) = w.nom(f).exs[e as usize] {
@@ -550,7 +566,10 @@ impl<'w, 'g> Eval<'w, 'g> {
                             if w.no_class(f, k) {
                                 out.undeclared.push(u)
                             } else {
-                                out.inherited.push(u)
+                                out.inherited.push(u);
+                                if w.several(f, k) && !w.asked.contains(&k) {
+                                    out.doubtful.push(u);
+                                }
                             }
                             return;
                         }
