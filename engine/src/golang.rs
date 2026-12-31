@@ -686,6 +686,7 @@ impl<'s> G<'s> {
 
     fn methods(&mut self, es: &[Elem<'s>], owner: Option<DefIx>) -> ShapeIx {
         let s = self.shape(owner, 0);
+        self.f.shapes[s as usize].asks = true;
         for e in es {
             match e {
                 Elem::Method(n, sig, end) => {
@@ -1094,7 +1095,7 @@ impl<'s> G<'s> {
             _ => (None, None),
         };
         let mut others = vec![];
-        for (k, x) in v {
+        for (i, (k, x)) in v.iter().enumerate() {
             let mut inner = None;
             let mut to = None;
             match k {
@@ -1124,7 +1125,9 @@ impl<'s> G<'s> {
             } else {
                 let v = self.e(x);
                 if self.may_lack(v) {
-                    let to = to.unwrap_or_else(|| self.ex(Ex::Range(on, 1)));
+                    // `T{a, b}` of a struct gives its fields in order.
+                    let nth = if k.is_none() && elem_t.is_none() { 2 + i.min(250) as u8 } else { 1 };
+                    let to = to.unwrap_or_else(|| self.ex(Ex::Range(on, nth)));
                     self.give(x, v, Ctx::To(to));
                 }
             }

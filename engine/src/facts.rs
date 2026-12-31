@@ -305,6 +305,8 @@ pub struct Shape {
     pub line: u32,
     /// `{...} as T`: allowed to lack members of `T`.
     pub cast: bool,
+    /// Go: an interface without a name.
+    pub asks: bool,
     pub ctx: Option<CtxIx>,
 }
 

@@ -1847,3 +1847,24 @@ fn go_refuses_these_by_themselves() {
     assert!(t.contains("\"example.com/go-yaml\" is imported and not used"), "{t}");
     assert!(!t.contains("\"strings\" is imported and not used"), "{t}");
 }
+
+/// Values that have to have the methods of an interface: by their place in a struct,
+/// for an interface without a name, for a function type that has one.
+#[test]
+fn go_values_that_have_to_have_a_method() {
+    let r = Repo::with(&[
+        ("go.mod", "module x\n\ngo 1.24\n"),
+        ("a.go", "package x\n\ntype Namer interface{ Name() string }\n\ntype Ready func(Namer) bool\n\ntype T struct{}\n\nfunc (*T) Name() string { return \"\" }\n"),
+        (
+            "b.go",
+            "package x\n\nvar _ interface {\n\tNamer\n} = (*T)(nil)\n\nfunc run(ready Ready) bool {\n\tt := &T{}\n\tall := []struct {\n\t\tn int\n\t\tof interface{ Namer }\n\t}{\n\t\t{1, &T{}},\n\t}\n\treturn ready(t) && len(all) > 0\n}\n",
+        ),
+    ]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    r.edit("a.go", "{ Name() string }", "{ Name() string; Size() int }");
+    let t = r.check();
+    let s = section(&t, "MISSING A MEMBER");
+    for at in ["b.go:5", "b.go:13", "b.go:15"] {
+        assert!(s.contains(at), "{at}: {t}");
+    }
+}

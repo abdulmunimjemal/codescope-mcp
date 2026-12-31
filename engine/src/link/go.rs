@@ -114,6 +114,21 @@ impl<'g, 'a> Eval<'g, 'a> {
     /// The first or second value of `range v`; the first is also `<-v`.
     pub(super) fn range(&mut self, v: V<'a>, i: u8) -> V<'a> {
         let v = self.under(v);
+        // `T{a, b}`: from two on, the fields of a struct.
+        if i >= 2 {
+            let of = match *v.0 {
+                N::Inst(g, args) if self.def(g).kind == Kind::Class => {
+                    self.def(g).shape.map(|s| (g.file, s, self.bind(g.file, &self.def(g).tparams, args)))
+                }
+                N::Shape(f, s, env) => Some((f, s, env)),
+                _ => None,
+            };
+            if let Some((f, s, env)) = of {
+                let t = self.facts(f).shapes[s as usize].members.get(i as usize - 2).and_then(|m| m.ty);
+                return t.map_or(self.unknown, |t| self.ty(f, t, env));
+            }
+            return self.range(v, 1);
+        }
         match *v.0 {
             N::Std(Std::Array | Std::Tuple, _) => {
                 if i == 0 {
@@ -241,6 +256,13 @@ impl<'g, 'a> Eval<'g, 'a> {
         if let N::GoError = *v.0 {
             return Some(vec![(GO_ERROR_METHOD, self.amb.go_error?)]);
         }
+        if let N::Shape(f, s, _) = *v.0 {
+            let mut out = vec![];
+            if self.facts(f).go && self.facts(f).shapes[s as usize].asks {
+                self.go_methods(v, 0, &mut out);
+            }
+            return (!out.is_empty()).then_some(out);
+        }
         let N::Inst(g, _) = *v.0 else { return None };
         let v = if self.def(g).ty.is_some() { self.under(v) } else { v };
         let N::Inst(g, _) = *v.0 else { return None };
@@ -273,6 +295,25 @@ impl<'g, 'a> Eval<'g, 'a> {
     fn go_methods(&mut self, v: V<'a>, d: u32, out: &mut Vec<(Name, Gid)>) {
         if let (N::GoError, Some(g)) = (v.0, self.amb.go_error) {
             out.push((GO_ERROR_METHOD, g));
+        }
+        if let N::Shape(f, s, _) = *v.0
+            && d <= 6
+        {
+            let facts = self.facts(f);
+            let shape = &facts.shapes[s as usize];
+            for m in &shape.members {
+                if let Some(def) = m.def.filter(|d| facts.defs[*d as usize].kind == Kind::Method) {
+                    out.push((m.name, Gid { file: f, def }));
+                }
+            }
+            for x in &shape.spreads {
+                let v = self.ex(f, *x);
+                let mut more = vec![];
+                self.go_methods(v, d + 1, &mut more);
+                more.retain(|m| !out.iter().any(|o| o.0 == m.0));
+                out.extend(more);
+            }
+            return;
         }
         let N::Inst(g, args) = *v.0 else { return };
         if d > 6 || !self.facts(g.file).go {

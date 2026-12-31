@@ -2194,10 +2194,12 @@ impl<'g, 'a> Eval<'g, 'a> {
         let is_new = facts.py || matches!(facts.exs[call as usize], Ex::New(..));
         let mut v = self.ex(f, callee);
         // `T(x)`
-        if facts.go
-            && let N::Static(g) = *v.0
-        {
-            return self.inst(g, &[]);
+        if facts.go {
+            if let N::Static(g) = *v.0 {
+                return self.inst(g, &[]);
+            }
+            // `type Ready func(Instance) bool`
+            v = self.under(v);
         }
         if is_new {
             // `new Proxy(x, {..})`, where `Proxy` is a value with a `new` signature.
