@@ -2698,3 +2698,23 @@ fn show_names_calls_that_leave_the_project() {
     let t = answer::show(&project::load(&r.0, None), "make", false);
     assert!(t.contains("not followed: mixin, app.init\n") && t.contains("Uses 1 definition"), "{t}");
 }
+
+#[test]
+fn a_call_on_one_of_two_classes_fits_both() {
+    let r = Repo::with(&[
+        ("tsconfig.json", r#"{ "compilerOptions": { "strict": true } }"#),
+        (
+            "a.ts",
+            "export class Ok { isOk() { return true } both() {} }\nexport class Err { isOk() { return false } both() {} }\nexport type Result = Ok | Err\n",
+        ),
+        ("b.ts", "import { Result, Ok } from './a'\nexport const f = (r: Result) => r.isOk()\nexport const g = (r: Result) => r.both()\n"),
+    ]);
+    r.edit("a.ts", "class Ok { isOk() {", "class Ok { isOk(strict: boolean) {");
+    let t = r.check();
+    let s = section(&t, "CALLS THAT DO NOT FIT");
+    assert!(s.contains("b.ts:2:") && !s.contains("b.ts:3:"), "{t}");
+    r.undo();
+    r.edit("a.ts", "class Ok { isOk() {", "class Ok { isOk(strict?: boolean) {");
+    let t = r.check();
+    assert!(!t.contains("DO NOT FIT"), "{t}");
+}

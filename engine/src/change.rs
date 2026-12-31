@@ -1144,16 +1144,22 @@ type Takes = (u32, Option<u32>);
 
 /// A call that passes a number of arguments no signature takes.
 fn misfit(g: &Graph, u: (u32, u32)) -> Option<(Gid, u8, Takes)> {
-    let r = g.rf(u);
-    let n = r.argc?;
     // `localStorage` in the browser, else an object of ours.
-    if g.p.links.mixed.binary_search(&u).is_ok() {
+    if g.rf(u).argc.is_none() || g.p.links.mixed.binary_search(&u).is_ok() {
         return None;
     }
     let mut t = g.targets(u.0, u.1);
-    let (Some(to), None) = (t.next(), t.next()) else {
-        return None;
-    };
+    match (t.next(), t.next()) {
+        (Some(to), None) => refuses(g, u, to),
+        (Some(_), Some(_)) if g.p.links.either.binary_search(&u).is_ok() => g.targets(u.0, u.1).find_map(|to| refuses(g, u, to)),
+        _ => None,
+    }
+}
+
+/// `to` does not take the number of arguments that the call `u` passes.
+fn refuses(g: &Graph, u: (u32, u32), to: Gid) -> Option<(Gid, u8, Takes)> {
+    let r = g.rf(u);
+    let n = r.argc?;
     let d = g.def(to);
     // JavaScript lets a call leave arguments out, and `<Component/>` is another kind of call.
     if is_script(g.path(to.file))

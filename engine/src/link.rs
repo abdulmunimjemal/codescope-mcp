@@ -93,6 +93,8 @@ pub struct Links {
     pub partial: Vec<(u32, u32)>,
     /// Calls of what may be ours or something from outside.
     pub mixed: Vec<(u32, u32)>,
+    /// Calls on a value that is one of several of ours: they have to fit each of them.
+    pub either: Vec<(u32, u32)>,
     /// Members of a project class that only its base class from outside could supply.
     pub inherited: Vec<(u32, u32)>,
     /// Python: of those, the ones that some class made from that class does have.
@@ -568,6 +570,7 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
         out.partial.extend(p.partial);
         out.alone.extend(p.alone);
         out.mixed.extend(p.mixed);
+        out.either.extend(p.either);
         out.inherited.extend(p.inherited);
         out.varied.extend(p.varied);
         out.asked.extend(p.asked);
@@ -603,6 +606,7 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
     out.partial.sort_unstable();
     out.alone.sort_unstable();
     out.mixed.sort_unstable();
+    out.either.sort_unstable();
     out.inherited.sort_unstable();
     out.varied.sort_unstable();
     out.asked.sort_unstable();
@@ -1374,9 +1378,13 @@ impl<'g, 'a> Eval<'g, 'a> {
                 && let Target::Ex(e) = r.target
                 && let Ex::Member(o, name) = facts.exs[e as usize]
                 && let N::Union(u) = *self.ex(f, o).0
-                && u.iter().any(|v| self.member_defs(*v, name).0.is_empty())
             {
-                out.mixed.push((f, i as u32));
+                let each: Vec<_> = u.iter().map(|v| self.member_defs(*v, name)).collect();
+                if each.iter().any(|(d, _)| d.is_empty()) || defs.iter().any(far) && !defs.iter().all(far) {
+                    out.mixed.push((f, i as u32));
+                } else if !self.limited && !self.tainted && !unknown && each.iter().all(|(d, unknown)| d.len() == 1 && !unknown) {
+                    out.either.push((f, i as u32));
+                }
             } else if r.argc.is_some() && defs.iter().any(far) && !defs.iter().all(far) {
                 out.mixed.push((f, i as u32));
             }
