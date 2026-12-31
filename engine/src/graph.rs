@@ -161,7 +161,11 @@ impl<'p> Graph<'p> {
 
     /// `src/store.ts:12`
     pub fn at(&self, g: Gid) -> String {
-        format!("{}:{}", self.path(g.file), self.def(g).line)
+        match self.def(g).line {
+            // A compiled class says nothing of lines.
+            0 => self.path(g.file).into(),
+            l => format!("{}:{l}", self.path(g.file)),
+        }
     }
 
     /// Definitions a user might mean by `what`: `name`, `Owner.name`, `file:name`,
