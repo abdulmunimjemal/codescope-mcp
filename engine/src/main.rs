@@ -132,7 +132,7 @@ fn debug(a: &[String]) -> Result<String, String> {
     match (a.get(1).map(|s| s.as_str()), a.get(2)) {
         (Some("--explain"), Some(at)) => {
             let (path, line) = at.rsplit_once(':').ok_or("FILE:LINE")?;
-            return Ok(link::explain(&p.files, p.own, path, line.parse().map_err(|_| "FILE:LINE")?));
+            return Ok(link::explain(&p.files, p.own, p.complete, path, line.parse().map_err(|_| "FILE:LINE")?));
         }
         (Some("--audit"), _) => {
             return Ok(change::audit(&p).iter().map(|l| format!("{l}\n")).collect());

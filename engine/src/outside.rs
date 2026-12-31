@@ -405,8 +405,7 @@ impl Node {
                 let here = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok());
                 for n in here {
                     if n == "node_modules" {
-                        let ts = dir.join("node_modules/typescript/lib");
-                        lib = ts.join("lib.es5.d.ts").is_file().then_some(ts);
+                        lib = compiler_lib(&dir.join("node_modules"));
                         let all = std::fs::read_dir(dir.join("node_modules/@types")).into_iter().flatten().flatten();
                         let names = all.filter_map(|e| e.file_name().into_string().ok()).filter(|n| is_global(n));
                         types.extend(names.filter_map(|n| self.find(&dir.join("x.ts"), &format!("types:{n}"))));
@@ -508,17 +507,48 @@ impl Node {
                 let inner = facts.modules.iter().map(|(n, m)| (Some(n.clone()), format!("{path}#{n}"), m.clone())).collect::<Vec<_>>();
                 files.push(File { path, facts, dests: FxHashMap::default(), jsx: None, lost: vec![], nowhere: vec![], auto: None });
                 for (name, path, facts) in inner {
-                    modules.entry(name.unwrap_or_default()).or_insert(files.len() as u32);
+                    let (name, new) = (name.unwrap_or_default(), files.len() as u32);
+                    let first = *modules.entry(name.clone()).or_insert(new);
+                    // `@types/node` says in two files what `node:buffer` has.
+                    if first != new {
+                        let also: Str = format!("{name}#{new}").into();
+                        let f = &mut files[first as usize];
+                        Arc::make_mut(&mut f.facts).stars.push(also.clone());
+                        f.dests.insert(also, Dest::File(new));
+                    }
                     files.push(File { path, facts, dests: FxHashMap::default(), jsx: None, lost: vec![], nowhere: vec![], auto: None });
                 }
             }
             for (f, spec, p) in asks {
                 if let Some(Some(d)) = at.get(&p) {
-                    files[f as usize].dests.insert(spec, Dest::File(*d));
+                    // One file may declare all of a package: `declare module 'svelte/store'`.
+                    let facts = &files[*d as usize].facts;
+                    let inner = if facts.is_module { None } else { facts.modules.iter().position(|m| m.0 == spec) };
+                    let d = inner.map_or(*d, |i| *d + 1 + i as u32);
+                    files[f as usize].dests.insert(spec, Dest::File(d));
                 }
             }
         }
         let known = |s: &Str| modules.get(s).map_or(Dest::External, |m| Dest::File(*m));
+        // The file a package names may only point at the one with its `declare module`.
+        let hollow: FxHashSet<u32> = (own..files.len())
+            .filter(|i| {
+                let f = &files[*i].facts;
+                !f.py && !f.go && !f.is_module && f.exports.is_empty() && f.stars.is_empty() && !files[*i].path.contains('#')
+            })
+            .map(|i| i as u32)
+            .collect();
+        for f in files.iter_mut().filter(|f| !f.facts.py && !f.facts.go) {
+            for (s, d) in f.dests.iter_mut() {
+                if let Dest::File(i) = d
+                    && hollow.contains(i)
+                    && !s.starts_with(['.', '/'])
+                    && !s.starts_with("types:")
+                {
+                    *d = known(s);
+                }
+            }
+        }
         for f in &mut files[own..] {
             for s in &f.facts.specs {
                 f.dests.entry(s.clone()).or_insert(known(s));
@@ -534,6 +564,17 @@ impl Node {
 /// In the download cache, `A` is written `!a`.
 /// Where TypeScript's own declarations are said to be when it is not installed.
 const TSLIB: &str = "typescript/";
+
+/// Where the installed TypeScript keeps the declarations of the platform. Since version 7
+/// they are in a package of their own for each system, next to it.
+fn compiler_lib(modules: &Path) -> Option<PathBuf> {
+    let has = |p: PathBuf| p.join("lib.es5.d.ts").is_file().then_some(p);
+    let ts = modules.join("typescript").canonicalize().ok()?;
+    has(ts.join("lib")).or_else(|| {
+        let near = std::fs::read_dir(ts.parent()?.join("@typescript")).ok()?;
+        near.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("typescript-")).find_map(|e| has(e.path().join("lib")))
+    })
+}
 
 /// The compiler's `lib.*.d.ts`, version 6.0.3, without comments (Apache-2.0, see `licenses`).
 static LIBS: LazyLock<Vec<(&str, &str)>> =

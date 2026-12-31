@@ -545,6 +545,8 @@ pub struct FileFacts {
     pub subs: rustc_hash::FxHashMap<(Str, Name), Str>,
     /// What parses and is wrong all the same, with its line: a name declared twice in one place.
     pub twice: Vec<(u32, String)>,
+    /// Overloads of which only some are exported.
+    pub uneven: Vec<(u32, String)>,
     /// Go: locals and imports nothing uses, which its compiler refuses.
     pub unused: Vec<(u32, String)>,
     /// Go: imports no name of which is used here, going by the path: line, path, name, and whether it was given one.

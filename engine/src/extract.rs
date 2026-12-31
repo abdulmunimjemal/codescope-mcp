@@ -53,8 +53,16 @@ fn split_modules(text: &str) -> (std::borrow::Cow<'_, str>, Vec<(&str, &str)>) {
 
 /// Only what other code can use of a `.d.ts` file outside the project.
 pub fn declarations(path: &str, text: &str) -> FileFacts {
-    let (rest, modules) = split_modules(text);
+    let (rest, blocks) = split_modules(text);
     let mut f = usable(read(path, &rest, false));
+    // Several blocks of one name are one module.
+    let mut modules: Vec<(&str, String)> = vec![];
+    for (name, body) in blocks {
+        match modules.iter_mut().find(|m| m.0 == name) {
+            Some(m) => m.1.push_str(body),
+            None => modules.push((name, body.into())),
+        }
+    }
     f.modules = modules
         .into_iter()
         .map(|(name, body)| {
@@ -139,8 +147,10 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
     }
     let opts = ParseOptions { preserve_parens: false, allow_return_outside_function: markup.is_some(), ..ParseOptions::default() };
     let ret = Parser::new(allocator, text, st).with_options(opts).parse();
-    let is_module = markup.is_some() || ret.module_record.as_ref().is_some_and(|m| m.has_module_syntax);
     let program = allocator_ref(allocator, ret.program);
+    let is_module = markup.is_some()
+        || ret.module_record.as_ref().is_some_and(|m| m.has_module_syntax)
+        || program.body.iter().any(|s| s.is_module_declaration());
     // Two scripts of one component may import the same thing.
     let one = markup.as_ref().is_none_or(|m| m.scripts.len() < 2);
     let checked = !inner && one && ret.diagnostics.is_empty() && !path.ends_with(".d.ts");
@@ -163,6 +173,7 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
                 (crate::python::line_at(text, at), d.message.as_ref().into())
             }),
             twice,
+            uneven: vec![],
             panicked: program.is_empty() && !ret.diagnostics.is_empty(),
             syms: scoping
                 .symbol_ids()
@@ -211,6 +222,8 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
         }
         x.f.quiet.push((c.span.start, c.span.end));
         x.f.unchecked |= t.contains("@ts-nocheck");
+        // A service worker has other globals, of which packages declare a part each.
+        x.f.unchecked |= t.contains("reference lib=") && t.to_ascii_lowercase().contains("webworker");
         x.f.wants.extend(wanted(t));
         if let Some((_, s)) = t.split_once("@jsxImportSource ") {
             x.f.jsx = s.split_whitespace().next().map(Into::into);
@@ -239,6 +252,14 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
                 }
             }
         }
+    } else if is_module && [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| path.ends_with(e)) && !program.body.iter().any(chooses) {
+        for (n, d) in x.block_defs(&program.body, true) {
+            if !x.f.exports.iter().any(|(e, _)| *e == n)
+                && let Some(s) = x.f.syms.iter().position(|s| s.defs.contains(&d))
+            {
+                x.f.exports.push((n, Export::Sym(s as u32)));
+            }
+        }
     } else if path.ends_with(".d.ts") && !is_module && !program.body.iter().any(|s| s.is_module_declaration()) {
         for (_, d) in x.block_defs(&program.body, true) {
             x.f.ambient.push((None, d));
@@ -250,6 +271,18 @@ fn read_in(allocator: &Allocator, path: &str, text: &str, inner: bool) -> FileFa
         x.f.jsx = Some("".into());
     }
     x.finish()
+}
+
+/// `export {}` and the like. A declaration file without any exports all it declares.
+fn chooses(s: &Statement) -> bool {
+    matches!(
+        s,
+        Statement::ExportNamedDeclaration(_)
+            | Statement::ExportFromDeclaration(_)
+            | Statement::ExportAllDeclaration(_)
+            | Statement::ExportDefaultDeclaration(_)
+            | Statement::TSExportAssignment(_)
+    )
 }
 
 fn allocator_ref<'a>(a: &'a Allocator, p: Program<'a>) -> &'a Program<'a> {
@@ -385,6 +418,7 @@ impl<'s> X<'s> {
             if let Statement::ExportDeclaration(e) = s
                 && m.dialect == crate::markup::Dialect::Svelte
                 && !m.script_at(at).is_some_and(|s| s.once)
+                && !matches!(e.declaration, Declaration::TSTypeAliasDeclaration(_) | Declaration::TSInterfaceDeclaration(_))
             {
                 self.cur = Some(d);
                 self.visit_declaration(&e.declaration);
@@ -855,8 +889,8 @@ impl<'s> X<'s> {
         if let Ex::Module(s) = &self.f.exs[v as usize] { Some(s.clone()) } else { None }
     }
 
-    /// `const x = require("m")`, `const x = require("m").y` and
-    /// `const { x, y: z } = require("m")` are imports. False if `v` is something else.
+    /// `const x = require("m")`, `const x = require("m").y`,
+    /// `const { x, y: z } = require("m")` and `= await import("m")` are imports. False if `v` is something else.
     fn bind_require(&mut self, v: &VariableDeclarator) -> bool {
         let Some(init) = v.init.as_ref().map(strip) else {
             return false;
@@ -892,7 +926,19 @@ impl<'s> X<'s> {
                 if o.rest.is_some() || !o.properties.iter().all(plain) {
                     return false;
                 }
-                let Some(spec) = self.required(init) else {
+                let spec = match init {
+                    Expression::AwaitExpression(a) if matches!(strip(&a.argument), Expression::ImportExpression(_)) => {
+                        let steady =
+                            |p: &BindingProperty| matches!(&p.value, BindingPattern::BindingIdentifier(b) if once(self, b).is_some());
+                        if o.properties.is_empty() || !o.properties.iter().all(steady) {
+                            return false;
+                        }
+                        let m = self.lower(&a.argument);
+                        if let Ex::Module(s) = &self.f.exs[m as usize] { Some(s.clone()) } else { None }
+                    }
+                    _ => self.required(init),
+                };
+                let Some(spec) = spec else {
                     return false;
                 };
                 for p in &o.properties {
@@ -1822,6 +1868,10 @@ impl<'a> Visit<'a> for X<'_> {
                 None => ("default", f.span.start, None),
             };
             let d = self.new_def(name, Kind::Function, pos, f.span, sym);
+            if self.f.defs[d as usize].exported != self.exported && self.f.uneven.iter().all(|(_, w)| !w.starts_with(&format!("`{name}`")))
+            {
+                self.f.uneven.push((self.line(pos), format!("`{name}` is exported in some of its declarations and not in others")));
+            }
             // The first overload carries the public signature; the body wins otherwise.
             self.add_func(d, fx, f.body.is_some());
             if let Some(b) = &f.body {
@@ -2128,7 +2178,13 @@ impl<'a> Visit<'a> for X<'_> {
         };
         self.f.shapes[shape as usize].owner = Some(d);
         self.f.defs[d as usize].shape = Some(shape);
-        self.f.defs[d as usize].tparams = self.tparams(&i.type_parameters);
+        // Declared twice, it has one list of type parameters under two sets of names.
+        let mine = self.tparams(&i.type_parameters);
+        let same: Vec<(SymIx, SymIx)> =
+            self.f.defs[d as usize].tparams.iter().copied().zip(mine.iter().copied()).filter(|(a, b)| a != b).collect();
+        if same.is_empty() {
+            self.f.defs[d as usize].tparams = mine;
+        }
         for h in &i.extends {
             let args = self.lower_targs(&h.type_arguments);
             let b = self.lower_tn(&h.type_name, args);
@@ -2139,6 +2195,10 @@ impl<'a> Visit<'a> for X<'_> {
             x.signatures(shape, &i.body.body);
             walk::walk_ts_interface_declaration(x, i)
         });
+        for (first, other) in same {
+            let t = self.ty(Ty::Sym(first, Box::default()));
+            self.f.syms[other as usize].src = SymSrc::AliasTy(t);
+        }
         self.this = prev;
     }
 
@@ -2324,6 +2384,9 @@ impl<'a> Visit<'a> for X<'_> {
                 && self.sym_of(r).is_none()
             {
                 let ex = self.ex(Ex::Global(nm(&r.name)));
+                if self.depth == 0 {
+                    self.f.exports.push((nm(&s.exported.name()), Export::Ex(ex)));
+                }
                 self.push_ref(Target::Ex(ex), RefKind::Export, r.span.start);
             }
             if let ModuleExportName::IdentifierReference(r) = &s.local

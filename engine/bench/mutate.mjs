@@ -19,8 +19,8 @@ const options = { ...cfg.options, noEmit: true, strict: true, skipLibCheck: true
 // Packages of the same repository are read from their source, not from a build that is not there.
 for (const f of git("ls-files", "package.json", "*/package.json").split("\n").filter(Boolean)) {
   const dir = path.join(root, path.dirname(f)), { name } = JSON.parse(fs.readFileSync(path.join(root, f), "utf8"));
-  const main = name && ["src/index.ts", "src/index.tsx", "src/index.mts"].map((m) => path.join(dir, m)).find((m) => fs.existsSync(m));
-  if (main) options.paths = { [name]: [main], [`${name}/*`]: [path.join(dir, "src/*")], ...options.paths };
+  const main = name && ["src", "source"].flatMap((d) => ["index.ts", "index.tsx", "index.mts", "index/index.ts"].map((m) => [d, path.join(dir, d, m)])).find(([, m]) => fs.existsSync(m));
+  if (main) options.paths = { [name]: [main[1]], [`${name}/*`]: [path.join(dir, main[0], "*"), path.join(dir, main[0], "*/index.ts")], ...options.paths };
 }
 const text = new Map(), version = new Map();
 const abs = (f) => path.join(root, f);
@@ -50,6 +50,12 @@ const errors = () => {
   return out;
 };
 const base = errors();
+if (process.env.DETAIL) {
+  // An import the compiler cannot follow makes it accept anything, so it is no judge there.
+  const lost = {};
+  for (const v of base.values()) for (const [c, m] of v) if (c === 2307) { const k = /'([^']+)'/.exec(m)?.[1]; lost[k] = (lost[k] ?? 0) + 1; }
+  console.log("NOT FOLLOWED " + JSON.stringify(lost));
+}
 const src = files.filter((f) => !/(^|\/)(tests?|__tests__|examples?|docs|bench\w*|perf-testing)\/|\.test|\.spec|\.config\./.test(f));
 const edits = [];
 for (const f of src) {

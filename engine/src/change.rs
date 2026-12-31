@@ -15,8 +15,12 @@ use std::path::Path;
 pub enum What {
     Removed,
     Signature,
+    /// The same as before, and other files can no longer import it.
+    Hidden,
     Body,
     Added,
+    /// The same as before, and now other files can import it.
+    Shown,
 }
 
 pub struct Changed {
@@ -93,8 +97,16 @@ pub struct Fault {
     /// File and line.
     pub at: (u32, u32),
     pub what: String,
+    pub kind: FaultKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FaultKind {
+    Twice,
+    /// Overloads of which only some are exported.
+    Uneven,
     /// Declared or imported and not used. While work goes on this is no mistake.
-    pub unused: bool,
+    Unused,
 }
 
 pub struct Check {
@@ -435,6 +447,8 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
                     What::Signature
                 } else if body(ot, a) != body(nt, b) {
                     What::Body
+                } else if !nff.go && !nff.py && a.owner.is_none() && a.exported != b.exported {
+                    if a.exported { What::Hidden } else { What::Shown }
                 } else {
                     continue;
                 };
@@ -623,17 +637,22 @@ fn broken(
             }
             // The same place on the same line, if the line was not touched.
             Some(p) => {
-                let Some((nf, _)) = p.new else { continue };
+                let (Some((nf, text)), Some((_, was))) = (p.new, p.old) else { continue };
                 let r = &facts.refs[or as usize];
                 let Some(line) = moved(&p.change.hunks, r.line) else {
                     continue;
                 };
                 let olds = old_lines.entry(of).or_insert_with(|| by_line(facts));
-                let Some(nth) = olds[&r.line].iter().position(|i| *i == or) else {
+                // Not by order: a name declared elsewhere may be one more reference now.
+                let column = |text: &str, pos: u32| pos as usize - text[..pos as usize].rfind('\n').map_or(0, |n| n + 1);
+                let at = column(was, r.pos);
+                let Some(nth) = olds[&r.line].iter().filter(|i| facts.refs[**i as usize].pos == r.pos).position(|i| *i == or) else {
                     continue;
                 };
                 let news = new_lines.entry(nf).or_insert_with(|| by_line(g.facts(nf)));
-                let Some(&nr) = news.get(&line).and_then(|v| v.get(nth)) else {
+                let refs = &g.facts(nf).refs;
+                let Some(&nr) = news.get(&line).and_then(|v| v.iter().filter(|i| column(text, refs[**i as usize].pos) == at).nth(nth))
+                else {
                     continue;
                 };
                 (nf, nr)
@@ -803,6 +822,10 @@ type Takes = (u32, Option<u32>);
 fn misfit(g: &Graph, u: (u32, u32)) -> Option<(Gid, u8, Takes)> {
     let r = g.rf(u);
     let n = r.argc?;
+    // `localStorage` in the browser, else an object of ours.
+    if g.p.links.mixed.binary_search(&u).is_ok() {
+        return None;
+    }
     let mut t = g.targets(u.0, u.1);
     let (Some(to), None) = (t.next(), t.next()) else {
         return None;
@@ -928,7 +951,7 @@ fn python_calls(g: &Graph, og: &Graph, pairs: &[Pair]) -> Vec<BadCall> {
 }
 
 fn lacking<'g>(g: &'g Graph) -> impl Iterator<Item = &'g crate::link::Lack> + 'g {
-    g.p.links.lacking.iter().filter(|l| !g.facts(l.file).excused.iter().any(|x| (l.line..l.line + 3).contains(x)))
+    g.p.links.lacking.iter().filter(|l| !g.facts(l.file).excused.iter().any(|x| (l.line..l.line + 8).contains(x)))
 }
 
 /// Objects that lack a required member now and did not before.
@@ -1010,6 +1033,19 @@ pub fn audit(p: &Project) -> Vec<String> {
         let r = g.rf(m.at);
         if ok(m.at.0, r.line) {
             out.push(format!("arguments {}:{} {}: {}", g.path(m.at.0), m.line.unwrap_or(r.line), g.title(m.to), m.why));
+        }
+    }
+    for (f, file) in p.own().iter().enumerate().filter(|(_, f)| !f.facts.py && !f.facts.go) {
+        let f = f as u32;
+        let what = |r: &Ref| if let Target::Spec(s) = r.target { file.facts.spec_refs.get(s as usize) } else { None };
+        for (i, r) in file.facts.refs.iter().enumerate() {
+            if let Some(w) = what(r)
+                && !file.facts.excused.contains(&r.line)
+                && g.targets(f, i as u32).next().is_none()
+                && p.is_missing(f, w)
+            {
+                out.push(format!("import    {}:{} from {}", file.path, r.line, w.0));
+            }
         }
     }
     for (f, file) in p.own().iter().enumerate().filter(|(_, f)| f.facts.py || f.facts.go) {
@@ -1158,7 +1194,7 @@ fn faults(g: &Graph, og: Option<&Graph>, pairs: &[Pair]) -> Vec<Fault> {
             let new = at.iter().rposition(wrote).unwrap_or(at.len() - 1);
             let other = at[usize::from(new == 0)];
             let what = format!("`{}` is declared twice in this package, also in {}", g.title(at[new]), g.at(other));
-            out.push(Fault { at: (at[new].file, g.def(at[new]).line), what, unused: false });
+            out.push(Fault { at: (at[new].file, g.def(at[new]).line), what, kind: FaultKind::Twice });
         }
     }
     for p in pairs {
@@ -1166,13 +1202,16 @@ fn faults(g: &Graph, og: Option<&Graph>, pairs: &[Pair]) -> Vec<Fault> {
         let (facts, was) = (g.facts(f), p.old.and_then(|o| Some(og?.facts(o.0))));
         let ok = |l: u32| !facts.unchecked && !facts.excused.contains(&l);
         for (l, what) in facts.twice.iter().filter(|(l, w)| ok(*l) && !was.is_some_and(|o| o.twice.iter().any(|t| t.1 == *w))) {
-            out.push(Fault { at: (f, *l), what: what.clone(), unused: false });
+            out.push(Fault { at: (f, *l), what: what.clone(), kind: FaultKind::Twice });
+        }
+        for (l, what) in facts.uneven.iter().filter(|(l, w)| ok(*l) && !was.is_some_and(|o| o.uneven.iter().any(|t| t.1 == *w))) {
+            out.push(Fault { at: (f, *l), what: what.clone(), kind: FaultKind::Uneven });
         }
         if !facts.built {
             continue;
         }
         for (l, what) in facts.unused.iter().filter(|(_, w)| !was.is_some_and(|o| o.unused.iter().any(|t| t.1 == *w))) {
-            out.push(Fault { at: (f, *l), what: what.clone(), unused: true });
+            out.push(Fault { at: (f, *l), what: what.clone(), kind: FaultKind::Unused });
         }
         for (l, spec, name, said) in &facts.idle_imports {
             let real = match g.p.files[f as usize].dests.get(spec) {
@@ -1184,7 +1223,7 @@ fn faults(g: &Graph, og: Option<&Graph>, pairs: &[Pair]) -> Vec<Fault> {
             let real = if *said { name.clone() } else { real };
             let used = facts.refs.iter().any(|r| global(facts, r).is_some_and(|n| n == crate::facts::name(&real)));
             if !used && !was.is_some_and(|o| o.idle_imports.iter().any(|t| t.1 == *spec)) {
-                out.push(Fault { at: (f, *l), what: format!("\"{spec}\" is imported and not used"), unused: true });
+                out.push(Fault { at: (f, *l), what: format!("\"{spec}\" is imported and not used"), kind: FaultKind::Unused });
             }
         }
     }

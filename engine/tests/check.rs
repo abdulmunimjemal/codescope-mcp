@@ -1358,3 +1358,116 @@ fn what_nuxt_imports_is_used() {
     let t = r.check();
     assert!(t.contains("app/pages/index.vue:2") && !t.contains("UNDECLARED"), "{t}");
 }
+
+/// Code the compiler accepts, each line of which this engine once objected to.
+const ACCEPTED: &[(&str, &str)] = &[
+    (
+        "tsconfig.json",
+        r#"{ "compilerOptions": { "strict": true, "target": "es2022", "module": "esnext", "moduleResolution": "bundler" } }"#,
+    ),
+    ("package.json", r#"{ "dependencies": { "plain": "1", "blocks": "1", "far": "1" } }"#),
+    ("members.ts", include_str!("accepted/members.ts")),
+    ("calls.ts", include_str!("accepted/calls.ts")),
+    ("makers.ts", include_str!("accepted/makers.ts")),
+    ("handlers.ts", include_str!("accepted/handlers.ts")),
+    ("split.ts", include_str!("accepted/split.ts")),
+    ("mod.ts", include_str!("accepted/mod.ts")),
+    ("deep.ts", include_str!("accepted/deep.ts")),
+    ("cjs.d.ts", include_str!("accepted/cjs.d.ts")),
+    // Without `export {}`, a declaration file exports all it declares.
+    ("node_modules/plain/package.json", r#"{ "name": "plain", "version": "1.0.0", "types": "index.d.ts" }"#),
+    ("node_modules/plain/index.d.ts", "type Quiet = Loud | string;\nexport class Loud { x: number }\n"),
+    // One module in several blocks and files, exporting a global.
+    ("node_modules/blocks/package.json", r#"{ "name": "blocks", "version": "1.0.0", "types": "index.d.ts" }"#),
+    (
+        "node_modules/blocks/index.d.ts",
+        "/// <reference path=\"more.d.ts\" />\ndeclare module \"blocks\" {\n    export { Everywhere };\n    global {\n        interface Everywhere { n: number }\n        var Everywhere: { new(): Everywhere };\n    }\n}\ndeclare module \"blocks/sub\" {\n    export function sub(): void;\n}\ndeclare module \"blocks\" {\n    export function second(): void;\n}\n",
+    ),
+    ("node_modules/blocks/more.d.ts", "declare module \"blocks\" {\n    export function third(): void;\n}\n"),
+    // The file only adds to the module, in a file that is one itself.
+    ("node_modules/far/package.json", r#"{ "name": "far", "version": "1.0.0", "types": "index.d.ts" }"#),
+    ("node_modules/far/index.d.ts", "/// <reference path=\"base.d.ts\" />\ndeclare module \"far\" {\n    interface Little {}\n}\n"),
+    ("node_modules/far/base.d.ts", "import { Loud } from \"plain\";\ndeclare module \"far\" {\n    class Far extends Loud {}\n}\n"),
+    (
+        "imports.ts",
+        "import { Loud, type Quiet } from 'plain'\nimport { Everywhere, second, third } from 'blocks'\nimport { sub } from 'blocks/sub'\nimport { Far } from 'far'\nimport raw from './deep.ts?raw'\nexport const q: Quiet = new Loud()\nnew Everywhere().n\nsecond(); third(); sub(); new Far().x; raw.length\n",
+    ),
+];
+
+#[test]
+fn what_the_compiler_accepts_is_not_objected_to() {
+    let r = Repo::with(ACCEPTED);
+    let audit = || {
+        let all = change::audit(&project::load(&r.0, None));
+        all.into_iter().filter(|l| !l.contains("node_modules/")).collect::<Vec<_>>()
+    };
+    assert_eq!(audit(), Vec::<String>::new());
+    // And the same places are not blind.
+    for (file, line) in [
+        ("members.ts", "declare const el: NodeListOf<HTMLOptionElement>; el.nothing;"),
+        ("calls.ts", "sut.nothing();"),
+        ("calls.ts", "cv.nothing('x');"),
+        ("makers.ts", "m3(Sync).sut.nothing();"),
+        ("split.ts", "a.item(0).nothing;"),
+        ("imports.ts", "import { Nope } from 'plain'"),
+        ("imports.ts", "import { deeper } from './deep'"),
+    ] {
+        let was = r.read(file);
+        r.write(file, &format!("{was}\n{line}\n"));
+        let said = audit();
+        assert!(said.len() == 1 && said[0].contains(file), "{line}: {said:?}");
+        r.write(file, &was);
+    }
+}
+
+#[test]
+fn a_lazy_import_is_an_import() {
+    let r = Repo::with(&[
+        ("tsconfig.json", "{}"),
+        ("lib.ts", "export function load(a: string) {\n  return a\n}\n"),
+        ("main.ts", "export async function run() {\n  const { load } = await import('./lib')\n  return load('x')\n}\n"),
+    ]);
+    r.write("lib.ts", "export function load(a: string, b: number) {\n  return a + b\n}\n");
+    assert!(section(&r.check(), "CALLS THAT DO NOT FIT").contains("main.ts:3"), "{}", r.check());
+    r.write("lib.ts", "export function fetch(a: string) {\n  return a\n}\n");
+    assert!(section(&r.check(), "BROKEN").contains("main.ts:2"), "{}", r.check());
+}
+
+#[test]
+fn an_export_taken_away() {
+    let over = "export function f(a: string): void\nexport function f(a: number): void\nexport function f(a: unknown) {}\n";
+    let r = Repo::with(&[("tsconfig.json", "{}"), ("a.ts", "export const n = 1\nexport function g() {}\n"), ("b.ts", over)]);
+    r.write("a.ts", "const n = 1\nexport function g() {}\n");
+    let t = r.check();
+    assert!(section(&t, "CHANGED").contains("a.ts:1 n (variable): no longer exported"), "{t}");
+    r.write("b.ts", &over.replacen("export ", "", 1));
+    let t = r.check();
+    assert!(section(&t, "EXPORTED IN PART").contains("b.ts:"), "{t}");
+}
+
+/// A name another line no longer declares is one reference more on this one.
+#[test]
+fn one_reference_more_on_a_line_nobody_touched() {
+    let r = Repo::with(&[
+        ("tsconfig.json", "{}"),
+        ("a.ts", "const get = () => 1\nexport function f() {\n  const now = 2\n  return now + get()\n}\n"),
+    ]);
+    r.write("a.ts", "const get = () => 1\nexport function f() {\n  const then = 2\n  return now + get()\n}\n");
+    let t = r.check();
+    assert!(section(&t, "UNDECLARED NAMES").contains("a.ts:4") && section(&t, "BROKEN").is_empty(), "{t}");
+}
+
+/// Version 7 of TypeScript keeps its declarations in a package for each system.
+#[test]
+fn typescript_7_keeps_its_library_elsewhere() {
+    let lib = "interface DateConstructor {\n  now(): number\n}\ndeclare var Date: DateConstructor\n";
+    let r = Repo::with(&[
+        ("tsconfig.json", "{}"),
+        (".gitignore", "node_modules\n"),
+        ("node_modules/typescript/lib/tsc.js", ""),
+        ("node_modules/@typescript/typescript-linux-x64/lib/lib.es5.d.ts", lib),
+        ("a.ts", "export const a = Date.now()\n"),
+    ]);
+    r.write("a.ts", "export const a = Date.nwo()\n");
+    assert!(section(&r.check(), "NO SUCH MEMBER").contains("`nwo`"), "{}", r.check());
+}

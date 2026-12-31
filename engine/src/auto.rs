@@ -13,6 +13,8 @@ pub struct Auto {
     pub names: FxHashMap<Name, (u32, Name)>,
     /// Packages every export of which is there.
     pub whole: Vec<u32>,
+    /// What the framework or another module gives instead.
+    pub not: Vec<Name>,
 }
 
 const TOOLS: &[&str] = &["nuxt", "nuxt-nightly", "nuxt-edge", "unplugin-auto-import", "unplugin-vue-components"];
@@ -83,14 +85,21 @@ pub fn find(files: &mut [File], own: usize, wanted: &[(String, Vec<String>)]) {
                 })
             })
             .collect();
-        let client = Arc::new(Auto { names: client.sure(), whole });
-        let server = Arc::new(Auto { names: server.sure(), whole: vec![] });
+        let mut not: Vec<Name> = NUXT_OWN.iter().filter(|_| nuxt).map(|n| name(n)).collect();
+        if wants.iter().any(|w| w == "@nuxtjs/color-mode") {
+            not.push(name("useColorMode"));
+        }
+        let client = Arc::new(Auto { names: client.sure(), whole, not });
+        let server = Arc::new(Auto { names: server.sure(), whole: vec![], not: vec![] });
         for f in mine {
             let on_server = nuxt && rel(&files[f as usize].path).starts_with("server/");
             files[f as usize].auto = Some(if on_server { server.clone() } else { client.clone() });
         }
     }
 }
+
+/// Nuxt has its own of these, and `@vueuse/nuxt` leaves them alone.
+const NUXT_OWN: [&str; 5] = ["useFetch", "useCookie", "useHead", "useStorage", "useImage"];
 
 /// By name: how far down, the file, what it exports as that, and whether another is as near.
 #[derive(Default)]

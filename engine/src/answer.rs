@@ -1,7 +1,7 @@
 //! Answers as short plain text, written for an agent's context window. Every
 //! list says how long it really is; nothing is cut without saying so.
 
-use crate::change::{Check, What};
+use crate::change::{Check, FaultKind, What};
 use crate::facts::*;
 use crate::graph::{Graph, Node};
 use crate::link::Gid;
@@ -563,12 +563,18 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
         };
         lacks.add_line(format!("`{}` is required ({})", g.title(l.member), g.at(l.member)), l.at, what);
     }
-    let (mut twice, mut unused) = (section(), section());
+    let (mut twice, mut uneven, mut unused) = (section(), section(), section());
     for f in &c.faults {
-        if f.unused { &mut unused } else { &mut twice }.add_line(f.what.clone(), f.at, String::new());
+        let to = match f.kind {
+            FaultKind::Twice => &mut twice,
+            FaultKind::Uneven => &mut uneven,
+            FaultKind::Unused => &mut unused,
+        };
+        to.add_line(f.what.clone(), f.at, String::new());
     }
     vec![
         ("DECLARED TWICE", twice),
+        ("EXPORTED IN PART", uneven),
         (UNUSED, unused),
         ("BROKEN", gone),
         ("BROKEN IMPORTS", imports),
@@ -644,6 +650,8 @@ pub fn check(c: &Check, all: bool) -> String {
                 (What::Added, _) => "new".into(),
                 (What::Signature, _) => "signature".into(),
                 (What::Body, _) => "body".into(),
+                (What::Hidden, _) => "no longer exported".into(),
+                (What::Shown, _) => "now exported".into(),
             };
             let graph = if old { &og } else { &g };
             let u = uses(graph, x.def);
@@ -1023,11 +1031,14 @@ pub fn check_json(c: &Check) -> String {
         c.bad_calls.iter().map(|b| json!({"file": g.path(b.at.0), "line": b.line, "problem": "arguments", "about": def(&g, b.to)})),
     );
     problems.extend(lacks);
-    problems.extend(
-        c.faults.iter().map(
-            |f| json!({"file": g.path(f.at.0), "line": f.at.1, "problem": if f.unused { "unused" } else { "twice" }, "about": f.what}),
-        ),
-    );
+    problems.extend(c.faults.iter().map(|f| {
+        let problem = match f.kind {
+            FaultKind::Twice => "twice",
+            FaultKind::Uneven => "exported in part",
+            FaultKind::Unused => "unused",
+        };
+        json!({"file": g.path(f.at.0), "line": f.at.1, "problem": problem, "about": f.what})
+    }));
     let changed: Vec<_> = c
         .changed
         .iter()

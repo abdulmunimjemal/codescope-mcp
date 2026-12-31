@@ -56,6 +56,8 @@ pub struct Project {
     pub files: Vec<File>,
     /// How many are its own.
     pub own: usize,
+    /// Everything that declares names for all files was found.
+    pub complete: bool,
     pub links: Links,
     pub left: Left,
     pub times: Times,
@@ -107,11 +109,20 @@ impl Project {
                 *d < self.own as u32
                     && to.facts.is_module
                     && ![".d.ts", ".d.mts", ".d.cts"].iter().any(|e| to.path.ends_with(e))
-                    && !crate::link::exports(&self.files, *d, *name)
+                    && crate::link::lacks(&self.files, self.own, *d, *name)
             }
             // Any module can be required whole.
             Some(Dest::File(d)) => {
-                ![crate::facts::name("module.exports"), crate::facts::WHOLE].contains(name) && !crate::link::exports(&self.files, *d, *name)
+                // `declare module "jsdom" { class JSDOM {} }` in some other file.
+                let says = |f: &File| {
+                    f.facts
+                        .ambient
+                        .iter()
+                        .any(|(s, d)| s.as_ref() == Some(spec) && crate::facts::name(&f.facts.defs[*d as usize].name) == *name)
+                };
+                ![crate::facts::name("module.exports"), crate::facts::WHOLE].contains(name)
+                    && crate::link::lacks(&self.files, self.own, *d, *name)
+                    && !self.files.iter().any(says)
             }
             Some(Dest::Missing) => {
                 let Some((_, at)) = file.lost.iter().find(|l| l.0 == *spec) else { return false };
@@ -134,6 +145,10 @@ impl Project {
     /// no source in it, or to where git does not look.
     fn is_made(&self, at: &Path) -> bool {
         let rest = at.strip_prefix(&self.root).unwrap_or(at);
+        // SvelteKit and React Router write the types of a route as if beside it.
+        if rest.iter().filter_map(|p| p.to_str()).any(|p| p == "+types" || p.split('.').next() == Some("$types")) {
+            return true;
+        }
         let mut dir = PathBuf::new();
         for part in rest.components() {
             dir.push(part);
@@ -461,7 +476,7 @@ pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, 
     failed.sort_unstable();
     failed.dedup();
     left.skipped.extend(failed);
-    Project { root: root.to_path_buf(), files, own, links, left, times }
+    Project { root: root.to_path_buf(), files, own, complete, links, left, times }
 }
 
 pub fn load(root: &Path, cache: Option<&Cache>) -> Project {
@@ -590,7 +605,15 @@ impl Package {
             let mut rest = stem;
             while let Some((_, r)) = rest.split_once('/') {
                 rest = r;
+                // `dist/nuxt/index` is not what the package itself gives.
+                if names(t, sub) && !names(r, sub) {
+                    break;
+                }
                 if let Some(i) = ["src", "source", "lib", ""].iter().find_map(|s| probe(&self.dir.join(s).join(rest), index)) {
+                    return Some(i);
+                }
+                // `dist/types/element/src/types.d.ts`: made from the package beside it.
+                if let Some(i) = rest.contains('/').then(|| self.dir.parent()).flatten().and_then(|up| probe(&up.join(rest), index)) {
                     return Some(i);
                 }
             }
@@ -599,6 +622,12 @@ impl Package {
         let bases = [Path::new("src").join(sub), Path::new("source").join(sub), Path::new("lib").join(sub), sub.to_path_buf()];
         bases.iter().find_map(|b| probe(&self.dir.join(b), index))
     }
+}
+
+/// Are the parts of `sub` in `path`, in that order?
+fn names(path: &str, sub: &str) -> bool {
+    let mut parts = path.split('/').map(|p| p.split('.').next().unwrap_or(p));
+    sub.split('/').filter(|s| !s.is_empty() && *s != ".").all(|s| parts.any(|p| Some(p) == s.split('.').next()))
 }
 
 fn probe(base: &Path, index: &FxHashMap<PathBuf, u32>) -> Option<u32> {
@@ -674,6 +703,10 @@ fn resolve_one(
     {
         return Ok(Dest::File(i));
     }
+    // `./logo.svg?raw`: text or an address that a build tool makes of it.
+    if spec.contains('?') {
+        return Ok(Dest::External);
+    }
     let there = res.resolve_file(from, spec).ok();
     if let Some(r) = &there {
         let p = r.path();
@@ -697,6 +730,8 @@ fn resolve_one(
         return Ok(Dest::File(i));
     }
     match if spec.starts_with('.') { Some(joined(from, spec)) } else { aliased(res, root, from, spec) } {
+        // The settings are of the files beside this one, and still say what the name means.
+        Some(at) if let Some(i) = relative(&root.join("x"), &format!("./{}", rel(root, &at)), index) => Ok(Dest::File(i)),
         Some(at) => Err(Some(at)),
         None if packages.asked(from, spec) => Ok(Dest::External),
         None => Err(None),
@@ -731,7 +766,8 @@ fn by_habit(root: &Path, from: &Path, spec: &str, index: &FxHashMap<PathBuf, u32
     let mut up = from.ancestors().skip(1).take_while(|d| d.starts_with(root));
     up.find_map(|d| {
         // The file beside, not the output it would have.
-        dirs.iter().find_map(|s| relative(&d.join(s).join("x"), &format!("./{rest}"), index))
+        let top = || d == root || d.join("package.json").is_file();
+        dirs.iter().filter(|s| !s.is_empty() || top()).find_map(|s| relative(&d.join(s).join("x"), &format!("./{rest}"), index))
     })
 }
 
