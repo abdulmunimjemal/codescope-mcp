@@ -295,6 +295,28 @@ pub struct Node {
 /// Beyond this many files a dependency costs more than it tells.
 const MAX_DECLARATIONS: usize = 4000;
 
+/// Packages in `node_modules/@types` that declare what is there without an import.
+/// Others in there matter once something imports them.
+fn is_global(types: &str) -> bool {
+    matches!(types, "node" | "bun" | "web" | "jest" | "mocha" | "jasmine" | "react" | "chrome" | "k6" | "deno")
+        || types.starts_with("wicg")
+        || types.starts_with("dom-")
+}
+
+/// Modules that come with Node. A package of the same name is something else.
+fn is_node(spec: &str) -> bool {
+    const ALL: &str = " assert async_hooks buffer child_process cluster console constants crypto dgram diagnostics_channel dns domain events fs http http2 https inspector module net os path perf_hooks process punycode querystring readline repl stream string_decoder sys timers tls trace_events tty url util v8 vm wasi worker_threads zlib ";
+    let top = spec.split('/').next().unwrap_or(spec);
+    spec.starts_with("node:") || ALL.split(' ').any(|m| !m.is_empty() && m == top)
+}
+
+/// The entries of `"types": [..]` in a `tsconfig.json`.
+fn configured(text: &str) -> Vec<String> {
+    let Some(list) = text.split_once("\"types\"").and_then(|(_, r)| r.trim_start().strip_prefix(':')) else { return vec![] };
+    let Some((list, _)) = list.trim_start().strip_prefix('[').and_then(|l| l.split_once(']')) else { return vec![] };
+    list.split('"').skip(1).step_by(2).map(|s| s.to_string()).collect()
+}
+
 impl Default for Node {
     fn default() -> Self {
         let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -324,11 +346,17 @@ impl Node {
             let pairs = [(".js", ".d.ts"), (".mjs", ".d.mts"), (".cjs", ".d.cts"), (".js", ".d.mts")];
             pairs.iter().filter_map(|(js, ts)| Some(PathBuf::from(format!("{}{ts}", s.strip_suffix(js)?)))).find(|p| p.is_file())
         };
+        if is_node(spec) {
+            return None;
+        }
         let look = |spec: &str| self.resolver.resolve_file(from, spec).ok().and_then(|r| typed(r.path()));
+        if let Some(name) = spec.strip_prefix("types:") {
+            return look(&format!("@types/{name}")).or_else(|| look(name));
+        }
         if let Some(p) = look(spec) {
             return Some(p);
         }
-        if spec.starts_with(['.', '/', '#']) || spec.starts_with("node:") {
+        if spec.starts_with(['.', '/', '#']) {
             return None;
         }
         // Types kept by others: `@types/lodash`, `@types/babel__core`.
@@ -336,10 +364,85 @@ impl Node {
         look(&format!("@types/{named}"))
     }
 
-    /// Adds the declarations of every package the project imports.
-    pub fn add(&self, root: &Path, files: &mut Vec<File>, installed: &Installed) {
+    /// What every TypeScript file here can use without an import: the declarations that
+    /// come with the compiler, and the types packages it is told to take in. Also
+    /// whether one of those is not installed.
+    fn everywhere(&self, root: &Path, files: &[File]) -> (Vec<PathBuf>, bool) {
+        let mut dirs: Vec<&str> = vec![""];
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
+        for f in files.iter().filter(|f| [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| f.path.ends_with(e))) {
+            let mut d = f.path.as_str();
+            while let Some((up, _)) = d.rsplit_once('/') {
+                d = up;
+                if !seen.insert(d) {
+                    break;
+                }
+                dirs.push(d);
+            }
+        }
+        let mut out: Vec<PathBuf> = vec![];
+        let mut missing = false;
+        let found: Vec<(Option<PathBuf>, Vec<PathBuf>, bool)> = dirs
+            .par_iter()
+            .map(|d| {
+                let dir = root.join(d);
+                let (mut lib, mut types, mut missing) = (None, vec![], false);
+                let here = std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok());
+                for n in here {
+                    if n == "node_modules" {
+                        let ts = dir.join("node_modules/typescript/lib");
+                        lib = ts.join("lib.es5.d.ts").is_file().then_some(ts);
+                        let all = std::fs::read_dir(dir.join("node_modules/@types")).into_iter().flatten().flatten();
+                        let names = all.filter_map(|e| e.file_name().into_string().ok()).filter(|n| is_global(n));
+                        types.extend(names.filter_map(|n| self.find(&dir.join("x.ts"), &format!("types:{n}"))));
+                    } else if n.starts_with("tsconfig") && n.ends_with(".json") {
+                        for t in configured(&std::fs::read_to_string(dir.join(&n)).unwrap_or_default()) {
+                            let spec = if t.starts_with('.') { t } else { format!("types:{t}") };
+                            match self.find(&dir.join("x.ts"), &spec) {
+                                Some(p) => types.push(p),
+                                None => missing |= !spec.starts_with('.'),
+                            }
+                        }
+                    }
+                }
+                (lib, types, missing)
+            })
+            .collect();
+        let lib = found.iter().find_map(|f| f.0.clone());
+        for (_, types, m) in found {
+            missing |= m;
+            types.into_iter().for_each(|t| {
+                if !out.contains(&t) {
+                    out.push(t)
+                }
+            });
+        }
+        if let Some(lib) = lib.and_then(|l| l.canonicalize().ok()) {
+            let mut all: Vec<PathBuf> = std::fs::read_dir(&lib)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| {
+                    let n = e.file_name().into_string().unwrap_or_default();
+                    n.starts_with("lib.") && n.ends_with(".d.ts") && !["webworker", "scripthost", "full"].iter().any(|x| n.contains(x))
+                })
+                .map(|e| e.path())
+                .collect();
+            // Where most things are declared first; the others add to them.
+            all.sort_unstable_by_key(|p| (!["lib.es5.d.ts", "lib.dom.d.ts"].iter().any(|n| p.ends_with(n)), p.clone()));
+            out.splice(0..0, all);
+        }
+        (out, missing)
+    }
+
+    /// Adds the declarations of every package the project imports, and of what is there
+    /// without an import. Says whether all of the latter could be found.
+    pub fn add(&self, root: &Path, files: &mut Vec<File>, installed: &Installed) -> bool {
         let own = files.len();
         let mut at: FxHashMap<PathBuf, Option<u32>> = FxHashMap::default();
+        // `declare module "x"` -> its own file.
+        let mut modules: FxHashMap<Str, u32> = FxHashMap::default();
+        let (mut everywhere, missing) = self.everywhere(root, files);
         let mut from = 0;
         while from < files.len() && files.len() - own < MAX_DECLARATIONS {
             let asks: Vec<(u32, Str, PathBuf)> = (from..files.len())
@@ -348,12 +451,13 @@ impl Node {
                 .flat_map_iter(|i| {
                     let f = &files[i];
                     let open = f.facts.specs.iter().filter(|s| i >= own || f.dests.get(*s) == Some(&Dest::External));
-                    let here = root.join(&f.path);
+                    let here = root.join(f.path.split('#').next().unwrap_or(&f.path));
+                    let open = open.chain(&f.facts.wants);
                     open.filter_map(|s| self.find(&here, s).map(|p| (i as u32, s.clone(), p))).collect::<Vec<_>>()
                 })
                 .collect();
             let mut new: Vec<PathBuf> = vec![];
-            for (_, _, p) in &asks {
+            for p in std::mem::take(&mut everywhere).iter().chain(asks.iter().map(|a| &a.2)) {
                 if !at.contains_key(p) {
                     at.insert(p.clone(), None);
                     new.push(p.clone());
@@ -364,7 +468,13 @@ impl Node {
             for (p, facts) in new.into_iter().zip(read) {
                 let Some(facts) = facts else { continue };
                 at.insert(p.clone(), Some(files.len() as u32));
-                files.push(File { path: p.to_string_lossy().into_owned(), facts, dests: FxHashMap::default() });
+                let path = p.to_string_lossy().into_owned();
+                let inner = facts.modules.iter().map(|(n, m)| (Some(n.clone()), format!("{path}#{n}"), m.clone())).collect::<Vec<_>>();
+                files.push(File { path, facts, dests: FxHashMap::default() });
+                for (name, path, facts) in inner {
+                    modules.entry(name.unwrap_or_default()).or_insert(files.len() as u32);
+                    files.push(File { path, facts, dests: FxHashMap::default() });
+                }
             }
             for (f, spec, p) in asks {
                 if let Some(Some(d)) = at.get(&p) {
@@ -372,11 +482,16 @@ impl Node {
                 }
             }
         }
+        let known = |s: &Str| modules.get(s).map_or(Dest::External, |m| Dest::File(*m));
         for f in &mut files[own..] {
             for s in &f.facts.specs {
-                f.dests.entry(s.clone()).or_insert(Dest::External);
+                f.dests.entry(s.clone()).or_insert(known(s));
             }
         }
+        for f in files[..own].iter_mut().filter(|f| !f.facts.py && !f.facts.go) {
+            f.dests.iter_mut().filter(|(_, d)| **d == Dest::External).for_each(|(s, d)| *d = known(s));
+        }
+        !missing
     }
 }
 

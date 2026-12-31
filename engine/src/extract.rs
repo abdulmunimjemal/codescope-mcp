@@ -10,9 +10,63 @@ use oxc_span::{GetSpan, SourceType, Span};
 use oxc_syntax::scope::ScopeFlags;
 use rustc_hash::FxHashMap;
 
+/// `/// <reference path="fs.d.ts" />` in a comment.
+fn wanted(comment: &str) -> Option<Str> {
+    let c = comment.strip_prefix("///")?.trim_start().strip_prefix("<reference")?;
+    let after = |k: &str| c.split_once(k)?.1.split(['"', '\'']).next();
+    match after("path=\"") {
+        Some(p) if p.starts_with('.') => Some(p.into()),
+        Some(p) => Some(format!("./{p}").into()),
+        None => after("types=\"").map(|t| format!("types:{t}").into()),
+    }
+}
+
+/// Takes the `declare module "x" {..}` blocks out of a file that is no module itself.
+fn split_modules(text: &str) -> (std::borrow::Cow<'_, str>, Vec<(&str, &str)>) {
+    let mut out = vec![];
+    if !text.contains("declare module ") || text.lines().any(|l| l.starts_with("import ") || l.starts_with("export ")) {
+        return (text.into(), out);
+    }
+    let mut rest = String::new();
+    let mut at = 0;
+    let mut open: Option<(&str, usize)> = None;
+    for l in text.split_inclusive('\n') {
+        let end = at + l.len();
+        match open {
+            Some((name, from)) if l.starts_with('}') => {
+                out.push((name, &text[from..at]));
+                open = None;
+            }
+            Some(_) => {}
+            None => {
+                let name = l.strip_prefix("declare module ").and_then(|r| r.trim_end().strip_suffix('{'));
+                match name.map(|n| n.trim().trim_matches(['"', '\''])) {
+                    Some(n) if !n.contains('*') => open = Some((n, end)),
+                    _ => rest.push_str(l),
+                }
+            }
+        }
+        at = end;
+    }
+    (rest.into(), out)
+}
+
 /// Only what other code can use of a `.d.ts` file outside the project.
 pub fn declarations(path: &str, text: &str) -> FileFacts {
-    let mut f = extract(path, text);
+    let (rest, modules) = split_modules(text);
+    let mut f = usable(read(path, &rest, false));
+    f.modules = modules
+        .into_iter()
+        .map(|(name, body)| {
+            // Only inside another module may this go without `declare`.
+            let body = body.replace("\n    global {", "\n    declare global {");
+            (name.into(), std::sync::Arc::new(usable(read(path, &body, true))))
+        })
+        .collect();
+    f
+}
+
+fn usable(mut f: FileFacts) -> FileFacts {
     let mut specs: Vec<Str> = f.stars.clone();
     let mut need = |s: &Str| {
         if !specs.contains(s) {
@@ -57,6 +111,11 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
     if path.ends_with(".go") {
         return crate::golang::extract(path, text);
     }
+    read(path, text, false)
+}
+
+/// `inner`: the text is what is inside `declare module "x" {..}`.
+fn read(path: &str, text: &str, inner: bool) -> FileFacts {
     let allocator = Allocator::default();
     let mut st = SourceType::from_path(path).unwrap_or_else(|_| SourceType::tsx());
     if st.is_javascript() {
@@ -64,6 +123,7 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
     }
     let opts = ParseOptions { preserve_parens: false, ..ParseOptions::default() };
     let ret = Parser::new(&allocator, text, st).with_options(opts).parse();
+    let is_module = ret.module_record.as_ref().is_some_and(|m| m.has_module_syntax);
     let program = allocator_ref(&allocator, ret.program);
     let sem = SemanticBuilder::new().build(program);
     let scoping = sem.semantic.scoping();
@@ -88,6 +148,7 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
         kind_at: FxHashMap::default(),
         argc_at: FxHashMap::default(),
         is_test: is_test_path(path),
+        is_dts: [".d.ts", ".d.mts", ".d.cts"].iter().any(|e| path.ends_with(e)),
         in_typeof: false,
         typed: st.is_typescript(),
         var_fn: None,
@@ -108,9 +169,28 @@ pub fn extract(path: &str, text: &str) -> FileFacts {
             x.f.excused.push(l);
         }
         x.f.quiet.push((c.span.start, c.span.end));
+        x.f.wants.extend(wanted(t));
     }
     x.visit_program(program);
-    if path.ends_with(".d.ts") && x.f.exports.is_empty() && x.f.stars.is_empty() && x.f.specs.is_empty() {
+    if inner {
+        // Everything in there can be imported, said or not, unless `export = x` says what.
+        let whole = nm("module.exports");
+        if !x.f.exports.iter().any(|(n, _)| *n == whole) {
+            for (n, d) in x.block_defs(&program.body, true) {
+                if !x.f.exports.iter().any(|(e, _)| *e == n)
+                    && let Some(s) = x.f.syms.iter().position(|s| s.defs.contains(&d))
+                {
+                    x.f.exports.push((n, Export::Sym(s as u32)));
+                }
+            }
+            for s in 0..x.f.syms.len() {
+                let n = nm(&x.f.syms[s].name);
+                if matches!(x.f.syms[s].src, SymSrc::Import(..)) && !x.f.exports.iter().any(|(e, _)| *e == n) {
+                    x.f.exports.push((n, Export::Sym(s as u32)));
+                }
+            }
+        }
+    } else if path.ends_with(".d.ts") && x.f.exports.is_empty() && x.f.stars.is_empty() && !is_module {
         for (_, d) in x.block_defs(&program.body, true) {
             x.f.ambient.push((None, d));
         }
@@ -147,6 +227,8 @@ struct X<'s> {
     /// Argument count of the call whose callee's name is at a position.
     argc_at: FxHashMap<u32, u8>,
     is_test: bool,
+    /// Nothing in here has to say `declare`.
+    is_dts: bool,
     /// Inside `typeof a.b`, where dots are member access.
     in_typeof: bool,
     /// TypeScript: classes declare their members.
@@ -1010,7 +1092,10 @@ impl<'s> X<'s> {
     /// A member's name. A shape with a name that cannot be read is open.
     fn key(&mut self, shape: ShapeIx, k: &PropertyKey) -> Option<Str> {
         let n = key_name(k);
-        if n.as_ref().is_none_or(|n| n.starts_with('[')) {
+        // `[Symbol.iterator]` and `[emitter.errorSymbol]` are not reached by a name.
+        let symbol = matches!(k.as_expression(), Some(Expression::StaticMemberExpression(m))
+            if m.property.name.ends_with("Symbol") || matches!(&m.object, Expression::Identifier(i) if i.name == "Symbol"));
+        if n.as_ref().is_none_or(|n| n.starts_with('[')) && !symbol {
             self.f.shapes[shape as usize].open = true;
         }
         n
@@ -1063,7 +1148,12 @@ impl<'s> X<'s> {
                 }
                 TSSignature::TSIndexSignature(i) => {
                     let t = self.lower_ty(&i.type_annotation.type_annotation);
-                    self.f.shapes[shape as usize].index = Some(t);
+                    let sh = &mut self.f.shapes[shape as usize];
+                    let by_number = matches!(i.parameter.type_annotation.type_annotation, TSType::TSNumberKeyword(_));
+                    // One for any name says more than one for numbers.
+                    if sh.index.is_none() || !by_number {
+                        (sh.index, sh.by_number) = (Some(t), by_number);
+                    }
                 }
                 TSSignature::TSCallSignatureDeclaration(c) => {
                     let fx = self.func_at(c.span.start);
@@ -1073,7 +1163,14 @@ impl<'s> X<'s> {
                     self.f.funcs[fx as usize].tparams = self.tparams(&c.type_parameters);
                     self.f.shapes[shape as usize].calls.push(fx);
                 }
-                TSSignature::TSConstructSignatureDeclaration(_) => {}
+                TSSignature::TSConstructSignatureDeclaration(c) => {
+                    let fx = self.func_at(c.span.start);
+                    self.params(fx, &c.params);
+                    let ret = c.return_type.as_ref().map(|t| self.lower_ty(&t.type_annotation));
+                    self.f.funcs[fx as usize].ret = ret;
+                    self.f.funcs[fx as usize].tparams = self.tparams(&c.type_parameters);
+                    self.f.shapes[shape as usize].news.push(fx);
+                }
             }
         }
     }
@@ -1659,7 +1756,20 @@ impl<'a> Visit<'a> for X<'_> {
         let TSNamespaceDeclarationBody::TSModuleBlock(b) = &n.body else {
             return;
         };
-        for (name, def) in self.block_defs(&b.body, n.declare) {
+        // `namespace Emitter { export { internal as Emitter } }`
+        for s in
+            b.body.iter().filter_map(|s| if let Statement::ExportNamedDeclaration(e) = s { Some(&e.specifiers) } else { None }).flatten()
+        {
+            if let ModuleExportName::IdentifierReference(r) = &s.local
+                && let Some(sym) = self.sym_of(r)
+            {
+                let ex = Some(self.ex(Ex::Sym(sym)));
+                let name = nm(&s.exported.name());
+                let m = Member { name, is_static: true, accessor: false, optional: false, def: None, ty: None, ex };
+                self.f.shapes[shape as usize].members.push(m);
+            }
+        }
+        for (name, def) in self.block_defs(&b.body, n.declare || self.is_dts) {
             self.f.shapes[shape as usize].members.push(Member {
                 name,
                 is_static: true,
@@ -1801,7 +1911,10 @@ impl<'a> Visit<'a> for X<'_> {
             if let ModuleExportName::IdentifierReference(r) = &s.local
                 && let Some(sym) = self.sym_of(r)
             {
-                self.f.exports.push((nm(&s.exported.name()), Export::Sym(sym)));
+                // In a namespace it exports from that.
+                if self.depth == 0 {
+                    self.f.exports.push((nm(&s.exported.name()), Export::Sym(sym)));
+                }
                 let ex = self.ex(Ex::Sym(sym));
                 self.push_ref(Target::Ex(ex), RefKind::Export, r.span.start);
                 if s.exported.span().start != r.span.start {

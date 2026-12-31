@@ -266,8 +266,12 @@ pub struct Shape {
     pub spreads: Vec<ExId>,
     /// `[key: string]: T`
     pub index: Option<TyId>,
+    /// That is `[i: number]: T`, which says nothing about other names.
+    pub by_number: bool,
     /// Call signatures: `{ (x: A): B }`.
     pub calls: Vec<FnIx>,
+    /// `{ new (x: A): B }`
+    pub news: Vec<FnIx>,
     /// Some member's name is only known when the code runs.
     pub open: bool,
     /// Line of the opening brace of an object literal.
@@ -467,6 +471,10 @@ pub struct FileFacts {
     pub spec_refs: Vec<(Str, Name)>,
     pub exports: Vec<(Name, Export)>,
     pub stars: Vec<Str>,
+    /// Files a `.d.ts` asks for in its first lines: `./fs.d.ts`, `types:node`.
+    pub wants: Vec<Str>,
+    /// Each `declare module "x" {..}` of a `.d.ts` outside the project that is no module itself.
+    pub modules: Vec<(Str, std::sync::Arc<FileFacts>)>,
     /// Python: the names in `__all__`, when they are written out.
     pub listed: Option<Vec<Name>>,
     /// Declarations inside `declare module "x"` (or `declare global`, `None`),

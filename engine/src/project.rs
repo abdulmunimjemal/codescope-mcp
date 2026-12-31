@@ -276,9 +276,8 @@ pub fn build(root: &Path, files: Vec<Parsed>, skipped: Vec<String>, mut times: T
         f.dests = d;
     }
     let own = files.len();
-    if files.iter().any(|f| !f.facts.go && !f.facts.py) {
-        crate::outside::Node::default().add(root, &mut files, &cache.installed);
-    }
+    let complete =
+        files.iter().any(|f| !f.facts.go && !f.facts.py) && crate::outside::Node::default().add(root, &mut files, &cache.installed);
     if let Some(m) = &golang {
         crate::outside::Go::new(root, &m.folders()).add(&mut files, &cache.installed);
     }
@@ -288,7 +287,7 @@ pub fn build(root: &Path, files: Vec<Parsed>, skipped: Vec<String>, mut times: T
     times.resolve = t.elapsed();
 
     let t = Instant::now();
-    let links = link(&files, own);
+    let links = link(&files, own, complete);
     times.link = t.elapsed();
     Project { root: root.to_path_buf(), files, own, links, skipped, times }
 }

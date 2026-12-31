@@ -87,6 +87,12 @@ struct Ambient {
     /// Python: (package, name) -> the module of that name in it.
     submodules: FxHashMap<(u32, Name), u32>,
     globals: FxHashMap<Name, Vec<Gid>>,
+    /// What the compiler's own declarations and types packages say is there everywhere.
+    lib: FxHashMap<Name, Vec<Gid>>,
+    /// The declaration that stands for one in `adds`, for those in `lib`.
+    first: FxHashMap<Gid, Gid>,
+    /// Nothing that declares globals is missing.
+    complete: bool,
     /// `declare module "x"` for a module outside the project.
     modules: FxHashMap<(Str, Name), Vec<Gid>>,
     /// Interface -> the declarations elsewhere that add to it.
@@ -174,6 +180,33 @@ static LIB: std::sync::LazyLock<Lib> = std::sync::LazyLock::new(|| {
     lib
 });
 
+/// Types whose workings are written out here, rather than read from declarations.
+fn is_followed(n: Name) -> bool {
+    matches!(
+        n,
+        G_ARRAY
+            | G_READONLY_ARRAY
+            | G_ITERABLE
+            | G_ASYNC_ITERABLE
+            | G_ITERATOR
+            | G_ASYNC_ITERATOR
+            | G_GENERATOR
+            | G_ASYNC_GENERATOR
+            | G_ITERABLE_ITERATOR
+            | G_ASYNC_ITERABLE_ITERATOR
+            | G_ARRAY_LIKE
+            | G_MAP
+            | G_READONLY_MAP
+            | G_WEAK_MAP
+            | G_SET
+            | G_READONLY_SET
+            | G_WEAK_SET
+            | G_PROMISE
+            | G_PROMISE_LIKE
+            | G_PROXY
+    )
+}
+
 fn ambient(files: &[File], own: usize) -> Ambient {
     let arena = Bump::new();
     let empty = Ambient::default();
@@ -184,6 +217,7 @@ fn ambient(files: &[File], own: usize) -> Ambient {
             let g = Gid { file: i as u32, def: *def };
             let name = nm(&f.facts.defs[*def as usize].name);
             match spec {
+                None if i >= own => out.lib.entry(name).or_default().push(g),
                 None => {
                     out.globals.entry(name).or_default().push(g);
                     // `declare global { interface Window {} }` adds to the real one.
@@ -208,6 +242,51 @@ fn ambient(files: &[File], own: usize) -> Ambient {
                         }
                     }
                 },
+            }
+        }
+    }
+    // `class A` and `interface A` side by side, or the same interface twice, are one.
+    for (i, f) in files.iter().enumerate().filter(|(_, f)| !f.facts.py && !f.facts.go) {
+        for s in f.facts.syms.iter().filter(|s| s.defs.len() > 1) {
+            let kind = |d: &u32| f.facts.defs[*d as usize].kind;
+            let gid = |d: u32| Gid { file: i as u32, def: d };
+            let class = s.defs.iter().copied().find(|d| kind(d) == Kind::Class);
+            let Some(first) = class.or_else(|| s.defs.iter().copied().find(|d| kind(d) == Kind::Interface)) else { continue };
+            for d in s.defs.iter().copied().filter(|d| *d != first && kind(d) == Kind::Interface) {
+                out.first.insert(gid(d), gid(first));
+                out.adds.entry(gid(first)).or_default().push(gid(d));
+            }
+        }
+    }
+    // An interface declared several times is one: the first stands for all.
+    let is_interface = |g: &Gid| files[g.file as usize].facts.defs[g.def as usize].kind == Kind::Interface;
+    for (name, ds) in &mut out.lib {
+        // Of several `declare var x`, all have to say the same.
+        let mut vars = 0;
+        ds.retain(|g| {
+            vars += (files[g.file as usize].facts.defs[g.def as usize].kind == Kind::Variable) as u32;
+            vars < 2 || files[g.file as usize].facts.defs[g.def as usize].kind != Kind::Variable
+        });
+        let Some(first) = ds.iter().copied().find(is_interface) else { continue };
+        let more: Vec<Gid> = ds.extract_if(.., |g| *g != first && is_interface(g)).collect();
+        for g in more {
+            if out.first.insert(g, first).is_none() {
+                let own = out.adds.remove(&g).unwrap_or_default();
+                out.first.extend(own.iter().map(|g| (*g, first)));
+                let to = out.adds.entry(first).or_default();
+                to.push(g);
+                to.extend(own);
+            }
+        }
+        if let Some(ours) = out.globals.get_mut(name)
+            && !is_followed(*name)
+        {
+            for g in ours.extract_if(.., |g| is_interface(g)) {
+                out.outside.remove(&g);
+                out.adds.entry(first).or_default().push(g);
+            }
+            if ours.is_empty() {
+                out.globals.remove(name);
             }
         }
     }
@@ -276,8 +355,9 @@ enum Part {
 }
 
 /// Links the first `own` files; the others are only there to be used.
-pub fn link(files: &[File], own: usize) -> Links {
-    let amb = ambient(files, own);
+pub fn link(files: &[File], own: usize, complete: bool) -> Links {
+    let mut amb = ambient(files, own);
+    amb.complete = complete;
     let amb = &amb;
     // Big files first and in parts, so no thread is left holding one at the end.
     let mut order: Vec<(u32, Part)> = vec![];
@@ -352,6 +432,30 @@ pub fn exports(files: &[File], f: u32, name: Name) -> bool {
 
 /// What the engine believes about every reference on a line. For debugging.
 pub fn explain(files: &[File], own: usize, path: &str, line: u32) -> String {
+    if std::env::var_os("SHOW_EXPORTS").is_some() {
+        for f in files.iter().filter(|f| f.path.ends_with(path)) {
+            eprintln!(
+                "{} errors {} exports {} stars {:?} dests {:?} ambient {}",
+                f.path,
+                f.facts.parse_errors,
+                f.facts.exports.len(),
+                f.facts.stars,
+                f.dests,
+                f.facts.ambient.len()
+            );
+            for (n, e) in f.facts.exports.iter().take(12) {
+                eprintln!(
+                    "  {n} {e:?} {}",
+                    match e {
+                        Export::Def(d) => f.facts.defs[*d as usize].name.to_string(),
+                        Export::Ex(e) => format!("{:?}", f.facts.exs[*e as usize]),
+                        Export::Sym(s) => format!("{:?}", f.facts.syms[*s as usize]),
+                        _ => String::new(),
+                    }
+                );
+            }
+        }
+    }
     use std::fmt::Write;
     let (amb, arena) = (ambient(files, own), Bump::new());
     let mut ev = Eval::new(files, &amb, &arena);
@@ -847,6 +951,7 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn inst(&mut self, g: Gid, a: &[V<'a>]) -> V<'a> {
+        let g = self.amb.first.get(&g).copied().unwrap_or(g);
         let a = self.list(a);
         self.v(N::Inst(g, a))
     }
@@ -973,7 +1078,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         let facts = self.facts(f);
         for (i, sh) in facts.shapes.iter().enumerate() {
             let Some(c) = sh.ctx else { continue };
-            if sh.cast || sh.open || is_script(&self.files[f as usize].path) {
+            if sh.cast || sh.open || is_script(&self.files[f as usize].path) || !facts.go && self.is_loose(f, c, true) {
                 continue;
             }
             self.start();
@@ -1214,7 +1319,15 @@ impl<'g, 'a> Eval<'g, 'a> {
 
     /// `name` as a member of what a CommonJS module assigned to `module.exports`.
     fn assigned_export(&self, f: u32, name: Name, seen: &mut Vec<(u32, Name)>) -> Exported {
-        let (at, shape, on_type) = match self.export_in(f, MODULE_EXPORTS, seen) {
+        let whole = match self.export_in(f, MODULE_EXPORTS, seen) {
+            // `import events = require("events"); export = events`
+            Exported::Sym(f, s) => match self.facts(f).syms[s as usize].src {
+                SymSrc::Init(e) => Exported::Ex(f, e),
+                _ => return Exported::Missing,
+            },
+            e => e,
+        };
+        let (at, shape, on_type) = match whole {
             Exported::Ex(at, e) => match &self.facts(at).exs[e as usize] {
                 Ex::Obj(s) => (at, *s, false),
                 Ex::Module(spec) => match self.dest(at, spec) {
@@ -1306,10 +1419,18 @@ impl<'g, 'a> Eval<'g, 'a> {
                 }
                 (Dest::External, _) => Exported::External,
                 (Dest::Missing, _) => Exported::Missing,
+                // `import * as path from "path"`, where that has `export = path`.
+                (Dest::File(d), ImportName::Namespace) if d as usize >= self.amb.own && !self.facts(d).py && !self.facts(d).go => {
+                    self.required_module(d, seen)
+                }
                 (Dest::File(d), ImportName::Namespace) => Exported::Module(d),
                 (Dest::File(d), ImportName::Named(n)) => self.export_in(d, *n, seen),
                 (Dest::File(d), ImportName::Default) => match self.export_in(d, DEFAULT, seen) {
-                    Exported::Missing => self.export_in(d, MODULE_EXPORTS, seen),
+                    Exported::Missing => match self.export_in(d, MODULE_EXPORTS, seen) {
+                        // `import fs from "fs"`
+                        Exported::Missing if self.files[d as usize].path.contains('#') => Exported::Module(d),
+                        e => e,
+                    },
                     e => e,
                 },
                 (Dest::File(d), ImportName::Require) => self.required_module(d, seen),
@@ -1345,6 +1466,10 @@ impl<'g, 'a> Eval<'g, 'a> {
                 // Variants for other systems have the same name.
                 if ds.len() > 1 && ds.iter().any(|g| self.facts(g.file).built) {
                     ds.retain(|g| self.facts(g.file).built);
+                }
+                // `namespace path { type P = .. }` beside `const path: P` is no value.
+                if ds.iter().any(|g| self.def(*g).kind == Kind::Variable) {
+                    ds.retain(|g| self.def(*g).kind != Kind::Namespace);
                 }
                 let vs: Vec<_> = ds.into_iter().filter_map(|g| self.is_value(g).then(|| self.def_value(g, &[]))).collect();
                 if vs.is_empty() { self.unknown } else { self.union(vs) }
@@ -1405,7 +1530,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             Ty::Sym(s, _) => self.sym_target(f, *s),
             Ty::Qual(l, n, _) => self.qualified(f, *l, *n),
             Ty::GoName(n, ..) => self.go_import(f, *n).map_or(Exported::External, Exported::Module),
-            Ty::Global(n, _) => match self.amb.globals.get(n) {
+            Ty::Global(n, _) => match self.amb.globals.get(n).or_else(|| self.amb.lib.get(n)) {
                 Some(ds) => Exported::Defs(ds.clone()),
                 None => Exported::External,
             },
@@ -1535,10 +1660,22 @@ impl<'g, 'a> Eval<'g, 'a> {
         self.remember(Key::Ctx(f, c), |x| x.expected_new(f, c))
     }
 
+    fn is_accessor(&mut self, f: u32, e: ExId) -> bool {
+        let Ex::Member(o, name) = self.facts(f).exs[e as usize] else { return false };
+        let v = self.ex(f, o);
+        self.member_defs(v, name).0.iter().any(|g| {
+            let facts = self.facts(g.file);
+            let shape = self.def(*g).owner.and_then(|o| facts.defs[o as usize].shape);
+            shape.is_some_and(|s| facts.shapes[s as usize].members.iter().any(|m| m.accessor && m.def == Some(g.def)))
+        })
+    }
+
     fn expected_new(&mut self, f: u32, c: CtxIx) -> V<'a> {
         let facts = self.facts(f);
         match facts.ctxs[c as usize] {
             Ctx::Ty(t) => self.ty(f, t, &[]),
+            // What a setter takes may be more than what the getter gives.
+            Ctx::To(e) if !facts.py && !facts.go && self.is_accessor(f, e) => self.ext,
             Ctx::To(e) | Ctx::Held(e) => self.ex(f, e),
             Ctx::Elem(up) => {
                 let v = self.expected(f, up);
@@ -1916,7 +2053,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                 None => self.unknown,
             },
             Ex::Global(EXPORTS) if is_script(&self.files[f as usize].path) => self.v(N::Module(f)),
-            Ex::Global(n) => match self.amb.globals.get(n) {
+            Ex::Global(n) => match self.amb.globals.get(n).or_else(|| self.amb.lib.get(n)) {
                 Some(ds) => {
                     let v = self.exported_value(Exported::Defs(ds.clone()));
                     if v == self.unknown { self.ext } else { v }
@@ -2057,7 +2194,11 @@ impl<'g, 'a> Eval<'g, 'a> {
                 G_ARRAY => self.array(at(0)),
                 G_PROMISE => self.promise(at(0)),
                 G_PROXY if !args.is_empty() => self.ex(f, args[0]),
-                _ => self.ext,
+                _ => {
+                    let v = self.ex(f, c);
+                    let made = self.construct_value(v, &ta, f, args);
+                    if made == self.unknown { self.ext } else { made }
+                }
             };
         }
         let v = self.ex(f, c);
@@ -2067,6 +2208,7 @@ impl<'g, 'a> Eval<'g, 'a> {
     /// `new v(args)`, or in Python `v(args)`.
     fn construct_value(&mut self, v: V<'a>, ta: &[V<'a>], f: u32, args: &'g [ExId]) -> V<'a> {
         match *v.0 {
+            N::Static(g) if self.def(g).kind == Kind::Namespace => self.unknown,
             N::Static(g) => {
                 let ps = &self.def(g).tparams;
                 if ta.is_empty() && !ps.is_empty() {
@@ -2086,8 +2228,59 @@ impl<'g, 'a> Eval<'g, 'a> {
             // A function with members of its own to give: `function Old() { this.x = 1 }`.
             N::Over(g, _) if self.def(g).shape.is_some() || self.def(g).extends.is_some() => self.inst(g, &[]),
             N::Ext => self.ext,
-            _ => self.unknown,
+            N::Union(_) if self.class_in(v) != v => {
+                let v = self.class_in(v);
+                self.construct_value(v, ta, f, args)
+            }
+            _ => match self.news(v) {
+                Some((sf, fs, env)) => match self.pick(sf, fs, env, f, args, None) {
+                    Some(fx) => {
+                        let func = &self.facts(sf).funcs[fx as usize];
+                        let env = if ta.is_empty() || ta.len() > func.tparams.len() {
+                            self.infer(sf, func, env, f, args, &[], None, None)
+                        } else {
+                            let given = func.tparams.iter().zip(ta).map(|(p, v)| ((sf, *p), *v));
+                            let all: Vec<_> = env.iter().copied().chain(given).collect();
+                            self.arena.alloc_slice_copy(&all)
+                        };
+                        func.ret.map_or(self.unknown, |r| self.ty(sf, r, env))
+                    }
+                    None => self.unknown,
+                },
+                None => self.unknown,
+            },
         }
+    }
+
+    /// Of a class and a namespace of the same name, the class.
+    fn class_in(&self, v: V<'a>) -> V<'a> {
+        let N::Union(u) = *v.0 else { return v };
+        let is_space = |v: &&V<'a>| matches!(*v.0, N::Static(g) if self.def(g).kind == Kind::Namespace);
+        let mut rest = u.iter().filter(|v| !is_space(v));
+        match (rest.next(), rest.next()) {
+            (Some(one), None) => *one,
+            _ => v,
+        }
+    }
+
+    /// `{ new (x: A): B }`: the ways to make something of `v`.
+    fn news(&mut self, v: V<'a>) -> Option<(u32, &'g [FnIx], Env<'a>)> {
+        let (f, s, env) = match *v.0 {
+            N::Shape(f, s, env) => (f, s, env),
+            N::Inst(g, a) if !self.facts(g.file).py && !self.facts(g.file).go => {
+                (g.file, self.def(g).shape?, self.bind(g.file, &self.def(g).tparams, a))
+            }
+            _ => return None,
+        };
+        let fs = &self.facts(f).shapes[s as usize].news;
+        (!fs.is_empty()).then_some((f, fs, env))
+    }
+
+    /// What `new v()` gives, whatever it is given.
+    fn made_by(&mut self, v: V<'a>) -> Option<V<'a>> {
+        let (f, fs, env) = self.news(v)?;
+        let r = self.facts(f).funcs[*fs.first()? as usize].ret?;
+        Some(self.ty(f, r, env))
     }
 
     fn this(&mut self, f: u32, c: ThisCtx) -> V<'a> {
@@ -2137,7 +2330,11 @@ impl<'g, 'a> Eval<'g, 'a> {
                         None => self.unknown,
                     };
                 }
-                match self.sym_target(f, *s) {
+                let mut to = self.sym_target(f, *s);
+                if matches!(to, Exported::Sym(..) | Exported::Ex(..)) {
+                    to = self.named_by(to);
+                }
+                match to {
                     Exported::Defs(ds) => {
                         let a = self.tys(f, args, env);
                         self.named(&ds, &a)
@@ -2167,7 +2364,16 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let a = self.tys(f, args, env);
                 match self.amb.globals.get(n) {
                     Some(ds) => self.named(ds, &a),
-                    None => self.global_ty(*n, &a),
+                    None => {
+                        let v = self.global_ty(*n, &a);
+                        match self.amb.lib.get(n) {
+                            // `Partial<T>` and the like are worked out above.
+                            Some(ds) if v == self.ext && ds.iter().any(|g| self.def(*g).kind != Kind::Type || a.is_empty()) => {
+                                self.named(ds, &a)
+                            }
+                            _ => v,
+                        }
+                    }
                 }
             }
             Ty::Qual(q, n, args) => {
@@ -2208,7 +2414,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                         self.inst(g, &a)
                     }
                     N::Ext => self.ext,
-                    _ => self.unknown,
+                    _ => self.made_by(v).unwrap_or(self.unknown),
                 }
             }
             Ty::Array(t) => {
@@ -2939,7 +3145,13 @@ impl<'g, 'a> Eval<'g, 'a> {
                     return !self.amb.globals.contains_key(&g)
                         && !self.on_any_object.contains(&name)
                         && !matches!(name, N_NAME | PROTOTYPE | LENGTH | BIND | CALL | APPLY)
-                        && self.lib.statics.get(&g).is_some_and(|m| !m.contains(&name));
+                        && match self.amb.lib.get(&g) {
+                            Some(_) => {
+                                let v = self.ex(f, o);
+                                self.has_not(v, name) && !self.limited && !self.tainted
+                            }
+                            None => self.lib.statics.get(&g).is_some_and(|m| !m.contains(&name)),
+                        };
                 }
                 // A check may have narrowed it to a type that has this, if any does.
                 if self.is_narrowed(f, o) {
@@ -2958,7 +3170,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             Target::Key(s, name) => {
                 let sh = &facts.shapes[s as usize];
                 let Some(c) = sh.ctx else { return false };
-                if sh.cast || sh.open {
+                if sh.cast || sh.open || !facts.py && !facts.go && self.is_loose(f, c, false) {
                     return false;
                 }
                 let v = self.expected(f, c);
@@ -2981,6 +3193,30 @@ impl<'g, 'a> Eval<'g, 'a> {
             && self.has_not(v, name)
             && !self.limited
             && !self.tainted
+    }
+
+    /// Is an object literal here free to have more than its type says, or (`less`) to
+    /// lack some of it? `{ a: {..} } as T`; and what a function gives back is only
+    /// held against a type that is written on it.
+    fn is_loose(&self, f: u32, c: CtxIx, less: bool) -> bool {
+        let facts = self.facts(f);
+        let mut c = c;
+        for _ in 0..32 {
+            c = match facts.ctxs[c as usize] {
+                Ctx::Elem(up) => up,
+                Ctx::Prop(s, _) => {
+                    let sh = &facts.shapes[s as usize];
+                    match sh.ctx {
+                        _ if sh.cast => return true,
+                        Some(c) => c,
+                        None => return false,
+                    }
+                }
+                Ctx::Ret(fx) => return !less && facts.funcs[fx as usize].ret.is_none(),
+                _ => return false,
+            };
+        }
+        true
     }
 
     /// Does this context come from a call with several signatures? Which one is
@@ -3147,7 +3383,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
         let own = |x: &mut Self, f: u32, s: ShapeIx| {
             let sh = &x.facts(f).shapes[s as usize];
-            if sh.index.is_some() || sh.open {
+            if sh.index.is_some() && !sh.by_number || sh.open {
                 return None;
             }
             let mut ks: Vec<Name> = sh.members.iter().filter(|m| !m.is_static).map(|m| m.name).collect();
@@ -3161,9 +3397,16 @@ impl<'g, 'a> Eval<'g, 'a> {
             N::Shape(f, s, _) => own(self, f, s)?,
             N::Inst(g, a) => {
                 let mut ks = vec![];
-                for g in std::iter::once(g).chain(self.amb.adds.get(&g).into_iter().flatten().copied()) {
+                let more = self.amb.adds.get(&g).map_or(&[][..], |a| a);
+                for g in std::iter::once(g).chain(more.iter().copied()) {
                     if let Some(s) = self.def(g).shape {
                         ks.extend(own(self, g.file, s)?);
+                    }
+                }
+                for m in more {
+                    let env = self.bind(m.file, &self.def(*m).tparams, a);
+                    for b in self.bases(*m, env) {
+                        ks.extend(self.keys(b, d + 1)?);
                     }
                 }
                 let env = self.bind(g.file, &self.def(g).tparams, a);
@@ -3202,6 +3445,8 @@ impl<'g, 'a> Eval<'g, 'a> {
                 literals(c)?
             }
             N::Std(Std::Record, a) => literals(*a.first()?)?,
+            // `interface Match extends Array<string>`
+            N::Std(s, _) if d > 0 => self.lib.members.get(&s)?.iter().copied().collect(),
             N::GoError => vec![GO_ERROR_METHOD],
             _ => return None,
         };
@@ -3321,13 +3566,14 @@ impl<'g, 'a> Eval<'g, 'a> {
         let mut out = vec![];
         if let Some(e) = d.extends {
             let v = self.ex(g.file, e);
+            let v = self.class_in(v);
             out.push(match *v.0 {
                 N::Static(b) => {
                     let args = self.tys(g.file, &d.extends_args, env);
                     self.inst(b, &args)
                 }
                 N::Over(b, _) if d.kind == Kind::Function => self.inst(b, &[]),
-                _ => v,
+                _ => self.made_by(v).unwrap_or(v),
             });
         }
         for b in &d.bases {
@@ -3452,7 +3698,23 @@ impl<'g, 'a> Eval<'g, 'a> {
                         {
                             return true;
                         }
+                        for b in self.bases(*a, env) {
+                            let mut one = Look::default();
+                            if self.look(b, name, &mut one, d + 1) {
+                                out.hits.extend(one.hits);
+                                out.values.extend(one.values);
+                                return true;
+                            }
+                        }
                     }
+                }
+                if self.digits.contains_key(&name)
+                    && let Some(s) = def.shape
+                    && let Some(t) = self.facts(g.file).shapes[s as usize].index
+                {
+                    let v = self.ty(g.file, t, env);
+                    out.values.push(v);
+                    return true;
                 }
                 // `implements` is only a promise the class itself must keep.
                 let is_class = def.kind == Kind::Class;
@@ -3471,7 +3733,9 @@ impl<'g, 'a> Eval<'g, 'a> {
                     open |= !one.unknown;
                 }
                 if let Some(s) = def.shape
-                    && let Some(t) = self.facts(g.file).shapes[s as usize].index
+                    && let sh = &self.facts(g.file).shapes[s as usize]
+                    && let Some(t) = sh.index
+                    && (!sh.by_number || self.digits.contains_key(&name))
                 {
                     let v = self.ty(g.file, t, env);
                     out.values.push(v);
@@ -3521,7 +3785,10 @@ impl<'g, 'a> Eval<'g, 'a> {
                 if self.shape_member(f, s, name, false, env, out, d) {
                     return true;
                 }
-                if let Some(t) = self.facts(f).shapes[s as usize].index {
+                let sh = &self.facts(f).shapes[s as usize];
+                if let Some(t) = sh.index
+                    && (!sh.by_number || self.digits.contains_key(&name))
+                {
                     let v = self.ty(f, t, env);
                     out.values.push(v);
                     return true;
@@ -4054,6 +4321,9 @@ impl<'g, 'a> Eval<'g, 'a> {
             args.len() >= fun.required as usize && (fun.rest || args.len() <= fun.params.len())
         };
         let mut maybe = None;
+        // Declarations of others often differ only in what a string or option says.
+        let outside = cf as usize >= self.amb.own && !self.py;
+        let mut sure = true;
         for fx in fs.iter().filter(arity) {
             let fun = &funcs[*fx as usize];
             let fixed = fun.params.len() - fun.rest as usize;
@@ -4069,6 +4339,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                     continue;
                 }
                 let a = self.ex(f, *a);
+                sure &= !matches!(a.0, N::Unknown | N::Ext | N::Prim | N::Shape(..)) && !matches!(p.0, N::Unknown | N::Ext);
                 ok = both(ok, self.fits(a, p, 0));
                 if ok == Some(false) {
                     break;
@@ -4076,20 +4347,22 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             match ok {
                 Some(true) => {
-                    self.tainted |= self.py && maybe.is_some();
+                    self.tainted |= !self.go && maybe.is_some() || outside && !sure;
                     return Some(*fx);
                 }
                 None => {
                     // Which of them it is decides what comes out.
-                    self.tainted |= self.py && maybe.is_some();
+                    self.tainted |= !self.go && maybe.is_some();
                     maybe = maybe.or(Some(*fx))
                 }
                 Some(false) => {}
             }
         }
         if maybe.is_some() {
+            self.tainted |= outside;
             return maybe;
         }
+        self.tainted |= outside && fs.iter().filter(arity).count() != 1;
         fs.iter().find(arity).or(fs.last()).copied()
     }
 
@@ -4592,7 +4865,14 @@ impl<'g, 'a> Eval<'g, 'a> {
             | (G_OBJECT, VALUES | ENTRIES | ASSIGN | FREEZE | SEAL)
             | (G_ARRAY, FROM) => self.v(N::GlobalFn(g, name)),
             (GLOBAL_THIS | WINDOW | SELF_ | GLOBAL, _) => self.unknown,
-            _ => self.ext,
+            _ => match self.amb.lib.get(&g) {
+                Some(ds) => {
+                    let on = self.exported_value(Exported::Defs(ds.clone()));
+                    let v = self.member_value(on, name);
+                    if v == self.unknown { self.ext } else { v }
+                }
+                None => self.ext,
+            },
         }
     }
 
