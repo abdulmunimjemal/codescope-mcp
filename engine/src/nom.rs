@@ -8,8 +8,10 @@ use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use tree_sitter::Node;
 
+pub mod csharp;
 pub mod java;
 pub mod link;
+pub mod units;
 
 pub type Ix = u32;
 
@@ -17,12 +19,14 @@ pub type Ix = u32;
 pub enum Lang {
     #[default]
     Java,
+    CSharp,
 }
 
 impl Lang {
     pub fn of(path: &str) -> Option<Lang> {
         Some(match path.rsplit_once('.')?.1 {
             "java" => Lang::Java,
+            "cs" => Lang::CSharp,
             _ => return None,
         })
     }
@@ -30,12 +34,14 @@ impl Lang {
     pub fn label(self) -> &'static str {
         match self {
             Lang::Java => "Java",
+            Lang::CSharp => "C#",
         }
     }
 
     pub fn read(self, path: &str, text: &str) -> FileFacts {
         match self {
             Lang::Java => java::read(path, text),
+            Lang::CSharp => csharp::read(path, text),
         }
     }
 
@@ -43,6 +49,7 @@ impl Lang {
     fn library(self) -> &'static [(&'static str, &'static str)] {
         match self {
             Lang::Java => &[("std.java", include_str!("nom/std.java"))],
+            Lang::CSharp => &[("std.cs", include_str!("nom/std.cs"))],
         }
     }
 
@@ -50,6 +57,30 @@ impl Lang {
     fn prelude(self) -> &'static [&'static str] {
         match self {
             Lang::Java => &["java.lang"],
+            Lang::CSharp => &[],
+        }
+    }
+
+    /// Spaces with the library classes that the language itself knows of.
+    fn homes(self) -> &'static [&'static str] {
+        match self {
+            Lang::Java => self.prelude(),
+            Lang::CSharp => &[
+                "System",
+                "System.Collections.Generic",
+                "System.Threading.Tasks",
+                "System.Linq",
+                "System.Linq.Expressions",
+                "System.BuiltIn",
+            ],
+        }
+    }
+
+    /// The library's class of what a loop goes through.
+    fn many(self) -> &'static str {
+        match self {
+            Lang::Java => "Iterable",
+            Lang::CSharp => "IEnumerable`1",
         }
     }
 
@@ -57,6 +88,7 @@ impl Lang {
     fn root(self) -> Option<(&'static str, &'static str)> {
         match self {
             Lang::Java => Some(("java.lang", "Object")),
+            Lang::CSharp => Some(("System", "Object")),
         }
     }
 
@@ -66,6 +98,21 @@ impl Lang {
             Lang::Java => {
                 &[("byte", "Byte"), ("short", "Short"), ("int", "Integer"), ("long", "Long"), ("float", "Float"), ("double", "Double")]
             }
+            Lang::CSharp => &[
+                ("sbyte", "SByte"),
+                ("byte", "Byte"),
+                ("short", "Int16"),
+                ("ushort", "UInt16"),
+                ("int", "Int32"),
+                ("uint", "UInt32"),
+                ("long", "Int64"),
+                ("ulong", "UInt64"),
+                ("nint", "IntPtr"),
+                ("nuint", "UIntPtr"),
+                ("float", "Single"),
+                ("double", "Double"),
+                ("decimal", "Decimal"),
+            ],
         }
     }
 
@@ -77,9 +124,11 @@ impl Lang {
     /// The class of the objects that stand for a plain value.
     fn boxed(self, p: P) -> Option<&'static str> {
         match (self, p) {
-            (Lang::Java, P::Num(i)) => self.numbers().get(i as usize).map(|n| n.1),
+            (_, P::Num(i)) => self.numbers().get(i as usize).map(|n| n.1),
             (Lang::Java, P::Bool) => Some("Boolean"),
             (Lang::Java, P::Char) => Some("Character"),
+            (Lang::CSharp, P::Bool) => Some("Boolean"),
+            (Lang::CSharp, P::Char) => Some("Char"),
             _ => None,
         }
     }
@@ -90,6 +139,20 @@ impl Lang {
             _ if a == b => true,
             (Lang::Java, P::Num(a), P::Num(b)) => a < b,
             (Lang::Java, P::Char, P::Num(b)) => b >= 2,
+            // Into anything wider that has room for the sign.
+            (Lang::CSharp, P::Num(a), P::Num(b)) => match a {
+                0 => matches!(b, 2 | 4 | 6 | 8 | 10..),
+                1 => b > 1,
+                2 => matches!(b, 4 | 6 | 8 | 10..),
+                3 => b > 3,
+                4 => matches!(b, 6 | 8 | 10..),
+                5 => matches!(b, 6 | 7 | 9..),
+                6 | 7 => b > 9,
+                8 => b == 6 || b > 9,
+                9 => b == 7 || b > 9,
+                _ => a == 10 && b == 11,
+            },
+            (Lang::CSharp, P::Char, P::Num(b)) => b > 2,
             _ => false,
         }
     }
@@ -100,6 +163,10 @@ impl Lang {
             (Lang::Java, P::Num(a), P::Num(b)) => P::Num(a.max(b).max(2)),
             (Lang::Java, P::Char, P::Num(b)) | (Lang::Java, P::Num(b), P::Char) => P::Num(b.max(2)),
             (Lang::Java, P::Char, P::Char) => P::Num(2),
+            (Lang::CSharp, P::Num(4), P::Num(5)) | (Lang::CSharp, P::Num(5), P::Num(4)) => P::Num(6),
+            (Lang::CSharp, P::Num(a), P::Num(b)) => P::Num(a.max(b).max(4)),
+            (Lang::CSharp, P::Char, P::Num(b)) | (Lang::CSharp, P::Num(b), P::Char) => P::Num(b.max(4)),
+            (Lang::CSharp, P::Char, P::Char) => P::Num(4),
             (_, P::Bool, P::Bool) => P::Bool,
             _ => return None,
         })
@@ -120,6 +187,7 @@ impl Lang {
                     || n.strip_prefix('Q').is_some_and(&ours)
                     || MADE.iter().any(|e| n.strip_suffix(e).is_some_and(&ours))
             }
+            Lang::CSharp => csharp::supplies(n),
         }
     }
 
@@ -127,6 +195,7 @@ impl Lang {
     fn names_apart(self) -> bool {
         match self {
             Lang::Java => true,
+            Lang::CSharp => false,
         }
     }
 
@@ -134,13 +203,40 @@ impl Lang {
     fn passes_on_static(self) -> bool {
         match self {
             Lang::Java => false,
+            Lang::CSharp => false,
         }
+    }
+
+    /// Are plain values objects as they are, a number just as much as `string` and an array?
+    fn all_objects(self) -> bool {
+        self == Lang::CSharp
+    }
+
+    /// Can functions be declared elsewhere for a type that is there already, and be
+    /// called as if they were its own? The other things only C# has go by this too.
+    fn extends(self) -> bool {
+        self == Lang::CSharp
+    }
+
+    /// A plain value in the words of the language.
+    fn word(self, p: P) -> Option<&'static str> {
+        Some(match (self, p) {
+            (_, P::Num(i)) => self.numbers().get(i as usize)?.0,
+            (Lang::Java, P::Str) => "String",
+            (Lang::Java, P::Bool) => "boolean",
+            (_, P::Str) => "string",
+            (_, P::Bool) => "bool",
+            (_, P::Char) => "char",
+            (_, P::Nil) => "null",
+            (_, P::Void) => return None,
+        })
     }
 
     /// Does a space see what is in the spaces around it?
     fn sees_outer(self) -> bool {
         match self {
             Lang::Java => false,
+            Lang::CSharp => true,
         }
     }
 }
@@ -174,7 +270,7 @@ pub fn library(lang: Lang) -> Vec<(String, Arc<FileFacts>)> {
 fn read_all(lang: Lang, path: &str, text: &str) -> Vec<(String, Arc<FileFacts>)> {
     let mut parts: Vec<String> = vec![];
     for l in text.split_inclusive('\n') {
-        if l.starts_with("package ") || parts.is_empty() {
+        if l.starts_with("package ") || l.starts_with("namespace ") || parts.is_empty() {
             parts.push(String::new());
         }
         parts.last_mut().expect("just added").push_str(l);
@@ -235,6 +331,22 @@ pub enum E {
     Maker(Ix),
     /// An object of a class that has no name.
     Made(Ix),
+    /// `x[i, j]`, where a type says itself what that is.
+    Index(Ix, Box<[Ix]>),
+    /// Part `.1` of what is taken apart: `var (a, b) = x`.
+    Part(Ix, u32),
+    /// What a call puts in its argument `.1`: `out var x`.
+    Out(Ix, u32),
+    /// `a?.b`: this, or nothing.
+    Soft(Ix),
+    /// `a ?? b`; or, when `.1` is 0, `a` where it is something.
+    Or(Ix, Ix),
+    /// An object of library class `.0` of things such as these.
+    Of(Name, Box<[Ix]>),
+    /// `(a, name: b)`
+    Tuple(Box<[Ix]>, Box<[Name]>),
+    /// `from x in .0 select .1`
+    Query(Ix, Ix),
 }
 
 #[derive(Debug, Clone)]
@@ -252,6 +364,16 @@ pub enum T {
     Inside(Ix, Name),
     /// All of these at once.
     Both(Box<[Ix]>),
+    /// What every class is a kind of.
+    Root,
+    /// `T?`
+    Maybe(Ix),
+    /// `(int a, string b)`
+    Tuple(Box<[Ix]>, Box<[Name]>),
+    /// What is wanted where this expression stands.
+    Goal(Ix),
+    /// The first of these that there is: `[Foo]` may mean `FooAttribute`.
+    Or(Ix, Ix),
 }
 
 /// Where names are looked up from.
@@ -267,6 +389,8 @@ pub struct Scope {
 #[derive(Debug, Clone, Default)]
 pub struct Space {
     pub path: Str,
+    /// The one it is written in, in the same file.
+    pub up: Option<Ix>,
     pub imports: Vec<Import>,
     pub types: Vec<Ix>,
     pub funs: Vec<Ix>,
@@ -303,6 +427,12 @@ pub struct Type {
     /// Members can appear that are not written here: something generates them.
     pub open: bool,
     pub line: u32,
+    /// Other files may say more of it.
+    pub partial: bool,
+    /// A type of functions, and no other interface.
+    pub delegate: bool,
+    /// Of plain values: never `null`.
+    pub value: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -312,6 +442,12 @@ pub struct Member {
     pub is_static: bool,
     /// Only its own file can use it.
     pub private: bool,
+    /// Said to be for this interface, and only seen through that.
+    pub of: Option<Ix>,
+    /// Of a property: those based on this have to have it.
+    pub needed: bool,
+    /// Of a property: the line that says it stands for one its type is based on, or 0.
+    pub instead: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -345,6 +481,12 @@ pub struct Fun {
     pub types: Vec<Ix>,
     /// Of a lambda: the call it is given to and its place there, or the type wanted.
     pub wanted: Option<Wanted>,
+    /// It is called as if a member of this type: `x.foo()` for `foo(x)`.
+    pub on: Option<Ix>,
+    /// The function this is another way to call, whose type parameters it has.
+    pub same: Option<Ix>,
+    /// What it returns is waited for.
+    pub is_async: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -353,6 +495,8 @@ pub enum Wanted {
     Ty(Ix),
     /// What this function returns.
     Ret(Ix),
+    /// Whatever this one is.
+    Like(Ix),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,6 +546,29 @@ pub struct Nom {
     pub aims: Vec<(Ix, Wanted)>,
     /// The types and other names on their own in it, in full.
     pub words: FxHashMap<Name, Str>,
+    /// Imports that every file of the same unit sees.
+    pub common: Vec<Import>,
+    /// `using A = B<C>;`: in which space, the name, and the type.
+    pub aliases: Vec<(Ix, Name, Ix)>,
+    /// Calls with arguments that say which parameter they are for (0: the next).
+    pub named: FxHashMap<Ix, Box<[Name]>>,
+    /// Functions called as if members of a type that is there already, and other such members.
+    pub added: Vec<Ix>,
+    /// Of a file that stands for a unit of the project, such as a `.csproj`.
+    pub unit: Option<Unit>,
+}
+
+/// Files that are compiled together.
+#[derive(Debug, Clone, Default)]
+pub struct Unit {
+    /// Where its files are.
+    pub dir: Str,
+    /// What others call the package made of it.
+    pub name: Str,
+    /// The folders of the units whose types it sees. `None`: that is not known.
+    pub sees: Option<Vec<Str>>,
+    /// The names of packages it uses.
+    pub packages: Vec<Str>,
 }
 
 /// What the readers of all these languages share.
@@ -498,6 +665,9 @@ impl<'s> Reader<'s> {
             instead: 0,
             types: vec![],
             wanted: None,
+            on: None,
+            same: None,
+            is_async: false,
         });
         self.n.funs.len() as u32 - 1
     }
@@ -514,12 +684,15 @@ impl<'s> Reader<'s> {
             members: vec![],
             open: false,
             line: 0,
+            partial: false,
+            delegate: false,
+            value: false,
         });
         self.n.types.len() as u32 - 1
     }
 
     pub fn member(&mut self, t: Ix, name: Name, what: What, is_static: bool) {
-        self.n.types[t as usize].members.push(Member { name, what, is_static, private: false });
+        self.n.types[t as usize].members.push(Member { name, what, is_static, private: false, of: None, needed: false, instead: 0 });
     }
 
     /// The member added last is only for its own file.

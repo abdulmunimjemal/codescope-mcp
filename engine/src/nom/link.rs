@@ -7,6 +7,8 @@ use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::rc::Rc;
 
+mod more;
+
 /// A type or function: its file and its number there.
 type Id = (u32, Ix);
 
@@ -38,6 +40,8 @@ enum V {
     /// Each of these at once.
     All(Rc<[V]>),
     Param(Own, u32),
+    /// `(int a, string b)`, with the names or 0.
+    Tuple(Rc<[V]>, Rc<[Name]>),
 }
 
 /// What generic parameters stand for.
@@ -79,6 +83,7 @@ struct World<'g> {
     /// Paths that lead to a space.
     ways: FxHashSet<u64>,
     root: Option<Id>,
+    more: more::More,
 }
 
 fn key(path: &[Name]) -> u64 {
@@ -91,7 +96,8 @@ fn nom(f: &File) -> Option<&Nom> {
 
 impl<'g> World<'g> {
     fn new(files: &'g [File], own: usize, lang: Lang) -> Self {
-        let mut w = World { files, own, lang, spaces: FxHashMap::default(), ways: FxHashSet::default(), root: None };
+        let mut w =
+            World { files, own, lang, spaces: FxHashMap::default(), ways: FxHashSet::default(), root: None, more: more::More::default() };
         for (i, n) in files.iter().enumerate().filter_map(|(i, f)| Some((i as u32, nom(f)?))).filter(|(_, n)| n.lang == lang) {
             for s in &n.spaces {
                 let path = parts(&s.path);
@@ -101,6 +107,9 @@ impl<'g> World<'g> {
                 s.funs.iter().for_each(|t| at.funs.entry(n.funs[*t as usize].name).or_default().push((i, *t)));
                 s.vars.iter().for_each(|t| at.vars.entry(n.vars[*t as usize].name).or_default().push((i, *t)));
             }
+        }
+        if lang.extends() {
+            w.more = more::More::new(&w);
         }
         w.root = lang.root().and_then(|(s, t)| w.spaces.get(&key(&parts(s)))?.types.get(&name(t))?.first().copied());
         w
@@ -115,13 +124,16 @@ impl<'g> World<'g> {
         if all.len() < 2 {
             return all.first().copied();
         }
+        if self.lang.extends() {
+            return self.more.nearest(f, all);
+        }
         let me = &self.files[f as usize].path;
         let shared = |i: &Id| self.files[i.0 as usize].path.bytes().zip(me.bytes()).take_while(|(a, b)| a == b).count();
         all.iter().max_by_key(|i| (shared(i), std::cmp::Reverse(**i))).copied()
     }
 
     fn type_in(&self, f: u32, space: u64, n: Name) -> Option<Id> {
-        self.nearest(f, self.spaces.get(&space)?.types.get(&n)?)
+        self.nearest(f, self.spaces.get(&space)?.types.get(&n)?).map(|t| self.more.whole(t))
     }
 }
 
@@ -215,6 +227,7 @@ struct Eval<'w, 'g> {
     /// A fit since this was last cleared was a guess.
     unsure: bool,
     none: Env,
+    views: FxHashMap<Id, Rc<more::View>>,
 }
 
 /// What a type is based on, itself first; whether all their members are known; and
@@ -237,6 +250,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             loose: false,
             unsure: false,
             none: Rc::new([]),
+            views: FxHashMap::default(),
         }
     }
 
@@ -286,7 +300,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             let what = n.refs[at as usize];
             let found = self.meaning(f, what);
             out.limited += (self.steps >= MAX_STEPS) as u32;
-            for g in found.hits.iter().filter_map(|h| self.def_of(h)).filter(|g| g.file < own) {
+            for g in found.hits.iter().flat_map(|h| self.defs_of(h)).filter(|g| g.file < own) {
                 out.edges.push(Edge { file: f, rf: i, to: g });
             }
             if found.hits.is_empty() {
@@ -324,6 +338,7 @@ impl<'w, 'g> Eval<'w, 'g> {
     fn is_undeclared(&mut self, f: u32, r: R) -> bool {
         let n = self.w.nom(f);
         let (path, scope) = match r {
+            R::Import(s, i) if self.w.lang.extends() => return self.leads_nowhere(f, s, i),
             R::Import(s, i) => {
                 let im = &n.spaces[s as usize].imports[i as usize];
                 let path = parts(&im.path);
@@ -333,6 +348,8 @@ impl<'w, 'g> Eval<'w, 'g> {
                 return !im.members && here && self.at_path(f, &path).is_none() && !self.supplied(f, *last);
             }
             R::Ty(t, 1) => match &n.tys[t as usize] {
+                // It may be a space.
+                T::Path(p, ..) if p.len() > 1 && self.w.lang.extends() => return false,
                 T::Path(p, _, s) => (p, *s),
                 _ => return false,
             },
@@ -347,8 +364,9 @@ impl<'w, 'g> Eval<'w, 'g> {
             },
             _ => return false,
         };
-        let space = &n.spaces[n.scopes[scope as usize].space as usize];
-        if space.imports.iter().any(|im| self.brings(im, path[0])) || self.supplied(f, path[0]) {
+        let at = n.scopes[scope as usize].space;
+        let space = &n.spaces[at as usize];
+        if space.imports.iter().any(|im| self.brings(im, path[0])) || self.may_bring(f, at, path[0]) || self.supplied(f, path[0]) {
             return false;
         }
         let around = self.around(f, scope);
@@ -372,6 +390,7 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// May this import bring along something called `n` that is not known?
     fn brings(&self, im: &Import, n: Name) -> bool {
         match im.name {
+            _ if self.w.lang.extends() => false,
             Some(m) => m == n && !im.members,
             None if im.members => false,
             None => {
@@ -397,7 +416,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         let (E::Call(_, args, _) | E::New(_, args)) = &n.exs[e as usize] else { return };
         let private = |w: &Self, h: &Hit| {
             let What::Fun(i) = h.what else { return false };
-            h.file != f && w.is_private((h.file, i))
+            !w.is_inside((h.file, i)) && w.is_private((h.file, i))
         };
         let all = found.hits.iter().filter(|h| matches!(h.what, What::Fun(_)));
         if all.clone().next().is_some() && all.clone().all(|h| private(self, h)) {
@@ -405,6 +424,9 @@ impl<'w, 'g> Eval<'w, 'g> {
                 out.misfits.push(Misfit { at: (f, r), to, why: "is private to its class".into(), line: None });
             }
             return;
+        }
+        if n.named.contains_key(&e) {
+            return self.misnamed(f, r, e, found, out);
         }
         let mut takes: Vec<(u32, Option<u32>)> = vec![];
         let mut alike: Vec<Way> = vec![];
@@ -486,11 +508,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         Some(match v {
             V::Inst(t, _) => named(t)?,
             V::Array(v) => format!("{}[]", self.say(v)?),
-            V::Prim(P::Str) => "String".into(),
-            V::Prim(P::Bool) => "boolean".into(),
-            V::Prim(P::Char) => "char".into(),
-            V::Prim(P::Nil) => "null".into(),
-            V::Prim(P::Num(i)) => self.w.lang.numbers().get(*i as usize)?.0.into(),
+            V::Prim(p) => self.w.lang.word(*p)?.into(),
             V::Lambda(..) | V::Funs(_) | V::Maker(_) => "a function".into(),
             _ => return None,
         })
@@ -498,6 +516,9 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     /// What a type has to have from those it is based on, and what stands for it.
     fn contract(&mut self, t: Id, out: &mut Links) {
+        if self.w.lang.extends() {
+            return self.contract_all(t, out);
+        }
         let (own, ty) = (self.w.own as u32, self.typ(t));
         let supers = self.supers(t);
         let gid = |def: DefIx| Gid { file: t.0, def };
@@ -566,7 +587,7 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// Would one of these stand for the other?
     fn same_signature(&mut self, a: Id, ae: &Env, b: Id, be: &Env) -> bool {
         let (x, y) = (self.fun(a), self.fun(b));
-        if x.params.len() != y.params.len() {
+        if x.params.len() != y.params.len() || self.w.lang.extends() && x.tparams.len() != y.tparams.len() {
             return false;
         }
         (0..x.params.len()).all(|i| {
@@ -582,6 +603,8 @@ impl<'w, 'g> Eval<'w, 'g> {
         match (a, b) {
             (V::Unknown, _) | (_, V::Unknown) => true,
             (V::Out(a), V::Out(b)) => a == b,
+            (V::Out(_), _) | (_, V::Out(_)) if self.w.lang.extends() => true,
+            (V::Tuple(a, _), V::Tuple(b, _)) => a.len() == b.len(),
             // The first type parameter of one is the first of the other.
             (V::Param(a, i), V::Param(b, j)) if a == b || matches!((a, b), (Own::F(_), Own::F(_))) => i == j,
             (V::Param(Own::T(_) | Own::W(_), _), _) | (_, V::Param(Own::T(_) | Own::W(_), _)) => true,
@@ -631,7 +654,11 @@ impl<'w, 'g> Eval<'w, 'g> {
                     E::Name(name, scope) => self.named(f, *scope, *name, false),
                     E::Member(o, name) => {
                         let v = self.ex(f, *o);
-                        self.member(&v, *name)
+                        let mut found = self.member(&v, *name);
+                        if found.hits.is_empty() && self.w.lang.extends() {
+                            self.added_found(f, &v, *name, &mut found);
+                        }
+                        found
                     }
                     E::Handle(o, name) => {
                         let v = self.ex(f, *o);
@@ -652,6 +679,9 @@ impl<'w, 'g> Eval<'w, 'g> {
                     }
                     _ => return Found::default(),
                 };
+                if self.w.lang.extends() && found.hits.len() > 1 && found.hits.iter().all(|h| matches!(h.what, What::Fun(_))) {
+                    found.hits = self.aimed(f, e, &V::Unknown, found.hits);
+                }
                 // A field and a method may go by the same name.
                 if found.hits.iter().any(|h| matches!(h.what, What::Var(_))) {
                     found.hits.retain(|h| matches!(h.what, What::Var(_)));
@@ -660,6 +690,11 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
             R::Call(e) => {
                 let (ways, mut found) = self.ways(f, e);
+                if ways.is_empty()
+                    && let Some(held) = self.held(f, e)
+                {
+                    return held;
+                }
                 let some = !ways.is_empty();
                 let picked = self.pick(f, e, ways, found.open);
                 found.unknown |= some && picked.is_empty();
@@ -679,7 +714,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                     .into_iter()
                     .map(|((file, i), env)| Hit { file, what: What::Fun(i), env, private: false })
                     .collect();
-                if matches!(n.exs[e as usize], E::New(..)) {
+                if matches!(n.exs[e as usize], E::New(t, _) if !matches!(n.tys[t as usize], T::Goal(_))) {
                     hits.push(Hit { file: t.0, what: What::Type(t.1), env: none, private: false });
                 }
                 Found { hits, ..Default::default() }
@@ -737,11 +772,17 @@ impl<'w, 'g> Eval<'w, 'g> {
         let mut t = match head {
             Some(V::Static(t)) => t,
             Some(v) if rest.is_empty() => return Some(v),
+            _ if self.w.lang.extends() && !rest.is_empty() => return self.find_long(f, scope, path).map(V::Static),
             _ if !rest.is_empty() => return self.at_path(f, path).map(V::Static),
             _ => return None,
         };
         for n in rest {
-            t = self.inner(t, *n)?;
+            t = match self.inner(t, *n) {
+                Some(t) => t,
+                // A space may go by the name of a type.
+                None if self.w.lang.extends() => return self.find_long(f, scope, path).map(V::Static),
+                None => return None,
+            };
         }
         Some(V::Static(t))
     }
@@ -763,10 +804,10 @@ impl<'w, 'g> Eval<'w, 'g> {
                 What::Type(t) => {
                     let ty = &nom.types[t as usize];
                     if ty.name == n && ty.def.is_some() {
-                        return Some(V::Static((f, t)));
+                        return Some(V::Static(self.w.more.whole((f, t))));
                     }
                     if let Some(i) = ty.tparams.iter().position(|p| p.0 == n) {
-                        return Some(V::Param(Own::T((f, t)), i as u32));
+                        return Some(V::Param(Own::T(self.w.more.whole((f, t))), i as u32));
                     }
                     if at_head && at == 0 {
                         continue;
@@ -777,6 +818,9 @@ impl<'w, 'g> Eval<'w, 'g> {
                 }
                 What::Var(_) => {}
             }
+        }
+        if self.w.lang.extends() {
+            return self.find_around(f, nom.scopes[scope as usize].space, n).map(V::Static);
         }
         let space = &nom.spaces[nom.scopes[scope as usize].space as usize];
         for im in space.imports.iter().filter(|i| i.name == Some(n)) {
@@ -830,10 +874,16 @@ impl<'w, 'g> Eval<'w, 'g> {
             let V::Inst(_, args) = &me else { continue };
             let mut found = self.in_type((f, t), args, n);
             found.hits.retain(meant);
+            if called && !apart {
+                found.hits.retain(|h| !matches!(h.what, What::Type(_)));
+            }
             open |= found.open;
             if !found.hits.is_empty() {
                 return Found { open, ..found };
             }
+        }
+        if self.w.lang.extends() {
+            return self.named_around(f, nom.scopes[scope as usize].space, n, called, open);
         }
         let space = &nom.spaces[nom.scopes[scope as usize].space as usize];
         open |= space.imports.iter().any(|im| self.brings(im, n));
@@ -878,6 +928,7 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// Everything a type is based on, itself first, each with its type arguments; and
     /// whether all of that is known.
     fn supers(&mut self, t: Id) -> Rc<Kin> {
+        let t = self.w.more.whole(t);
         if let Some(s) = self.supers.get(&t) {
             return s.clone();
         }
@@ -885,10 +936,13 @@ impl<'w, 'g> Eval<'w, 'g> {
         // Looking up a base may lead here again.
         self.supers.insert(t, Rc::new((vec![(t, me.clone())], false, false)));
         let mut all = vec![(t, me)];
-        let ty = self.typ(t);
-        let (mut known, mut kin) = (!ty.open, true);
-        for b in &ty.bases {
-            match self.ty(t.0, *b) {
+        let w = self.w;
+        let whole = [t];
+        let parts = w.more.parts(t).unwrap_or(&whole);
+        let (mut known, mut kin) = (!parts.iter().any(|p| self.typ(*p).open), true);
+        parts.iter().filter(|p| **p != t).for_each(|p| all.push((*p, all[0].1.clone())));
+        for (p, b) in parts.iter().flat_map(|p| w.nom(p.0).types[p.1 as usize].bases.iter().map(|b| (p.0, *b))) {
+            match self.ty(p, b) {
                 V::Inst(b, args) if b != t => {
                     let up = self.supers(b);
                     known &= up.1;
@@ -915,11 +969,13 @@ impl<'w, 'g> Eval<'w, 'g> {
     }
 
     fn env_of(&self, t: Id, args: &Rc<[V]>) -> Env {
+        let t = self.w.more.whole(t);
         if args.is_empty() { self.none.clone() } else { Rc::new([(Own::T(t), args.clone())]) }
     }
 
     /// The object of a type, inside that type.
     fn myself(&self, t: Id) -> V {
+        let t = self.w.more.whole(t);
         V::Inst(t, (0..self.typ(t).tparams.len() as u32).map(|i| V::Param(Own::T(t), i)).collect())
     }
 
@@ -937,6 +993,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             V::Array(e) => V::Array(Rc::new(self.fill(e, env))),
             V::Any(vs) => V::Any(vs.iter().map(|v| self.fill(v, env)).collect()),
             V::All(vs) => V::All(vs.iter().map(|v| self.fill(v, env)).collect()),
+            V::Tuple(vs, ns) => V::Tuple(vs.iter().map(|v| self.fill(v, env)).collect(), ns.clone()),
             V::Fn(f, t, inner) => {
                 let mut all: Vec<(Own, Rc<[V]>)> = inner.iter().map(|(o, a)| (*o, a.iter().map(|v| self.fill(v, env)).collect())).collect();
                 all.extend(env.iter().filter(|e| !inner.iter().any(|i| i.0 == e.0)).cloned());
@@ -949,6 +1006,7 @@ impl<'w, 'g> Eval<'w, 'g> {
     fn ty(&mut self, f: u32, t: Ix) -> V {
         match &self.w.nom(f).tys[t as usize] {
             T::Unknown => V::Unknown,
+            T::Root | T::Maybe(_) | T::Tuple(..) | T::Goal(_) | T::Or(..) => self.ty_more(f, t),
             T::Prim(p) => V::Prim(*p),
             T::Array(e) => V::Array(Rc::new(self.ty(f, *e))),
             T::Fn(..) => V::Fn(f, t, self.none.clone()),
@@ -961,9 +1019,20 @@ impl<'w, 'g> Eval<'w, 'g> {
                 },
                 _ => V::Unknown,
             },
+            T::Path(path, args, scope)
+                if self.w.lang.extends()
+                    && args.is_empty()
+                    && path.len() == 1
+                    && let Some(v) = self.alias(f, *scope, path[0]) =>
+            {
+                v
+            }
             T::Path(path, args, scope) => match self.find_type(f, *scope, path) {
                 Some(V::Static(t)) => {
                     let want = self.typ(t).tparams.len();
+                    if self.w.lang.extends() {
+                        return self.given(f, t, args);
+                    }
                     let mut a: Vec<V> = args.iter().take(want).map(|a| self.ty(f, *a)).collect();
                     a.resize(want, V::Unknown);
                     // `?`, or nothing said: whatever the type itself asks for.
@@ -987,6 +1056,7 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     /// Members `n` of a type and all it is based on.
     fn in_type(&mut self, t: Id, args: &Rc<[V]>, n: Name) -> Found {
+        let t = self.w.more.whole(t);
         let env = self.env_of(t, args);
         let supers = self.supers(t);
         let mut hits: Vec<Hit> = vec![];
@@ -994,7 +1064,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             // Those of one type are all different; one of a type it is based on may be the same again.
             let below = hits.len();
             let alone = *s != t && self.typ(*s).sort == Sort::Interface && !self.w.lang.passes_on_static();
-            for m in self.typ(*s).members.iter().filter(|m| m.name == n) {
+            for m in self.typ(*s).members.iter().filter(|m| m.name == n && m.of.is_none()) {
                 if alone && m.is_static && matches!(m.what, What::Fun(_)) {
                     continue;
                 }
@@ -1002,7 +1072,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                     continue;
                 }
                 let a: Rc<[V]> = if args.is_empty() { a.clone() } else { a.iter().map(|v| self.fill(v, &env)).collect() };
-                let hit = Hit { file: s.0, what: m.what, env: self.env_of(*s, &a), private: m.private && s.0 != self.f };
+                let hit = Hit { file: s.0, what: m.what, env: self.env_of(*s, &a), private: m.private && !self.is_part(*s) };
                 let hidden = match m.what {
                     What::Fun(i) => hits[..below].to_vec().iter().any(|h| match h.what {
                         What::Fun(j) => self.same_signature((h.file, j), &h.env, (s.0, i), &hit.env),
@@ -1024,6 +1094,12 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     fn member(&mut self, v: &V, n: Name) -> Found {
         self.steps += 1;
+        if self.w.lang.all_objects()
+            && let V::Prim(P::Num(_) | P::Bool | P::Char) | V::Array(_) = v
+            && let Some(o) = self.object(v)
+        {
+            return self.member(&o, n);
+        }
         match v {
             V::Inst(t, a) => self.in_type(*t, a, n),
             V::Static(t) => self.in_type(*t, &Rc::from([]), n),
@@ -1058,7 +1134,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 let way = s.rotate_left(9) ^ n;
                 let deeper = way.wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 let mut hits = self.in_space(*s, n);
-                if let Some(t) = self.w.type_in(0, *s, n) {
+                if let Some(t) = self.w.type_in(if self.w.lang.extends() { self.f } else { 0 }, *s, n) {
                     hits.push(Hit { file: t.0, what: What::Type(t.1), env: self.none.clone(), private: false });
                 }
                 Found { unknown: hits.is_empty() && !self.w.ways.contains(&deeper), hits, absent: false, open: false }
@@ -1071,6 +1147,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             V::Array(_) | V::Prim(_) => Found::default(),
             V::Funs(_) | V::Lambda(..) | V::Maker(_) | V::Fn(..) => Found::default(),
             V::Unknown | V::Out(_) => Found { unknown: true, ..Default::default() },
+            V::Tuple(..) => Found::default(),
         }
     }
 
@@ -1085,6 +1162,12 @@ impl<'w, 'g> Eval<'w, 'g> {
         for _ in 0..8 {
             let V::Param(o, i) = v else { return v };
             let (f, b) = match o {
+                Own::T(t) if let Some(ps) = self.w.more.parts(t) => {
+                    let said = ps.iter().find_map(|p| {
+                        Some((p.0, self.w.nom(p.0).types[p.1 as usize].tparams.get(i as usize)?)).filter(|b| b.1.1.is_some())
+                    });
+                    said.map_or((t.0, None), |b| (b.0, Some(b.1)))
+                }
                 Own::T(t) | Own::W(t) => (t.0, self.typ(t).tparams.get(i as usize)),
                 Own::F(t) => (t.0, self.fun(t).tparams.get(i as usize)),
             };
@@ -1106,6 +1189,7 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// Is `a` a kind of `b`? With what type arguments of `b`.
     fn as_kind(&mut self, a: &V, b: Id) -> Option<Rc<[V]>> {
         let a = if let V::Param(..) = a { self.bound(a) } else { a.clone() };
+        let a = if self.w.lang.all_objects() { self.object(&a).unwrap_or(a) } else { a };
         let (t, args) = match a {
             V::Inst(t, args) => (t, args),
             V::All(vs) => return vs.iter().find_map(|v| self.as_kind(v, b)),
@@ -1145,9 +1229,13 @@ impl<'w, 'g> Eval<'w, 'g> {
             E::This(s) => self.this(f, *s),
             E::Super(s) => {
                 let V::Inst(t, _) = self.this(f, *s) else { return V::Unknown };
-                let bases = &self.typ(t).bases;
-                for b in bases {
-                    match self.ty(t.0, *b) {
+                let w = self.w;
+                let whole = [t];
+                let parts = w.more.parts(t).unwrap_or(&whole);
+                let bases: Vec<(u32, Ix)> =
+                    parts.iter().flat_map(|p| w.nom(p.0).types[p.1 as usize].bases.iter().map(|b| (p.0, *b))).collect();
+                for (p, b) in &bases {
+                    match self.ty(*p, *b) {
                         V::Inst(b, _) if self.typ(b).sort == Sort::Interface => {}
                         V::Out(_) if bases.len() > 1 => return V::Unknown,
                         up => return up,
@@ -1159,6 +1247,9 @@ impl<'w, 'g> Eval<'w, 'g> {
             E::Made(t) => V::Inst((f, *t), Rc::from([])),
             E::New(t, args) => {
                 let v = self.ty(f, *t);
+                if self.w.lang.extends() {
+                    return v;
+                }
                 // `new Box<>(x)`: what it holds is said by what it is given.
                 if let V::Inst(id, a) = &v
                     && a.iter().any(|v| matches!(v, V::Param(Own::W(t), _) if t == id))
@@ -1213,7 +1304,9 @@ impl<'w, 'g> Eval<'w, 'g> {
                 }
                 any(vs)
             }
-            E::Await(x) => self.ex(f, *x),
+            E::Await(_) | E::Index(..) | E::Part(..) | E::Out(..) | E::Soft(_) | E::Or(..) | E::Of(..) | E::Tuple(..) | E::Query(..) => {
+                self.ex_more(f, e)
+            }
             E::Sum(a, b) => {
                 let (a, b) = (self.ex(f, *a), self.ex(f, *b));
                 let text = |v: &V| matches!(v, V::Prim(P::Str)) || matches!(v, V::Inst(t, _) if Some(*t) == self.text());
@@ -1239,6 +1332,9 @@ impl<'w, 'g> Eval<'w, 'g> {
                     if let Some(v @ V::Param(..)) = self.find_simple(f, *scope, *name) {
                         return v;
                     }
+                    if self.w.lang.extends() {
+                        return self.space_named(f, *scope, *name).map_or(V::Unknown, V::Space);
+                    }
                     let way = key(&[*name]);
                     return if self.w.ways.contains(&way) { V::Space(way) } else { V::Unknown };
                 }
@@ -1246,8 +1342,16 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
             E::Member(o, name) => {
                 let v = self.ex(f, *o);
+                if let V::Tuple(vs, ns) = &v {
+                    return part_named(vs, ns, *name);
+                }
                 let found = self.member(&v, *name);
                 if found.hits.is_empty() {
+                    if self.w.lang.extends()
+                        && let Some(r) = self.added_value(f, *o, *name, &v)
+                    {
+                        return r;
+                    }
                     if let V::Space(s) = v {
                         let deeper = (s.rotate_left(9) ^ name).wrapping_mul(0x9e37_79b9_7f4a_7c15);
                         return if self.w.ways.contains(&deeper) { V::Space(deeper) } else { V::Unknown };
@@ -1263,6 +1367,9 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
             E::Call(..) => {
                 let (ways, found) = self.ways(f, e);
+                if ways.is_empty() && self.w.lang.extends() {
+                    return self.invoked(f, e);
+                }
                 let picked = self.pick(f, e, ways, found.open);
                 let Some(first) = picked.first().map(|w| self.result(f, e, w)) else { return V::Unknown };
                 // Which of them is not decided: only what all of them give is known.
@@ -1276,9 +1383,11 @@ impl<'w, 'g> Eval<'w, 'g> {
         match v {
             V::Array(e) => (**e).clone(),
             V::Any(vs) => any(vs.iter().map(|v| self.element(v)).collect()),
+            V::Prim(P::Str) if self.w.lang.all_objects() => V::Prim(P::Char),
             V::Inst(..) | V::Param(..) => {
-                let each = self.w.lang.prelude().iter().find_map(|p| self.w.type_in(0, key(&parts(p)), name("Iterable")));
-                each.and_then(|t| self.as_kind(v, t)).and_then(|a| a.first().cloned()).unwrap_or(V::Unknown)
+                let each = self.known(self.w.lang.many());
+                let found = each.and_then(|t| self.as_kind(v, t)).and_then(|a| a.first().cloned());
+                found.unwrap_or_else(|| if self.w.lang.extends() { self.element_more(v) } else { V::Unknown })
             }
             _ => V::Unknown,
         }
@@ -1324,10 +1433,13 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     fn constructors(&mut self, t: Id, args: &Rc<[V]>) -> Vec<Way> {
         let env = self.env_of(t, args);
-        let all = self.typ(t).members.iter().filter_map(|m| if let What::Fun(i) = m.what { Some((t.0, i)) } else { None });
+        let whole = [t];
+        let parts = self.w.more.parts(t).unwrap_or(&whole).iter();
+        let all =
+            parts.flat_map(|t| self.typ(*t).members.iter().filter_map(|m| if let What::Fun(i) = m.what { Some((t.0, i)) } else { None }));
         let mut all: Vec<Way> = all.filter(|f| self.fun(*f).is_new).map(|f| (f, env.clone())).collect();
         // What another file keeps to itself is not meant, if there is anything else.
-        let seen = |s: &Self, w: &Way| t.0 == s.f || !s.is_private(w.0);
+        let seen = |s: &Self, w: &Way| s.is_part(t) || !s.is_private(w.0);
         if all.iter().any(|w| seen(self, w)) {
             all.retain(|w| seen(self, w));
         }
@@ -1359,6 +1471,9 @@ impl<'w, 'g> Eval<'w, 'g> {
         };
         let ways: Vec<Way> =
             found.hits.iter().filter_map(|h| if let What::Fun(i) = h.what { Some(((h.file, i), h.env.clone())) } else { None }).collect();
+        if self.w.lang.extends() {
+            return self.ways_added(f, e, ways, found);
+        }
         (ways, Found { hits: vec![], ..found })
     }
 
@@ -1366,6 +1481,9 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// enough; all of them if none takes that many.
     /// If there may be more to choose from (`open`), only one that does take it.
     fn pick(&mut self, f: u32, e: Ix, ways: Vec<Way>, open: bool) -> Vec<Way> {
+        if self.w.lang.extends() {
+            return self.pick_more(f, e, ways);
+        }
         if ways.len() < 2 && !open {
             return ways;
         }
@@ -1415,7 +1533,9 @@ impl<'w, 'g> Eval<'w, 'g> {
             .filter(|a| (0..can.len()).all(|b| *a == b || (0..given.len()).all(|i| self.closer(&types[*a][i], &types[b][i], &given[i]))))
             .collect();
         // Two may take the very same, one of them from a type the other's is based on.
-        if closest.is_empty() { can } else { closest.into_iter().map(|i| can[i].clone()).take(1).collect() }
+        let closest = closest.into_iter().map(|i| can[i].clone());
+        let best = if self.w.lang.extends() { closest.min_by_key(|w| self.left_out(w, given.len())) } else { closest.into_iter().next() };
+        best.map_or(can, |w| vec![w])
     }
 
     /// Of several functions of one name passed on, the one that suits where it goes.
@@ -1458,8 +1578,17 @@ impl<'w, 'g> Eval<'w, 'g> {
     fn takes_at(&mut self, w: &Way, i: usize, spread: bool) -> V {
         let fun = self.fun(w.0);
         let p = self.param(w.0, i);
-        let p = if spread && i + 1 >= fun.params.len() { if let V::Array(e) = p { (*e).clone() } else { p } } else { p };
+        let p = if spread && i + 1 >= fun.params.len() { self.one_of(p) } else { p };
         self.fill(&p, &w.1)
+    }
+
+    /// Of the type of a parameter that takes any number: what each of them is.
+    fn one_of(&mut self, p: V) -> V {
+        match &p {
+            V::Array(e) => (**e).clone(),
+            _ if self.w.lang.extends() => self.element(&p),
+            _ => p,
+        }
     }
 
     /// Does it ask for something in place `i`, or take whatever comes?
@@ -1479,6 +1608,12 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     /// Of two types that both take `v`: is `p` the one that says more, or are they the same?
     fn closer(&mut self, p: &V, q: &V, v: &V) -> bool {
+        if self.w.lang.extends() {
+            let (a, b) = (self.as_given(p, v), self.as_given(q, v));
+            if a != *p || b != *q {
+                return self.closer(&a, &b, v);
+            }
+        }
         if p == q {
             return true;
         }
@@ -1552,6 +1687,13 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// Does `v` go where a `p` is wanted: as it is, or only once made an object or
     /// the other way round. What is not known might.
     fn fit(&mut self, p: &V, v: &V) -> Option<u8> {
+        if self.w.lang.extends() {
+            return self.fit_more(p, v);
+        }
+        self.fit_as(p, v)
+    }
+
+    fn fit_as(&mut self, p: &V, v: &V) -> Option<u8> {
         let root = self.w.root;
         let own = self.w.own as u32;
         let is_root = |t: &Id| Some(*t) == root;
@@ -1702,7 +1844,10 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     /// Library class `n` that every file sees.
     fn known(&self, n: &str) -> Option<Id> {
-        self.w.lang.prelude().iter().find_map(|p| self.w.type_in(0, key(&parts(p)), name(n)))
+        if self.w.lang.extends() {
+            return self.known_type(n);
+        }
+        self.w.lang.homes().iter().find_map(|p| self.w.type_in(0, key(&parts(p)), name(n)))
     }
 
     /// The plain value `v` is or stands for.
@@ -1729,6 +1874,10 @@ impl<'w, 'g> Eval<'w, 'g> {
     fn single(&mut self, t: Id, args: &Rc<[V]>) -> Option<(Vec<V>, V)> {
         if self.typ(t).sort != Sort::Interface {
             return None;
+        }
+        if self.w.lang.extends() && !self.typ(t).delegate {
+            // `Expression<Func<..>>` is written as the function is.
+            return if self.w.lang.extends() && self.name_is(t, &["Expression"]) { self.taken(args.first()?) } else { None };
         }
         let env = self.env_of(t, args);
         let supers = self.supers(t);
@@ -1800,19 +1949,20 @@ impl<'w, 'g> Eval<'w, 'g> {
         self.depth += 1;
         let v = match aim {
             Wanted::Ty(t) => self.ty(f, t),
-            Wanted::Ret(o) => self.fun((f, o)).ret.map_or(V::Unknown, |r| self.ty(f, r)),
+            Wanted::Ret(o) => {
+                let v = self.fun((f, o)).ret.map_or(V::Unknown, |r| self.ty(f, r));
+                if self.fun((f, o)).is_async { self.awaited(&v) } else { v }
+            }
+            Wanted::Like(e) => self.ex(f, e),
             Wanted::Arg(e, i) => {
                 let (ways, found) = self.ways(f, e);
                 match self.pick(f, e, ways, found.open).first().cloned() {
                     Some(w) => {
                         let env = self.told(f, e, &w, i as usize);
-                        let p = self.param(w.0, i as usize);
+                        let i = self.place(f, e, w.0, i as usize);
+                        let p = self.param(w.0, i);
                         let fun = self.fun(w.0);
-                        let p = if fun.rest && i as usize + 1 >= fun.params.len() {
-                            if let V::Array(e) = p { (*e).clone() } else { p }
-                        } else {
-                            p
-                        };
+                        let p = if fun.rest && i + 1 >= fun.params.len() { self.one_of(p) } else { p };
                         self.fill(&p, &env)
                     }
                     None => V::Unknown,
@@ -1828,6 +1978,7 @@ impl<'w, 'g> Eval<'w, 'g> {
     fn told(&mut self, f: u32, e: Ix, way: &Way, upto: usize) -> Env {
         let (id, env) = way;
         let fun = self.fun(*id);
+        let own = Own::F((id.0, fun.same.unwrap_or(id.1)));
         if fun.tparams.is_empty() {
             return env.clone();
         }
@@ -1841,28 +1992,37 @@ impl<'w, 'g> Eval<'w, 'g> {
             *s = Some(self.ty(f, *t));
         }
         let exs = &self.w.nom(f).exs;
+        if let Some(on) = fun.on
+            && let Some(v) = self.receiver(f, e)
+        {
+            let on = self.ty(id.0, on);
+            self.bind(&on, &v, own, &mut slots);
+        }
         let is_fn = |a: &Ix| matches!(exs[*a as usize], E::Lambda(_) | E::Handle(..));
         for late in [false, true] {
             for (i, a) in args.iter().enumerate().filter(|(i, a)| is_fn(a) == late && (!late || *i < upto)) {
                 if i >= fun.params.len() && !fun.rest {
                     break;
                 }
+                let i = self.place(f, e, *id, i);
                 let p = self.param(*id, i);
                 let p = self.fill(&p, env);
                 let v = self.ex(f, *a);
                 let p = match (p, &v) {
                     (V::Array(e), v) if fun.rest && i + 1 >= fun.params.len() && !matches!(v, V::Array(_)) => (*e).clone(),
+                    (p, V::Unknown) => p,
+                    (p, _) if fun.rest && i + 1 >= fun.params.len() && self.w.lang.extends() && self.fit(&p, &v).is_none() => {
+                        self.one_of(p)
+                    }
                     (p, _) => p,
                 };
                 // What was learned so far says what the function is given.
-                let so_far: Env = Rc::new([(
-                    Own::F(*id),
-                    slots.iter().enumerate().map(|(i, s)| s.clone().unwrap_or(V::Param(Own::F(*id), i as u32))).collect(),
-                )]);
+                let so_far: Env =
+                    Rc::new([(own, slots.iter().enumerate().map(|(i, s)| s.clone().unwrap_or(V::Param(own, i as u32))).collect())]);
                 // One more of the same: it may be another kind of thing than the ones before.
                 let more = fun.rest && i >= fun.params.len();
                 let p = if more { p } else { self.fill(&p, &so_far) };
-                self.bind(&p, &v, Own::F(*id), &mut slots);
+                self.bind(&p, &v, own, &mut slots);
             }
         }
         // `Comparator<Foo> c = comparing(x -> ..)`: the place it goes to says the rest.
@@ -1876,14 +2036,14 @@ impl<'w, 'g> Eval<'w, 'g> {
                 && let Some(mine) = self.as_kind(&ret, *t)
             {
                 for (m, a) in mine.iter().zip(args.iter()) {
-                    self.bind(m, a, Own::F(*id), &mut slots);
+                    self.bind(m, a, own, &mut slots);
                 }
             } else if let V::Param(..) = ret {
-                self.bind(&ret, &want, Own::F(*id), &mut slots);
+                self.bind(&ret, &want, own, &mut slots);
             }
         }
         let mut all: Vec<(Own, Rc<[V]>)> = env.to_vec();
-        all.push((Own::F(*id), slots.into_iter().map(|s| s.unwrap_or(V::Unknown)).collect()));
+        all.push((own, slots.into_iter().map(|s| s.unwrap_or(V::Unknown)).collect()));
         all.into()
     }
 
@@ -1897,6 +2057,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                     return;
                 }
                 let v = match v {
+                    V::Prim(_) if self.w.lang.all_objects() => v.clone(),
                     V::Prim(p) => self.w.lang.boxed(*p).and_then(|b| self.known(b)).map_or(v.clone(), |b| V::Inst(b, Rc::from([]))),
                     _ => v.clone(),
                 };
@@ -1917,6 +2078,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 }
             }
             (V::Array(a), V::Array(b)) => self.bind(a, b, own, slots),
+            (V::Tuple(a, _), V::Tuple(b, _)) => a.iter().zip(b.iter()).for_each(|(a, b)| self.bind(a, b, own, slots)),
             (V::Inst(..) | V::Fn(..), V::Lambda(f, l)) => {
                 let Some((_, ret)) = self.taken(p) else { return };
                 if matches!(ret, V::Prim(_)) {
@@ -1925,6 +2087,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 let gives = &self.fun((*f, *l)).gives;
                 let vs: Vec<V> = gives.iter().map(|g| self.ex(*f, *g)).collect();
                 let r = any(vs);
+                let r = if self.fun((*f, *l)).is_async { self.awaitable(&ret, r) } else { r };
                 self.bind(&ret, &r, own, slots);
             }
             (V::Inst(..) | V::Fn(..), V::Maker(made)) => {
@@ -1976,6 +2139,12 @@ impl<'w, 'g> Eval<'w, 'g> {
         };
         self.fill(&r, &env)
     }
+}
+
+/// `x.Item1`, or by the name it was given.
+fn part_named(vs: &[V], ns: &[Name], n: Name) -> V {
+    let by_place = |i: usize| name(&format!("Item{}", i + 1)) == n;
+    (0..vs.len()).find(|i| ns.get(*i) == Some(&n) || by_place(*i)).map_or(V::Unknown, |i| vs[i].clone())
 }
 
 /// Can it be called with `n` arguments?

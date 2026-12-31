@@ -26,7 +26,6 @@ fn language(ext: &str) -> Option<&'static str> {
     Some(match ext {
         "rs" => "Rust",
         "kt" | "kts" => "Kotlin",
-        "cs" => "C#",
         "rb" => "Ruby",
         "php" => "PHP",
         "swift" => "Swift",
@@ -45,7 +44,7 @@ fn language(ext: &str) -> Option<&'static str> {
     })
 }
 
-pub const EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte", "astro", "py", "go", "java"];
+pub const EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "vue", "svelte", "astro", "py", "go", "java", "cs"];
 /// Bigger files are bundles or generated data, and are reported as skipped.
 const MAX_BYTES: u64 = 2_000_000;
 
@@ -200,6 +199,8 @@ fn is_output(p: &Path) -> bool {
     let has = |names: &[&str]| p.components().any(|c| c.as_os_str().to_str().is_some_and(|c| names.contains(&c)));
     match p.extension().and_then(|x| x.to_str()) {
         Some("go") => has(&["vendor"]),
+        // What the compiler makes of a project goes beside it.
+        Some("cs") => has(&["obj", "bin"]),
         // `setup.py build` copies the package to `build/lib`.
         Some("py" | "pyi") => p.components().zip(p.components().skip(1)).any(|(a, b)| {
             a.as_os_str() == "build" && b.as_os_str().to_str().is_some_and(|b| b.starts_with("lib") || b.starts_with("bdist"))
@@ -463,7 +464,8 @@ pub fn build(root: &Path, files: Vec<Parsed>, mut left: Left, mut times: Times, 
     let mut langs: Vec<crate::nom::Lang> = files[..own].iter().filter_map(|f| Some(f.facts.nom.as_ref()?.lang)).collect();
     langs.sort_unstable_by_key(|l| *l as u32);
     langs.dedup();
-    for (path, facts) in langs.into_iter().flat_map(crate::nom::library) {
+    let units = if langs.contains(&crate::nom::Lang::CSharp) { crate::nom::units::read(root, &files[..own], disk) } else { vec![] };
+    for (path, facts) in units.into_iter().chain(langs.into_iter().flat_map(crate::nom::library)) {
         files.push(File { path, facts, dests: FxHashMap::default(), jsx: None, lost: vec![], nowhere: vec![], auto: None });
     }
     if files.iter().any(|f| f.facts.py) {

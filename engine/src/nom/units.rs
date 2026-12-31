@@ -1,0 +1,323 @@
+//! The units a .NET solution is compiled in: what a `.csproj` and the files it takes in say
+//! of the code beside them. Each becomes a file without code whose [`Nom::unit`] says which
+//! units it sees and what all its files import. Nothing is run: properties and simple
+//! conditions are worked out here, and what cannot be is taken as met.
+
+use super::*;
+use crate::disk::Disk;
+use crate::link::File;
+use std::path::{Path, PathBuf};
+
+/// What an SDK imports for every file when `ImplicitUsings` is on.
+const COMMON: &str = "System System.IO System.Linq System.Collections.Generic System.Threading System.Threading.Tasks System.Net.Http";
+const HOST: &str = "Microsoft.Extensions.Configuration Microsoft.Extensions.DependencyInjection Microsoft.Extensions.Hosting \
+Microsoft.Extensions.Logging";
+const WEB: &str = "System.Net.Http.Json Microsoft.AspNetCore.Builder Microsoft.AspNetCore.Hosting Microsoft.AspNetCore.Http \
+Microsoft.AspNetCore.Routing";
+
+pub fn read(root: &Path, files: &[File], disk: &Disk) -> Vec<(String, Arc<FileFacts>)> {
+    let mut dirs: Vec<&str> = vec![""];
+    for f in files.iter().filter(|f| f.facts.nom.as_ref().is_some_and(|n| n.lang == Lang::CSharp)) {
+        let mut d = &*f.path;
+        while let Some((up, _)) = d.rsplit_once('/') {
+            dirs.push(up);
+            d = up;
+        }
+    }
+    dirs.sort_unstable();
+    dirs.dedup();
+    // The nearest of these files counts for all below.
+    let mut near: FxHashMap<&str, [Option<PathBuf>; 2]> = FxHashMap::default();
+    let mut out = vec![];
+    for dir in dirs {
+        let at = root.join(dir);
+        let mut shared = match dir.rsplit_once('/') {
+            _ if dir.is_empty() => [None, None],
+            Some((up, _)) => near[up].clone(),
+            None => near[""].clone(),
+        };
+        let mut projects = vec![];
+        for n in std::fs::read_dir(&at).into_iter().flatten().flatten().map(|e| e.file_name()) {
+            let Some(n) = n.to_str() else { continue };
+            match &*n.to_ascii_lowercase() {
+                "directory.build.props" => shared[0] = Some(at.join(n)),
+                "directory.build.targets" => shared[1] = Some(at.join(n)),
+                l if l.ends_with(".csproj") => projects.push(n.to_owned()),
+                _ => {}
+            }
+        }
+        projects.sort();
+        for p in projects {
+            let mut all = Said { disk, props: FxHashMap::default(), parts: vec![], unsure: false };
+            let set = |s: &mut Said, k: &str, v: &str| _ = s.props.insert(k.to_ascii_lowercase(), v.to_owned());
+            set(&mut all, "TargetFramework", "net10.0");
+            set(&mut all, "MSBuildProjectName", p.trim_end_matches(".csproj"));
+            set(&mut all, "MSBuildProjectDirectory", &at.to_string_lossy());
+            let own = at.join(&p);
+            for f in [shared[0].as_deref(), Some(&own), shared[1].as_deref()].into_iter().flatten() {
+                all.take_in(f, 0);
+            }
+            let name = all.props.get("assemblyname").filter(|n| !n.contains('$')).cloned();
+            let unit = all.unit(root, dir, name.as_deref().unwrap_or(p.trim_end_matches(".csproj")));
+            out.push((if dir.is_empty() { p } else { format!("{dir}/{p}") }, Arc::new(unit)));
+        }
+        near.insert(dir, shared);
+    }
+    out
+}
+
+/// One tag of a project file: its name, attributes, and whether it closes or stands alone.
+struct Tag<'t> {
+    name: &'t str,
+    rest: &'t str,
+    /// What follows it up to the next tag.
+    after: &'t str,
+    ends: bool,
+    alone: bool,
+}
+
+impl<'t> Tag<'t> {
+    fn get(&self, name: &str) -> Option<&'t str> {
+        let mut at = self.rest;
+        while let Some(i) = at.find(name) {
+            let value = at[i + name.len()..].trim_start().strip_prefix('=').map(str::trim_start);
+            if at[..i].ends_with([' ', '\t', '\r', '\n'])
+                && let Some(v) = value
+                && let Some(q) = v.chars().next().filter(|q| matches!(q, '"' | '\''))
+            {
+                return v[1..].split(q).next();
+            }
+            at = &at[i + name.len()..];
+        }
+        None
+    }
+}
+
+fn tags(text: &str) -> Vec<Tag<'_>> {
+    let mut out = vec![];
+    let mut at = text;
+    while let Some(i) = at.find('<') {
+        at = &at[i + 1..];
+        if let Some(c) = at.strip_prefix("!--") {
+            at = c.split_once("-->").map_or("", |c| c.1);
+            continue;
+        }
+        // A `>` may be part of a condition.
+        let mut quote = None;
+        let end = at.bytes().position(|b| match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+                false
+            }
+            None if matches!(b, b'"' | b'\'') => {
+                quote = Some(b);
+                false
+            }
+            None => b == b'>',
+        });
+        let Some(end) = end else { break };
+        let whole = &at[..end];
+        at = &at[end + 1..];
+        let body = whole.trim_start_matches('/').trim_end_matches('/');
+        let cut = body.find(|c: char| c.is_whitespace()).unwrap_or(body.len());
+        let after = at.split('<').next().unwrap_or("");
+        out.push(Tag { name: &body[..cut], rest: &body[cut..], after, ends: whole.starts_with('/'), alone: whole.ends_with('/') });
+    }
+    out
+}
+
+/// What a project file and all it takes in say.
+struct Said<'d> {
+    disk: &'d Disk,
+    props: FxHashMap<String, String>,
+    /// Their texts, in order, and where they are.
+    parts: Vec<(Arc<str>, PathBuf)>,
+    /// Something could not be found that may add units or imports.
+    unsure: bool,
+}
+
+/// `a/b/../c` as `a/c`.
+fn plain(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::ParentDir => _ = out.pop(),
+            std::path::Component::CurDir => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+impl Said<'_> {
+    /// With the values of the properties in it.
+    fn fill(&self, s: &str) -> String {
+        let mut out = String::new();
+        let mut at = s;
+        while let Some(i) = at.find("$(") {
+            out.push_str(&at[..i]);
+            let rest = &at[i + 2..];
+            match rest.find(|c: char| !c.is_alphanumeric() && c != '_') {
+                Some(e) if rest[e..].starts_with(')') => {
+                    out.push_str(self.props.get(&rest[..e].to_ascii_lowercase()).map_or("", |v| v));
+                    at = &rest[e + 1..];
+                }
+                _ => {
+                    out.push_str("$(");
+                    at = rest;
+                }
+            }
+        }
+        out + at
+    }
+
+    /// `Condition="'$(A)' == 'b' And ..."`
+    fn holds(&self, t: &Tag) -> bool {
+        let Some(c) = t.get("Condition") else { return true };
+        let c = self.fill(c);
+        let one = |c: &str| {
+            let c = c.trim();
+            for (op, same) in [("==", true), ("!=", false)] {
+                if let Some((a, b)) = c.split_once(op) {
+                    let word = |s: &str| s.trim().trim_matches(['\'', '(', ')', ' ']).to_ascii_lowercase();
+                    return a.contains("$(") || b.contains("$(") || (word(a) == word(b)) == same;
+                }
+            }
+            !c.trim_matches(['\'', '(', ')', ' ']).eq_ignore_ascii_case("false")
+        };
+        let or = |c: &str| c.replace(" or ", " Or ").replace(" OR ", " Or ").split(" Or ").any(one);
+        c.replace(" and ", " And ").replace(" AND ", " And ").split(" And ").all(or)
+    }
+
+    /// Goes through the tags that count, one after the other: `f` is told if it is in a group of that name.
+    fn each<'t>(&mut self, text: &'t str, path: &Path, group: &str, mut f: impl FnMut(&mut Self, &Tag<'t>, bool)) {
+        let dir = path.parent().unwrap_or(path).to_string_lossy().into_owned() + "/";
+        self.props.insert("msbuildthisfiledirectory".into(), dir);
+        let all = tags(text);
+        // Where the tag that does not count ends.
+        let mut skip: Option<(&str, u32)> = None;
+        let mut inside = false;
+        for t in &all {
+            if let Some((name, depth)) = &mut skip {
+                if t.name == *name && !t.alone {
+                    *depth = if t.ends { *depth - 1 } else { *depth + 1 };
+                }
+                if *depth == 0 {
+                    skip = None;
+                }
+                continue;
+            }
+            if t.name == group {
+                inside = !t.ends && !t.alone;
+            }
+            if t.ends {
+                continue;
+            }
+            // What a target does is only known when it is run.
+            if t.name == "Target" || !self.holds(t) {
+                if !t.alone {
+                    skip = Some((t.name, 1));
+                }
+                continue;
+            }
+            f(self, t, inside && t.name != group);
+        }
+    }
+
+    /// Notes what the file at `path` says of the properties, with the files it takes in.
+    fn take_in(&mut self, path: &Path, depth: u32) {
+        let Ok(text) = self.disk.text(path) else {
+            self.unsure = true;
+            return;
+        };
+        let text: Arc<str> = text.into();
+        if depth > 8 || self.parts.iter().any(|p| p.1 == path) {
+            return;
+        }
+        self.parts.push((text.clone(), path.to_owned()));
+        self.each(&text, path, "PropertyGroup", |s, t, inside| {
+            if inside {
+                let v = s.fill(t.after.trim());
+                s.props.insert(t.name.to_ascii_lowercase(), v);
+            } else if t.name == "Import"
+                && let Some(p) = t.get("Project")
+            {
+                if p.contains("GetPathOfFileAbove") {
+                    let name = path.file_name().unwrap_or_default();
+                    let up = path.ancestors().skip(2).map(|d| d.join(name)).find(|p| p.is_file());
+                    up.iter().for_each(|p| s.take_in(p, depth + 1));
+                    return;
+                }
+                let to = s.fill(p).replace('\\', "/");
+                if to.contains("$(") || t.get("Sdk").is_some() {
+                    return;
+                }
+                let at = plain(&path.parent().unwrap_or(path).join(&to));
+                s.take_in(&at, depth + 1);
+                let dir = path.parent().unwrap_or(path).to_string_lossy().into_owned() + "/";
+                s.props.insert("msbuildthisfiledirectory".into(), dir);
+            }
+        });
+    }
+
+    fn unit(mut self, root: &Path, dir: &str, name_of: &str) -> FileFacts {
+        let mut r = Reader::new(Lang::CSharp, "");
+        let import = |path: &str, name: Option<Name>, members: bool| Import { path: path.into(), name, members };
+        let mut common: Vec<Import> = vec![];
+        if self.props.get("implicitusings").is_some_and(|v| matches!(&*v.to_ascii_lowercase(), "enable" | "true")) {
+            let sdk = self.parts.iter().filter_map(|p| p.0.split_once("Sdk=\"")?.1.split('"').next()).next().unwrap_or("");
+            let (web, host) = (sdk.contains(".Web"), sdk.contains(".Web") || sdk.contains(".Worker"));
+            let more = [COMMON, if host { HOST } else { "" }, if web { WEB } else { "" }];
+            common.extend(more.iter().flat_map(|m| m.split_whitespace()).map(|p| import(p, None, false)));
+        }
+        let (mut sees, mut packages) = (vec![], vec![]);
+        for (text, path) in std::mem::take(&mut self.parts) {
+            self.each(&text, &path, "ItemGroup", |s, t, inside| {
+                if !inside {
+                    return;
+                }
+                let list = |a: &str| t.get(a).map(|v| s.fill(v)).unwrap_or_default();
+                let all = list("Include");
+                let all = all.split(';').map(str::trim).filter(|i| !i.is_empty());
+                match t.name {
+                    "Using" => {
+                        let gone = list("Remove");
+                        common.retain(|c| !gone.split(';').any(|g| *g.trim() == *c.path));
+                        let members = t.get("Static").is_some_and(|s| s.eq_ignore_ascii_case("true"));
+                        for i in all {
+                            let alias = t.get("Alias").map(name);
+                            if let Some(a) = alias {
+                                let ty = r.ty(T::Path(parts(i).into(), [].into(), 0));
+                                r.n.aliases.push((0, a, ty));
+                            }
+                            common.push(import(i, alias, members));
+                        }
+                    }
+                    "PackageReference" => packages.extend(all.map(Str::from)),
+                    "Reference" => packages.extend(all.map(|p| Str::from(p.split(',').next().unwrap_or(p)))),
+                    "ProjectReference" | "Compile" => {
+                        for p in all {
+                            let p = p.replace('\\', "/");
+                            if p.contains("$(") {
+                                s.unsure |= t.name == "ProjectReference";
+                                continue;
+                            }
+                            // Files of another unit compiled here as well: it is as if that were seen.
+                            let at = plain(&root.join(dir).join(&p));
+                            let to = at.ancestors().skip(1).find(|a| !a.to_string_lossy().contains('*'));
+                            let to = to.and_then(|a| a.strip_prefix(root).ok()).map(|a| a.to_string_lossy().replace('\\', "/"));
+                            sees.extend(to.filter(|a| a != dir).map(Str::from));
+                        }
+                    }
+                    _ => {}
+                }
+            });
+        }
+        r.n.common = common;
+        let sees = if self.unsure { None } else { Some(sees) };
+        r.n.unit = Some(Unit { dir: dir.into(), name: name_of.into(), sees, packages });
+        r.done()
+    }
+}
