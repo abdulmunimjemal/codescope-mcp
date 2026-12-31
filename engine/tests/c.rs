@@ -471,3 +471,43 @@ fn cpp_gone_from_hazy_places() {
     r.edit("test.cc", "int pad(", "int fill(");
     assert!(r.check().contains("test.cc:4"), "beside a test library:\n{}", r.check());
 }
+
+/// Renames that only show once spaces, class macros and templates are followed.
+#[test]
+fn cpp_renames_far_from_their_uses() {
+    let r = Repo::with(&[
+        ("ns.h", "#pragma once\n#define SPACE lib\n#define LIB_BEGIN namespace SPACE {\n#define LIB_END }\n"),
+        (
+            "lib.h",
+            "#pragma once\n#include \"ns.h\"\n#define ERROR_DEF(name) \\\n  explicit name(int code) : code_(code) {} \\\n  int code_;\nLIB_BEGIN\n\
+             void drop(int id);\nclass [[deprecated(\"old\")]] Old {\n public:\n  int one() const { return 1; }\n};\n\
+             class Failure {\n  ERROR_DEF(Failure)\n public:\n  static Failure Lost() { return Failure(1); }\n};\nLIB_END\n\
+             template <class T, class E = void> struct kind { static const int value = 0; };\ntemplate <class E> struct kind<int, E> { static const int value = 1; };\n",
+        ),
+        ("late.h", "#pragma once\n#include \"lib.h\"\ninline int early(int a) { return a; }\n"),
+        ("lib.cc", "#include \"lib.h\"\nLIB_BEGIN\nvoid drop(int id) { (void)id; }\nLIB_END\n"),
+        (
+            "use.cc",
+            "#include \"late.h\"\nstruct Box { void drop() {} };\nint main() {\n  lib::drop(1);\n  Box().drop();\n  lib::Old old;\n\
+             \x20 if (old.one()) throw lib::Failure::Lost();\n  return early(kind<int>::value);\n}\n",
+        ),
+    ]);
+    quiet(&r.check());
+    let p = project::load(&r.0, None);
+    assert_eq!(change::audit(&p), Vec::<String>::new());
+    r.edit("lib.h", "void drop(", "void leave(");
+    r.edit("lib.cc", "void drop(", "void leave(");
+    let t = r.check();
+    assert!(section(&t, "BROKEN").contains("use.cc:4") && !t.contains("use.cc:5"), "a macro names the space another opens:\n{t}");
+    r.undo();
+    r.edit("lib.h", "static Failure Lost()", "static Failure Gone()");
+    assert!(section(&r.check(), "BROKEN").contains("use.cc:7"), "of a class that a macro fills:\n{}", r.check());
+    r.undo();
+    r.edit("lib.h", "class E = void> struct kind", "class E = void> struct sort");
+    let t = r.check();
+    assert!(section(&t, "UNDECLARED").contains("lib.h:19"), "only a version of it is left:\n{t}");
+    r.undo();
+    r.edit("lib.h", "void drop(int id);", "void drop(int id);\ninline int two() { return early(2); }");
+    let t = r.check();
+    assert!(section(&t, "UNDECLARED").contains("lib.h:8"), "of a header that includes this one first:\n{t}");
+}

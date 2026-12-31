@@ -485,6 +485,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     let mut lacks = lacks(&g, &og, &pairs, &now_ix);
     let (mut broken, mut retargeted) = broken(&g, &og, &pairs, &now_ix, &survives, &changed, &bad_calls, &dropped);
     settle(&g, &og, &changed, &mut broken);
+    settle_c(&g, &og, &pairs, &mut broken);
     let far = elsewhere(&g, &og, &root, &pairs, &old_ix);
     let more = far.iter().map(|(o, n, text, change)| Pair { old: Some((*o, text)), new: Some((*n, text)), change });
     let every: Vec<Pair> = pairs.iter().map(|p| Pair { ..*p }).chain(more).collect();
@@ -1089,6 +1090,33 @@ fn settle(g: &Graph, og: &Graph, changed: &[Changed], broken: &mut [Broken]) {
     let words = never_made(g, broken.iter().filter(|b| may(b)).map(|b| og.def(b.was).name.to_string()).collect(), true);
     for b in broken.iter_mut().filter(|b| words.contains(&*og.def(b.was).name)) {
         b.unsure &= !may(b);
+    }
+}
+
+/// The same for C and C++: what a name stood for went away, and nothing took its place. Not
+/// where the edit brings in headers that are not known: it may be of those from now on.
+fn settle_c(g: &Graph, og: &Graph, pairs: &[Pair], broken: &mut [Broken]) {
+    let c = |b: &Broken| g.facts(b.at.0).c.is_some() && og.facts(b.was.file).c.is_some();
+    if !broken.iter().any(|b| b.unsure && c(b)) {
+        return;
+    }
+    let strange = |g: &Graph, f: u32| -> FxHashSet<String> {
+        let of = g.facts(f).c.iter().flat_map(|c| &c.includes);
+        of.map(|i| i.path.to_string()).filter(|p| !crate::c::libc::is_known(p) && !crate::c::libc::is_cpp(p)).collect()
+    };
+    let new = pairs.iter().filter_map(|p| Some((p.old.map(|o| o.0), p.new?.0)));
+    let ours = |p: &str| g.p.own().iter().any(|f| f.path.ends_with(p.trim_start_matches(['.', '/'])));
+    if new.into_iter().any(|(o, n)| strange(g, n).difference(&o.map(|o| strange(og, o)).unwrap_or_default()).any(|p| !ours(p))) {
+        return;
+    }
+    for b in broken.iter_mut().filter(|b| b.unsure && c(b)) {
+        let word = &og.def(b.was).name;
+        // Or nothing by that name is new, and there is less of it.
+        let n = name(word);
+        let count = |g: &Graph, f: u32| g.facts(f).c.iter().flat_map(|c| &c.decls).filter(|d| d.name == n).count();
+        let all = pairs.iter().map(|p| (p.old.map_or(0, |o| count(og, o.0)), p.new.map_or(0, |n| count(g, n.0))));
+        let less = all.clone().all(|(old, new)| new <= old) && all.clone().any(|(old, new)| new < old);
+        b.unsure = !less && crate::c::is_said(g.p.own().iter().filter_map(|f| f.facts.c.as_deref()), word);
     }
 }
 

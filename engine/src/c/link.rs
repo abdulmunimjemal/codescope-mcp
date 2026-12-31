@@ -108,12 +108,13 @@ struct World<'g> {
     spaces: std::sync::OnceLock<FxHashMap<u64, Vec<u32>>>,
     called: std::sync::OnceLock<FxHashMap<Name, Vec<Id>>>,
     said: std::sync::OnceLock<FxHashSet<Name>>,
+    starts: std::sync::OnceLock<FxHashMap<String, u32>>,
     in_macros: std::sync::OnceLock<FxHashMap<Name, FxHashSet<Name>>>,
     macros_in: std::sync::OnceLock<FxHashMap<Name, Vec<Name>>>,
     twins: std::sync::OnceLock<Twins>,
     inlines: FxHashMap<u64, u64>,
     /// A macro opens some namespace: what is in it does not seem to be.
-    hazy: Vec<(u32, &'g [Name])>,
+    hazy: Vec<(u32, Vec<Name>)>,
     /// What each file sees.
     views: Vec<std::sync::OnceLock<Arc<View>>>,
 }
@@ -155,6 +156,7 @@ impl<'g> World<'g> {
             spaces: std::sync::OnceLock::new(),
             called: std::sync::OnceLock::new(),
             said: std::sync::OnceLock::new(),
+            starts: std::sync::OnceLock::new(),
             in_macros: std::sync::OnceLock::new(),
             macros_in: std::sync::OnceLock::new(),
             twins: std::sync::OnceLock::new(),
@@ -163,11 +165,31 @@ impl<'g> World<'g> {
                 .enumerate()
                 .filter_map(|(i, f)| Some((i as u32, c(f)?)))
                 .filter(|(_, c)| c.cpp)
-                .flat_map(|(i, c)| c.macros.iter().filter(|m| !m.opens.is_empty()).map(move |m| (i, &m.opens[..])))
+                .flat_map(|(i, c)| c.macros.iter().filter(|m| !m.opens.is_empty()).map(move |m| (i, m)))
+                .map(|(i, m)| {
+                    // `#define SPACE foo` and `#define BEGIN namespace SPACE {`
+                    let to = |(c, m): (&C, &Macro), n: Name| match c.exs.get(m.value as usize) {
+                        Some(E::Name(to, _)) if m.name == n && m.params.is_none() && !m.odd => Some(*to),
+                        _ => None,
+                    };
+                    let all = || files.iter().filter_map(c).flat_map(|c| c.macros.iter().map(move |m| (c, m)));
+                    let more = m.opens.iter().flat_map(|n| all().filter_map(|x| to(x, *n)).collect::<Vec<_>>());
+                    (i, m.opens.iter().copied().chain(more).collect())
+                })
                 .collect(),
-            inlines: files.iter().filter_map(c).flat_map(|c| c.inlines.iter().copied()).collect(),
+            inlines: FxHashMap::default(),
             views: (0..files.len()).map(|_| std::sync::OnceLock::new()).collect(),
         };
+        // What a macro opens is taken as the outside of everything, whoever opens it.
+        let opened: FxHashSet<Name> = w.hazy.iter().flat_map(|h| &h.1).copied().filter(|n| *n != STD).collect();
+        for (k, path) in files.iter().filter_map(c).flat_map(|c| &c.paths).filter(|p| opened.contains(&p.1[0])) {
+            w.inlines.insert(*k, path.iter().skip_while(|n| opened.contains(n)).fold(0, |k, n| step(k, *n)));
+        }
+        w.inlines.extend(opened.iter().map(|n| (step(0, *n), 0)));
+        for (k, up) in files.iter().filter_map(c).flat_map(|c| c.inlines.iter().copied()) {
+            let up = w.at(up);
+            w.inlines.insert(k, up);
+        }
         for (i, f) in files.iter().enumerate() {
             let Some(c) = c(f) else { continue };
             let i = i as u32;
@@ -187,7 +209,8 @@ impl<'g> World<'g> {
                     w.outs.entry(x.name).or_default().push((i, d));
                     continue;
                 }
-                w.names.entry((space_of(c, x.scope), x.name)).or_default().push((i, d));
+                let k = w.space_of(c, x.scope);
+                w.names.entry((k, x.name)).or_default().push((i, d));
                 let shared = match x.sort {
                     Sort::Fun => x.body && !x.is_static,
                     Sort::Var => !x.is_static && !x.is_extern,
@@ -202,11 +225,21 @@ impl<'g> World<'g> {
             }
             for (s, x) in c.scopes.iter().enumerate().filter(|(_, x)| !x.usings.is_empty()) {
                 if matches!(x.around, Around::File | Around::Space(_)) {
-                    w.usings.entry(space_of(c, s as u32)).or_default().extend(x.usings.iter().map(|t| (i, *t)));
+                    let k = w.space_of(c, s as u32);
+                    w.usings.entry(k).or_default().extend(x.usings.iter().map(|t| (i, *t)));
                 }
             }
         }
         w
+    }
+
+    /// The key a space goes by: one that is inline by that of the one around it.
+    fn at(&self, k: u64) -> u64 {
+        self.inlines.get(&k).copied().unwrap_or(k)
+    }
+
+    fn space_of(&self, c: &C, s: Ix) -> u64 {
+        self.at(space_of(c, s))
     }
 
     fn c(&self, f: u32) -> &'g C {
@@ -646,6 +679,16 @@ impl<'w, 'g> Eval<'w, 'g> {
                 }
                 _ => {}
             }
+            // `struct foo<int> {`, and the template itself is gone.
+            if self.cpp
+                && !found.hits.is_empty()
+                && self.is_only_versions(n, &found.hits)
+                && (matches!(self.claim(n, word, &place, r), Claim::Sure)
+                    || self.near.whole && self.near.miss.is_empty() && !place.soft && !self.elsewhere && !super::libc::is_std(n))
+            {
+                out.undeclared.push((f, i));
+                continue;
+            }
             if any || !found.hits.is_empty() {
                 let alone = matches!(place.r, R::Ex(_) | R::Call(_) | R::Ty(_, 1)) && !place.soft && !self.is_member(place.r);
                 // `friend class Foo;` is a word on `Foo` in itself.
@@ -657,7 +700,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                     && self.wide.is_some()
                     && !found.hits.iter().any(|h| self.near.has(h.0))
                     && !super::libc::may_have(word)
-                    && self.is_missed(&found.hits)
+                    && (self.is_missed(&found.hits) || found.hits.iter().all(|h| self.comes_after(*h)))
                     && !self.is_handed(n, facts.refs[i as usize].from)
                     && !self.is_made_up(n, word)
                 {
@@ -683,6 +726,8 @@ impl<'w, 'g> Eval<'w, 'g> {
                 out.absent.push((f, i));
             } else if found.absent {
                 out.inherited.push((f, i));
+            } else if found.unknown && self.is_through(f, place.r) {
+                // `a::b` of `a::b::c`, where that is a namespace.
             } else if found.unknown {
                 out.possible.push((f, i));
             } else if !matches!(place.r, R::Cond(_)) && !self.is_member(place.r) {
@@ -890,7 +935,13 @@ impl<'w, 'g> Eval<'w, 'g> {
         let Some(n) = me.argc.filter(|_| !self.is_several(&me.args)) else { return };
         let all = self.makers(*r);
         // One is that of another of its kind, which goes without saying. `using Base::Base` brings more.
-        if !x.body || x.open || all.is_empty() || n == 1 || x.fields.iter().any(|d| c.decls[*d as usize].sort == Sort::Alias) {
+        if !x.body
+            || x.open
+            || !x.macros.is_empty()
+            || all.is_empty()
+            || n == 1
+            || x.fields.iter().any(|d| c.decls[*d as usize].sort == Sort::Alias)
+        {
             return;
         }
         let mut why = None;
@@ -1092,6 +1143,17 @@ impl<'w, 'g> Eval<'w, 'g> {
         hits
     }
 
+    /// Does the type of this value wait for what a template is given, or a lambda?
+    fn waits(&self, e: Ix) -> bool {
+        let c = self.w.c(self.f);
+        match &c.exs[e as usize] {
+            E::Local(d) => c.decls[*d as usize].ty == 0 || self.is_dependent(self.f, c.decls[*d as usize].ty),
+            E::New(t, _) | E::Cast(t) => self.is_dependent(self.f, *t),
+            E::Member(x, _) | E::Arrow(x, _) | E::At(x) | E::Deref(x) | E::Addr(x) => self.waits(*x),
+            _ => false,
+        }
+    }
+
     /// Does this type wait for what a template is given?
     fn is_dependent(&self, f: u32, t: Ix) -> bool {
         let c = self.w.c(f);
@@ -1113,7 +1175,8 @@ impl<'w, 'g> Eval<'w, 'g> {
                 Around::Rec(r) if self.w.rec((f, r)).bases.iter().any(|b| self.is_dependent(f, *b)) => {
                     let r = self.w.rec((f, r));
                     let others = || r.bases.iter().filter(|b| !self.is_dependent(f, **b)).copied().collect::<Vec<_>>();
-                    if r.open
+                    if r.open && !r.version
+                        || !r.macros.is_empty()
                         || !r.body
                         || others().into_iter().any(|b| {
                             let v = self.ty(f, b);
@@ -1150,12 +1213,16 @@ impl<'w, 'g> Eval<'w, 'g> {
         false
     }
 
+    fn is_macro(&mut self, m: Name) -> bool {
+        self.look(0, m).iter().any(|h| self.w.decl(*h).mac.is_some())
+    }
+
     /// Is all of this type before us, and all it is based on?
     fn is_known(&mut self, v: &V) -> bool {
         match v {
             V::Rec(r, _) => {
                 let x = self.w.rec(*r);
-                if x.open || !x.body || self.depth > MAX_DEPTH {
+                if self.depth > MAX_DEPTH || x.open || !x.body || !x.macros.iter().all(|m| self.is_macro(*m)) {
                     return false;
                 }
                 self.depth += 1;
@@ -1265,7 +1332,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                         }
                     }
                 },
-                Around::Space(k) => self.look_through(k, n, &mut vec![]),
+                Around::Space(k) => self.look_through(self.w.at(k), n, &mut vec![]),
                 Around::File => self.look_through(0, n, &mut vec![]),
             };
             if hits.iter().any(|h| self.near.has(h.0)) || !hits.is_empty() && self.wide.is_none() {
@@ -1325,12 +1392,12 @@ impl<'w, 'g> Eval<'w, 'g> {
     fn is_way(&self, f: u32, r: R, n: Name) -> bool {
         let R::Ty(t, 1) = r else { return false };
         let T::Path { segs, scope, .. } = &self.w.c(f).tys[t as usize] else { return false };
-        let mut k = Some(space_of(self.w.c(f), *scope));
+        let mut k = Some(self.w.space_of(self.w.c(f), *scope));
         let mut at = Some(*scope);
         while let (Some(i), true) = (at, segs.len() > 1) {
             let x = &self.w.c(f).scopes[i as usize];
             if let Around::Space(s) = x.around {
-                k = Some(s);
+                k = Some(self.w.at(s));
             }
             if k.is_some_and(|k| self.is_space(self.inner(k, n))) || self.is_space(self.inner(0, n)) {
                 return true;
@@ -1340,14 +1407,19 @@ impl<'w, 'g> Eval<'w, 'g> {
         false
     }
 
+    fn is_through(&mut self, f: u32, r: R) -> bool {
+        let R::Ty(t, n) = r else { return false };
+        let T::Path { segs, scope, global, .. } = &self.w.c(f).tys[t as usize] else { return false };
+        (n as usize) < segs.len() && self.space_at(f, &segs[..n as usize], *scope, *global).is_some_and(|k| !self.is_std(k))
+    }
+
     fn is_space(&self, k: u64) -> bool {
-        self.w.spaces().contains_key(&k)
+        k == 0 && !self.w.hazy.is_empty() || self.w.spaces().contains_key(&k)
     }
 
     /// The key of `n` in space `up`. An inline one is the same as that around it.
     fn inner(&self, up: u64, n: Name) -> u64 {
-        let k = step(up, n);
-        self.w.inlines.get(&k).copied().unwrap_or(k)
+        self.w.at(step(up, n))
     }
 
     /// Does this space take in no other that is not known?
@@ -1373,7 +1445,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         k == std
             || self.w.files.iter().filter_map(c).any(|c| {
                 c.scopes.iter().any(|s| {
-                    s.around == Around::Space(k) && {
+                    matches!(s.around, Around::Space(x) if self.w.at(x) == k) && {
                         let mut up = s.up;
                         while let Some(i) = up {
                             if c.scopes[i as usize].around == Around::Space(std) {
@@ -1397,7 +1469,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         let mut outer = vec![];
         while let Some(i) = at {
             if let Around::Space(k) = me.scopes[i as usize].around {
-                outer.push(k);
+                outer.push(self.w.at(k));
             }
             at = me.scopes[i as usize].up;
         }
@@ -1417,7 +1489,12 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
         // One that nothing included here has a part in is not meant, if there is another.
         let sees = |me: &Self, k: u64| {
-            me.w.spaces().get(&k).is_some_and(|all| all.iter().any(|f| me.near.has(*f) || me.wide.as_ref().is_some_and(|w| w.has(*f))))
+            k == 0
+                || me
+                    .w
+                    .spaces()
+                    .get(&k)
+                    .is_some_and(|all| all.iter().any(|f| me.near.has(*f) || me.wide.as_ref().is_some_and(|w| w.has(*f))))
         };
         let any = ups.iter().any(|up| sees(self, self.inner(*up, segs[0])));
         for up in ups {
@@ -1622,7 +1699,14 @@ impl<'w, 'g> Eval<'w, 'g> {
                     let fields: Vec<Ix> =
                         x.fields.iter().copied().filter(|d| self.w.c(r.0).decls[*d as usize].sort == Sort::Field).collect();
                     match fields.get(n) {
-                        Some(d) if steady && !x.open && self.makers(r).is_empty() && x.bases.is_empty() && !x.enumeration => {
+                        Some(d)
+                            if steady
+                                && !x.open
+                                && !(self.cpp && !x.macros.is_empty())
+                                && self.makers(r).is_empty()
+                                && x.bases.is_empty()
+                                && !x.enumeration =>
+                        {
                             self.ty(r.0, self.w.c(r.0).decls[*d as usize].ty)
                         }
                         _ => V::Unknown,
@@ -1816,6 +1900,8 @@ impl<'w, 'g> Eval<'w, 'g> {
                 while let Some(m) = macros.get(at).copied() {
                     let m = &m;
                     at += 1;
+                    // C++: whatever is said in it, or put together there.
+                    unknown |= self.cpp && self.w.in_macros().get(&n).is_some_and(|by| by.contains(m));
                     let by: Vec<Id> = self.look(0, *m).iter().filter(|h| self.w.decl(**h).mac.is_some()).copied().collect();
                     unknown |= by.is_empty();
                     let has = |h: &Id| {
@@ -1829,6 +1915,10 @@ impl<'w, 'g> Eval<'w, 'g> {
                             macros.push(*w);
                         }
                     }
+                }
+                if self.cpp && out.hits.is_empty() && !unknown && !x.macros.is_empty() {
+                    let word = self.w.c(self.f).words.get(&n).cloned();
+                    unknown = word.is_none_or(|w| self.is_made_up(n, &w));
                 }
                 if out.hits.is_empty() {
                     for b in &x.bases {
@@ -2044,7 +2134,9 @@ impl<'w, 'g> Eval<'w, 'g> {
                 V::Rec(r, _) => {
                     let x = self.w.rec(r);
                     match x.fields.get(*n as usize) {
-                        Some(d) if !x.open && x.bases.is_empty() => self.ty(r.0, self.w.c(r.0).decls[*d as usize].ty),
+                        Some(d) if !x.open && x.macros.is_empty() && x.bases.is_empty() => {
+                            self.ty(r.0, self.w.c(r.0).decls[*d as usize].ty)
+                        }
                         _ => V::Unknown,
                     }
                 }
@@ -2213,14 +2305,14 @@ impl<'w, 'g> Eval<'w, 'g> {
             Sort::Fun if !d.body => {
                 let around = &c.scopes[d.scope as usize].around;
                 if d.of.is_none() && !matches!(around, Around::Rec(_)) {
-                    let space = space_of(c, d.scope);
+                    let space = self.w.space_of(c, d.scope);
                     // In this file, or anywhere else.
                     let here = self.look(space, d.name);
                     out.extend(here.iter().filter(|x| self.w.decl(**x).body && self.w.decl(**x).sort == Sort::Fun));
                     if out.is_empty() && !d.is_static {
                         let all = self.w.made.get(&d.name).into_iter().flatten().filter(|x| {
                             let y = self.w.decl(**x);
-                            y.sort == Sort::Fun && space_of(self.w.c(x.0), y.scope) == space
+                            y.sort == Sort::Fun && self.w.space_of(self.w.c(x.0), y.scope) == space
                         });
                         out = self.nearest(all.copied().collect(), h);
                     }
@@ -2249,9 +2341,9 @@ impl<'w, 'g> Eval<'w, 'g> {
                         })
                         .copied()
                         .collect();
-                    let space = space_of(c, d.scope);
-                    if all.iter().any(|x| space_of(self.w.c(x.0), self.w.decl(*x).scope) == space) {
-                        all.retain(|x| space_of(self.w.c(x.0), self.w.decl(*x).scope) == space);
+                    let space = self.w.space_of(c, d.scope);
+                    if all.iter().any(|x| self.w.space_of(self.w.c(x.0), self.w.decl(*x).scope) == space) {
+                        all.retain(|x| self.w.space_of(self.w.c(x.0), self.w.decl(*x).scope) == space);
                     }
                     out = self.nearest(all, h);
                     if out.len() > 1 {
@@ -2405,12 +2497,15 @@ impl<'w, 'g> Eval<'w, 'g> {
                 return Claim::None;
             }
             // `TEST_CASE`, `Catch::Approx`, `testing::Values`.
-            let tests = self.near.tests || self.wide.as_ref().is_some_and(|w| w.tests);
-            if tests && (!word.starts_with(|c: char| c.is_ascii_lowercase()) || TESTS.contains(&n) || word == "info") {
+            let lent = self.wide.as_ref().is_some_and(|w| w.tests) && self.w.files[self.f as usize].path.contains("test");
+            let small = |w: &str| w.len() > 1 && w.starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
+            if (self.near.tests || lent) && (!small(word) || TESTS.contains(&n) || word == "info") {
                 return Claim::Likely;
             }
             // A function is found by what it is given, too, wherever that is from.
-            return match if matches!(at.r, R::Call(_)) && self.w.called().contains_key(&n) { Claim::Likely } else { self.in_reach() } {
+            let later =
+                matches!(at.r, R::Call(x) if self.w.called().contains_key(&n) || me.calls[x as usize].args.iter().any(|a| self.waits(*a)));
+            return match if later { Claim::Likely } else { self.in_reach() } {
                 Claim::Sure if !seen => Claim::Apart,
                 other => other,
             };
@@ -2437,11 +2532,24 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// Are there other words in this file that start as this one does, and are nowhere either? `MHD_YES`
     /// next to `MHD_NO`: both are of a header that is only included under some `#if`.
     fn has_kin(&self, n: Name, word: &str) -> bool {
-        let Some(k) = word.find('_').filter(|k| *k > 1) else { return false };
-        let words = &self.w.c(self.f).words;
+        // `_lock_file` and `_unlock_file`.
+        let own = word.starts_with('_');
+        let Some(k) = word.find('_').filter(|k| own || *k > 1) else { return false };
         // `TPMT_HA` and `TPM2B_NAME`.
-        let start = if word.is_ascii() && word.to_uppercase() == word { &word[..k.min(3)] } else { &word[..=k] };
-        words.iter().any(|(m, w)| *m != n && w.starts_with(start) && self.is_nowhere(*m) && !super::libc::may_have(w))
+        let start = if !own && word.is_ascii() && word.to_uppercase() == word { &word[..k.min(3)] } else { &word[..=k] };
+        // `uv_foo` is ours where most of what starts so is.
+        if !own && start.to_lowercase() == start && self.w.starts(start) > 40 {
+            return false;
+        }
+        let (c, facts) = (self.w.c(self.f), &self.w.files[self.f as usize].facts);
+        let mine = |m: Name| c.decls.iter().any(|d| d.name == m);
+        c.refs.iter().zip(&facts.refs).any(|(p, r)| {
+            let Target::Nom(_, m) = r.target else { return false };
+            let like = |w: &Str| w.starts_with(start) && !super::libc::may_have(w);
+            // Not `is_same` in what could not be read.
+            let bare = !self.is_member(p.r) && !matches!(p.r, R::Local) && !(self.cpp && matches!(p.r, R::Word(..)));
+            m != n && bare && c.words.get(&m).is_some_and(like) && self.is_nowhere(m) && !mine(m)
+        })
     }
 
     /// May a macro have put this name together, or declare it?
@@ -2485,7 +2593,10 @@ impl<'w, 'g> Eval<'w, 'g> {
             |f: &u32, n: Name| self.w.c(*f).words.contains_key(&n) || self.w.c(*f).makers.iter().any(|m| m.1.iter().any(|w| name(w) == n));
         // Or `X_##a##_##b`, by its parts.
         let part = |w: &str| {
-            w.bytes().all(|b| b.is_ascii_digit()) || self.w.names.contains_key(&(0, name(w))) || files.iter().any(|f| said(f, name(w)))
+            w.bytes().all(|b| b.is_ascii_digit())
+                || ["int", "long", "short", "char", "float", "double", "unsigned", "signed", "bool", "void"].contains(&w)
+                || self.w.names.contains_key(&(0, name(w)))
+                || files.iter().any(|f| said(f, name(w)))
         };
         glues.iter().any(|g| {
             let m = middle(g);
@@ -2515,6 +2626,28 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// No file of the project has it, whichever of them is included.
     fn is_nowhere(&self, n: Name) -> bool {
         if self.cpp { !self.w.said().contains(&n) } else { !self.w.names.contains_key(&(0, n)) }
+    }
+
+    /// Are all of these, and all others by that name, a template for some of what it can be given?
+    fn is_only_versions(&self, n: Name, hits: &[Id]) -> bool {
+        let version = |h: &Id| self.w.decl(*h).rec.is_some_and(|r| self.w.rec((h.0, r)).version);
+        let first = |(i, f): (usize, &File)| {
+            c(f).is_some_and(|c| c.decls.iter().any(|d| d.name == n && !d.rec.is_some_and(|r| self.w.rec((i as u32, r)).version)))
+        };
+        hits.iter().all(version) && !self.w.files.iter().enumerate().any(first)
+    }
+
+    /// Does the file of `h` include this one before it says that? Then it is not there yet.
+    fn comes_after(&self, h: Id) -> bool {
+        let line = self.w.decl(h).line;
+        h.0 != self.f
+            && self.near.whole
+            && !self.near.has(h.0)
+            && !self.elsewhere
+            && self.w.c(h.0).includes.iter().filter(|i| i.cond == 0 && i.line < line).any(|i| {
+                let to = self.w.files[h.0 as usize].dests.get(&*format!("{}{}", if i.quoted { '"' } else { '<' }, i.path));
+                matches!(to, Some(Dest::File(t)) if *t == self.f || self.w.seen(*t).is_firm(self.f))
+            })
     }
 
     /// A header counts on what is included before it: does some source that has it lack these?
@@ -2702,6 +2835,8 @@ impl<'w, 'g> Eval<'w, 'g> {
         };
         let hidden = hidden || twin();
         let hidden = hidden || self.cpp && self.is_one_made(found);
+        // In a branch for some builds, where the type may be another one.
+        let hidden = hidden || found.weak && self.w.c(f).refs[i as usize].soft;
         if let Some(n) = c.argc.filter(|_| !hidden && !self.is_several(&c.args)) {
             if self.cpp
                 && n > 0
@@ -2817,15 +2952,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 out.orphans.push(gid);
             }
         }
-        if me.body
-            && self.cpp
-            && me.of.is_some()
-            && !f.vague
-            && !f.generic
-            && !me.cond
-            && !self.near.doubt
-            && !self.has_macro(d.0, &f.params)
-        {
+        if me.body && self.cpp && me.of.is_some() && !f.vague && !me.cond && !self.near.doubt && !self.has_macro(d.0, &f.params) {
             self.outside(d, def, f, out);
         }
         // `int foo(int)` in a header and `int foo(int, int)` in the source.
@@ -2869,11 +2996,11 @@ impl<'w, 'g> Eval<'w, 'g> {
         let Some(all) = self.w.made.get(&me.name) else { return false };
         let fun = |h: Id| self.w.decl(h).fun.map(|f| &self.w.c(h.0).funs[f as usize]);
         let Some(f) = fun(d).filter(|f| self.cpp && !f.vague && !f.generic && !me.cond) else { return true };
-        let space = space_of(self.w.c(d.0), me.scope);
+        let space = self.w.space_of(self.w.c(d.0), me.scope);
         // In C++ one that takes something else is another function.
         self.has_macro(d.0, &f.params)
             || all.iter().any(|h| {
-                let same = space_of(self.w.c(h.0), self.w.decl(*h).scope) == space;
+                let same = self.w.space_of(self.w.c(h.0), self.w.decl(*h).scope) == space;
                 !same || fun(*h).is_none_or(|g| g.vague || g.generic || g.params.len() == f.params.len() || self.has_macro(h.0, &g.params))
             })
     }
@@ -2883,14 +3010,14 @@ impl<'w, 'g> Eval<'w, 'g> {
         let me = self.w.decl(d);
         let V::Rec(r, _) = self.ty(d.0, me.of.unwrap_or(0)) else { return };
         let (x, c) = (self.w.rec(r), self.w.c(r.0));
-        if !x.body || x.open {
+        if !x.body || x.open || !x.macros.is_empty() {
             return;
         }
         let mut other = None;
         for i in &x.fields {
             let y = &c.decls[*i as usize];
             let Some(g) = y.fun.filter(|_| y.name == me.name).map(|g| &c.funs[g as usize]) else { continue };
-            if g.vague || g.generic || y.cond || g.params.len() == f.params.len() || self.has_macro(r.0, &g.params) {
+            if g.vague || g.rest || f.rest || y.cond || g.params.len() == f.params.len() || self.has_macro(r.0, &g.params) {
                 return;
             }
             other = Some(g);
@@ -2911,7 +3038,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         let c = self.w.c(d.0);
         let Around::Rec(r) = c.scopes[self.w.decl(d).scope as usize].around else { return };
         let x = &c.recs[r as usize];
-        let (mut hits, mut known) = (vec![], !x.open);
+        let (mut hits, mut known) = (vec![], !x.open && x.macros.is_empty());
         for b in &x.bases {
             let v = self.ty(d.0, *b);
             known &= self.is_known(&v);
@@ -2950,7 +3077,7 @@ impl<'w, 'g> Eval<'w, 'g> {
 
 impl Rec {
     fn params_known(&self) -> bool {
-        self.body && !self.open
+        self.body && !self.open && self.macros.is_empty()
     }
 }
 
@@ -2966,6 +3093,26 @@ impl World<'_> {
             }
             out
         })
+    }
+
+    /// How many names of the project start like this: `uv_`, or the first three letters of a loud one.
+    fn starts(&self, with: &str) -> u32 {
+        let all = self.starts.get_or_init(|| {
+            let mut out: FxHashMap<String, u32> = FxHashMap::default();
+            let mut seen: FxHashSet<Name> = FxHashSet::default();
+            for c in self.files.iter().filter_map(c) {
+                for n in c.top.iter().map(|d| c.decls[*d as usize].name).filter(|n| seen.insert(*n)) {
+                    let Some(w) = c.words.get(&n) else { continue };
+                    let Some(k) = w.find('_').filter(|k| *k > 1 && w.is_ascii()) else { continue };
+                    *out.entry(w[..=k].into()).or_default() += 1;
+                    if k > 3 || w[..k.min(3)].len() < k + 1 {
+                        *out.entry(w[..k.min(3)].into()).or_default() += 1;
+                    }
+                }
+            }
+            out
+        });
+        all.get(with).copied().unwrap_or(0)
     }
 
     /// The names of all that is not in a function.
@@ -2992,7 +3139,7 @@ impl World<'_> {
 
     /// The namespace a class is in, and the name of the class around it.
     fn place(&self, r: Id) -> (u64, Option<Name>) {
-        (space_of(self.c(r.0), self.rec(r).scope), self.outer(r).map(|o| self.rec(o).name))
+        (self.space_of(self.c(r.0), self.rec(r).scope), self.outer(r).map(|o| self.rec(o).name))
     }
 
     /// The first two classes of each name and place.
@@ -3051,7 +3198,7 @@ impl World<'_> {
             for (i, c) in self.files.iter().enumerate().filter_map(|(i, f)| Some((i as u32, c(f)?))) {
                 for s in &c.scopes {
                     if let Around::Space(k) = s.around {
-                        let all = out.entry(k).or_default();
+                        let all = out.entry(self.at(k)).or_default();
                         if all.last() != Some(&i) {
                             all.push(i);
                         }

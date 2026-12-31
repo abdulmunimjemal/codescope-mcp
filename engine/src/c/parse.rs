@@ -114,6 +114,11 @@ fn is_cpp(path: &str, text: &str) -> bool {
                 (true, x) => body == 0 && matches!(x, k::CLASS | k::STRUCT | k::TEMPLATE | k::OPERATOR | OPEN),
                 _ => false,
             });
+            // `#define FOO_BEGIN namespace foo {`, in a header with nothing else.
+            let opens = |b: &[Tok]| b.first().is_some_and(|t| t.k == k::NAMESPACE) && b.get(1).is_some_and(|t| t.k == k::ID);
+            if l.toks.is_empty() && l.defines.iter().any(|d| opens(&d.body)) {
+                return true;
+            }
             (0..l.toks.len()).any(|i| {
                 (more || !only(i))
                     && match kind(i) {
@@ -710,10 +715,7 @@ impl<'s> Px<'s> {
             {
                 let n = name(self.say(self.i));
                 if let At::Rec(r) = at {
-                    match self.cpp {
-                        true => self.c.recs[r as usize].open = true,
-                        false => self.c.recs[r as usize].macros.push(n),
-                    }
+                    self.c.recs[r as usize].macros.push(n);
                 }
                 self.word_ref();
             }
@@ -879,7 +881,7 @@ impl<'s> Px<'s> {
         let words: Vec<Str> = (self.i + 2..end).filter(|i| self.t[*i].k == k::ID).map(|i| self.say(i).into()).collect();
         if let At::Rec(r) = at {
             // `DEPRECATED("use the other one")` makes nothing of its own but what is in the macro.
-            match words.is_empty() {
+            match words.is_empty() || self.cpp {
                 true => self.c.recs[r as usize].macros.push(name(word)),
                 false => self.c.recs[r as usize].open = true,
             }
@@ -1004,7 +1006,13 @@ impl<'s> Px<'s> {
             }
             // What stands before the name is an attribute.
             if self.k(0) == k::ID && !(matches!(self.k(1), k::ID) && self.loud(self.i)) && !(inline && self.k(1) != k::SCOPE) {
-                let key = step(self.key(), name(self.say(self.i)));
+                let (up, n) = (self.key(), name(self.say(self.i)));
+                let key = step(up, n);
+                if !self.c.paths.iter().any(|p| p.0 == key) {
+                    let mut path = self.c.paths.iter().find(|p| p.0 == up).map_or(vec![], |p| p.1.clone());
+                    path.push(n);
+                    self.c.paths.push((key, path));
+                }
                 self.scope = self.scope_in(Around::Space(key));
             } else if self.k(0) == k::ID && inline {
                 // Its names are those of the one around it as well.
@@ -1179,7 +1187,9 @@ impl<'s> Px<'s> {
             let next = self.comma_at(self.i, end);
             // `template <int> class T`
             let after = if self.at(start) == k::TEMPLATE { self.angle(start + 1).unwrap_or(start) } else { start };
-            let mut names = (after..next).filter(|i| self.t[*i].k == k::ID && matches!(self.at(i + 1), COMMA | GT | IS));
+            // `enable_if_t<is<T>::value, int> = 0` has no name.
+            let is = self.is_at(after, next);
+            let own = (is > after + 1 && self.at(is - 1) == k::ID && self.at(is - 2) != k::SCOPE).then(|| is - 1);
             // `int (*F)(int)`
             let pointer = (after..next)
                 .find(|i| {
@@ -1189,20 +1199,44 @@ impl<'s> Px<'s> {
                 .and_then(|i| (i..next).find(|j| self.at(*j) == STAR))
                 .map(|i| i + 1)
                 .filter(|i| self.at(*i) == k::ID);
-            let named = pointer.or_else(|| names.next());
-            if let Some(i) = named {
+            if let Some(i) = pointer.or(own) {
                 self.soup(start, i);
                 let mut d = self.blank(name(self.say(i)), Sort::TParam, self.t[i].line);
                 // `int N` is a value, and what `T` is nobody knows.
                 d.ty = 0;
                 self.put(d, At::Block);
-                self.soup(i + 1, next);
+                self.given(start, i + 1, next);
             } else {
-                self.soup(start, next);
+                self.soup(start, is);
+                self.given(start, is, next);
             }
             self.i = next + 1;
         }
         self.i = end + 1;
+    }
+
+    /// `= detail::foo` for the parameter of a template that starts at `start`.
+    fn given(&mut self, start: usize, is: usize, end: usize) {
+        if self.at(is) != IS || self.path_end(is + 1) != end || !matches!(self.at(is + 1), k::ID | k::SCOPE) {
+            return self.soup(is, end);
+        }
+        self.i = is + 1;
+        match self.at(start) {
+            k::CLASS | k::TYPENAME => _ = self.type_path(false),
+            _ => _ = self.postfix(),
+        }
+    }
+
+    /// Where the `=` after `i` is at this level, or `end`.
+    fn is_at(&self, mut i: usize, end: usize) -> usize {
+        while i < end && self.at(i) != IS {
+            i = match self.at(i) {
+                OPEN | SQUARE | CURL => self.end_of(i),
+                LT => self.angle(i).filter(|e| *e < end).unwrap_or(i),
+                _ => i,
+            } + 1;
+        }
+        i.min(end)
     }
 
     /// Where the comma after `i` is at this level, or `end`.
@@ -1788,6 +1822,13 @@ impl<'s> Px<'s> {
         // `class EXPORT Foo`
         // In a function, `struct addrinfo hints {}` is a variable.
         let inside = self.blocks.len() > self.generic as usize;
+        // `class EXPORT [[deprecated]] Foo`
+        if self.k(0) == k::ID && self.k(1) == SQUARE && self.k(2) == SQUARE && self.cpp {
+            self.word_ref();
+            while self.k(0) == SQUARE && self.k(1) == SQUARE {
+                self.attributes();
+            }
+        }
         while self.k(0) == k::ID
             && matches!(self.k(1), k::ID | k::ATTR)
             && (self.cpp && !inside || self.loud(self.i) || !self.cpp && self.k(1) == k::ID && self.k(2) == CURL)
@@ -1847,6 +1888,7 @@ impl<'s> Px<'s> {
             let ty = self.type_path(true);
             // Named here for the first time, maybe.
             let mut d = self.blank(name(self.say(i)), Sort::Tag, self.t[i].line);
+            d.cond = self.t[i].cond != 0;
             // `struct foo FOO_CONTENTS;`, where a macro has all that is between the braces.
             if !special && self.blocks.is_empty() && self.k(0) == k::ID && self.macs.contains(&name(self.say(self.i))) {
                 let rec = self.rec(d.name);
@@ -1858,7 +1900,9 @@ impl<'s> Px<'s> {
             }
             if !special && self.k(0) != CURL {
                 let rec = self.rec(d.name);
-                (d.rec, d.cond) = (Some(rec), self.soft);
+                (d.rec, d.cond) = (Some(rec), self.soft || d.cond);
+                // Only named, and for some builds: of a header of theirs.
+                self.c.recs[rec as usize].open = d.cond;
                 self.c.decls.push(d);
                 self.c.top.push(self.c.decls.len() as u32 - 1);
             }

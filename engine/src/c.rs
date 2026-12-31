@@ -323,6 +323,8 @@ pub struct C {
     pub top: Vec<Ix>,
     /// `inline namespace b` in `a`: the keys of `a::b` and `a`.
     pub inlines: Vec<(u64, u64)>,
+    /// The spaces opened here, by key: what they are called, from the outside in.
+    pub paths: Vec<(u64, Vec<Name>)>,
     /// The names of all spaces opened here.
     pub spaces: Vec<Name>,
     /// Calls that stand where a declaration would: the macro, and the words it is given.
@@ -348,6 +350,19 @@ pub struct C {
 
 pub fn read(path: &str, text: &str) -> FileFacts {
     parse::read(path, text)
+}
+
+/// Does any of these files declare this name, or may a macro of theirs make it?
+pub fn is_said<'c>(all: impl Iterator<Item = &'c C>, word: &str) -> bool {
+    let n = crate::facts::name(word);
+    let fits = |(a, b): &(Str, Str)| word.len() > a.len() + b.len() && word.starts_with(&**a) && word.ends_with(&**b);
+    all.into_iter().any(|c| {
+        c.decls.iter().any(|d| d.name == n)
+            || c.spaces.contains(&n)
+            || c.macros.iter().any(|m| m.makes.contains(&n) || m.opens.contains(&n) || m.glues.iter().any(fits))
+            || c.makers.iter().any(|m| m.1.iter().any(|w| **w == *word))
+            || c.build.as_ref().is_some_and(|b| b.contains(&n))
+    })
 }
 
 /// The key of a namespace inside another.
