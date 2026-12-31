@@ -467,11 +467,16 @@ impl<'w, 'g> Eval<'w, 'g> {
         if n.named.contains_key(&e) {
             return self.misnamed(f, r, e, found, out);
         }
+        let types = if let (true, E::Call(_, _, given)) = (self.w.lang.extends(), &n.exs[e as usize]) { given.len() } else { 0 };
         let mut takes: Vec<(u32, Option<u32>)> = vec![];
         let mut alike: Vec<Way> = vec![];
         for h in &found.hits {
             let What::Fun(i) = h.what else { continue };
             let fun = self.fun((h.file, i));
+            // Of those that take as many types as are said.
+            if types > 0 && fun.tparams.len() != types {
+                continue;
+            }
             if h.file >= self.w.own as u32 {
                 return;
             }
@@ -637,7 +642,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             let (p, q) = (self.param(a, i), self.param(b, i));
             let (x, y) = (self.fill(&p, ae), self.fill(&q, be));
             // `Object` stands for a `T` that could be anything.
-            self.alike(&x, &y) || self.w.lang.boxed(P::Bool).is_some() && self.bound(&p) == self.bound(&q)
+            self.alike(&x, &y) || !self.w.lang.extends() && self.w.lang.boxed(P::Bool).is_some() && self.bound(&p) == self.bound(&q)
         })
     }
 
@@ -1132,7 +1137,8 @@ impl<'w, 'g> Eval<'w, 'g> {
             let below = hits.len();
             let face = *s != t && self.typ(*s).sort == Sort::Interface;
             // What a class has for an interface it has itself, or shows only as that.
-            if face && self.w.lang.extends() && (t.0 as usize) < self.w.own && self.typ(t).sort != Sort::Interface {
+            let class = self.typ(t).sort != Sort::Interface;
+            if face && self.w.lang.extends() && class && ((t.0 as usize) < self.w.own || !hits.is_empty()) {
                 continue;
             }
             let alone = face && !self.w.lang.passes_on_static();

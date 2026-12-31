@@ -1909,7 +1909,11 @@ impl<'w, 'g> Eval<'w, 'g> {
                         let meant = m
                             .of
                             .is_none_or(|o| matches!(self.ty(s.0, o), V::Inst(i, _) if i == *up) || matches!(self.ty(s.0, o), V::Out(_)));
-                        done |= meant && self.stands_for((s.0, m.what), &senv, (up.0, b.what), env);
+                        let mut stands = meant && self.stands_for((s.0, m.what), &senv, (up.0, b.what), env);
+                        if face && let (true, What::Fun(i), What::Fun(j)) = (stands, m.what, b.what) {
+                            stands = self.gives_same((s.0, i), &senv, (up.0, j), env);
+                        }
+                        done |= stands;
                     }
                 }
                 if !done {
@@ -1920,6 +1924,17 @@ impl<'w, 'g> Eval<'w, 'g> {
                     }
                 }
             }
+        }
+    }
+
+    /// May both give the same type? What an interface asks for has to be given to the letter.
+    fn gives_same(&mut self, a: Id, ae: &Env, b: Id, be: &Env) -> bool {
+        let (Some(x), Some(y)) = (self.fun(a).ret, self.fun(b).ret) else { return true };
+        let (x, y) = (self.ty(a.0, x), self.ty(b.0, y));
+        match (self.fill(&x, ae), self.fill(&y, be)) {
+            (V::Inst(x, _), V::Inst(y, _)) => x == y,
+            (V::Prim(x), V::Prim(y)) => x == y,
+            _ => true,
         }
     }
 
