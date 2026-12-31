@@ -1,7 +1,8 @@
 //! Code a project uses but did not write, read from where it is installed: Go's
 //! standard library and the modules in the download cache, the type declarations of
 //! npm packages, and the Python packages in the project's virtual environment. What
-//! Python's own library offers comes along in `typeshed.txt`. Only what types can lead
+//! Python's own library offers comes along in `typeshed.txt`, and a little of Django, which
+//! has no types and is often not installed, in `django.txt`. Only what types can lead
 //! to is read. What is not installed stays unknown.
 
 use crate::disk::{canonical, slashed};
@@ -638,8 +639,18 @@ static LIBS: LazyLock<Vec<(&str, &str)>> =
 pub const TYPESHED: &str = "typeshed/";
 
 /// Path below `stdlib` -> text.
-static STUBS: LazyLock<FxHashMap<&str, &str>> =
-    LazyLock::new(|| include_str!("typeshed.txt").split('\x01').skip(1).filter_map(|f| f.split_once('\n')).collect());
+static STUBS: LazyLock<FxHashMap<&str, &str>> = LazyLock::new(|| {
+    [include_str!("typeshed.txt"), include_str!("django.txt")]
+        .iter()
+        .flat_map(|t| t.split('\x01').skip(1))
+        .filter_map(|f| f.split_once('\n'))
+        .collect()
+});
+
+/// Is this a module of `django.txt`, which names a few of many things?
+pub fn is_sketch(path: &str) -> bool {
+    path.strip_prefix(TYPESHED).is_some_and(|p| p.starts_with("django/"))
+}
 
 /// `os.path` for `typeshed/os/path.pyi`.
 pub fn std_name(path: &str) -> Option<String> {

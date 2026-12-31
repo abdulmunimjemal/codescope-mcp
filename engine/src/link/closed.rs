@@ -17,7 +17,14 @@ impl<'g, 'a> Eval<'g, 'a> {
             let me = Gid { file: f, def: i as u32 };
             let need = self.still_abstract(me);
             if !self.limited && !self.tainted {
-                out.lacking.extend(need.into_iter().map(|member| Lack { file: f, line: d.line, member, by: Some(me), differs: false }));
+                out.lacking.extend(need.into_iter().map(|member| Lack {
+                    file: f,
+                    line: d.line,
+                    member,
+                    by: Some(me),
+                    differs: false,
+                    made: None,
+                }));
             }
         }
     }

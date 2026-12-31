@@ -2400,11 +2400,26 @@ fn go_says_each_call_once() {
 fn keys_handed_to_a_library() {
     let r = Repo::with(&[
         ("package.json", "{\"dependencies\":{\"@trpc/server\":\"11\",\"@trpc/react-query\":\"11\"}}"),
-        ("server/trpc.ts", "import { initTRPC } from '@trpc/server'\nconst t = initTRPC.create()\nexport const router = t.router\nexport const open = t.procedure\n"),
-        ("server/user.ts", "import { router, open } from './trpc'\nexport const userRouter = router({\n  byId: open.query(() => ({ id: 1 })),\n  list: open.query(() => []),\n})\n"),
-        ("server/app.ts", "import { router } from './trpc'\nimport { userRouter } from './user'\nexport const appRouter = router({ user: userRouter })\nexport type AppRouter = typeof appRouter\n"),
-        ("api.ts", "import { createTRPCReact } from '@trpc/react-query'\nimport type { AppRouter } from './server/app'\nexport const trpc = createTRPCReact<AppRouter>()\n"),
-        ("page.ts", "import { trpc } from './api'\nexport const q = trpc.user.byId.useQuery()\nexport const l = trpc.user.list.useQuery()\n"),
+        (
+            "server/trpc.ts",
+            "import { initTRPC } from '@trpc/server'\nconst t = initTRPC.create()\nexport const router = t.router\nexport const open = t.procedure\n",
+        ),
+        (
+            "server/user.ts",
+            "import { router, open } from './trpc'\nexport const userRouter = router({\n  byId: open.query(() => ({ id: 1 })),\n  list: open.query(() => []),\n})\n",
+        ),
+        (
+            "server/app.ts",
+            "import { router } from './trpc'\nimport { userRouter } from './user'\nexport const appRouter = router({ user: userRouter })\nexport type AppRouter = typeof appRouter\n",
+        ),
+        (
+            "api.ts",
+            "import { createTRPCReact } from '@trpc/react-query'\nimport type { AppRouter } from './server/app'\nexport const trpc = createTRPCReact<AppRouter>()\n",
+        ),
+        (
+            "page.ts",
+            "import { trpc } from './api'\nexport const q = trpc.user.byId.useQuery()\nexport const l = trpc.user.list.useQuery()\n",
+        ),
     ]);
     r.edit("server/user.ts", "byId:", "find:");
     let t = r.check();
@@ -2418,4 +2433,194 @@ fn keys_handed_to_a_library() {
     r.undo();
     r.edit("server/user.ts", "  list:", "  all: open.query(() => []),\n  list:");
     assert!(!r.check().contains("NEEDS A LOOK"));
+}
+
+const SHOP: &[(&str, &str)] = &[
+    ("manage.py", "import django\n"),
+    ("shop/__init__.py", ""),
+    (
+        "shop/models.py",
+        "from django.db import models\n\nclass Check(models.Model):\n    n_pings = models.IntegerField(default=0)\n    desc = models.TextField()\n\n    def get_status(self):\n        return self.desc\n\n    @property\n    def icon_path(self):\n        return 1\n\n    def ping(self):\n        self.n_pings = 1\n",
+    ),
+    (
+        "shop/views.py",
+        "from django.shortcuts import get_object_or_404\nfrom shop.models import Check\n\ndef a():\n    for c in Check.objects.filter(desc='x'):\n        print(c.get_status())\n\ndef b(code):\n    return get_object_or_404(Check, code=code).get_status()\n\ndef c():\n    return Check.objects.first().n_pings + Check.objects.filter(n_pings__gt=1).count()\n\ndef d(check):\n    check.n_pings = 2\n    return Check(desc='y')\n",
+    ),
+    ("shop/templates/a.html", "<p>icon_path</p>\n{% if ch.icon_path %}\n{{ ch.icon_path|safe }}\n{% endif %}\n{% url 'x.icon_path' %}\n"),
+    (
+        "shop/tests/test_views.py",
+        "from django.test import TestCase\nfrom shop.views import a\n\nclass ViewTest(TestCase):\n    def test_a(self):\n        a()\n    def test_b(self):\n        pass\n",
+    ),
+];
+
+#[test]
+fn django_objects_of_a_query() {
+    let r = Repo::with(SHOP);
+    r.edit("shop/models.py", "def get_status", "def status_now");
+    let t = r.check();
+    let b = section(&t, "BROKEN");
+    assert!(b.contains("BROKEN: 2 places") && b.contains("shop/views.py:6:") && b.contains("shop/views.py:9:"), "{t}");
+    assert!(t.contains("  python manage.py test shop.tests.test_views.ViewTest.test_a\n"), "{t}");
+    r.undo();
+    // Fields a query or the class is asked for by name.
+    r.edit("shop/models.py", "    desc = models", "    text = models");
+    let b = section(&r.check(), "BROKEN");
+    assert!(b.contains("BROKEN: 3 places") && b.contains("views.py:5:") && b.contains("views.py:16:") && b.contains("models.py:8:"), "{b}");
+    r.undo();
+    r.write("requirements-dev.txt", "pytest-django\n");
+    r.commit();
+    r.edit("shop/models.py", "def get_status", "def status_now");
+    assert!(r.check().contains("  python -m pytest shop/tests/test_views.py::ViewTest::test_a\n"), "{}", r.check());
+}
+
+#[test]
+fn django_field_that_a_method_still_sets() {
+    let r = Repo::with(SHOP);
+    r.edit("shop/models.py", "    n_pings = models", "    pings = models");
+    let t = r.check();
+    let b = section(&t, "BROKEN");
+    assert!(b.contains("BROKEN: 1 place") && b.contains("shop/views.py:12:"), "{t}");
+    r.undo();
+    // Set for every object at once: nothing is lost.
+    let r = Repo::with(&[
+        (
+            "a.py",
+            "class A:\n    size = 0\n    big = 0\n    def __init__(self):\n        self.size = 1\n    def grow(self):\n        self.big = 2\n",
+        ),
+        ("b.py", "from a import A\nprint(A().size, A().big)\n"),
+    ]);
+    r.edit("a.py", "    size = 0\n", "");
+    let t = r.check();
+    quiet(&t);
+    assert!(!t.contains("CANNOT TELL") && !t.contains("NEEDS A LOOK"), "{t}");
+    r.undo();
+    r.edit("a.py", "    big = 0\n", "");
+    let t = r.check();
+    quiet(&t);
+    assert!(section(&t, "NEEDS A LOOK").contains("b.py:2:"), "{t}");
+}
+
+#[test]
+fn templates_that_say_a_lost_name() {
+    let r = Repo::with(SHOP);
+    r.edit("shop/models.py", "def icon_path", "def icon_file");
+    let t = section(&r.check(), "CANNOT TELL");
+    assert!(t.contains("may be Check.icon_path: 2 lines") && t.contains("a.html:2:") && t.contains("a.html:3:"), "{t}");
+}
+
+#[test]
+fn python_calls_through_a_base_that_lost_the_member() {
+    let r = Repo::with(&[(
+        "p.py",
+        "class Fmt:\n    def body(self): return 1\n    def head(self): return self.body()\n\nclass Json(Fmt):\n    def body(self): return 2\n\ndef run(p: Fmt):\n    return p.body()\n\nmade = Fmt()\nmade.body()\n",
+    )]);
+    r.edit("p.py", "class Fmt:\n    def body", "class Fmt:\n    def text");
+    let t = r.check();
+    let b = section(&t, "BROKEN");
+    assert!(b.contains("BROKEN: 1 place") && b.contains("p.py:12:"), "{t}");
+    let c = section(&t, "NEEDS A LOOK");
+    assert!(c.contains("p.py:3:") && c.contains("p.py:9:") && c.contains("some of those made from it"), "{t}");
+}
+
+#[test]
+fn python_class_that_lacks_what_its_base_asks_for() {
+    let r = Repo::with(&[
+        (
+            "shapes.py",
+            "from abc import ABC, abstractmethod\n\n\nclass Shape(ABC):\n    @abstractmethod\n    def area(self):\n        ...\n\n    def double(self):\n        return self.area() * 2\n\n\nclass Plain(ABC):\n    def run(self):\n        ...\n",
+        ),
+        (
+            "kinds.py",
+            "from outside import Mixin\nfrom shapes import Plain, Shape\n\n\nclass Circle(Shape):\n    def area(self):\n        return 3\n\n\nclass Square(Shape):\n    def area(self):\n        return 4\n\n\nclass Round(Shape):\n    pass\n\n\nclass Oval(Round):\n    def area(self):\n        return 5\n\n    def name(self):\n        return 'oval'\n\n\nclass Mixed(Mixin, Shape):\n    def area(self):\n        return 6\n\n\nclass Base(Plain):\n    pass\n\n\nclass Job(Plain):\n    pass\n",
+        ),
+        ("main.py", "from kinds import Circle, Job, Mixed, Oval\n\nprint(Circle().double(), Oval().double(), Mixed(), Job())\n"),
+    ]);
+    assert!(!r.check().contains("MISSING A MEMBER"));
+
+    // Python looks once: what is given to the class later does not help.
+    r.edit("kinds.py", "class Circle(Shape):\n    def area", "class Circle(Shape):\n    def size");
+    r.edit("main.py", "print(", "Circle.area = None\nprint(");
+    let b = r.check();
+    assert!(section(&b, "MISSING A MEMBER").contains("Circle has none"), "{b}");
+    r.edit("kinds.py", "def size", "def area");
+
+    r.edit("shapes.py", "    def double", "    @abstractmethod\n    def name(self):\n        ...\n\n    def double");
+    r.edit("shapes.py", "    def run", "    @abstractmethod\n    def stop(self):\n        ...\n\n    def run");
+    let a = r.check();
+    let m = section(&a, "MISSING A MEMBER");
+    // One is made, the other had all that was asked for and has no classes of its own.
+    assert!(m.contains("kinds.py:5") && m.contains("Circle has none, and is made at main.py:4"), "{a}");
+    assert!(m.contains("kinds.py:10") && m.contains("Square has none"), "{a}");
+    assert!(m.contains("Job has none, and is made at main.py:4"), "{a}");
+    r.undo();
+    // It is made to be finished elsewhere now.
+    r.edit("kinds.py", "        return 4\n", "        return 4\n\n    @abstractmethod\n    def side(self):\n        ...\n");
+    r.edit("kinds.py", "from outside", "from abc import abstractmethod\nfrom outside");
+    assert!(!r.check().contains("MISSING A MEMBER"), "{}", r.check());
+    // Others finish it, have it, get it from who knows where, or never asked to be used.
+    for other in ["Round", "Oval", "Mixed", "Base"] {
+        assert!(!m.contains(other), "{other}: {a}");
+    }
+}
+
+#[test]
+fn python_objects_that_come_from_outside() {
+    let r = Repo::with(&[
+        ("shop.py", "class Item:\n    def variant_axes(self): ...\n    def get(self): ...\n\nclass Box:\n    def get(self): ...\n"),
+        (
+            "use.py",
+            "import outside\nfrom outside import Thing\n\noutside.make('Item').variant_axes()\noutside.make('Item').get()\nThing.variant_axes()\noutside.variant_axes()\n",
+        ),
+    ]);
+    r.edit("shop.py", "    def variant_axes(self): ...\n    def get(self): ...\n", "    size = 1\n");
+    let a = r.check();
+    // Only this project had such a name. `get` is what anything may have.
+    assert!(section(&a, "NEEDS A LOOK").contains("1 use of `.variant_axes`, which was Item.variant_axes, and nothing here has that name now: use.py:4"), "{a}");
+    assert!(!a.contains("use.py:5") && !a.contains("BROKEN"), "{a}");
+}
+
+#[test]
+fn django_writes_some_methods_by_itself() {
+    let r = Repo::with(&[
+        (
+            "shop/models.py",
+            "from django.db import models\n\n\nclass Order(models.Model):\n    kind = models.CharField(max_length=9, choices=[('a', 'A')])\n\n    def get_kind_display(self):\n        return 'x'\n\n    def total(self):\n        return 1\n\n\ndef show(pk):\n    order = Order.objects.get(pk=pk)\n    order.get_kind_display()\n    order.total()\n",
+        ),
+        ("shop/__init__.py", ""),
+    ]);
+    r.edit("shop/models.py", "    def get_kind_display(self):\n        return 'x'\n\n    def total(self):\n        return 1\n\n", "");
+    let a = r.check();
+    let b = section(&a, "BROKEN");
+    assert!(b.contains("BROKEN: 1 place") && b.contains("order.total()"), "{a}");
+}
+
+#[test]
+fn python_mixin_beside_a_class_from_outside() {
+    let r = Repo::with(&[("checks.py", "from outside import Case\n\n\nclass Own:\n    pass\n")]);
+    let mixin = "from outside import Case\n\n\nclass Own:\n    pass\n\n\nclass Checks:\n    def look(self):\n        self.same(1, 2)\n\n\nclass Test(Checks, Case):\n    pass\n";
+    r.write("checks.py", mixin);
+    let a = r.check();
+    assert!(!a.contains("NO SUCH MEMBER"), "{a}");
+    // All of these are known.
+    r.write("checks.py", &mixin.replace("(Checks, Case)", "(Checks, Own)"));
+    assert!(section(&r.check(), "NO SUCH MEMBER").contains("checks.py:10"), "{}", r.check());
+}
+
+#[test]
+fn django_that_is_installed() {
+    let r = Repo::with(&[
+        (".gitignore", ".venv\n"),
+        (
+            "a.py",
+            "import django.core\nfrom django.db import models\n\n\nclass Order(models.Model):\n    def total(self): ...\n\n\nOrder.objects.first().total()\n",
+        ),
+    ]);
+    r.write(".venv/pyvenv.cfg", "home = /usr/bin\n");
+    for m in ["__init__", "core/__init__", "db/__init__", "db/models/__init__"] {
+        r.write(&format!(".venv/lib/python3.12/site-packages/django/{m}.py"), "");
+    }
+    r.edit("a.py", "def total", "def sum");
+    r.edit("a.py", "\nOrder.obj", "\nprint(django.db)\nOrder.obj");
+    let a = r.check();
+    assert!(section(&a, "BROKEN").contains("a.py:10") && !a.contains("NO SUCH MEMBER"), "{a}");
 }

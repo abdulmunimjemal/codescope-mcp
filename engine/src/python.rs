@@ -301,6 +301,8 @@ struct Marks {
     is_class: bool,
     overload: bool,
     setter: bool,
+    /// `@abstractmethod`
+    asked: bool,
     fixture: Option<String>,
     autouse: bool,
     /// Something here may change what the function takes.
@@ -953,6 +955,34 @@ impl<'t> P<'t> {
         }
     }
 
+    /// A text that names a class as `to` says.
+    fn push_named(&mut self, to: ExId, s: &ast::ExprStringLiteral) {
+        let at = s.range.start().to_u32() as usize;
+        let last = s.value.to_str().rsplit('.').next().unwrap_or("");
+        if let Some(i) = self.text[at..s.range.end().to_u32() as usize].rfind(last).filter(|_| !last.is_empty()) {
+            self.push_ref(Target::Ex(to), RefKind::Use, (at + i) as u32);
+        }
+    }
+
+    /// Django: `apps.get_model("shop", "Order")`, or a function of that name made to do it:
+    /// what it asks for, and the text that names the class.
+    fn model_named<'c>(&self, c: &'c ast::ExprCall) -> Option<(String, &'c ast::ExprStringLiteral)> {
+        let asks = match &*c.func {
+            Expr::Name(n) => n.id.as_str() == "get_model",
+            // Not `old_apps.get_model(..)`, which gives a class as it once was.
+            Expr::Attribute(a) => {
+                a.attr.as_str() == "get_model"
+                    && self.origin_of(&a.value).is_some_and(|(m, n)| (m.as_str(), n.as_str()) == ("django.apps", "apps"))
+            }
+            _ => false,
+        };
+        match &c.arguments.args[..] {
+            [Expr::StringLiteral(s)] if asks && s.value.to_str().contains('.') => Some((s.value.to_str().to_string(), s)),
+            [Expr::StringLiteral(app), Expr::StringLiteral(s)] if asks => Some((format!("{}.{}", app.value.to_str(), s.value.to_str()), s)),
+            _ => None,
+        }
+    }
+
     fn lower_call(&mut self, c: &ast::ExprCall) -> ExId {
         let args = &c.arguments.args;
         let first = args.first();
@@ -1024,6 +1054,9 @@ impl<'t> P<'t> {
                     return self.ex(Ex::Partial(v));
                 }
                 ("copy", "copy" | "deepcopy", Some(a)) => return self.lower(a),
+                ("django.contrib.auth", "get_user_model", None) => {
+                    return self.ex(Ex::Called(nm("AUTH_USER_MODEL"), nm("AUTH_USER_MODEL")));
+                }
                 _ => {}
             }
         }
@@ -1046,6 +1079,13 @@ impl<'t> P<'t> {
             }
             out.push(v);
         }
+        if let Some(to) = self.points_to(c) {
+            out.truncate(1);
+            match out.first_mut() {
+                Some(v) => *v = to,
+                None => out.push(to),
+            }
+        }
         self.f.exs[call as usize] = Ex::Call(callee, out.into(), [].into());
         let at = match &*c.func {
             Expr::Name(n) => n.range.start(),
@@ -1053,7 +1093,50 @@ impl<'t> P<'t> {
             _ => return call,
         };
         self.f.call_at.insert(call, at.to_u32());
+        if let Some((whole, s)) = self.model_named(c) {
+            let class = self.ex(Ex::Called(nm(&whole), nm(s.value.to_str().rsplit('.').next().unwrap_or(""))));
+            return self.ex(Ex::Known(class, call));
+        }
         call
+    }
+
+    /// Django: the class that a field like `check = ForeignKey("api.Check")` holds one of.
+    fn points_to(&mut self, c: &ast::ExprCall) -> Option<ExId> {
+        let from = self.class.filter(|_| self.funcs.is_empty())?;
+        let field = match &*c.func {
+            Expr::Name(n) => n.id.as_str(),
+            Expr::Attribute(a) => a.attr.as_str(),
+            _ => return None,
+        };
+        let many = field.ends_with("ManyToManyField");
+        let one = field.ends_with("OneToOneField");
+        if !many && !one && !field.ends_with("ForeignKey") && !field.ends_with("ParentalKey") {
+            return None;
+        }
+        let given = |n: &str| c.arguments.keywords.iter().find(|k| k.arg.as_ref().is_some_and(|a| a.as_str() == n)).map(|k| &k.value);
+        let to = c.arguments.args.first().or(given("to"))?;
+        let to = match to {
+            Expr::StringLiteral(s) => match s.value.to_str() {
+                "self" => self.ex(Ex::Class(from)),
+                s => self.ex(Ex::Called(nm(s), nm(s.rsplit('.').next().unwrap_or(s)))),
+            },
+            // The class of users is a setting.
+            Expr::Attribute(a) if a.attr.as_str() == "AUTH_USER_MODEL" => self.ex(Ex::Called(nm("AUTH_USER_MODEL"), nm("AUTH_USER_MODEL"))),
+            to => self.lower(to),
+        };
+        let class = self.f.defs[from as usize].name.to_lowercase();
+        let back = match given("related_name") {
+            Some(Expr::StringLiteral(s)) => {
+                let s = s.value.to_str();
+                Some(s.replace("%(class)s", &class)).filter(|s| !s.ends_with('+') && !s.contains('%'))
+            }
+            Some(_) => None,
+            None => Some(if one { class } else { format!("{class}_set") }),
+        };
+        if let Some(back) = back {
+            self.f.points.push(Points { from, to, back: nm(&back), one });
+        }
+        Some(to)
     }
 
     // ── Types ─────────────────────────────────────────────────────────────
@@ -1094,7 +1177,8 @@ impl<'t> P<'t> {
             let last = |x: &mut Self| args.last().map_or(UNKNOWN, |a| x.lower_ty(a));
             return match n.as_str() {
                 "str" | "bytes" | "AnyStr" | "LiteralString" => STR,
-                "int" | "float" | "bool" | "complex" | "None" | "Literal" | "NoReturn" | "Never" | "slice" | "range" => PRIM,
+                "int" | "float" | "bool" | "complex" | "None" | "Literal" | "NoReturn" | "Never" | "range" => PRIM,
+                "slice" => self.ty(Ty::Global(nm("slice"), [].into())),
                 "Any" | "object" => UNKNOWN,
                 "list"
                 | "List"
@@ -1412,7 +1496,11 @@ impl<'t> P<'t> {
                 continue;
             };
             match (from.as_str(), n.as_str()) {
-                (_, "property" | "cached_property" | "abstractproperty") => m.property = true,
+                (from, n @ ("property" | "cached_property" | "abstractproperty")) => {
+                    m.property = true;
+                    m.asked |= (from, n) == ("abc", "abstractproperty");
+                }
+                ("abc", "abstractmethod") => m.asked = true,
                 ("builtins", "staticmethod") => m.is_static = true,
                 ("builtins", "classmethod") => m.is_class = true,
                 ("typing" | "typing_extensions", "overload") => m.overload = true,
@@ -1435,8 +1523,7 @@ impl<'t> P<'t> {
                 }
                 (
                     "abc" | "typing" | "typing_extensions" | "functools" | "contextlib" | "warnings",
-                    "abstractmethod"
-                    | "final"
+                    "final"
                     | "override"
                     | "cache"
                     | "lru_cache"
@@ -1487,6 +1574,9 @@ impl<'t> P<'t> {
                 let (d, i) = self.member(c, n, if test { Kind::Test } else { Kind::Method }, pos, f.range);
                 let shape = self.shape_of(c);
                 self.f.shapes[shape as usize].members[i].accessor |= marks.property;
+                if marks.asked {
+                    self.f.classes.entry(c).or_default().asks.push(nm(n));
+                }
                 if !self.f.syms[sym as usize].defs.contains(&d) {
                     self.f.syms[sym as usize].defs.push(d);
                 }
@@ -1634,7 +1724,7 @@ impl<'t> P<'t> {
                         }
                     }
                 }
-                Some(("typing" | "typing_extensions" | "warnings", _) | ("functools", "total_ordering")) => {}
+                Some(("typing" | "typing_extensions" | "mypy_extensions" | "warnings", _) | ("functools", "total_ordering")) => {}
                 _ => {
                     let deco = self.lower(&x.expression);
                     let me = self.ex(Ex::Class(d));
@@ -1644,7 +1734,9 @@ impl<'t> P<'t> {
         }
         for a in c.arguments.iter().flat_map(|a| &a.keywords) {
             match a.arg.as_ref().map(|a| a.as_str()) {
-                Some("metaclass") if self.origin_of(&a.value).is_some_and(|(m, n)| (m.as_str(), n.as_str()) == ("abc", "ABCMeta")) => {}
+                Some("metaclass") if self.origin_of(&a.value).is_some_and(|(m, n)| (m.as_str(), n.as_str()) == ("abc", "ABCMeta")) => {
+                    k.strict = true
+                }
                 Some("metaclass") => k.meta = Some(self.lower(&a.value)),
                 None => k.odd = true,
                 _ => {}
@@ -1802,11 +1894,13 @@ impl<'t> P<'t> {
             }
             // These add nothing anyone could look up.
             if self.origin_of(head).is_some_and(|(m, n)| matches!((m.as_str(), n.as_str()), ("builtins", "object") | ("abc", "ABC"))) {
+                self.f.classes.entry(d).or_default().strict |= self.origin_of(head).is_some_and(|(_, n)| n == "ABC");
                 self.mark(head, RefKind::Extends);
                 self.visit_expr(head);
                 continue;
             }
             if self.known(head).as_deref() == Some("Protocol") {
+                self.f.classes.entry(d).or_default().strict = true;
                 self.f.protocols.push(d);
             }
             if self.known(head).is_some_and(|n| matches!(n.as_str(), "Generic" | "Protocol")) {
@@ -1814,8 +1908,21 @@ impl<'t> P<'t> {
                     self.lower_ty(a);
                 }
             } else {
-                let t = self.lower_ty(b);
-                self.f.defs[d as usize].bases.push(t);
+                // `Manager.from_queryset(Checks)` has what both have.
+                if let Expr::Call(call) = b
+                    && let Expr::Attribute(a) = &*call.func
+                    && a.attr.as_str() == "from_queryset"
+                    && let Some(with) = call.arguments.args.first()
+                {
+                    for part in [&*a.value, with] {
+                        let v = self.lower(part);
+                        let t = self.ty(Ty::InstOf(v, [].into()));
+                        self.f.defs[d as usize].bases.push(t);
+                    }
+                } else {
+                    let t = self.lower_ty(b);
+                    self.f.defs[d as usize].bases.push(t);
+                }
             }
             self.mark(head, RefKind::Extends);
             self.visit_expr(head);
@@ -1981,6 +2088,8 @@ impl<'t> P<'t> {
     /// `X = Union[A, B]` names a type.
     fn is_type_expr(&self, e: &Expr) -> bool {
         match e {
+            // `Checks = QuerySet[Check]`
+            Expr::Subscript(s) if self.origin_of(&s.value).is_some_and(|(m, _)| m.starts_with("django.")) => true,
             Expr::Subscript(s) => self.known(&s.value).is_some_and(|n| {
                 matches!(
                     n.as_str(),
@@ -2783,11 +2892,45 @@ impl<'a> Visitor<'a> for P<'_> {
                     self.visit_expr(a);
                 }
                 let f = self.lower(&c.func);
+                let query = matches!(&*c.func, Expr::Attribute(a) if asks(a.attr.as_str()));
                 for k in &c.arguments.keywords {
                     if let Some(n) = &k.arg {
-                        self.push_ref(Target::Prop(f, nm(n.as_str())), RefKind::Key, n.range.start().to_u32());
+                        // `filter(status__in=..)` asks about `status`.
+                        let field =
+                            n.as_str().split_once("__").map_or(n.as_str(), |(f, _)| if query && !f.is_empty() { f } else { n.as_str() });
+                        self.push_ref(Target::Prop(f, nm(field)), RefKind::Key, n.range.start().to_u32());
                     }
                     self.visit_expr(&k.value);
+                }
+                // `order_by("-created")`
+                if matches!(&*c.func, Expr::Attribute(a) if lists_fields(a.attr.as_str())) {
+                    for a in &c.arguments.args {
+                        let Expr::StringLiteral(s) = a else { continue };
+                        let at = s.range.start().to_u32();
+                        // Only where the text stands as it is written.
+                        let sign = s.value.to_str().starts_with(['-', '+']) as usize;
+                        let field = s.value.to_str()[sign..].split("__").next().unwrap_or("");
+                        let quote = self.text[at as usize..].find(['"', '\'']).map_or(0, |q| q + 1);
+                        if !field.is_empty() && self.text[at as usize + quote + sign..].starts_with(field) {
+                            self.push_ref(Target::Prop(f, nm(field)), RefKind::Key, at + (quote + sign) as u32);
+                        }
+                    }
+                }
+                // `ForeignKey("api.Check")`
+                let v = self.lower(e);
+                if let Ex::Call(_, args, _) = &self.f.exs[v as usize]
+                    && let Some(&to) = args.first()
+                    && let Ex::Called(..) = self.f.exs[to as usize]
+                {
+                    let named = c.arguments.keywords.iter().find(|k| k.arg.as_ref().is_some_and(|a| a.as_str() == "to")).map(|k| &k.value);
+                    if let Some(Expr::StringLiteral(s)) = c.arguments.args.first().or(named) {
+                        self.push_named(to, s);
+                    }
+                }
+                if let Some((_, s)) = self.model_named(c)
+                    && let Ex::Known(to, _) = self.f.exs[v as usize]
+                {
+                    self.push_named(to, s);
                 }
                 // `cast("Item", x)`, `usefixtures("db")`
                 if let Some((m, n)) = self.origin_of(&c.func)
@@ -2888,6 +3031,17 @@ impl<'a> Visitor<'a> for P<'_> {
             _ => visitor::walk_expr(self, e),
         }
     }
+}
+
+/// Django: does this method of a query take fields by name?
+fn asks(method: &str) -> bool {
+    let method = method.strip_prefix('a').unwrap_or(method);
+    matches!(method, "filter" | "exclude" | "get" | "create" | "update" | "get_or_create" | "update_or_create")
+}
+
+/// Django: does it take them as texts?
+fn lists_fields(method: &str) -> bool {
+    matches!(method, "order_by" | "values" | "values_list" | "only" | "defer" | "select_related" | "prefetch_related")
 }
 
 fn is_all(e: &Expr) -> bool {

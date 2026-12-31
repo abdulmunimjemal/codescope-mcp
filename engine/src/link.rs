@@ -61,6 +61,8 @@ pub struct Lack {
     pub by: Option<Gid>,
     /// It has one of that name, called differently.
     pub differs: bool,
+    /// Python: where an object of the class is made, which fails. The place above is the class.
+    pub made: Option<(u32, u32)>,
 }
 
 #[derive(Default)]
@@ -93,10 +95,20 @@ pub struct Links {
     pub mixed: Vec<(u32, u32)>,
     /// Members of a project class that only its base class from outside could supply.
     pub inherited: Vec<(u32, u32)>,
+    /// Python: of those, the ones that some class made from that class does have.
+    pub varied: Vec<(u32, u32)>,
+    /// Django: names of fields, given to a query or to the class.
+    pub asked: Vec<(u32, u32)>,
     /// Values without a member that is required where they go.
     pub lacking: Vec<Lack>,
     /// TypeScript: uses of what is private, protected or abstract where that is not allowed.
     pub closed: Vec<((u32, u32), Gid)>,
+    /// Python: the same of classes that nothing here makes an object of or a class from.
+    pub unmade: Vec<Lack>,
+    /// Python: classes that have all that the abstract classes they are based on ask for.
+    pub complete: FxHashSet<Gid>,
+    /// Python: classes that another one is based on.
+    based_on: FxHashSet<Gid>,
     /// member -> the same member on a base class or interface.
     pub overrides: Vec<(Gid, Gid)>,
     /// Members that code outside the project may call: they replace one of a library's class.
@@ -148,6 +160,7 @@ struct Ambient {
     /// Every member name of every type and object here.
     members: FxHashSet<Name>,
     go: go::Packages,
+    django: Option<django::Django>,
     /// `Error` of Go's `error`.
     go_error: Option<Gid>,
     /// How many files are the project's own.
@@ -410,12 +423,16 @@ fn ambient(files: &[File], own: usize, complete: bool) -> Ambient {
         out.members.extend(f.facts.shapes.iter().flat_map(|s| s.members.iter().map(|m| m.name)));
     }
     if files[..own].iter().any(|f| f.facts.py) {
+        django::find(files, own, &mut out);
         (out.kin, out.beside) = kin(files, own, &out);
     }
     out
 }
 
 type Names = FxHashMap<Gid, FxHashSet<Name>>;
+
+/// Stands among those names where some of them come from a class nobody has read.
+const ANYTHING: Name = nm("*");
 
 fn kin(files: &[File], own: usize, amb: &Ambient) -> (Names, Names) {
     let arena = Bump::new();
@@ -428,13 +445,20 @@ fn kin(files: &[File], own: usize, amb: &Ambient) -> (Names, Names) {
             }
             ev.start();
             let v = ev.inst(Gid { file: i as u32, def: def as u32 }, &[]);
-            let line: Vec<Gid> = ev.order(v, 0).iter().filter_map(|v| if let N::Inst(g, _) = *v.0 { Some(g) } else { None }).collect();
+            let order = ev.order(v, 0);
+            let line: Vec<Gid> = order.iter().filter_map(|v| if let N::Inst(g, _) = *v.0 { Some(g) } else { None }).collect();
+            // Nobody knows all that such a class has.
+            let open = line.len() < order.len() || line.iter().any(|g| ev.is_sketch(*g));
             let shape = |g: &Gid| ev.def(*g).shape.map(|s| &files[g.file as usize].facts.shapes[s as usize]);
             let of = |g: &Gid| shape(g).into_iter().flat_map(|s| s.members.iter().map(|m| m.name)).collect::<Vec<Name>>();
             let names: Vec<Vec<Name>> = line.iter().map(of).collect();
             let mixed = line.iter().any(|g| ev.def(*g).bases.len() > 1);
             for (k, g) in line.iter().enumerate().skip(1) {
-                out.entry(*g).or_default().extend(names.iter().flatten());
+                let to = out.entry(*g).or_default();
+                to.extend(names.iter().flatten());
+                if open {
+                    to.insert(ANYTHING);
+                }
                 if mixed {
                     beside.entry(*g).or_default().extend(names[k + 1..].iter().flatten());
                 }
@@ -545,7 +569,12 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
         out.alone.extend(p.alone);
         out.mixed.extend(p.mixed);
         out.inherited.extend(p.inherited);
+        out.varied.extend(p.varied);
+        out.asked.extend(p.asked);
         out.lacking.extend(p.lacking);
+        out.unmade.extend(p.unmade);
+        out.complete.extend(p.complete);
+        out.based_on.extend(p.based_on);
         out.outward.extend(p.outward);
         for o in p.overrides {
             if (o.1.file as usize) < own {
@@ -575,6 +604,9 @@ pub fn link(files: &[File], own: usize, complete: bool) -> Links {
     out.alone.sort_unstable();
     out.mixed.sort_unstable();
     out.inherited.sort_unstable();
+    out.varied.sort_unstable();
+    out.asked.sort_unstable();
+    abstracts::sort_out(files, &mut out);
     out.lacking.sort_unstable();
     out.closed = closed::uses(files, &out.edges);
     out.overrides.sort_unstable();
@@ -1109,6 +1141,8 @@ struct Eval<'g, 'a> {
     opened: bool,
     /// No other key of the object literal at hand is known to its type.
     lone: bool,
+    /// The reference at hand gives a Django field by name.
+    asks: bool,
     on_py_object: FxHashSet<Name>,
     /// Members of `Object.prototype`.
     on_any_object: FxHashSet<Name>,
@@ -1146,7 +1180,9 @@ names! {
     GLOBAL_THIS = "globalThis"; WINDOW = "window"; SELF_ = "self"; GLOBAL = "global"; ERROR = "Error";
 }
 
+mod abstracts;
 mod closed;
+mod django;
 mod go;
 pub use go::{qualifiers as go_qualifiers, undeclared as go_undeclared};
 
@@ -1189,6 +1225,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             any_stored: false,
             opened: false,
             lone: false,
+            asks: false,
             on_py_object: PY_OBJECT.iter().map(|n| nm(n)).collect(),
             text_methods: {
                 let text = "at charAt concat normalize padEnd padStart repeat replace replaceAll slice substr substring toLocaleLowerCase toLocaleUpperCase toLowerCase toString toUpperCase toWellFormed trim trimEnd trimLeft trimRight trimStart valueOf";
@@ -1313,11 +1350,19 @@ impl<'g, 'a> Eval<'g, 'a> {
         (self.steps, self.spent) = (0, 0);
         let Part::Refs(from, to) = part else {
             self.link_unfinished(f, out);
+            self.link_abstract(f, out);
             return self.link_shapes(f, out);
         };
         for (i, r) in facts.refs.iter().enumerate().take(to).skip(from) {
             self.start();
+            self.asks = false;
             let (defs, unknown) = self.resolve(f, r.target);
+            if self.asks {
+                out.asked.push((f, i as u32));
+                if defs.is_empty() {
+                    out.inherited.push((f, i as u32));
+                }
+            }
             out.limited += self.limited as u32;
             out.edges.extend(defs.iter().map(|&to| Edge { file: f, rf: i as u32, to }));
             let far = |g: &Gid| g.file as usize >= self.amb.own;
@@ -1352,6 +1397,9 @@ impl<'g, 'a> Eval<'g, 'a> {
                     && !self.is_beside(f, r)
                 {
                     out.inherited.push((f, i as u32));
+                    if facts.py && self.is_varied(f, r) {
+                        out.varied.push((f, i as u32));
+                    }
                 }
             } else if self.is_partial(f, r) {
                 out.partial.push((f, i as u32));
@@ -1406,7 +1454,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             let any = &self.on_any_object;
             let missing = need.into_iter().filter(|(n, _)| have.binary_search(n).is_err() && (facts.go || facts.py || !any.contains(n)));
-            out.lacking.extend(missing.map(|(_, member)| Lack { file: f, line: sh.line, member, by: None, differs: false }));
+            out.lacking.extend(missing.map(|(_, member)| Lack { file: f, line: sh.line, member, by: None, differs: false, made: None }));
         }
         if !facts.py && !self.unchecked(f) {
             self.link_given(f, out);
@@ -1476,7 +1524,14 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let lacks = self.go_lacks(have, &need);
                 if !self.limited && !self.tainted {
                     let by = if let N::Inst(t, _) = *have.0 { Some(t) } else { None };
-                    out.lacking.extend(lacks.into_iter().map(|(member, differs)| Lack { file: f, line: g.line, member, by, differs }));
+                    out.lacking.extend(lacks.into_iter().map(|(member, differs)| Lack {
+                        file: f,
+                        line: g.line,
+                        member,
+                        by,
+                        differs,
+                        made: None,
+                    }));
                 }
                 continue;
             }
@@ -1527,7 +1582,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
         let any = &self.on_any_object;
         let missing = need.into_iter().filter(|(n, _)| keys.binary_search(n).is_err() && !any.contains(n));
-        out.lacking.extend(missing.map(|(_, member)| Lack { file, line, member, by, differs: false }));
+        out.lacking.extend(missing.map(|(_, member)| Lack { file, line, member, by, differs: false, made: None }));
     }
 
     /// What this project calls `n` where nothing declares it: a global, or one a tool imports.
@@ -1574,6 +1629,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                     if self.go_is_map(v, f, *all) { self.resolve(f, Target::Ex(*key)) } else { (vec![], false) }
                 }
                 Ex::Fixture(n) => (self.fixture(f, *n).into_iter().collect(), false),
+                Ex::Called(whole, last) => (self.called(f, *whole, *last).into_iter().collect(), false),
                 Ex::Member(o, name) => {
                     let v = self.ex(f, *o);
                     self.member_defs(v, *name)
@@ -1609,15 +1665,29 @@ impl<'g, 'a> Eval<'g, 'a> {
             Target::Prop(c, name) => {
                 let v = self.ex(f, c);
                 if facts.py {
+                    // `Check.objects.filter(status="up")` asks about the field.
+                    if let N::Over(g, _) = *v.0
+                        && self.is_sketch(g)
+                        && let Ex::Member(o, _) = facts.exs[c as usize]
+                    {
+                        let on = self.ex(f, o);
+                        let Some(model) = self.asked_of(on) else { return (vec![], false) };
+                        let ds = self.member_defs(model, name).0;
+                        self.asks = ds.is_empty() || ds.iter().any(|d| (d.file as usize) < self.amb.own);
+                        return (ds.into_iter().filter(|d| self.def(*d).kind == Kind::Property).collect(), false);
+                    }
                     // `Point(x=1)` sets the field, unless a constructor of its own takes it.
                     let N::Static(g) = *v.0 else {
                         return (vec![], false);
                     };
                     let me = self.inst(g, &[]);
-                    if !self.member_defs(me, INIT).0.is_empty() {
+                    let made = self.member_defs(me, INIT).0;
+                    if made.iter().any(|g| !self.is_sketch(*g)) {
                         return (vec![], false);
                     }
-                    return (self.member_defs(me, name).0, false);
+                    let ds = self.member_defs(me, name).0;
+                    self.asks = !made.is_empty() && (ds.is_empty() || ds.iter().any(|d| (d.file as usize) < self.amb.own));
+                    return (ds, false);
                 }
                 let N::Shape(..) = *v.0 else { return (vec![], false) };
                 let Ex::Obj(s) = facts.exs[c as usize] else { return (vec![], false) };
@@ -1684,6 +1754,10 @@ impl<'g, 'a> Eval<'g, 'a> {
                 Export::Namespace(spec) => via(spec).map_or_else(|e| e, Exported::Module),
                 Export::From(spec, n) => via(spec).map_or_else(|e| e, |d| self.export_in(d, *n, seen)),
             };
+        }
+        // It names a few of many.
+        if f as usize >= self.amb.own && crate::outside::is_sketch(&self.files[f as usize].path) {
+            return Exported::External;
         }
         // `from app import __doc__`
         if facts.py && MODULE_ATTRS.contains(&name) {
@@ -2664,6 +2738,10 @@ impl<'g, 'a> Eval<'g, 'a> {
                 }
                 None => self.unknown,
             },
+            Ex::Called(whole, last) => match self.called(f, *whole, *last) {
+                Some(g) => self.v(N::Static(g)),
+                None => self.ext,
+            },
             Ex::Global(EXPORTS) if is_script(&self.files[f as usize].path) => self.v(N::Module(f)),
             Ex::Global(ARGUMENTS) if self.amb.lib.contains_key(&I_ARGUMENTS) => {
                 let ds = self.amb.lib[&I_ARGUMENTS].clone();
@@ -2709,8 +2787,10 @@ impl<'g, 'a> Eval<'g, 'a> {
                 _ => self.unknown,
             },
             Ex::Member(o, name) => {
+                // In Python that is a name `from x import *` may bring.
                 if let Ex::Global(g) = facts.exs[*o as usize]
                     && !facts.go
+                    && !facts.py
                 {
                     if is_script(&self.files[f as usize].path) {
                         if (g, *name) == (MODULE, EXPORTS) {
@@ -3975,6 +4055,8 @@ impl<'g, 'a> Eval<'g, 'a> {
                         if vs.iter().any(has) {
                             return false;
                         }
+                        let any = |v: &V| matches!(*v.0, N::Inst(g, _) | N::Static(g) | N::Super(g) if self.amb.kin.get(&g).is_some_and(|k| k.contains(&ANYTHING)));
+                        self.opened |= vs.iter().any(any);
                         // `p.db.filename`, where a test gave `p` a `db` of its own.
                         let from_outside = |v: &V| matches!(*v.0, N::Inst(g, _) if g.file as usize >= self.amb.own);
                         if in_test && matches!(facts.exs[o as usize], Ex::Member(..)) && vs.iter().any(from_outside) {
@@ -4360,6 +4442,26 @@ impl<'g, 'a> Eval<'g, 'a> {
         self.amb.beside.get(&g).is_some_and(|b| b.contains(&name))
     }
 
+    /// Python: `shape.area()`, where `Shape` has none and `Circle` does. Not for one that
+    /// was made right here, which is a `Shape` and nothing more.
+    fn is_varied(&mut self, f: u32, r: &Ref) -> bool {
+        let facts = self.facts(f);
+        let Target::Ex(e) = r.target else { return false };
+        let Ex::Member(mut o, name) = facts.exs[e as usize] else { return false };
+        let (N::Inst(g, _) | N::Static(g)) = *self.ex(f, o).0 else { return false };
+        if !self.amb.kin.get(&g).is_some_and(|k| k.contains(&name)) {
+            return false;
+        }
+        for _ in 0..4 {
+            match facts.exs[o as usize] {
+                Ex::Sym(s) if let SymSrc::Init(e) = facts.syms[s as usize].src => o = e,
+                Ex::Call(c, ..) => return !matches!(self.ex(f, c).0, N::Static(_)),
+                _ => break,
+            }
+        }
+        true
+    }
+
     fn is_inherited(&mut self, f: u32, r: &Ref) -> bool {
         let Target::Ex(e) = r.target else {
             return false;
@@ -4378,6 +4480,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                     }
                     _ => self.builtin_lacks(*v, name) == Some(false),
                 }) && !self.on_py_object.contains(&name)
+                    && !self.django_makes(v, name)
             }
             N::Inst(g, _) | N::Static(g) if self.facts(g.file).go => false,
             N::Inst(g, _) | N::Static(g) => self.def(g).kind == Kind::Class && !self.amb.outside.contains(&g),
@@ -5421,7 +5524,20 @@ impl<'g, 'a> Eval<'g, 'a> {
             return self.list(&[v]);
         }
         let env = self.bind(g.file, &self.def(g).tparams, args);
-        let bases = self.bases(g, env);
+        let mut bases = self.bases(g, env);
+        // A manager without parameters of its own is still about one model.
+        if let Some(dj) = &self.amb.django
+            && self.def(g).tparams.is_empty()
+            && let Some(of) = args.first().copied().or_else(|| dj.managed_by(g).map(|m| self.inst(m, &[])))
+        {
+            for b in &mut bases {
+                if let N::Inst(up, a) = *b.0
+                    && a.iter().all(|a| *a == self.unknown || *a == self.ext)
+                {
+                    *b = self.inst(up, &[of]);
+                }
+            }
+        }
         let mut lists: Vec<Vec<V<'a>>> = bases.iter().map(|b| self.order(*b, d + 1).to_vec()).collect();
         lists.push(bases);
         let mut out = vec![v];
@@ -5449,6 +5565,9 @@ impl<'g, 'a> Eval<'g, 'a> {
     fn declared_in(&self, order: &[V<'a>], name: Name) -> Option<usize> {
         let declares = |v: &V<'a>| -> Option<bool> {
             let N::Inst(g, _) = *v.0 else { return None };
+            if self.amb.django.is_some() && self.is_sketch(g) {
+                return None;
+            }
             let facts = self.facts(g.file);
             let m = facts.shapes[self.def(g).shape? as usize].members.iter().find(|m| m.name == name)?;
             let def = &facts.defs[m.def? as usize];
@@ -5503,6 +5622,13 @@ impl<'g, 'a> Eval<'g, 'a> {
                 && self.shape_member(g.file, s, name, false, env, out, d)
             {
                 return true;
+            }
+            if self.amb.django.is_some() {
+                if let Some(v) = self.way_back(g, name) {
+                    out.values.push(v);
+                    return true;
+                }
+                open |= self.is_sketch(g);
             }
             open |= self
                 .facts(g.file)
@@ -5635,12 +5761,13 @@ impl<'g, 'a> Eval<'g, 'a> {
                         _ => None,
                     };
                     let env = if let Some(me) = me
-                        && m.def.is_some_and(|d| {
-                            facts.defs[d as usize].funcs.iter().any(|fx| {
-                                let fx = &facts.funcs[*fx as usize];
-                                fx.ret.is_some_and(|t| says_this(facts, t, 0)) || fx.rets.iter().any(|e| gives_this(facts, *e))
-                            })
-                        }) {
+                        && (facts.py && m.ty.is_some_and(|t| says_this(facts, t, 0))
+                            || m.def.is_some_and(|d| {
+                                facts.defs[d as usize].funcs.iter().any(|fx| {
+                                    let fx = &facts.funcs[*fx as usize];
+                                    fx.ret.is_some_and(|t| says_this(facts, t, 0)) || fx.rets.iter().any(|e| gives_this(facts, *e))
+                                })
+                            })) {
                         let mut e = env.to_vec();
                         e.push((THIS, me));
                         self.arena.alloc_slice_copy(&e)
@@ -5668,7 +5795,12 @@ impl<'g, 'a> Eval<'g, 'a> {
                         let up = facts.defs[d as usize].parent;
                         up.is_some_and(|p| matches!(facts.defs[p as usize].kind, Kind::Function | Kind::Method))
                     };
-                    if facts.py && !m.def.is_some_and(in_method) { self.got(got, v) } else { got }
+                    if facts.py && !m.def.is_some_and(in_method) {
+                        let got = self.got(got, v);
+                        self.managed(got, v)
+                    } else {
+                        got
+                    }
                 }
             };
             vs.push(v);
@@ -5873,7 +6005,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         let N::Over(g, env) = *m.0 else { return self.returns(m) };
         let funcs = &self.def(g).funcs;
         let slice = nm("slice");
-        for fx in funcs.iter().take(funcs.len().max(2) - 1) {
+        for fx in funcs {
             let there = self.facts(g.file);
             let takes = there.funcs[*fx as usize].params.last().and_then(|p| p.1).map(|t| &there.tys[t as usize]);
             let is_slice = match takes {
@@ -6872,6 +7004,12 @@ impl<'g, 'a> Eval<'g, 'a> {
                     let inner = match (def.kind, *v.0) {
                         // `Box<T>` against an instance of `Box`.
                         (_, N::Inst(vg, va)) if vg == g => va.get(i).copied(),
+                        // Or of a class made from `Box`.
+                        (Kind::Class, N::Inst(..)) if facts.py => {
+                            let up =
+                                self.order(v, 0).iter().find_map(|b| if let N::Inst(b, a) = *b.0 { (b == g).then_some(a) } else { None });
+                            up.and_then(|a| a.get(i).copied())
+                        }
                         // `type Fn<T> = (x: T) => void`: look inside the alias.
                         (Kind::Type, _) => def.ty.and_then(|t| self.unify(g.file, t, p, v, d + 1)),
                         (Kind::Interface | Kind::Class, _) => {

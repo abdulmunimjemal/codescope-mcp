@@ -44,7 +44,13 @@ pub struct Broken {
     pub unsure: bool,
     /// The reference that has to be fixed first; this one only follows from it.
     pub echo: bool,
+    /// Why it is not certain, where that is known.
+    pub note: &'static str,
 }
+
+/// `self.size = 1` in a method is all that is left of `size = 0` in the class.
+const ONLY_SET: &str = "the class no longer declares it, only its methods still set it";
+const VARIED: &str = "the class no longer has it, only some of those made from it do";
 
 /// An untouched line that silently means something else now.
 pub struct Retargeted {
@@ -72,6 +78,8 @@ pub struct Lacks {
     pub by: Option<Gid>,
     /// It has one of that name with other parameters.
     pub differs: bool,
+    /// Python: where an object of the class is made.
+    pub made: Option<(u32, u32)>,
 }
 
 pub struct TestHit {
@@ -155,6 +163,8 @@ pub struct Check {
     pub loading_tests: Vec<u32>,
     /// Untyped references that share a changed member's name.
     pub unsure: Vec<Unsure>,
+    /// Lines of templates that say the name of something Python code lost, by its old definition.
+    pub in_templates: Vec<(Gid, Vec<(String, u32)>)>,
     /// Changed files this engine cannot read.
     pub unread: Vec<String>,
     /// Changed files it could read and did not, and why.
@@ -446,10 +456,10 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
 
     let (g, og) = rayon::join(|| Graph::new(&now), || Graph::new(&old));
     crate::project::trace("graphs");
-    let (mut changed, survives, top_level) = compare(&g, &og, &pairs);
+    let (mut changed, survives, top_level, dropped) = compare(&g, &og, &pairs);
     let mut bad_calls = bad_calls(&g, &og, &changed, &pairs);
     let mut lacks = lacks(&g, &og, &pairs, &now_ix);
-    let (mut broken, mut retargeted) = broken(&g, &og, &pairs, &now_ix, &survives, &changed, &bad_calls);
+    let (mut broken, mut retargeted) = broken(&g, &og, &pairs, &now_ix, &survives, &changed, &bad_calls, &dropped);
     settle(&g, &og, &changed, &mut broken);
     let (no_member, undeclared) = invented(&g, &og, &pairs, &broken);
     let doubtful = no_members(&g, &og, &pairs, &broken, |l| &l.doubtful);
@@ -467,10 +477,16 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
             // For something removed, only what the current code still says matters.
             let name = &graph.def(c.def).name;
             let at: Vec<(u32, u32)> = if c.what == What::Removed {
-                if og.possible(c.def).is_empty() { vec![] } else { g.possible_named(name) }
+                let mut at = if og.possible(c.def).is_empty() { vec![] } else { g.possible_named(name) };
+                at.extend(on_outsiders(&g, &og, c.def));
+                at.sort_unstable();
+                at.dedup();
+                at
             } else {
                 g.possible(c.def).to_vec()
             };
+            // Those that are told of already need no second line.
+            let at: Vec<(u32, u32)> = at.into_iter().filter(|u| !broken.iter().any(|b| b.at == *u)).collect();
             let (title, place) = (graph.title(c.def), graph.at(c.def));
             (!at.is_empty()).then_some(Unsure { name: name.to_string(), title, place, at, alone: c.what == What::Removed })
         })
@@ -479,6 +495,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     let gone = never_made(&g, unsure.iter().filter(|u| u.alone).map(|u| u.name.clone()).collect(), true);
     unsure.iter_mut().for_each(|u| u.alone &= gone.contains(&u.name));
     unsure.sort_by_key(|u| !u.alone);
+    let in_templates = in_templates(&g, &og, &changed);
     let files_changed = changes.len();
     let moved_files = changes.iter().filter_map(|c| Some((c.old.clone()?, c.new.clone()?))).filter(|(a, b)| a != b).collect();
     drop(pairs);
@@ -507,6 +524,7 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
         tests,
         loading_tests,
         unsure,
+        in_templates,
         unread,
         skipped,
         staged: staged.into_iter().filter(|p| supported(p)).collect(),
@@ -519,10 +537,127 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     })
 }
 
+/// Python: what Django and Jinja templates say of names that are gone. `{{ check.status }}`
+/// does not tell what `check` is, so these are doubts and no facts.
+fn in_templates(g: &Graph, og: &Graph, changed: &[Changed]) -> Vec<(Gid, Vec<(String, u32)>)> {
+    let gone: Vec<(Gid, &str, bool)> = changed
+        .iter()
+        .filter(|c| c.what == What::Removed && og.facts(c.def.file).py && !og.is_test(c.def.file))
+        .filter(|c| c.moved_to.is_none_or(|n| g.def(n).name != og.def(c.def).name))
+        .filter_map(|c| {
+            let d = og.def(c.def);
+            let member = d.owner.is_some() && matches!(d.kind, Kind::Method | Kind::Property);
+            // A tag or a filter for templates.
+            let tag = d.kind == Kind::Function && d.parent.is_none() && og.path(c.def.file).contains("templatetags/");
+            (member || tag).then_some((c.def, &*d.name, member))
+        })
+        // Templates cannot say those.
+        .filter(|(_, n, _)| !n.starts_with('_'))
+        .collect();
+    if gone.is_empty() {
+        return vec![];
+    }
+    let mut out: Vec<(Gid, Vec<(String, u32)>)> = gone.iter().map(|x| (x.0, vec![])).collect();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let walk = ignore::WalkBuilder::new(&g.p.root)
+        .hidden(false)
+        .require_git(false)
+        .filter_entry(|e| !crate::project::is_noise(&e.file_name().to_string_lossy()))
+        .build_parallel();
+    walk.run(|| {
+        let (tx, gone) = (tx.clone(), &gone);
+        Box::new(move |e| {
+            let Ok(e) = e else { return ignore::WalkState::Continue };
+            const KINDS: [&str; 8] = ["html", "htm", "txt", "xml", "jinja", "jinja2", "j2", "djhtml"];
+            if !e.path().extension().and_then(|x| x.to_str()).is_some_and(|x| KINDS.contains(&x))
+                || !e.file_type().is_some_and(|t| t.is_file())
+                || e.metadata().is_ok_and(|m| m.len() > 2_000_000)
+            {
+                return ignore::WalkState::Continue;
+            }
+            let Ok(text) = std::fs::read_to_string(e.path()) else { return ignore::WalkState::Continue };
+            for (i, (_, name, member)) in gone.iter().enumerate() {
+                for line in template_lines(&text, name, *member) {
+                    let path = e.path().strip_prefix(&g.p.root).unwrap_or(e.path()).to_string_lossy().replace('\\', "/");
+                    let _ = tx.send((i, path, line));
+                }
+            }
+            ignore::WalkState::Continue
+        })
+    });
+    drop(tx);
+    for (i, path, line) in rx {
+        out[i].1.push((path, line));
+    }
+    out.iter_mut().for_each(|o| o.1.sort_unstable());
+    out.retain(|o| !o.1.is_empty());
+    out
+}
+
+/// Lines where a template asks something for its member `name`, `{{ x.name }}` or
+/// `{% if x.name %}`; or, if it is no member, uses it as a tag or a filter.
+fn template_lines(text: &str, name: &str, member: bool) -> Vec<u32> {
+    let mut out: Vec<u32> = vec![];
+    for (at, _) in text.match_indices(name) {
+        let (before, after) = (&text[..at], &text[at + name.len()..]);
+        let part = |c: char| c.is_alphanumeric() || c == '_';
+        if before.ends_with(part) || after.starts_with(part) {
+            continue;
+        }
+        // The last mark before it opens an expression.
+        let open = [before.rfind("{{"), before.rfind("{%")].into_iter().flatten().max();
+        let Some(open) = open.filter(|o| !before[*o..].contains("}}") && !before[*o..].contains("%}")) else { continue };
+        let said = &before[open + 2..];
+        let fits = match member {
+            true => said.ends_with('.') && said[..said.len() - 1].ends_with(|c| part(c) || c == ')' || c == ']'),
+            false => said.trim_end().ends_with('|') || before[open..].starts_with("{%") && said.trim_start_matches('-').trim().is_empty(),
+        };
+        // `{% url 'checks.name' %}` is a text.
+        let quoted = ['"', '\''].iter().any(|q| said.matches(*q).count() % 2 == 1);
+        if fits && !quoted {
+            out.push(1 + before.matches('\n').count() as u32);
+        }
+    }
+    out.dedup();
+    out
+}
+
 /// Old definition -> the same definition now.
 type Survives = FxHashMap<Gid, Gid>;
 
-fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Vec<u32>) {
+/// Python: does the class itself give this member, and not a method of it?
+fn declares(f: &FileFacts, d: DefIx) -> bool {
+    let me = &f.defs[d as usize];
+    // `x: int` alone gives it no value.
+    me.kind == Kind::Property
+        && me.body.is_some()
+        && me.owner.is_some()
+        && !f.defs.iter().any(|m| m.kind == Kind::Method && m.owner == me.owner && m.start <= me.name_pos && me.name_pos < m.end)
+}
+
+/// Python: does every object have this member from the start?
+fn set_at_first(f: &FileFacts, d: DefIx) -> bool {
+    let me = &f.defs[d as usize];
+    let lines = || std::iter::once(me.line).chain(me.more_lines.iter().copied());
+    f.defs.iter().any(|m| {
+        matches!(&*m.name, "__init__" | "__new__" | "__post_init__" | "setUp" | "setUpClass" | "setup_method" | "asyncSetUp")
+            && m.owner == me.owner
+            && lines().any(|l| m.line <= l && l <= m.end_line)
+    })
+}
+
+/// What stands behind the word at `pos`, up to the end of its line.
+fn line_of(g: &Graph, f: u32, pos: u32) -> Option<String> {
+    let text = std::fs::read_to_string(g.p.root.join(g.path(f))).ok()?;
+    let rest = text.get(pos as usize..)?;
+    Some(rest[word_at(rest, 0).len()..].lines().next()?.trim_start().to_string())
+}
+
+/// Old definition in a class -> what methods still set under that name.
+type Dropped = FxHashMap<Gid, Gid>;
+
+fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Vec<u32>, Dropped) {
+    let mut dropped = Dropped::default();
     let mut out: Vec<Changed> = vec![];
     let mut survives = Survives::default();
     let mut top_level = vec![];
@@ -534,6 +669,14 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
             let py = nff.py;
             let trivial = squash(ot, py) == squash(nt, py);
             pairs = matched(off, nff, &p.change.hunks);
+            pairs.retain(|&(od, nd)| {
+                let gone =
+                    py && declares(off, od) && !declares(nff, nd) && nff.defs[nd as usize].kind == Kind::Property && !set_at_first(nff, nd);
+                if gone {
+                    dropped.insert(Gid { file: *of, def: od }, Gid { file: *nf, def: nd });
+                }
+                !gone
+            });
             for &(od, nd) in &pairs {
                 survives.insert(Gid { file: *of, def: od }, Gid { file: *nf, def: nd });
                 if trivial {
@@ -563,7 +706,8 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
         let (was, is): (FxHashSet<DefIx>, FxHashSet<DefIx>) = pairs.iter().copied().unzip();
         for (side, known, what) in [(&old, was, What::Removed), (&new, is, What::Added)] {
             let Some((f, _, facts)) = side else { continue };
-            for def in (0..facts.defs.len() as u32).filter(|d| !known.contains(d) && !facts.is_part(*d)) {
+            let left = |d: u32| what == What::Added && dropped.values().any(|g| *g == Gid { file: *f, def: d });
+            for def in (0..facts.defs.len() as u32).filter(|d| !known.contains(d) && !facts.is_part(*d) && !left(*d)) {
                 out.push(Changed { what, def: Gid { file: *f, def }, moved_to: None, likely: None });
             }
         }
@@ -635,7 +779,7 @@ fn compare(g: &Graph, og: &Graph, pairs: &[Pair]) -> (Vec<Changed>, Survives, Ve
         if c.what == What::Removed { og.at(c.def) } else { g.at(c.def) }
     };
     out.sort_by_cached_key(|c| (c.what, path(c)));
-    (out, survives, top_level)
+    (out, survives, top_level, dropped)
 }
 
 /// Keep the level a person would name: a function, not the helpers inside it; a
@@ -706,6 +850,7 @@ fn broken(
     survives: &Survives,
     changed: &[Changed],
     bad_calls: &[BadCall],
+    dropped: &Dropped,
 ) -> (Vec<Broken>, Vec<Retargeted>) {
     let by_old: FxHashMap<u32, &Pair> = pairs.iter().filter_map(|p| Some((p.old?.0, p))).collect();
     let misfit: FxHashSet<(u32, u32)> = bad_calls.iter().map(|b| b.at).collect();
@@ -789,12 +934,28 @@ fn broken(
             continue;
         }
         if let Some(first) = g.targets(nf, nr).next() {
+            if let Some(left) = dropped.get(&e.to) {
+                // A field that a query or the class itself is asked for has to be declared.
+                let sure = g.p.links.asked.binary_search(&(nf, nr)).is_ok();
+                let sets = || line_of(g, nf, r.pos).is_some_and(|rest| rest.starts_with('=') && !rest.starts_with("=="));
+                if g.targets(nf, nr).all(|t| t == *left) && (sure || !sets()) && seen.insert((nf, nr)) {
+                    out.push(Broken {
+                        at: (nf, nr),
+                        was: e.to,
+                        now: moved_to.get(&e.to).copied(),
+                        unsure: !sure,
+                        echo: false,
+                        note: ONLY_SET,
+                    });
+                }
+                continue;
+            }
             // It only means something else if every old meaning is still there and none is meant.
             let member = |d: Gid| g.def(d).owner.is_some();
             // One half of a union lost it.
             if now.is_none_or(|n| g.def(n).name != og.def(e.to).name) && g.is_partial((nf, nr)) && !og.is_partial((of, or)) {
                 if seen.insert((nf, nr)) {
-                    out.push(Broken { at: (nf, nr), was: e.to, now, unsure: false, echo: false });
+                    out.push(Broken { at: (nf, nr), was: e.to, now, unsure: false, echo: false, note: "" });
                 }
                 continue;
             }
@@ -803,7 +964,7 @@ fn broken(
             let built = |g: &Graph, d: Gid| g.facts(d.file).built;
             if g.facts(nf).built && built(og, e.to) && !g.targets(nf, nr).any(|t| built(g, t)) {
                 if seen.insert((nf, nr)) {
-                    out.push(Broken { at: (nf, nr), was: e.to, now, unsure: false, echo: false });
+                    out.push(Broken { at: (nf, nr), was: e.to, now, unsure: false, echo: false, note: "" });
                 }
                 continue;
             }
@@ -826,14 +987,15 @@ fn broken(
         let kept = now.is_some_and(|n| g.def(n).name == og.def(e.to).name);
         let unsure = match lost(g, (nf, nr), &og.def(e.to).name) {
             Lost::No => continue,
-            Lost::Maybe => true,
+            Lost::Maybe | Lost::Varies => true,
             Lost::Yes => false,
         };
         if r.kind == RefKind::Key && kept && unsure {
             // The member is still there; what the object is for changed.
             continue;
         }
-        out.push(Broken { at: (nf, nr), was: e.to, now, unsure, echo: false });
+        let note = if unsure && g.p.links.varied.binary_search(&(nf, nr)).is_ok() { VARIED } else { "" };
+        out.push(Broken { at: (nf, nr), was: e.to, now, unsure, echo: false, note });
     }
     out.sort_by_key(|b| (b.unsure, b.was, b.at.0, g.rf(b.at).pos));
     out.dedup_by(|a, b| a.at.0 == b.at.0 && g.rf(a.at).line == g.rf(b.at).line && a.was == b.was);
@@ -885,6 +1047,8 @@ fn settle(g: &Graph, og: &Graph, changed: &[Changed], broken: &mut [Broken]) {
 enum Lost {
     Yes,
     Maybe,
+    /// The class lacks it, and some of those made from it do not.
+    Varies,
     No,
 }
 
@@ -906,6 +1070,8 @@ fn lost(g: &Graph, at: (u32, u32), word: &str) -> Lost {
         } else if g.p.links.undeclared.binary_search(&at).is_ok() || g.p.links.alone.binary_search(&at).is_ok() {
             // An object with nothing else in it was of that type until now.
             Lost::Yes
+        } else if g.p.links.varied.binary_search(&at).is_ok() {
+            Lost::Varies
         } else if g.p.links.inherited.binary_search(&at).is_ok() {
             // The class had it; its base from outside is unlikely to.
             Lost::Yes
@@ -933,6 +1099,8 @@ fn lost(g: &Graph, at: (u32, u32), word: &str) -> Lost {
         Target::Ex(e) => match facts.exs[e as usize] {
             Ex::Sym(s) => sym(s),
             Ex::Global(_) => global(),
+            // `ForeignKey("api.Check")`: no such class any more.
+            Ex::Called(..) => Lost::Yes,
             _ => member(),
         },
         Target::Ty(t) => match facts.tys[t as usize] {
@@ -1151,11 +1319,54 @@ fn lacks(g: &Graph, og: &Graph, pairs: &[Pair], now_ix: &FxHashMap<String, u32>)
             let t = g.title(l.member);
             !usual.contains(&pair(g, l)) && !before.contains(&((l.file, l.line), t))
         })
-        .map(|l| Lacks { at: (l.file, l.line), member: l.member, by: l.by, differs: l.differs })
+        .chain(unfinished(g, og, &by_old, now_ix))
+        .map(|l| Lacks { at: (l.file, l.line), member: l.member, by: l.by, differs: l.differs, made: l.made })
         .collect();
     out.sort_by_key(|l| (l.at, l.member));
     out.dedup_by_key(|l| (l.at, l.member));
     out
+}
+
+/// Python: `make().area()`, where something from outside gives the object and `area`, which is
+/// gone, was a name that only this project had. It may well have been one of ours.
+fn on_outsiders(g: &Graph, og: &Graph, d: Gid) -> Vec<(u32, u32)> {
+    let was = og.def(d);
+    if !og.facts(d.file).py || was.owner.is_none() || was.name.starts_with("__") {
+        return vec![];
+    }
+    let any = |g: &Graph| g.p.files.iter().filter(|f| f.facts.py).flat_map(|f| &f.facts.defs).filter(|x| x.name == was.name).count();
+    if any(og) != 1 || any(g) > 0 {
+        return vec![];
+    }
+    let n = name(&was.name);
+    let mut out = vec![];
+    for (f, file) in g.p.own().iter().enumerate().filter(|(_, f)| f.facts.py) {
+        let exs = &file.facts.exs;
+        for (i, r) in file.facts.refs.iter().enumerate() {
+            let Target::Ex(e) = r.target else { continue };
+            let Ex::Member(on, m) = exs[e as usize] else { continue };
+            // What a module or a class from outside has is not ours.
+            let known = matches!(exs[on as usize], Ex::Sym(s) if matches!(file.facts.syms[s as usize].src, SymSrc::Import(..)));
+            if m == n && !known && g.targets(f as u32, i as u32).next().is_none() {
+                out.push((f as u32, i as u32));
+            }
+        }
+    }
+    out
+}
+
+/// Python: classes at the end of their line that had all that was asked of them, and so were
+/// meant to be used, and now lack something.
+fn unfinished<'g>(g: &'g Graph, og: &Graph, by_old: &FxHashMap<u32, &Pair>, now_ix: &FxHashMap<String, u32>) -> Vec<&'g crate::link::Lack> {
+    if g.p.links.unmade.is_empty() {
+        return vec![];
+    }
+    let now = |f: u32| match by_old.get(&f) {
+        Some(p) => p.new.map(|n| n.0),
+        None => now_ix.get(og.path(f)).copied(),
+    };
+    let whole: FxHashSet<(u32, String)> = og.p.links.complete.iter().filter_map(|c| Some((now(c.file)?, og.title(*c)))).collect();
+    g.p.links.unmade.iter().filter(|l| l.by.is_some_and(|c| whole.contains(&(c.file, g.title(c))))).collect()
 }
 
 /// The name a reference looks up outside the file, when nothing declares it.
