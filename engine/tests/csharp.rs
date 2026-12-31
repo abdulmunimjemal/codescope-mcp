@@ -230,3 +230,112 @@ fn leaves_generated_parts_alone() {
     r.edit("A.cs", "Size => 1", "Weight => 1");
     assert!(r.check().contains("B.cs:5"), "{}", r.check());
 }
+
+/// One modern project of these files.
+fn one(packages: &str, files: &[(&str, &str)]) -> Repo {
+    let p = format!(
+        "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup><ItemGroup>{packages}</ItemGroup></Project>"
+    );
+    Repo::with(&[&[("A.csproj", &*p)], files].concat())
+}
+
+#[test]
+fn what_a_class_has_to_have() {
+    let r = one(
+        "",
+        &[
+            (
+                "Shape.cs",
+                "namespace A;\n\npublic interface IShape\n{\n    double Area();\n    string Name { get; }\n}\n\npublic interface IBox<T>\n{\n    void Put(T item);\n}\n\npublic abstract class Shape : IShape, IDisposable\n{\n    public abstract double Area();\n    public string Name => \"shape\";\n    public virtual void Dispose() { }\n}\n",
+            ),
+            (
+                "Round.cs",
+                "namespace A;\n\npublic partial class Round\n{\n    public override double Area() => 3;\n}\n\npublic class Crate : IBox<int>, IBox<string>\n{\n    void IBox<int>.Put(int item) { }\n    public void Put(string item) { }\n}\n",
+            ),
+            ("Round.Base.cs", "namespace A;\n\npublic partial class Round : Shape\n{\n}\n"),
+            (
+                "Use.cs",
+                "namespace A;\n\npublic static class Use\n{\n    public static int Of(int k)\n    {\n        switch (k)\n        {\n            case 1:\n                var n = 2;\n                return n;\n            default:\n                n = 3;\n                return n;\n        }\n    }\n}\n",
+            ),
+        ],
+    );
+    quiet(&r.check());
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+
+    // Said where the part is that says what the class is based on.
+    r.edit("Shape.cs", "public abstract double Area();", "public abstract double Area();\n    public abstract void Turn();");
+    let t = r.check();
+    assert!(section(&t, "MISSING A MEMBER").contains("Round.Base.cs:3"), "{t}");
+    r.undo();
+
+    // What is private is not what the interface asks for.
+    for (from, to) in [("public string Name", "string Name"), ("public virtual void Dispose()", "void Dispose()")] {
+        r.edit("Shape.cs", from, to);
+        let t = r.check();
+        assert!(section(&t, "MISSING A MEMBER").contains("Shape.cs:14"), "{to}:\n{t}");
+        r.undo();
+    }
+
+    // The same interface twice, each time of something else.
+    r.edit("Round.cs", "void IBox<int>.Put(int item) { }", "void IBox<int>.Take(int item) { }");
+    let t = r.check();
+    assert!(t.contains("Round.cs:8") || t.contains("Round.cs:10"), "{t}");
+    r.undo();
+
+    r.edit("Shape.cs", "void Put(T item);", "void Put(T item);\n    int Count => 0;");
+    quiet(&r.check());
+}
+
+#[test]
+fn what_is_not_known_is_not_said() {
+    let files: &[(&str, &str)] = &[(
+        "A.cs",
+        "using Acme.Tools;\n\nnamespace A;\n\npublic class Plain { public List<int> Sizes = new(); }\n\npublic class Widget : Acme.Tools.Part\n{\n    public int Size => 1;\n}\n\npublic static class Use\n{\n    public static int Of(Widget w, Plain p) => w.Size + p.Sizes.Count + Math.Abs(1);\n}\n",
+    )];
+    let r = one("<PackageReference Include=\"Acme.Tools\" Version=\"1.0.0\" />", files);
+    quiet(&r.check());
+    // A base, an added function and a type that may all be the package's.
+    for (from, to) in [
+        ("w.Size +", "w.Weight +"),
+        ("p.Sizes.Count", "p.Sizes.Heaviest()"),
+        ("Math.Abs(1)", "Gears.Turn(1)"),
+        ("public int Size => 1;", "public int Size => 1;\n    protected override void OnTurn() { }"),
+    ] {
+        r.edit("A.cs", from, to);
+        quiet(&r.check());
+        r.undo();
+    }
+    // Nothing is added to a class itself, and what is read on is no function.
+    for (from, to) in [("Math.Abs(1)", "Math.Absolute(1)"), ("p.Sizes.Count", "p.Lengths.Count")] {
+        r.edit("A.cs", from, to);
+        let t = r.check();
+        assert!(section(&t, "NO SUCH").contains("A.cs:14"), "{to}:\n{t}");
+        r.undo();
+    }
+}
+
+#[test]
+fn one_name_in_two_units() {
+    let project = |refs: &str| {
+        format!(
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup><ItemGroup>{refs}</ItemGroup></Project>"
+        )
+    };
+    let guard = |what: &str| format!("namespace Shop;\n\ninternal static class Guard\n{{\n    public static int {what}(int n) => n;\n}}\n");
+    let r = Repo::with(&[
+        ("src/Core/Core.csproj", &project("")),
+        ("src/Core/Guard.cs", &guard("Positive")),
+        ("src/Web/Web.csproj", &project("<ProjectReference Include=\"../Core/Core.csproj\" />")),
+        ("src/Web/Guard.cs", &guard("Negative")),
+        ("src/Web/Use.cs", "namespace Shop;\n\nclass Use { int Of() => Guard.Negative(1); }\n"),
+        ("test/Web.Tests/Web.Tests.csproj", &project("<ProjectReference Include=\"../../src/Web/Web.csproj\" />")),
+        ("test/Web.Tests/T.cs", "namespace Shop.Tests;\n\nclass T { int Of() => Guard.Negative(1); }\n"),
+    ]);
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    r.edit("src/Web/Guard.cs", "Negative", "Below");
+    let t = r.check();
+    assert!(t.contains("Use.cs:3") && t.contains("T.cs:3"), "{t}");
+    r.undo();
+    r.edit("src/Core/Guard.cs", "Positive", "Above");
+    quiet(&r.check());
+}
