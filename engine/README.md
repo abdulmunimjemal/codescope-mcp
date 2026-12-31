@@ -79,7 +79,8 @@ colly and prometheus.
 | codegraph 1.6.7, Python | 85.4% | 86.2% | 11.6% |
 | codegraph 1.6.7, Go | 93.8% | 86.0% | 22.2% |
 
-One of the 14, msw, crashed the frozen build. The figures use a build with that
+For both tools, a call is found when the right function is among the answers. One of
+the 14, msw, crashed the frozen build. The figures use a build with that
 crash fixed. codegraph reads far more languages than codescope and is the better
 choice for those.
 
