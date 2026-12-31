@@ -58,6 +58,7 @@ impl Installed {
             let path = p.to_string_lossy();
             let text = match path.strip_prefix(TYPESHED) {
                 Some(p) => STUBS.get(p)?.as_bytes().into(),
+                None if path.starts_with(TSLIB) => LIBS.iter().find(|l| l.0 == &path[TSLIB.len()..])?.1.as_bytes().into(),
                 None => std::borrow::Cow::Owned(std::fs::read(p).ok()?),
             };
             let text = String::from_utf8_lossy(&text);
@@ -417,7 +418,13 @@ impl Node {
                 }
             });
         }
-        if let Some(lib) = lib.and_then(|l| l.canonicalize().ok()) {
+        let any_ts = files.iter().any(|f| [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| f.path.ends_with(e)));
+        let lib = lib.and_then(|l| l.canonicalize().ok());
+        if lib.is_none() && any_ts {
+            missing = true;
+            out.splice(0..0, LIBS.iter().map(|l| PathBuf::from(format!("{TSLIB}{}", l.0))));
+        }
+        if let Some(lib) = lib {
             let mut all: Vec<PathBuf> = std::fs::read_dir(&lib)
                 .into_iter()
                 .flatten()
@@ -508,6 +515,13 @@ impl Node {
 }
 
 /// In the download cache, `A` is written `!a`.
+/// Where TypeScript's own declarations are said to be when it is not installed.
+const TSLIB: &str = "typescript/";
+
+/// The compiler's `lib.*.d.ts`, version 6.0.3, without comments (Apache-2.0, see `licenses`).
+static LIBS: LazyLock<Vec<(&str, &str)>> =
+    LazyLock::new(|| include_str!("tslib.txt").split('\x01').skip(1).filter_map(|f| f.split_once('\n')).collect());
+
 /// Where the types of Python's own library are said to be.
 pub const TYPESHED: &str = "typeshed/";
 

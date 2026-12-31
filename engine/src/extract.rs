@@ -649,6 +649,13 @@ impl<'s> X<'s> {
                     let Some(key) = key_name(&p.key) else {
                         continue;
                     };
+                    // `{ [index]: x }`
+                    if matches!(p.key.as_expression(), Some(Expression::Identifier(_))) {
+                        let m = self.ex(Ex::IndexBy(src, nm(&key)));
+                        self.push_ref(Target::Ex(m), RefKind::Use, p.key.span().start);
+                        self.bind_pattern(&p.value, m);
+                        continue;
+                    }
                     let m = self.ex(Ex::Member(src, nm(&key)));
                     self.push_ref(Target::Ex(m), RefKind::Use, p.key.span().start);
                     self.bind_pattern(&p.value, m);
@@ -691,6 +698,8 @@ impl<'s> X<'s> {
                 self.f.call_ctx.insert(e, self.f.ctxs.len() as u32 - 1);
                 self.given(e, pos);
             }
+            // In an object literal it is whatever the object is given to.
+            Ex::This(ThisCtx::Shape(_) | ThisCtx::None) => {}
             Ex::Sym(_) | Ex::Member(..) | Ex::This(_) | Ex::Await(_) if pos != u32::MAX => {
                 self.f.ctxs.push(c);
                 self.given(e, pos);
@@ -1197,8 +1206,10 @@ impl<'s> X<'s> {
     fn literal_key(&mut self, shape: ShapeIx, k: &PropertyKey) -> Option<Str> {
         let n = key_name(k);
         // `[Symbol.iterator]` and `[emitter.errorSymbol]` are not reached by a name.
-        let symbol = matches!(k.as_expression(), Some(Expression::StaticMemberExpression(m))
-            if m.property.name.ends_with("Symbol") || matches!(&m.object, Expression::Identifier(i) if i.name == "Symbol"));
+        let symbol = k.as_expression().is_some_and(|e| {
+            matches!(e, Expression::StaticMemberExpression(m) if m.property.name.ends_with("Symbol"))
+                || !matches!(e, Expression::Identifier(_)) && root_ident(e) == Some("Symbol")
+        });
         if n.as_ref().is_none_or(|n| n.starts_with('[')) && !symbol {
             self.f.shapes[shape as usize].open = true;
         }
@@ -1603,7 +1614,10 @@ impl<'a> Visit<'a> for X<'_> {
                     };
                     let fx = self.func_at(m.value.span.start);
                     let ex = self.ex(Ex::Fn(fx));
-                    self.give(ex, Ctx::Prop(shape, nm(&name)), m.key.span().start);
+                    // A getter is not the value, it makes it.
+                    if m.kind == ObjectMethodKind::Method {
+                        self.give(ex, Ctx::Prop(shape, nm(&name)), m.key.span().start);
+                    }
                     self.push_ref(Target::Key(shape, nm(&name)), RefKind::Key, m.key.span().start);
                     let d = self.new_def(&name, Kind::Method, m.key.span().start, m.span, None);
                     self.f.defs[d as usize].owner = owner;

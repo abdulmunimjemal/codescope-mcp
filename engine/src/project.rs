@@ -94,7 +94,21 @@ pub struct Times {
 }
 
 fn is_noise(name: &str) -> bool {
-    matches!(name, "node_modules" | ".git" | ".next" | ".codescope" | "__pycache__" | "site-packages" | "venv")
+    matches!(name, "node_modules" | "__pycache__" | "site-packages" | "venv")
+        // What tools keep for themselves. Other hidden folders hold hooks, stories and scripts.
+        || matches!(
+            name,
+            ".git" | ".hg" | ".svn" | ".jj" | ".next" | ".nuxt" | ".output" | ".svelte-kit" | ".astro" | ".angular" | ".expo" | ".turbo" | ".nx"
+                | ".parcel-cache" | ".vercel" | ".netlify" | ".wrangler" | ".serverless" | ".cache" | ".yarn" | ".pnpm-store" | ".pnp" | ".npm"
+                | ".venv" | ".tox" | ".nox" | ".eggs" | ".mypy_cache" | ".pytest_cache" | ".ruff_cache" | ".ipynb_checkpoints" | ".hypothesis"
+                | ".gradle" | ".terraform" | ".direnv" | ".devenv" | ".codescope" | ".codegraph" | ".worktrees"
+        )
+}
+
+/// Another checkout of the project inside it: agents put theirs in `.claude/worktrees`.
+fn is_worktree(dir: &Path) -> bool {
+    let link = dir.join(".git");
+    link.is_file() && std::fs::read_to_string(link).is_ok_and(|t| t.contains("/worktrees/"))
 }
 
 /// Folders that usually hold output. Git ignores them when they do, so what is
@@ -119,9 +133,13 @@ fn is_typescript(p: &Path) -> bool {
 fn walk(root: &Path) -> (Vec<PathBuf>, Vec<String>) {
     let (tx, rx) = std::sync::mpsc::channel();
     ignore::WalkBuilder::new(root)
-        .hidden(true)
+        .hidden(false)
         .require_git(false)
-        .filter_entry(|e| !(e.file_type().is_some_and(|t| t.is_dir()) && e.depth() > 0 && is_noise(&e.file_name().to_string_lossy())))
+        .filter_entry(|e| {
+            !(e.file_type().is_some_and(|t| t.is_dir())
+                && e.depth() > 0
+                && (is_noise(&e.file_name().to_string_lossy()) || is_worktree(e.path())))
+        })
         .build_parallel()
         .run(|| {
             let tx = tx.clone();

@@ -663,9 +663,11 @@ pub fn check(c: &Check, all: bool) -> String {
 
 /// The tests that can notice this change.
 pub fn tests(c: &Check, g: &Graph, all: bool) -> String {
-    let only_types = c.changed.iter().filter(|x| x.what != What::Removed).all(|x| {
-        let d = g.def(x.def);
-        let owner = d.owner.map(|o| g.facts(x.def.file).defs[o as usize].kind);
+    let only_types = c.changed.iter().all(|x| {
+        let p = if x.what == What::Removed { &c.old } else { &c.now };
+        let defs = &p.files[x.def.file as usize].facts.defs;
+        let d = &defs[x.def.def as usize];
+        let owner = d.owner.map(|o| defs[o as usize].kind);
         let is_type = |k| matches!(k, Kind::Interface | Kind::Type);
         is_type(d.kind) || owner.is_some_and(is_type)
     });

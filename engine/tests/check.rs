@@ -737,3 +737,59 @@ fn typescript_knows_the_platform() {
     r.edit("a.ts", "return join(", "process.pid\n  return join(");
     quiet(&r.check());
 }
+
+/// With no TypeScript installed the engine brings the platform's types itself.
+#[test]
+fn typescript_brings_its_own_platform_types() {
+    let r = Repo::with(&[
+        ("package.json", "{}"),
+        (
+            "a.ts",
+            "const seen = new Map<string, Box>()\nclass Box { open(): string { return 'x' } }\nclass Held<T> { constructor(public inner: T) {} }\nexport const at = (s: string) => {\n  const parts = s.split(',').map((p) => p.trim())\n  const b = seen.get(s)!.open()\n  const f = new Intl.NumberFormat('en').format(1)\n  return b + f + new Held(new Box()).inner.open() + parts.join('')\n}\n",
+        ),
+    ]);
+    r.edit("a.ts", "seen.get(s)", "seen.fetch(s)");
+    r.edit("a.ts", "p.trim()", "p.strip()");
+    r.edit("a.ts", ".inner.open()", ".inner.shut()");
+    let t = r.check();
+    let s = section(&t, "NO SUCH MEMBER");
+    for (name, line) in [("strip", 5), ("fetch", 6), ("shut", 8)] {
+        assert!(s.contains(name) && s.contains(&format!("a.ts:{line}")), "{name}:\n{t}");
+    }
+    assert!(!s.contains("NumberFormat"), "{t}");
+}
+
+/// Members that are there, but not where a quick look finds them.
+#[test]
+fn typescript_members_in_odd_places() {
+    let r = Repo::with(&[
+        ("package.json", "{}"),
+        (
+            "a.ts",
+            "const KEY = Symbol('k')\nexport const box = {\n  get size() { return { wide: 1 } },\n  [KEY]: 2,\n  grow() { return this.size.wide },\n}\nexport class Bag { static [KEY] = 1; [Symbol.iterator]() { return [][Symbol.iterator]() } fill() { return 1 } }\n",
+        ),
+    ]);
+    r.write(
+        "b.ts",
+        "import { box, Bag } from './a'\nexport const w = box.size.wide\nexport const made = new Proxy({} as Bag, { get: (t, k) => Reflect.get(t, k), has: () => true })\nexport const n = made.fill()\n",
+    );
+    quiet(&r.check());
+    r.write("b.ts", "import { Bag } from './a'\nexport const n = new Bag().spill()\n");
+    let t = r.check();
+    assert!(section(&t, "NO SUCH MEMBER").contains("spill"), "{t}");
+}
+
+/// Code in hidden folders counts; other checkouts of the same project do not.
+#[test]
+fn hidden_folders_are_read_and_worktrees_are_not() {
+    let r = Repo::with(&[
+        ("package.json", "{}"),
+        ("a.ts", "export function run(x: number) { return x }\n"),
+        (".tools/b.ts", "import { run } from '../a'\nrun(1)\n"),
+    ]);
+    r.git(&["worktree", "add", "-q", ".trees/other"]);
+    r.edit("a.ts", "run(x", "walk(x");
+    let t = r.check();
+    assert!(t.contains(".tools/b.ts:2") || t.contains(".tools/b.ts:1"), "{t}");
+    assert!(!t.contains(".trees") && !t.contains("only types"), "{t}");
+}

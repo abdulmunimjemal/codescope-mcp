@@ -75,7 +75,11 @@ pub fn changes(root: &Path, commit: &str) -> Result<Vec<FileChange>, String> {
         git(root, &["diff", "--relative", "-U0", "-M", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", commit, "--"])?;
     let mut out = parse_diff(&String::from_utf8_lossy(&diff));
     let new = git(root, &["ls-files", "-z", "--others", "--exclude-standard"])?;
-    for p in String::from_utf8_lossy(&new).split('\0').filter(|p| !p.is_empty()) {
+    for p in String::from_utf8_lossy(&new).split('\0') {
+        // A folder is another checkout inside this one, with changes of its own.
+        if p.is_empty() || p.ends_with('/') {
+            continue;
+        }
         out.push(FileChange { old: None, new: Some(p.to_string()), hunks: vec![] });
     }
     Ok(out)

@@ -9,6 +9,7 @@
 
 use crate::facts::{name as nm, *};
 use bumpalo::Bump;
+use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -92,7 +93,8 @@ struct Ambient {
     /// The declaration that stands for one in `adds`, for those in `lib`.
     first: FxHashMap<Gid, Gid>,
     /// Nothing that declares globals is missing.
-    complete: bool,
+    /// Platform types something that is not installed may add to.
+    added_to: FxHashSet<Gid>,
     /// Outside files -> the global namespaces they add to.
     spaces: FxHashMap<u32, Vec<Name>>,
     /// `declare module "x"` for a module outside the project.
@@ -103,6 +105,8 @@ struct Ambient {
     outside: FxHashSet<Gid>,
     /// Members those add, by name.
     outside_members: FxHashSet<Name>,
+    /// Every member name in the declarations of TypeScript packages.
+    far_members: FxHashSet<Name>,
     /// Python: attributes set or asked for from outside a class.
     stored: FxHashSet<Name>,
     /// Python: class -> the members of every class that is a kind of it, and of what
@@ -209,7 +213,7 @@ fn is_followed(n: Name) -> bool {
     )
 }
 
-fn ambient(files: &[File], own: usize) -> Ambient {
+fn ambient(files: &[File], own: usize, complete: bool) -> Ambient {
     let arena = Bump::new();
     let empty = Ambient::default();
     let ev = Eval::new(files, &empty, &arena);
@@ -265,6 +269,27 @@ fn ambient(files: &[File], own: usize) -> Ambient {
             }
         }
     }
+    // The same inside a global namespace: `Intl.NumberFormat` is declared in many files.
+    for ds in out.lib.values() {
+        let mut one: FxHashMap<Name, Gid> = FxHashMap::default();
+        for g in ds.iter().filter(|g| files[g.file as usize].facts.defs[g.def as usize].kind == Kind::Namespace) {
+            let facts = &files[g.file as usize].facts;
+            let Some(s) = facts.defs[g.def as usize].shape else { continue };
+            for m in &facts.shapes[s as usize].members {
+                let Some(d) = m.def.filter(|d| facts.defs[*d as usize].kind == Kind::Interface) else { continue };
+                let me = Gid { file: g.file, def: d };
+                let me = out.first.get(&me).copied().unwrap_or(me);
+                let first = *one.entry(m.name).or_insert(me);
+                if first != me && out.first.insert(me, first).is_none() {
+                    let own = out.adds.remove(&me).unwrap_or_default();
+                    out.first.extend(own.iter().map(|g| (*g, first)));
+                    let to = out.adds.entry(first).or_default();
+                    to.push(me);
+                    to.extend(own);
+                }
+            }
+        }
+    }
     // An interface declared several times is one: the first stands for all.
     let is_interface = |g: &Gid| files[g.file as usize].facts.defs[g.def as usize].kind == Kind::Interface;
     for (name, ds) in &mut out.lib {
@@ -296,6 +321,22 @@ fn ambient(files: &[File], own: usize) -> Ambient {
                 out.globals.remove(name);
             }
         }
+    }
+    if !complete {
+        let is_lib = |g: &Gid| files[g.file as usize].path.rsplit('/').next().is_some_and(|n| n.starts_with("lib."));
+        let shared = |g: &&Gid| is_lib(g) && is_shared(&files[g.file as usize].facts.defs[g.def as usize].name);
+        out.added_to = out.lib.values().flatten().filter(shared).copied().collect();
+    }
+    if files[..own].iter().any(|f| !f.facts.py && !f.facts.go) {
+        let far = files[own..].par_iter().filter(|f| !f.facts.py && !f.facts.go);
+        out.far_members = far
+            .fold(FxHashSet::default, |mut all: FxHashSet<Name>, f| {
+                all.extend(f.facts.shapes.iter().flat_map(|s| s.members.iter().map(|m| m.name)));
+                all
+            })
+            .reduce(FxHashSet::default, |a, b| {
+                if a.len() > b.len() { a.into_iter().chain(b).collect() } else { b.into_iter().chain(a).collect() }
+            });
     }
     for g in &out.outside {
         let facts = &files[g.file as usize].facts;
@@ -361,11 +402,16 @@ enum Part {
     Shapes,
 }
 
+/// Platform types that Node, Bun, Deno, Workers or a bundler declare more of.
+fn is_shared(name: &str) -> bool {
+    const PARTS: [&str; 5] = ["Constructor", "Stream", "Iterat", "Worker", "Cache"];
+    const ALL: &str = " AbortController AbortSignal Blob Body BroadcastChannel Console Crypto CryptoKey CustomEvent DOMException Document Element ErrorEvent Error Event EventSource EventTarget File FormData Function Headers ImportAttributes ImportMeta ImportMetaEnv Location MessageChannel MessageEvent MessagePort Navigator Performance PerformanceEntry Request RequestInit Response ResponseInit Storage SubtleCrypto Text TextDecoder TextEncoder URL URLSearchParams WebSocket Window WindowOrWorkerGlobalScope ";
+    PARTS.iter().any(|p| name.contains(p)) || ALL.contains(&format!(" {name} "))
+}
+
 /// Links the first `own` files; the others are only there to be used.
 pub fn link(files: &[File], own: usize, complete: bool) -> Links {
-    let mut amb = ambient(files, own);
-    amb.complete = complete;
-    let amb = &amb;
+    let amb = &ambient(files, own, complete);
     // Big files first and in parts, so no thread is left holding one at the end.
     let mut order: Vec<(u32, Part)> = vec![];
     for f in 0..own as u32 {
@@ -440,7 +486,7 @@ pub fn exports(files: &[File], f: u32, name: Name) -> bool {
 /// What the engine believes about every reference on a line. For debugging.
 pub fn explain(files: &[File], own: usize, path: &str, line: u32) -> String {
     use std::fmt::Write;
-    let (amb, arena) = (ambient(files, own), Bump::new());
+    let (amb, arena) = (ambient(files, own, true), Bump::new());
     let mut ev = Eval::new(files, &amb, &arena);
     let mut out = String::new();
     let Some(f) = files.iter().position(|f| f.path == path) else {
@@ -829,6 +875,8 @@ struct Eval<'g, 'a> {
     on_py_object: FxHashSet<Name>,
     /// Members of `Object.prototype`.
     on_any_object: FxHashSet<Name>,
+    /// Methods of a JavaScript string: do they give a string?
+    text_methods: FxHashMap<Name, bool>,
 }
 
 macro_rules! names {
@@ -838,7 +886,7 @@ names! {
     GO_STRING = "string"; GO_ANY = "any"; GO_ERROR = "error"; GO_ERROR_METHOD = "Error"; GO_TRUE = "true"; GO_FALSE = "false"; GO_NIL = "nil"; GO_IOTA = "iota"; INIT = "__init__"; DUNDER_NEW = "__new__"; GETATTR = "__getattr__"; GETATTRIBUTE = "__getattribute__"; DUNDER_GET = "__get__"; ITER = "__iter__"; AITER = "__aiter__"; NEXT = "__next__"; ANEXT = "__anext__"; ENTER = "__enter__"; AENTER = "__aenter__";
     GETITEM = "__getitem__"; DUNDER_CALL = "__call__"; DUNDER_CLASS = "__class__"; ITEMS = "items"; SETDEFAULT = "setdefault"; COPY = "copy"; SEND = "send";
     DEFAULT = "default"; EXPORTS = "exports"; MODULE = "module"; MODULE_EXPORTS = "module.exports"; THEN = "then"; CATCH = "catch"; FINALLY = "finally";
-    ARGUMENTS = "arguments"; I_ARGUMENTS = "IArguments";
+    REG_EXP_MATCH = "RegExpMatchArray"; ARGUMENTS = "arguments"; I_ARGUMENTS = "IArguments";
     N_NAME = "name"; PROTOTYPE = "prototype"; LENGTH = "length"; BIND = "bind"; CALL = "call"; APPLY = "apply"; TO_STRING = "toString";
     POP_LEFT = "popleft"; FIND = "find"; FIND_LAST = "findLast"; POP = "pop"; SHIFT = "shift"; AT = "at"; FILTER = "filter"; SLICE = "slice";
     REVERSE = "reverse"; SORT = "sort"; TO_SORTED = "toSorted"; TO_REVERSED = "toReversed"; SPLICE = "splice"; VALUES = "values";
@@ -894,6 +942,11 @@ impl<'g, 'a> Eval<'g, 'a> {
             any_stored: false,
             opened: false,
             on_py_object: PY_OBJECT.iter().map(|n| nm(n)).collect(),
+            text_methods: {
+                let text = "at charAt concat normalize padEnd padStart repeat replace replaceAll slice substr substring toLocaleLowerCase toLocaleUpperCase toLowerCase toString toUpperCase toWellFormed trim trimEnd trimLeft trimRight trimStart valueOf";
+                let other = "charCodeAt codePointAt endsWith includes indexOf isWellFormed lastIndexOf localeCompare search startsWith";
+                text.split(' ').map(|n| (nm(n), true)).chain(other.split(' ').map(|n| (nm(n), false))).collect()
+            },
             on_any_object: [
                 "constructor",
                 "hasOwnProperty",
@@ -1180,6 +1233,11 @@ impl<'g, 'a> Eval<'g, 'a> {
                 Ex::Member(o, name) => {
                     let v = self.ex(f, *o);
                     self.member_defs(v, *name)
+                }
+                // By a constant or by a variable: a fact if there is one of that name.
+                Ex::IndexBy(o, name) => {
+                    let v = self.ex(f, *o);
+                    (self.member_defs(v, *name).0, false)
                 }
                 _ => (vec![], false),
             },
@@ -1693,10 +1751,15 @@ impl<'g, 'a> Eval<'g, 'a> {
     fn is_accessor(&mut self, f: u32, e: ExId) -> bool {
         let Ex::Member(o, name) = self.facts(f).exs[e as usize] else { return false };
         let v = self.ex(f, o);
-        self.member_defs(v, name).0.iter().any(|g| {
-            let facts = self.facts(g.file);
-            let shape = self.def(*g).owner.and_then(|o| facts.defs[o as usize].shape);
-            shape.is_some_and(|s| facts.shapes[s as usize].members.iter().any(|m| m.accessor && m.def == Some(g.def)))
+        self.lookup(v, name).hits.iter().any(|(defs, h)| {
+            let in_shape = |f: u32, s: ShapeIx, is: &dyn Fn(&Member) -> bool| {
+                self.facts(f).shapes[s as usize].members.iter().any(|m| m.accessor && is(m))
+            };
+            matches!(*h, HitSrc::Member(f, s, ..) if in_shape(f, s, &|m| m.name == name))
+                || defs.iter().any(|g| {
+                    let shape = self.def(*g).owner.and_then(|o| self.facts(g.file).defs[o as usize].shape);
+                    shape.is_some_and(|s| in_shape(g.file, s, &|m| m.def == Some(g.def)))
+                })
         })
     }
 
@@ -1745,10 +1808,33 @@ impl<'g, 'a> Eval<'g, 'a> {
                     return self.inst(g, &[]);
                 }
                 if is_new {
+                    // `new Proxy(x, {..})`, where `Proxy` is a value with a `new` signature.
+                    let made = match *v.0 {
+                        N::Inst(g, a) if !facts.py => self.def(g).shape.map(|s| (g.file, s, self.bind(g.file, &self.def(g).tparams, a))),
+                        N::Shape(sf, s, env) => Some((sf, s, env)),
+                        _ => None,
+                    };
+                    if let Some((sf, s, env)) = made
+                        && let news = &self.facts(sf).shapes[s as usize].news
+                        && !news.is_empty()
+                    {
+                        return match self.pick(sf, news, env, f, args, Some(i as usize)) {
+                            Some(fx) => self.fn_arg(sf, fx, env, i, f, args, targs, Some(call)),
+                            None => self.unknown,
+                        };
+                    }
                     v = match v.0 {
                         N::Static(g) => self.constructor(*g),
                         _ => v,
                     };
+                }
+                // `f.bind(me, x)`: `x` is the first thing `f` takes.
+                if !facts.py
+                    && !facts.go
+                    && let Ex::Member(_, BIND | CALL | APPLY) = facts.exs[callee as usize]
+                {
+                    let bound = matches!(facts.exs[callee as usize], Ex::Member(_, BIND));
+                    return if bound && i > 0 { self.param_of(v, i - 1) } else { self.unknown };
                 }
                 self.arg_type(v, i, f, args, targs, Some(call))
             }
@@ -3198,7 +3284,8 @@ impl<'g, 'a> Eval<'g, 'a> {
                     // Whatever is checked, a string stays one.
                     let text = |v: &V| matches!(v.0, N::Str | N::Lit(_));
                     let is_text = !facts.py && !facts.go && (text(&v) || matches!(v.0, N::Union(u) if u.iter().all(text)));
-                    if self.amb.members.contains(&name) || !is_text && !self.is_ours(v, 0) {
+                    let known_far = |x: &Self| x.amb.far_members.contains(&name);
+                    if self.amb.members.contains(&name) || !is_text && !self.is_ours(v, 0) && (facts.py || facts.go || known_far(self)) {
                         return false;
                     }
                 }
@@ -3327,6 +3414,7 @@ impl<'g, 'a> Eval<'g, 'a> {
                 }
                 Some(out)
             }
+            N::Inter(u) if u[0] == self.unknown => None,
             N::Inter(u) => {
                 let mut out = vec![];
                 for v in u {
@@ -3500,6 +3588,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         };
         let mut out = match *v.0 {
             N::Shape(f, s, _) => own(self, f, s)?,
+            N::Inst(g, _) if self.amb.added_to.contains(&g) => return None,
             N::Inst(g, a) => {
                 let mut ks = vec![];
                 let more = self.amb.adds.get(&g).map_or(&[][..], |a| a);
@@ -4237,6 +4326,15 @@ impl<'g, 'a> Eval<'g, 'a> {
             }
             N::Ext => self.ext,
             N::Str | N::Lit(_) => self.str,
+            // `interface RegExpMatchArray extends Array<string>`
+            N::Inst(g, a) if !self.py && !self.go => {
+                let env = self.bind(g.file, &self.def(g).tparams, a);
+                let lists = |v: &V<'a>| matches!(v.0, N::Std(Std::Array | Std::Set | Std::Map | Std::Tuple, _));
+                match self.bases(g, env).into_iter().find(lists) {
+                    Some(b) => self.elem(b),
+                    None => self.unknown,
+                }
+            }
             _ => self.unknown,
         }
     }
@@ -4791,13 +4889,38 @@ impl<'g, 'a> Eval<'g, 'a> {
                         }
                         self.unify(cf, func.ret?, tp, want, 0)
                     })
-                    .or_else(|| self.default_of(cf, tp, &out)),
+                    .or_else(|| self.fallback(cf, func, tp, args.len(), &out)),
             };
             if let Some(v) = v {
                 out.push(((cf, tp), v));
             }
         }
         self.arena.alloc_slice_copy(&out)
+    }
+
+    /// What a type parameter is when the arguments did not tell. If one of them should
+    /// have, it is at least its bound, and its default is no more than a hint.
+    fn fallback(&mut self, cf: u32, func: &'g Func, tp: SymIx, args: usize, env: &[((u32, SymIx), V<'a>)]) -> Option<V<'a>> {
+        let default = self.default_of(cf, tp, env);
+        if self.py || self.go || !func.params.iter().take(args).any(|p| p.1.is_some_and(|t| self.mentions(cf, t, tp, 0))) {
+            return default;
+        }
+        let parts = match default {
+            Some(d) if matches!(d.0, N::Inst(..) | N::Shape(..)) => [self.unknown, d],
+            Some(_) => return default,
+            None => {
+                let SymSrc::TypeParam(Some(b), _) = self.facts(cf).syms[tp as usize].src else { return None };
+                let env = self.arena.alloc_slice_copy(env);
+                let b = self.ty(cf, b, env);
+                if !matches!(b.0, N::Inst(..) | N::Shape(..)) {
+                    return None;
+                }
+                [b, self.unknown]
+            }
+        };
+        // Its first part says whether it asks for anything: see `required`.
+        let l = self.list(&parts);
+        Some(self.v(N::Inter(l)))
     }
 
     fn infer_one(&mut self, cf: u32, func: &'g Func, tp: SymIx, f: u32, args: &'g [ExId], skip: Option<usize>) -> Option<V<'a>> {
@@ -4829,7 +4952,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         let any = |ts: &[TyId]| ts.iter().any(|t| self.mentions(f, *t, tp, d + 1));
         match &self.facts(f).tys[t as usize] {
             Ty::Sym(s, a) => *s == tp || any(a),
-            Ty::Global(_, a) => any(a),
+            Ty::Global(_, a) | Ty::Qual(_, _, a) => any(a),
             Ty::ClassOf(e) | Ty::Array(e) | Ty::Mapped(e) | Ty::Spread(e) | Ty::MapOver(_, _, e) => any(&[*e]),
             Ty::Cond(ts) => any(&ts[2..]),
             Ty::Tuple(a) | Ty::Union(a) | Ty::Inter(a) => any(a),
@@ -4837,7 +4960,11 @@ impl<'g, 'a> Eval<'g, 'a> {
                 let func = &self.facts(f).funcs[*fx as usize];
                 func.params.iter().filter_map(|p| p.1).chain(func.ret).any(|t| any(&[t]))
             }
-            Ty::Shape(s) => self.facts(f).shapes[*s as usize].members.iter().any(|m| m.ty.is_some_and(|t| any(&[t]))),
+            Ty::Shape(s) => {
+                let sh = &self.facts(f).shapes[*s as usize];
+                let made = sh.news.iter().chain(&sh.calls).filter_map(|fx| self.facts(f).funcs[*fx as usize].ret);
+                sh.members.iter().filter_map(|m| m.ty).chain(made).any(|t| any(&[t]))
+            }
             _ => false,
         }
     }
@@ -4850,9 +4977,14 @@ impl<'g, 'a> Eval<'g, 'a> {
         let facts = self.facts(f);
         match &facts.tys[t as usize] {
             Ty::Sym(s, _) if *s == tp => Some(v),
-            Ty::Sym(s, a) => {
+            t @ (Ty::Sym(_, a) | Ty::Qual(_, _, a)) => {
                 let i = a.iter().position(|t| self.mentions(f, *t, tp, 0))?;
-                let Exported::Defs(ds) = self.sym_target(f, *s) else {
+                let of = match t {
+                    Ty::Sym(s, _) => self.sym_target(f, *s),
+                    Ty::Qual(q, n, _) => self.qualified(f, *q, *n),
+                    _ => return None,
+                };
+                let Exported::Defs(ds) = of else {
                     return None;
                 };
                 for g in ds {
@@ -4956,7 +5088,18 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 
     fn unify_shape(&mut self, f: u32, s: ShapeIx, tp: SymIx, v: V<'a>, depth: u32) -> Option<V<'a>> {
-        for m in &self.facts(f).shapes[s as usize].members {
+        let sh = &self.facts(f).shapes[s as usize];
+        // `{ new (def: D): T }`, `{ (x: number): T }`
+        for (fx, new) in sh.news.iter().map(|x| (x, true)).chain(sh.calls.iter().map(|x| (x, false))) {
+            let Some(r) = self.facts(f).funcs[*fx as usize].ret.filter(|r| self.mentions(f, *r, tp, 0)) else { continue };
+            let made = if new { self.made_by(v) } else { Some(self.returns(v)) };
+            if let Some(made) = made.filter(|m| *m != self.unknown && *m != self.ext)
+                && let Some(v) = self.unify(f, r, tp, made, depth + 1)
+            {
+                return Some(v);
+            }
+        }
+        for m in &sh.members {
             let Some(t) = m.ty else {
                 // Python: a protocol's method.
                 let facts = self.facts(f);
@@ -5050,10 +5193,26 @@ impl<'g, 'a> Eval<'g, 'a> {
         }
     }
 
+    /// What calling a method of a JavaScript string gives.
+    fn text_method(&self, name: Name) -> V<'a> {
+        match self.text_methods.get(&name) {
+            Some(true) => self.str,
+            Some(false) => self.prim,
+            None => self.unknown,
+        }
+    }
+
     fn std_call(&mut self, s: Std, name: Name, a: &'a [V<'a>], f: u32, args: &'g [ExId]) -> V<'a> {
         let me = self.v(N::Std(s, a));
         let at = |i: usize| a.get(i).copied().unwrap_or(self.unknown);
         match (s, name) {
+            // An iterator gives `{ value, done }`.
+            (Std::Array | Std::Tuple, NEXT) if !self.py && !self.go => self.unknown,
+            (Std::Str, MATCH) if !self.py && !self.go => match self.amb.lib.get(&REG_EXP_MATCH) {
+                Some(ds) => self.named(ds, &[]),
+                None => self.unknown,
+            },
+            (Std::Str, _) if !self.py && !self.go && name != SPLIT => self.text_method(name),
             (Std::Str, SPLIT | MATCH) => self.array(self.str),
             (Std::Str, _) => self.str,
             (Std::Array | Std::Tuple, FIND | FIND_LAST | POP | POP_LEFT | SHIFT | AT | SEND | NEXT) => self.elem(me),
