@@ -92,6 +92,12 @@ pub struct TestHit {
     pub via: Option<Gid>,
     /// It never names what leads to the change.
     pub silent: Option<Silent>,
+    /// How much its name has of what changed, of a hundred.
+    pub named: usize,
+    /// It was committed with what changed: how often, of how many times, and what that says.
+    pub beside: Option<(usize, usize, f32)>,
+    /// Only reached through things everything goes through.
+    pub afar: bool,
 }
 
 /// How a test runs code without a call to it.
@@ -496,7 +502,11 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
     crate::project::trace("compared");
     let bad_imports = bad_imports(&g, &og, &pairs, &broken);
     let faults = faults(&g, Some(&og), &pairs);
-    let (tests, loading_tests) = tests_to_run(&g, &og, &changed, &broken, &top_level);
+    let (mut tests, loading_tests) = tests_to_run(&g, &og, &changed, &broken, &top_level);
+    let touched: Vec<&str> = changes.iter().filter_map(|c| c.old.as_deref()).filter(|p| !crate::extract::is_test_path(p)).collect();
+    if !tests.is_empty() || !loading_tests.is_empty() || !changed.is_empty() {
+        by_history(&g, &mut tests, &touched);
+    }
     crate::project::trace("tests");
     let mut unsure: Vec<Unsure> = changed
         .iter()
@@ -2430,7 +2440,16 @@ pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestH
             let all = names.clone();
             names.retain(|n| !all.iter().any(|m| m.len() > n.len() && m.starts_with(n.as_str()) && m[n.len()..].starts_with(" > ")));
             names.dedup();
-            TestHit { file, distance, names, via: if let Node::Def(d) = via { Some(d) } else { None }, silent: None }
+            TestHit {
+                file,
+                distance,
+                names,
+                via: if let Node::Def(d) = via { Some(d) } else { None },
+                silent: None,
+                named: 0,
+                beside: None,
+                afar: false,
+            }
         })
         .collect();
     // `test_parser.py` for a change to `parser.py` or to `Parser`, then the nearest, then
@@ -2468,10 +2487,9 @@ pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestH
         let by_path = if rare.iter().any(|w| paths[&t.file].contains(*w)) { 55 } else { 0 };
         subjects.iter().map(near).max().filter(|n| *n > 50).unwrap_or(0).max(by_path)
     };
-    out.sort_by_cached_key(|t| {
-        let named = named(t);
-        (t.distance > 0 && named == 0, t.distance, std::cmp::Reverse((named, t.names.len())), t.file)
-    });
+    let names: Vec<usize> = out.iter().map(named).collect();
+    out.iter_mut().zip(names).for_each(|(t, n)| t.named = n);
+    out.sort_by_key(|t| (t.distance > 0 && t.named == 0, t.distance, std::cmp::Reverse((t.named, t.names.len())), t.file));
     let sure: FxHashSet<u32> = out.iter().map(|t| t.file).collect();
     // Fixtures and hooks every test beside or below them runs without naming them.
     let mut around: Vec<(u32, Gid)> = seen
@@ -2492,7 +2510,16 @@ pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestH
     };
     for file in (0..g.p.own().len() as u32).filter(|f| !around.is_empty() && !sure.contains(f) && g.is_test(*f) && has_tests(g, *f)) {
         if let Some((d, x)) = around.iter().find(|(_, x)| beside(file, *x)) {
-            out.push(TestHit { file, distance: d + 1, names: vec![], via: Some(*x), silent: Some(Silent::Fixture(*x)) });
+            out.push(TestHit {
+                file,
+                distance: d + 1,
+                names: vec![],
+                via: Some(*x),
+                silent: Some(Silent::Fixture(*x)),
+                named: 0,
+                beside: None,
+                afar: false,
+            });
         }
     }
     let mut sure: FxHashSet<u32> = out.iter().map(|t| t.file).collect();
@@ -2503,7 +2530,16 @@ pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestH
         let mut by: Vec<u32> = g.loaders(&[f]).into_iter().filter(|t| g.is_test(*t) && has_tests(g, *t) && !sure.contains(t)).collect();
         by.sort_unstable();
         sure.extend(&by);
-        out.extend(by.into_iter().map(|file| TestHit { file, distance: d + 1, names: vec![], via: None, silent: Some(Silent::Load(f)) }));
+        out.extend(by.into_iter().map(|file| TestHit {
+            file,
+            distance: d + 1,
+            names: vec![],
+            via: None,
+            silent: Some(Silent::Load(f)),
+            named: 0,
+            beside: None,
+            afar: false,
+        }));
     }
     // Loading a Go package runs only its variables and `init`, which are in `ran`.
     let mut from: Vec<u32> = start.iter().map(|d| d.file).filter(|f| !g.facts(*f).go).chain(ran.into_keys()).collect();
@@ -2515,6 +2551,41 @@ pub fn tests_reaching(g: &Graph, start: &[Gid], top_level: &[u32]) -> (Vec<TestH
     loading.dedup();
     (out, loading)
 }
+
+/// Puts the tests first that used to be committed with these files.
+pub fn by_history(g: &Graph, tests: &mut Vec<TestHit>, files: &[&str]) {
+    if files.is_empty() || files.len() > 40 {
+        return;
+    }
+    let commits = crate::history::commits(&g.p.root, files, 200);
+    let (with, of) = crate::history::together(&commits, files);
+    let ids: FxHashMap<&str, u32> = (0..g.p.own().len() as u32).map(|f| (g.path(f), f)).collect();
+    // Once is chance: the first commit has everything in it.
+    let with: Vec<(u32, (usize, usize, f32))> =
+        with.iter().filter(|b| b.times > 1).filter_map(|b| Some((*ids.get(b.path.as_str())?, (b.times, of, b.share)))).collect();
+    let at: FxHashMap<u32, (usize, usize, f32)> = with.iter().copied().collect();
+    tests.iter_mut().for_each(|t| t.beside = at.get(&t.file).copied());
+    let there: FxHashSet<u32> = tests.iter().map(|t| t.file).collect();
+    for (file, b) in with {
+        if g.is_test(file) && has_tests(g, file) && !there.contains(&file) {
+            tests.push(TestHit { file, distance: FAR, names: vec![], via: None, silent: None, named: 0, beside: Some(b), afar: false });
+        }
+    }
+    // Weighed on 289 fixes of five projects, and looked at on 204 of seven others.
+    let says = |t: &TestHit| {
+        let near = if t.distance == FAR { 0.0 } else { 0.1 + 1.0 / (1.0 + t.distance as f32) };
+        let late = if t.silent.is_some() { 0.3 } else { 0.0 };
+        near + 0.3 * t.named as f32 / 100.0 + t.beside.map_or(0.0, |b| b.2.sqrt()) - late
+    };
+    tests.sort_by(|a, b| {
+        let key = |t: &TestHit| (t.distance > 0, std::cmp::Reverse(t.names.len()));
+        (a.distance > 0).cmp(&(b.distance > 0)).then(says(b).total_cmp(&says(a))).then(key(a).cmp(&key(b)))
+    });
+    tests.iter_mut().skip(1).for_each(|t| t.afar = t.distance > 0 && t.silent.is_none() && says(t) < 0.2);
+}
+
+/// The distance of a test that nothing leads to: it only used to change with this.
+pub const FAR: u32 = u32::MAX;
 
 /// `parse`, `url` of `test_parse_url`, `parseUrl.test` and `ParseURLTests`.
 fn name_words(n: &str) -> Vec<String> {

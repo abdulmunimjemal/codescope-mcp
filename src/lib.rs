@@ -14,6 +14,7 @@ pub mod goimport;
 pub mod golang;
 pub mod goparse;
 pub mod graph;
+pub mod history;
 pub mod hook;
 pub mod install;
 pub mod jsdoc;

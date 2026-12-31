@@ -948,7 +948,8 @@ pub fn tests(c: &Check, g: &Graph, all: bool) -> String {
         };
         return format!("\nTESTS: {why}\n") + &loading(g, &c.loading_tests, c.tests.len(), all);
     }
-    format!("\nTESTS TO RUN: {}, likeliest first\n", plural(c.tests.len(), "file"))
+    let likely = c.tests.iter().filter(|t| !t.afar).count();
+    format!("\nTESTS TO RUN: {}, likeliest first\n", plural(likely, "file"))
         + &test_list(g, &c.tests, all)
         + &loading(g, &c.loading_tests, c.tests.len(), all)
 }
@@ -956,10 +957,15 @@ pub fn tests(c: &Check, g: &Graph, all: bool) -> String {
 fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
     let mut out = String::new();
     let limit = if all { usize::MAX } else { FEW };
-    let (direct, around): (Vec<_>, Vec<_>) = tests.iter().partition(|h| h.silent.is_none());
+    let (tests, far): (Vec<_>, Vec<_>) = tests.iter().partition(|h| all || !h.afar);
+    let (direct, around): (Vec<&crate::change::TestHit>, Vec<_>) = tests.iter().copied().partition(|h| h.silent.is_none());
     for h in direct.iter().take(limit) {
         let how = match (h.distance, h.via) {
             (0, _) => "changed, or uses something broken".to_string(),
+            (crate::change::FAR, _) => {
+                let (n, of, _) = h.beside.unwrap_or_default();
+                format!("no call into it was found, but it changed with this in {n} of {}", plural(of, "commit"))
+            }
             (d, Some(v)) => format!("through {}, {}", g.title(v), plural(d as usize, "step")),
             (d, None) => plural(d as usize, "step"),
         };
@@ -992,6 +998,16 @@ fn test_list(g: &Graph, tests: &[crate::change::TestHit], all: bool) -> String {
             crate::change::Silent::Load(f) => format!("as they load {}, which runs this", g.path(f)),
         };
         let _ = writeln!(out, "  {n} {how}: {}", some(&of, if all { usize::MAX } else { 3 }));
+    }
+    if !far.is_empty() {
+        let _ = writeln!(
+            out,
+            "  {} only from afar, through code that most things use (`all` lists them)",
+            match far.len() {
+                1 => "1 other reaches it".to_string(),
+                n => format!("{n} others reach it"),
+            }
+        );
     }
     let first = if direct.is_empty() { &around } else { &direct };
     let first: Vec<&crate::change::TestHit> = first.iter().copied().take(FEW).collect();
@@ -1049,7 +1065,10 @@ pub fn tests_of(p: &Project, what: &str, all: bool) -> String {
     }
     let mut out = String::new();
     for d in found.iter().take(5) {
-        let (tests, loaded) = crate::change::tests_reaching(&g, &[*d], &[]);
+        let (mut tests, loaded) = crate::change::tests_reaching(&g, &[*d], &[]);
+        if !g.is_test(d.file) {
+            crate::change::by_history(&g, &mut tests, &[g.path(d.file)]);
+        }
         let n = if tests.is_empty() {
             "no test reaches it through calls this tool can follow".into()
         } else {
@@ -1484,7 +1503,7 @@ pub fn check_json(c: &Check) -> String {
             v
         })
         .collect();
-    let tests: Vec<_> = c.tests.iter().map(|t| json!({"file": g.path(t.file), "distance": t.distance, "names": t.names})).collect();
+    let tests: Vec<_> = c.tests.iter().map(|t| json!({"file": g.path(t.file), "distance": (t.distance != crate::change::FAR).then_some(t.distance), "names": t.names, "changed_with": t.beside.map(|b| json!({"times": b.0, "of": b.1}))})).collect();
     json!({
         "base": c.base,
         "problems": problems,
