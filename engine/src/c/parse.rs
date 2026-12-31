@@ -155,6 +155,13 @@ pub fn read(path: &str, text: &str) -> FileFacts {
 
 impl<'s> Px<'s> {
     fn file(&mut self, mut l: Lexed) {
+        for i in 0..l.toks.len() {
+            // `float complex`, a macro of the library.
+            let by = |j: usize| l.toks.get(j).is_some_and(|t| t.k == k::TYPE);
+            if !self.cpp && l.toks[i].k == k::ID && self.said(&l.toks[i]) == "complex" && (by(i + 1) || by(i.wrapping_sub(1))) {
+                l.toks[i].k = k::TYPE;
+            }
+        }
         let includes = std::mem::take(&mut l.includes);
         for (path, quoted, line, pos, cond) in includes {
             // Something else may be there in other builds; one that is only there in some says nothing of the rest.
@@ -522,7 +529,9 @@ impl<'s> Px<'s> {
             if (named || last) && !param(i) {
                 m.makes.push(name(word(i)));
             }
-            m.opens |= b[i].k == k::NAMESPACE;
+            if b[i].k == k::NAMESPACE && kind(i + 1) == k::ID {
+                m.opens.push(name(word(i + 1)));
+            }
             m.odd |= matches!(b[i].k, CURL | SEMI | k::TYPE if b[i].k != k::TYPE || i == 0)
                 || matches!(b[i].k, k::IF | k::FOR | k::WHILE | k::DO | k::RETURN | k::CASE | k::ELSE | k::GOTO | k::JUMP | k::SWITCH);
         }
@@ -615,8 +624,20 @@ impl<'s> Px<'s> {
             k::ID if self.k(1) == OPEN && self.maker(at) => {}
             // A macro on a line of its own.
             k::ID if self.nl(self.i + 1) && self.loud(self.i) && (self.k(1) == k::EXTERN && self.k(2) == k::STR || matches!(self.k(1), k::NAMESPACE | k::TEMPLATE | k::USING)) => self.word_ref(),
-            // `END_TEST` and then `START_TEST(b) {`
-            k::ID if self.k(1) == k::ID && self.k(2) == OPEN && self.nl(self.i) && self.nl(self.i + 1) && self.loud(self.i) && self.loud(self.i + 1) => self.word_ref(),
+            // `END_TEST` and then `START_TEST(b) {`, or two lines of what is said of the next one.
+            k::ID if self.k(1) == k::ID && self.k(2) == OPEN && self.nl(self.i) && self.nl(self.i + 1) && self.loud(self.i) && self.loud(self.i + 1) => {
+                let end = self.end_of(self.i + 2);
+                if self.at(end + 1) == CURL {
+                    self.word_ref();
+                } else if self.nl(end + 1) && matches!(self.at(end + 1), k::SPEC | k::TYPE | k::QUAL | k::ID | k::STRUCT | k::CLASS) {
+                    self.word_ref();
+                    self.word_ref();
+                    self.soup(self.i + 1, end);
+                    self.i = end + 1;
+                } else {
+                    self.decl(at);
+                }
+            }
             _ => self.decl(at),
         }
         if self.i == start {
@@ -658,7 +679,8 @@ impl<'s> Px<'s> {
         }
         // `JSON_PUBLIC(char *)` above the function it belongs to.
         let typed = matches!(self.k(2), k::TYPE | k::STRUCT | k::QUAL | k::ENUM | k::UNION) || self.k(2) == k::ID && self.at(self.i + 3) == STAR;
-        let named = after == k::ID && self.at(end + 2) == OPEN;
+        // And not the same one again.
+        let named = after == k::ID && self.at(end + 2) == OPEN && self.say(end + 1) != word;
         let whole = || matches!(self.at(self.end_of(end + 2) + 1), SEMI | CURL) && !self.loud(end + 1);
         let goes_on = named && (typed || whole());
         // `BENCHMARK(foo)->Arg(1);`, `FIXTURE(Foo, bar)(int x) {`
@@ -719,8 +741,8 @@ impl<'s> Px<'s> {
             _ => self.text[self.t[at_name].s as usize..self.t[end].e as usize].split_whitespace().collect::<Vec<_>>().join(" "),
         };
         let sure = matches!(word, "TEST_F" | "TEST_P" | "TYPED_TEST" | "TYPED_TEST_P");
-        let nth = if word.contains("FIXTURE") { args.get(1).filter(|i| self.t[**i].k == k::ID).or(args.first()) } else { self.suite.as_ref().or(args.first()) };
-        let fixture = nth.copied().filter(|i| self.cpp && test && self.t[*i].k == k::ID);
+        // Which of them is a class, if any, is seen later.
+        let fixtures: Vec<usize> = self.suite.iter().chain(args.iter().take(if sure { 1 } else { 2 })).copied().filter(|i| self.cpp && self.t[*i].k == k::ID).collect();
         let words = args.iter().filter(|i| self.t[**i].k == k::ID).map(|i| self.say(*i).into()).collect();
         self.c.makers.push((name(word), words));
         let soft = std::mem::replace(&mut self.soft, true);
@@ -742,16 +764,13 @@ impl<'s> Px<'s> {
         let body = Some(self.t[open.min(self.t.len() - 1)].s);
         let def = self.def(kind, &title, self.t[at_name], start, close, body, self.owner);
         let (from, scope) = (self.from.replace(def), self.scope);
-        self.scope = match fixture {
-            Some(i) => {
-                let of = self.path_of(i);
-                if sure {
-                    self.refer(RefKind::Type, i, R::Ty(of, 1));
-                }
-                self.scope_in(if sure { Around::Out(of) } else { Around::Made(of) })
+        for i in fixtures {
+            let of = self.path_of(i);
+            if sure {
+                self.refer(RefKind::Type, i, R::Ty(of, 1));
             }
-            None => scope,
-        };
+            self.scope = self.scope_in(if sure { Around::Out(of) } else { Around::Made(of) });
+        }
         // A macro may name things for the body; a test is given nothing.
         self.soft = soft || !test;
         if let At::Rec(r) = at {
@@ -902,7 +921,14 @@ impl<'s> Px<'s> {
             } else if self.k(0) == k::USING {
                 self.using(at);
             } else {
-                self.item(at);
+                // A macro on its own says something of what comes next.
+                for _ in 0..4 {
+                    let i = self.i;
+                    self.item(at);
+                    if self.i == i || self.i >= self.stop || !matches!(self.at(self.i - 1), k::ID | CLOSE) {
+                        break;
+                    }
+                }
             }
         } else {
             // `template class Foo<int>;`
@@ -1561,6 +1587,12 @@ impl<'s> Px<'s> {
             }
         }
         let (scope, owner, from) = (self.scope, self.owner, self.from);
+        if let Some(T::Path { segs, .. }) = of.map(|t| &self.c.tys[t as usize]) {
+            // `struct Foo::Bar {` is in `Foo`.
+            let segs = segs[..segs.len() - 1].into();
+            let up = self.ty(T::Path { segs, args: [].into(), scope: self.scope, tag: false, global: false });
+            self.scope = self.scope_in(Around::Out(up));
+        }
         self.scope = self.scope_in(Around::Rec(rec));
         self.c.recs[rec as usize].scope = self.scope;
         self.owner = def.or(owner);

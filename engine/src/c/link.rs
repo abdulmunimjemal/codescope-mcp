@@ -91,10 +91,10 @@ struct World<'g> {
     asked: FxHashSet<Name>,
     spaces: std::sync::OnceLock<FxHashSet<u64>>,
     called: std::sync::OnceLock<FxHashMap<Name, Vec<Id>>>,
-    in_macros: std::sync::OnceLock<FxHashSet<Name>>,
+    in_macros: std::sync::OnceLock<FxHashMap<Name, FxHashSet<Name>>>,
     inlines: FxHashMap<u64, u64>,
     /// A macro opens some namespace: what is in it does not seem to be.
-    hazy: bool,
+    hazy: Vec<(u32, &'g [Name])>,
     /// What each file sees.
     views: Vec<std::sync::OnceLock<Arc<View>>>,
 }
@@ -123,7 +123,8 @@ impl<'g> World<'g> {
             spaces: std::sync::OnceLock::new(),
             called: std::sync::OnceLock::new(),
             in_macros: std::sync::OnceLock::new(),
-            hazy: files.iter().filter_map(c).any(|c| c.cpp && c.macros.iter().any(|m| m.opens)),
+            hazy: files.iter().enumerate().filter_map(|(i, f)| Some((i as u32, c(f)?))).filter(|(_, c)| c.cpp)
+                .flat_map(|(i, c)| c.macros.iter().filter(|m| !m.opens.is_empty()).map(move |m| (i, &m.opens[..]))).collect(),
             inlines: files.iter().filter_map(c).flat_map(|c| c.inlines.iter().copied()).collect(),
             views: (0..files.len()).map(|_| std::sync::OnceLock::new()).collect(),
         };
@@ -851,7 +852,9 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     /// In C the name of a struct says nothing without `struct` before it.
     fn values(&self, mut hits: Vec<Id>) -> Vec<Id> {
-        if !self.cpp {
+        // A header that could be of either language, for sources of C++.
+        let both = || self.by.iter().any(|s| self.w.c(*s).cpp);
+        if !self.cpp && !both() {
             hits.retain(|h| self.w.decl(*h).sort != Sort::Tag);
         }
         hits
@@ -947,7 +950,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
         // A macro is one wherever it stands.
         let top = self.look(0, n);
-        if top.iter().any(|h| self.w.decl(*h).sort == Sort::Macro) {
+        if top.iter().any(|h| self.w.decl(*h).sort == Sort::Macro && (self.wide.is_none() || self.near.has(h.0))) {
             return top.to_vec();
         }
         let mut at = Some(s);
@@ -965,13 +968,17 @@ impl<'w, 'g> Eval<'w, 'g> {
                     Some(k) => self.look_through(k, n, &mut vec![]),
                     None => {
                         let v = self.ty(f, t);
-                        let mut hits = self.member(&v, n).hits;
-                        let mut on = if let V::Rec(r, _) = &v { self.outer(*r) } else { None };
-                        while let Some(r) = on.filter(|_| hits.is_empty()) {
-                            hits = if self.w.rec(r).name == n { self.w.rec(r).decl.map(|d| (r.0, d)).into_iter().collect() } else { self.member(&V::Rec(r, [].into()), n).hits };
-                            on = self.outer(r);
+                        match v {
+                            // And what is around the class.
+                            V::Rec(r, _) if self.depth < MAX_DEPTH && self.steps < MAX_STEPS => {
+                                self.depth += 1;
+                                self.steps += 1;
+                                let hits = self.any(r.0, n, self.w.rec(r).scope);
+                                self.depth -= 1;
+                                hits
+                            }
+                            v => self.member(&v, n).hits,
                         }
-                        hits
                     }
                 },
                 Around::Space(k) => self.look_through(k, n, &mut vec![]),
@@ -991,6 +998,20 @@ impl<'w, 'g> Eval<'w, 'g> {
                 }
             }
             at = x.up;
+        }
+        // Where a macro opens namespaces, what is in them seems to be in none.
+        for (g, names) in &self.w.hazy {
+            if !far.is_empty() {
+                break;
+            }
+            if self.near.has(*g) || self.wide.as_ref().is_some_and(|w| w.has(*g)) {
+                let mut ks: Vec<u64> = names.iter().scan(0, |k, n| {
+                    *k = self.inner(*k, *n);
+                    Some(*k)
+                }).collect();
+                ks.reverse();
+                far = ks.into_iter().map(|k| self.look_through(k, n, &mut vec![])).find(|h| !h.is_empty()).unwrap_or_default();
+            }
         }
         far
     }
@@ -1139,7 +1160,8 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// `a::b::c` where a macro opens `a`, so that `b` seems to be in no space.
     fn outside_of(&mut self, segs: &[Name]) -> Vec<Id> {
         let (last, up) = segs.split_last().expect("several");
-        for i in 1..=up.len() {
+        let opened = |n: &Name| self.w.hazy.iter().any(|h| h.1.contains(n));
+        for i in 1..=up.iter().take_while(|n| opened(n)).count() {
             let k = up[i..].iter().fold(0, |k, n| self.inner(k, *n));
             if k == 0 || self.is_space(k) {
                 let hits = self.look_through(k, *last, &mut vec![]);
@@ -1182,7 +1204,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         let (last, up) = segs.split_last().expect("several");
         if let Some(k) = self.space_at(f, up, scope, global) {
             let mut hits = self.look_through(k, *last, &mut vec![]);
-            if hits.is_empty() && self.w.hazy {
+            if hits.is_empty() && !self.w.hazy.is_empty() {
                 hits = self.outside_of(segs);
                 return Found { unknown: hits.is_empty(), hits, ..Found::default() };
             }
@@ -1192,7 +1214,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         }
         let mut on = self.part_of(f, up, scope, false, global);
         on.hits.retain(|h| self.has_parts(*h));
-        if self.w.hazy && self.cpp && on.hits.is_empty() {
+        if !self.w.hazy.is_empty() && self.cpp && on.hits.is_empty() {
             let hits = self.outside_of(segs);
             if !hits.is_empty() {
                 return Found { hits, ..Found::default() };
@@ -1442,6 +1464,11 @@ impl<'w, 'g> Eval<'w, 'g> {
                     }
                 }
                 out.hits.dedup();
+                if out.hits.is_empty() && self.cpp && !me.cpp {
+                    // `enum` in a `struct` of a header read as C, where it is outside.
+                    let inner = |d: &&Ix| me.decls[**d as usize].name == n && matches!(me.decls[**d as usize].sort, Sort::Const | Sort::Tag | Sort::Type);
+                    out.hits.extend(me.top.iter().filter(inner).map(|d| (r.0, *d)));
+                }
                 let macros = if out.hits.is_empty() { &x.macros[..] } else { &[] };
                 for m in macros {
                     let by: Vec<Id> = self.look(0, *m).iter().filter(|h| self.w.decl(**h).mac.is_some()).copied().collect();
@@ -1939,12 +1966,12 @@ impl<'w, 'g> Eval<'w, 'g> {
         if apart || self.elsewhere || soft || me.strange || !self.is_seen(n) || self.is_given(at) {
             return Claim::Likely;
         }
-        if self.is_made_up(n, word) {
+        if self.is_made_up(n, word) || self.w.hazy.iter().any(|h| h.1.contains(&n)) {
             return Claim::Likely;
         }
         // A macro that makes a test may name something for it.
         let test = |d: DefIx| self.w.files[self.f as usize].facts.defs[d as usize].kind == Kind::Test;
-        if self.cpp && r.from.is_some_and(test) && self.w.in_macros().contains(&n) {
+        if self.cpp && r.from.is_some_and(test) && self.w.in_macros().contains_key(&n) {
             return Claim::Likely;
         }
         // `FOR_EACH(x, list)` may declare `x`.
@@ -1982,14 +2009,17 @@ impl<'w, 'g> Eval<'w, 'g> {
             let renamed = c.macros.iter().any(|m| {
                 m.params.is_none() && matches!(c.exs.get(m.value as usize), Some(E::Name(v, _)) if *v == n) && self.look(0, m.name).iter().any(|h| self.w.decl(*h).mac.is_none())
             });
-            if made || renamed {
+            // `enum { LIST(ITEM) }`, where `LIST` says the names.
+            let listed = !c.makers.is_empty() && self.w.in_macros().get(&n).is_some_and(|by| c.makers.iter().any(|m| by.contains(&m.0)));
+            if made || renamed || listed {
                 return true;
             }
         }
         // `OP_##x` makes `OP_ADD` where `ADD` is a word somewhere.
         let middle = |(a, b): &&(Str, Str)| name(&word[a.len()..word.len() - b.len()]);
         let said = |f: &u32, n: Name| self.w.c(*f).words.contains_key(&n) || self.w.c(*f).makers.iter().any(|m| m.1.iter().any(|w| name(w) == n));
-        glues.iter().any(|g| files.iter().any(|f| said(f, middle(g))))
+        let number = |(a, b): &&(Str, Str)| word[a.len()..word.len() - b.len()].bytes().all(|b| b.is_ascii_digit());
+        glues.iter().any(|g| number(g) || files.iter().any(|f| said(f, middle(g))))
     }
 
     /// Is there a source that has this file, or this one itself, of which all that it includes is known?
@@ -2368,14 +2398,17 @@ impl World<'_> {
         })
     }
 
-    /// The names that macros use.
-    fn in_macros(&self) -> &FxHashSet<Name> {
+    /// The names that macros use, and which do.
+    fn in_macros(&self) -> &FxHashMap<Name, FxHashSet<Name>> {
         self.in_macros.get_or_init(|| {
-            let mut out = FxHashSet::default();
+            let mut out: FxHashMap<Name, FxHashSet<Name>> = FxHashMap::default();
             for (f, c) in self.files.iter().filter_map(|f| Some((f, c(f)?))) {
-                let macros: FxHashSet<DefIx> = c.decls.iter().filter(|d| d.mac.is_some()).filter_map(|d| d.def).collect();
-                let all = f.facts.refs.iter().filter(|r| r.from.is_some_and(|d| macros.contains(&d)));
-                out.extend(all.filter_map(|r| if let Target::Nom(_, n) = r.target { Some(n) } else { None }));
+                let macros: FxHashMap<DefIx, Name> = c.decls.iter().filter(|d| d.mac.is_some()).filter_map(|d| Some((d.def?, d.name))).collect();
+                for r in &f.facts.refs {
+                    if let (Some(m), Target::Nom(_, n)) = (r.from.and_then(|d| macros.get(&d)), &r.target) {
+                        out.entry(*n).or_default().insert(*m);
+                    }
+                }
             }
             out
         })

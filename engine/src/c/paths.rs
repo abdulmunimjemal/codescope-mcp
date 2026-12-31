@@ -157,26 +157,37 @@ impl Includes<'_> {
             places.push(plain(&up.join(path)));
             places.push(plain(&up.join("include").join(path)));
         }
+        // A header does not mean itself: `<glib.h>` in our own `glib.h`.
+        let me = plain(from);
+        places.retain(|p| *p != me);
+        let sure = places.len();
         places.extend(self.dirs.iter().map(|d| plain(&d.1.join(path))));
-        if let Some(i) = places.iter().find_map(|p| self.at.get(p)) {
-            return Ok((*i, false));
+        places.retain(|p| *p != me);
+        let file = path.rsplit('/').next().unwrap_or(path);
+        let tail = format!("/{}", path.trim_start_matches("./").trim_start_matches("../"));
+        let mine = self.at.get(&me).copied();
+        let fits = |i: &&u32| format!("/{}", files[**i as usize].path).ends_with(&tail) && Some(**i) != mine;
+        if let Some((n, i)) = places.iter().enumerate().find_map(|(n, p)| Some((n, *self.at.get(p)?))) {
+            // Found where a build file of something else looks: one of several, maybe.
+            let others = || self.named.get(file).into_iter().flatten().filter(fits).count() > 1;
+            return Ok((i, n >= sure && others()));
         }
-        if libc::is_known(path) {
+        if !quoted && libc::is_known(path) {
             return Err(None);
         }
         if let Some(p) = places.iter().find(|p| p.starts_with(&self.root) && self.is_there(p)) {
             return Err(Some(p.clone()));
         }
         // By the end of its path.
-        let file = path.rsplit('/').next().unwrap_or(path);
-        let tail = format!("/{}", path.trim_start_matches("./").trim_start_matches("../"));
         let own = slashed(from.strip_prefix(&self.root).unwrap_or(from));
         let shared = |i: &u32| files[*i as usize].path.bytes().zip(own.bytes()).take_while(|(a, b)| a == b).count();
-        let fits = |i: &&u32| format!("/{}", files[**i as usize].path).ends_with(&tail);
         let all: Vec<u32> = self.named.get(file).into_iter().flatten().filter(fits).copied().collect();
         let best = all.iter().max_by_key(|i| (shared(i), std::cmp::Reverse(**i)));
         if let Some(i) = best {
-            return Ok((*i, all.len() > 1));
+            return Ok((*i, all.len() > 1 || libc::is_known(path)));
+        }
+        if libc::is_known(path) {
+            return Err(None);
         }
         // What the build makes it from, if that is all there is to it.
         places.push(self.root.join("cmake").join(file));

@@ -215,8 +215,8 @@ pub struct Macro {
     pub odd: bool,
     /// `a, b`: several arguments, where it is one.
     pub several: bool,
-    /// `namespace a {`
-    pub opens: bool,
+    /// `namespace a { namespace b {`: what they are called.
+    pub opens: Vec<Name>,
     pub empty: bool,
 }
 

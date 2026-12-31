@@ -316,7 +316,9 @@ impl<'s> Lexer<'s> {
                 let (kind, n) = match (c, self.at(1), self.at(2)) {
                     (b'.', b'.', b'.') => (k::DOTS, 3),
                     (b'<', b'<', b'=') | (b'>', b'>', b'=') => (k::ASSIGN, 3),
-                    (b'-', b'>', b'*') if self.cpp => (k::ARROW, 3),
+                    // `x->*y`, `x.*y`: two values with something between them.
+                    (b'-', b'>', b'*') if self.cpp => (k::SHL, 3),
+                    (b'.', b'*', _) if self.cpp => (k::SHL, 2),
                     (b'<', b'=', b'>') if self.cpp => (k::EQ, 3),
                     (b'-', b'>', _) => (k::ARROW, 2),
                     (b':', b':', _) if self.cpp => (k::SCOPE, 2),
