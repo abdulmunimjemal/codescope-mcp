@@ -714,6 +714,12 @@ impl<'s> CSharp<'s> {
         let nodes = children(ps).into_iter().filter_map(|p| if p.kind() == "parameter" { field(p, "name").map(|n| (p, n)) } else { None });
         for ((p, name), v) in nodes.zip(params) {
             let (word, ty) = (self.word_of(name), self.r.n.vars[v as usize].ty);
+            // One that is written out as well is that.
+            let written =
+                |m: &Node| m.kind() == "property_declaration" && field(*m, "name").is_some_and(|x| self.r.say(x) == self.r.say(name));
+            if is_record && field(n, "body").map(children).into_iter().flatten().any(|m| written(&m)) {
+                continue;
+            }
             if is_record {
                 let part = self.r.def(Kind::Property, name, p, None, Some(d));
                 self.r.f.defs[part as usize].exported = true;

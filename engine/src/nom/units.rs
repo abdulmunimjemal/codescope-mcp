@@ -204,9 +204,14 @@ impl Said<'_> {
         let all = tags(text);
         // Where the tag that does not count ends.
         let mut skip: Option<(&str, u32)> = None;
-        let mut inside = false;
+        let (mut inside, mut hidden) = (false, false);
         for t in &all {
             if let Some((name, depth)) = &mut skip {
+                // `Condition="'$(A)' != ''"`: who starts the build may say which one.
+                if hidden && t.name == "ProjectReference" {
+                    let to = t.get("Include").map(|i| self.fill(i));
+                    self.unsure |= to.is_some_and(|i| i.is_empty() || i.contains("$("));
+                }
                 if t.name == *name && !t.alone {
                     *depth = if t.ends { *depth - 1 } else { *depth + 1 };
                 }
@@ -223,6 +228,7 @@ impl Said<'_> {
             }
             // What a target does is only known when it is run.
             if t.name == "Target" || !self.holds(t) {
+                hidden = group == "ItemGroup" && t.name == group && !t.alone;
                 if !t.alone {
                     skip = Some((t.name, 1));
                 }

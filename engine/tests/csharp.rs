@@ -308,6 +308,27 @@ fn what_is_not_known_is_not_said() {
     )];
     let r = one("<PackageReference Include=\"Acme.Tools\" Version=\"1.0.0\" />", files);
     quiet(&r.check());
+    // Which project it goes with is said from outside.
+    let r2 = Repo::with(&[
+        (
+            "src/Lib/Lib.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>",
+        ),
+        (
+            "src/Lib/Ext.cs",
+            "namespace Lib;\n\npublic static class Ext { public static int Twice(this int n) => n * 2; }\npublic record Pair(int A, int B) { public string A { get; } = \"\"; }\n",
+        ),
+        (
+            "docs/Directory.Build.targets",
+            "<Project><ItemGroup Condition=\"'$(Which)' != ''\"><ProjectReference Include=\"$(Which)\" /></ItemGroup></Project>",
+        ),
+        (
+            "docs/Docs.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>",
+        ),
+        ("docs/Show.cs", "using Lib;\n\nnamespace Docs;\n\nclass Show { int Of(Pair p) => 4.Twice() + p.A.Length; }\n"),
+    ]);
+    assert_eq!(change::audit(&project::load(&r2.0, None)), Vec::<String>::new());
     // A base, an added function and a type that may all be the package's.
     for (from, to) in [
         ("w.Size +", "w.Weight +"),
