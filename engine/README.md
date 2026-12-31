@@ -146,6 +146,24 @@ Two settings go before all that:
 - `CODESCOPE_JDK`: the folder of the JDK. Empty: use none, only a short list of common classes.
 - `CODESCOPE_JARS`: folders of jars to use instead of the ones the build files name.
 
+## What it knows of Rust
+
+`Cargo.toml` (read as text) says which crates there are, what each may use and which
+features are on when the whole workspace is built. The declarations of `core`, `alloc` and
+`std` are built in, taken from Rust 1.101. Crates from outside are read from cargo's own
+download folder (`CARGO_HOME`, or `~/.cargo`) in the version that `Cargo.lock` names.
+Nothing is run and nothing is fetched: no build script, no macro, no compiler.
+
+What it cannot see it stays quiet about:
+
+- What stands inside a macro call is read for the macros of the standard library and for
+  simple ones of your own (`($a:expr, $b:expr)`). In all others a name is at most "possible".
+- What a derive, an attribute, a build script or a macro makes. A name that only such a
+  thing could give is reported when it was clear before your edit, and not otherwise.
+- Code under a `#[cfg]` that is off, or not known to be on, for this machine and these features.
+- Types that do not fit, borrows, lifetimes and whether every variant is matched: that is
+  for `cargo check`.
+
 ## Coming from 0.5
 
 This is a new program under the same name. Settings that start `codescope mcp .`
@@ -165,5 +183,5 @@ cargo build --release     # in engine/
 cargo test
 ```
 
-MIT. The types and names of the standard libraries come from TypeScript and
-typeshed (Apache 2.0), see [`licenses/`](./licenses).
+MIT. The types and names of the standard libraries come from TypeScript, typeshed
+(Apache 2.0) and Rust (MIT), see [`licenses/`](./licenses).
