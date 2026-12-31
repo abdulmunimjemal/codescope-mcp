@@ -492,7 +492,12 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
     }
     let mut lacks = section();
     for l in &c.lacks {
-        lacks.add_line(format!("`{}` is now required ({})", g.title(l.member), g.at(l.member)), l.at, String::new());
+        let what = match l.by {
+            Some(t) if l.differs => format!("  {} has it with other parameters or results", g.title(t)),
+            Some(t) => format!("  {} has none", g.title(t)),
+            None => String::new(),
+        };
+        lacks.add_line(format!("`{}` is required ({})", g.title(l.member), g.at(l.member)), l.at, what);
     }
     vec![
         ("BROKEN", gone),
@@ -500,7 +505,7 @@ fn problems<'a, 'p>(c: &Check, g: &'a Graph<'p>, og: &Graph, t: &'a Texts<'p>, l
         ("UNDECLARED NAMES", names),
         ("NO SUCH MEMBER", members),
         ("CALLS THAT DO NOT FIT", calls),
-        ("OBJECTS MISSING A MEMBER", lacks),
+        ("MISSING A MEMBER", lacks),
     ]
 }
 

@@ -42,7 +42,7 @@ func (f imp) Import(p string) (*types.Package, error) { return f(p) }
 
 var fset = token.NewFileSet()
 var root string
-var relevant = regexp.MustCompile(`undefined:|undefined \(|not enough arguments|too many arguments|unknown field|could not import|is not a type`)
+var relevant = regexp.MustCompile(`undefined:|undefined \(|not enough arguments|too many arguments|unknown field|could not import|is not a type|does not implement`)
 
 func rel(p string) string { r, _ := filepath.Rel(root, p); return r }
 
@@ -51,9 +51,14 @@ func check(all []*packages.Package, file string, tree *ast.File) map[at]string {
 	out := map[at]string{}
 	done := map[*packages.Package]*types.Package{}
 	in := map[*packages.Package]bool{}
-	for _, p := range all {
-		in[p] = true
-	}
+	packages.Visit(all, func(p *packages.Package) bool {
+		for _, f := range p.CompiledGoFiles {
+			if !strings.HasPrefix(rel(f), "..") {
+				in[p] = true
+			}
+		}
+		return true
+	}, nil)
 	var touched func(p *packages.Package) bool
 	memo := map[*packages.Package]bool{}
 	touched = func(p *packages.Package) bool {
@@ -157,7 +162,7 @@ func main() {
 	count, _ := strconv.Atoi(os.Args[3])
 	seed, _ := strconv.Atoi(os.Args[4])
 	rnd := rand.New(rand.NewSource(int64(seed)))
-	all, err := packages.Load(&packages.Config{Mode: packages.LoadSyntax | packages.NeedModule, Dir: root, Fset: fset, Tests: true}, "./...")
+	all, err := packages.Load(&packages.Config{Mode: packages.LoadAllSyntax | packages.NeedModule, Dir: root, Fset: fset, Tests: true}, "./...")
 	if err != nil {
 		panic(err)
 	}
@@ -358,6 +363,10 @@ func collect(f *ast.File, file string, info *types.Info, put func(edit), rnd *ra
 				switch s := s.(type) {
 				case *ast.TypeSpec:
 					rename("rename type", s.Name)
+					if it, ok := s.Type.(*ast.InterfaceType); ok && s.TypeParams == nil && len(it.Methods.List) > 0 && len(it.Methods.List[0].Names) > 0 {
+						at := off(it.Methods.Closing)
+						put(edit{"new interface method", file, s.Name.Name, at, at, "\nAddedMethod()\n"})
+					}
 					if st, ok := s.Type.(*ast.StructType); ok {
 						for _, x := range st.Fields.List {
 							for _, n := range x.Names {

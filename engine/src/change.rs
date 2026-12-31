@@ -55,11 +55,15 @@ pub struct BadCall {
     pub line: u32,
 }
 
-/// An object written for an interface that now requires more.
+/// A value that no longer has all that is required where it goes.
 pub struct Lacks {
     /// File and line.
     pub at: (u32, u32),
     pub member: Gid,
+    /// Its class or type, unless it is written out there.
+    pub by: Option<Gid>,
+    /// It has one of that name with other parameters.
+    pub differs: bool,
 }
 
 pub struct TestHit {
@@ -826,20 +830,22 @@ fn python_calls(g: &Graph, og: &Graph, pairs: &[Pair]) -> Vec<BadCall> {
     .collect()
 }
 
-fn lacking<'g>(g: &'g Graph) -> impl Iterator<Item = ((u32, u32), Gid)> + 'g {
-    g.p.links
-        .lacking
-        .iter()
-        .map(|&(f, s, d)| ((f, g.facts(f).shapes[s as usize].line), d))
-        .filter(|((f, l), _)| !g.facts(*f).excused.iter().any(|x| (*l..*l + 3).contains(x)))
+fn lacking<'g>(g: &'g Graph) -> impl Iterator<Item = &'g crate::link::Lack> + 'g {
+    g.p.links.lacking.iter().filter(|l| !g.facts(l.file).excused.iter().any(|x| (l.line..l.line + 3).contains(x)))
 }
 
 /// Objects that lack a required member now and did not before.
 fn lacks(g: &Graph, og: &Graph, pairs: &[Pair], now_ix: &FxHashMap<String, u32>) -> Vec<Lacks> {
     let by_old: FxHashMap<u32, &Pair> = pairs.iter().filter_map(|p| Some((p.old?.0, p))).collect();
     let mut before: FxHashSet<((u32, u32), String)> = FxHashSet::default();
-    let mut usual: FxHashSet<String> = FxHashSet::default();
-    for ((f, line), d) in lacking(og) {
+    // A pair of types that did not seem to fit before either: something here is not understood.
+    let mut usual: FxHashSet<(String, Option<String>)> = FxHashSet::default();
+    let pair = |g: &Graph, l: &crate::link::Lack| {
+        let owner = g.def(l.member).owner.map_or(l.member, |def| Gid { file: l.member.file, def });
+        (g.title(owner), l.by.map(|b| g.title(b)))
+    };
+    for l in lacking(og) {
+        let &crate::link::Lack { file: f, line, member: d, .. } = l;
         let now = match by_old.get(&f) {
             Some(p) => p.new.and_then(|n| Some((n.0, moved(&p.change.hunks, line)?))),
             None => now_ix.get(og.path(f)).map(|n| (*n, line)),
@@ -848,14 +854,14 @@ fn lacks(g: &Graph, og: &Graph, pairs: &[Pair], now_ix: &FxHashMap<String, u32>)
         if let Some(n) = now {
             before.insert((n, t.clone()));
         }
-        usual.insert(t);
+        usual.insert(pair(og, l));
     }
     let mut out: Vec<Lacks> = lacking(g)
-        .filter(|(at, d)| {
-            let t = g.title(*d);
-            !usual.contains(&t) && !before.contains(&(*at, t))
+        .filter(|l| {
+            let t = g.title(l.member);
+            !usual.contains(&pair(g, l)) && !before.contains(&((l.file, l.line), t))
         })
-        .map(|(at, member)| Lacks { at, member })
+        .map(|l| Lacks { at: (l.file, l.line), member: l.member, by: l.by, differs: l.differs })
         .collect();
     out.sort_by_key(|l| (l.at, l.member));
     out.dedup_by_key(|l| (l.at, l.member));
@@ -933,7 +939,9 @@ pub fn audit(p: &Project) -> Vec<String> {
             out.push(format!("member    {}:{} {}", g.path(u.0), r.line, word_at(&text, r.pos)));
         }
     }
-    out.extend(lacking(&g).map(|((f, l), d)| format!("lacks     {}:{l} {}", g.path(f), g.title(d))));
+    out.extend(lacking(&g).map(|l| {
+        format!("lacks     {}:{} {} by {}", g.path(l.file), l.line, g.title(l.member), l.by.map_or(String::new(), |b| g.title(b)))
+    }));
     for (f, file) in p.own().iter().enumerate() {
         for i in 0..file.facts.refs.len() as u32 {
             if let Some((to, n, needs)) = misfit(&g, (f as u32, i)) {

@@ -216,8 +216,44 @@ impl<'g, 'a> Eval<'g, 'a> {
         false
     }
 
+    /// The methods a value needs to go where interface `v` is asked for.
+    pub(super) fn go_wanted(&mut self, v: V<'a>) -> Option<Vec<(Name, Gid)>> {
+        if let N::GoError = *v.0 {
+            return Some(vec![(GO_ERROR_METHOD, self.amb.go_error?)]);
+        }
+        let N::Inst(g, _) = *v.0 else { return None };
+        let v = if self.def(g).ty.is_some() { self.under(v) } else { v };
+        let N::Inst(g, _) = *v.0 else { return None };
+        if self.def(g).kind != Kind::Interface || !self.facts(g.file).go {
+            return None;
+        }
+        let mut out = vec![];
+        self.go_methods(v, 0, &mut out);
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// Those that `have` does not have (or, if `.1`, has with other parameters).
+    pub(super) fn go_lacks(&mut self, have: V<'a>, need: &[(Name, Gid)]) -> Vec<(Gid, bool)> {
+        if !matches!(have.0, N::Inst(..)) || self.keys(have, 0).is_none() {
+            return vec![];
+        }
+        let mut ms = vec![];
+        self.go_methods(have, 0, &mut ms);
+        // Private methods of installed packages are not read.
+        let N::Inst(t, _) = *have.0 else { return vec![] };
+        let hidden = |w: Gid| !self.def(w).exported && t.file.max(w.file) as usize >= self.amb.own;
+        let lack = |(n, w): &(Name, Gid)| match ms.iter().find(|m| m.0 == *n) {
+            None => Some((*w, false)),
+            Some((_, h)) => (takes(self.files, *h) != takes(self.files, *w)).then_some((*w, true)),
+        };
+        need.iter().filter(|(_, w)| !hidden(*w)).filter_map(lack).collect()
+    }
+
     /// Every method of a type or interface, its own before those it embeds.
     fn go_methods(&mut self, v: V<'a>, d: u32, out: &mut Vec<(Name, Gid)>) {
+        if let (N::GoError, Some(g)) = (v.0, self.amb.go_error) {
+            out.push((GO_ERROR_METHOD, g));
+        }
         let N::Inst(g, args) = *v.0 else { return };
         if d > 6 || !self.facts(g.file).go {
             return;
@@ -283,6 +319,18 @@ impl<'g, 'a> Eval<'g, 'a> {
     }
 }
 
+/// Parameters, whether the last takes any number, and results.
+fn takes(files: &[File], g: Gid) -> Option<(usize, bool, usize)> {
+    let facts = &files[g.file as usize].facts;
+    let f = &facts.funcs[*facts.defs[g.def as usize].funcs.first()? as usize];
+    let gives = f.ret.map_or(0, |t| match &facts.tys[t as usize] {
+        Ty::Prim => 0,
+        Ty::Tuple(ts) => ts.len(),
+        _ => 1,
+    });
+    Some((f.params.len(), f.rest, gives))
+}
+
 /// Method of a type -> the method it stands behind in every interface it satisfies.
 pub(super) fn implementations(files: &[File], own: usize, amb: &Ambient) -> Vec<(Gid, Gid)> {
     if !files[..own].iter().any(|f| f.facts.go) {
@@ -313,18 +361,7 @@ pub(super) fn implementations(files: &[File], own: usize, amb: &Ambient) -> Vec<
     for (i, ms) in types.iter().enumerate() {
         ms.iter().for_each(|m| having.entry(m.0).or_default().push(i as u32));
     }
-    let takes = |g: Gid| {
-        let facts = &files[g.file as usize].facts;
-        facts.defs[g.def as usize].funcs.first().map(|fx| {
-            let f = &facts.funcs[*fx as usize];
-            let gives = f.ret.map_or(0, |t| match &facts.tys[t as usize] {
-                Ty::Prim => 0,
-                Ty::Tuple(ts) => ts.len(),
-                _ => 1,
-            });
-            (f.params.len(), f.rest, gives)
-        })
-    };
+    let takes = |g: Gid| takes(files, g);
     let mut out = vec![];
     for (face, want) in &faces {
         // An embedded interface from outside asks for more than is known here.

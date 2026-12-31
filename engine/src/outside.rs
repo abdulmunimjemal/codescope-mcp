@@ -220,6 +220,8 @@ impl Go {
         let mut at: FxHashMap<PathBuf, Option<u32>> = FxHashMap::default();
         let mut scopes: Vec<Scope> = files.iter().map(|f| self.scope(&f.path)).collect();
         let mut from = 0;
+        // Says what `error` is; nothing imports it.
+        let mut builtin = self.std.as_ref().map(|s| (s.join("builtin"), STD));
         while from < files.len() {
             // What the files of the last round import.
             let asks: Vec<(u32, Str, PathBuf, Scope)> = (from..files.len())
@@ -233,7 +235,7 @@ impl Go {
                 })
                 .collect();
             let mut new: Vec<(PathBuf, Scope)> = vec![];
-            for (_, _, d, sc) in &asks {
+            for (d, sc) in builtin.take().iter().map(|b| (&b.0, &b.1)).chain(asks.iter().map(|a| (&a.2, &a.3))) {
                 if !at.contains_key(d) {
                     at.insert(d.clone(), None);
                     new.push((d.clone(), *sc));

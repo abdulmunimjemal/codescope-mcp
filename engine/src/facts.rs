@@ -41,6 +41,8 @@ pub enum Ctx {
     Ty(TyId),
     /// Assigned to `.0`.
     To(ExId),
+    /// Go: what `.0` is asked to hold, in `x.(T)`.
+    Held(ExId),
     /// Returned from function `.0`.
     Ret(FnIx),
     /// Value of a member of object literal `.0`.
@@ -360,6 +362,14 @@ pub enum Export {
     Def(DefIx),
 }
 
+/// A value handed to a place with a type of its own.
+#[derive(Debug, Clone, Copy)]
+pub struct Given {
+    pub ex: ExId,
+    pub want: CtxIx,
+    pub line: u32,
+}
+
 /// Python: one parameter, and how it can be given.
 #[derive(Debug, Clone)]
 pub struct PyParam {
@@ -431,6 +441,8 @@ pub struct FileFacts {
     pub syms: Vec<Sym>,
     pub refs: Vec<Ref>,
     pub ctxs: Vec<Ctx>,
+    /// Values other than literals, where a declared type is wanted of them.
+    pub given: Vec<Given>,
     /// Where a call's own result is wanted.
     pub call_ctx: rustc_hash::FxHashMap<ExId, CtxIx>,
     pub spec_refs: Vec<(Str, Name)>,

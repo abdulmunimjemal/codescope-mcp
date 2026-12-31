@@ -42,6 +42,18 @@ pub struct Edge {
     pub to: Gid,
 }
 
+/// A value in `file` lacks `member`, which its place there requires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Lack {
+    pub file: u32,
+    pub line: u32,
+    pub member: Gid,
+    /// The class or type of the value, unless it is a literal.
+    pub by: Option<Gid>,
+    /// It has one of that name, called differently.
+    pub differs: bool,
+}
+
 #[derive(Default)]
 pub struct Links {
     pub edges: Vec<Edge>,
@@ -57,8 +69,8 @@ pub struct Links {
     pub partial: Vec<(u32, u32)>,
     /// Members of a project class that only its base class from outside could supply.
     pub inherited: Vec<(u32, u32)>,
-    /// Object literals without a member their type requires: (file, literal, member).
-    pub lacking: Vec<(u32, ShapeIx, Gid)>,
+    /// Values without a member that is required where they go.
+    pub lacking: Vec<Lack>,
     /// member -> the same member on a base class or interface.
     pub overrides: Vec<(Gid, Gid)>,
     /// Go: stand-in for a type -> the type.
@@ -88,6 +100,8 @@ struct Ambient {
     /// Every member name of every type and object here.
     members: FxHashSet<Name>,
     go: go::Packages,
+    /// `Error` of Go's `error`.
+    go_error: Option<Gid>,
     /// How many files are the project's own.
     own: usize,
 }
@@ -207,6 +221,11 @@ fn ambient(files: &[File], own: usize) -> Ambient {
     }
     out.submodules = crate::pyimport::Modules::submodules(files);
     out.go = go::packages(files, &mut out.adds);
+    let builtin = files.iter().enumerate().skip(own).find(|(_, f)| f.facts.go && &*f.facts.package == "builtin");
+    out.go_error = builtin.and_then(|(i, f)| {
+        let def = f.facts.defs.iter().position(|d| d.kind == Kind::Method && &*d.name == "Error")?;
+        Some(Gid { file: i as u32, def: def as u32 })
+    });
     for f in &files[..own] {
         out.stored.extend(&f.facts.stored);
         out.members.extend(f.facts.shapes.iter().flat_map(|s| s.members.iter().map(|m| m.name)));
@@ -904,7 +923,10 @@ impl<'g, 'a> Eval<'g, 'a> {
                 continue;
             }
             let missing = need.into_iter().filter(|(n, _)| have.binary_search(n).is_err());
-            out.lacking.extend(missing.map(|(_, d)| (f, i as u32, d)));
+            out.lacking.extend(missing.map(|(_, member)| Lack { file: f, line: sh.line, member, by: None, differs: false }));
+        }
+        if !facts.py && !is_script(&self.files[f as usize].path) {
+            self.link_given(f, out);
         }
         for (i, d) in facts.defs.iter().enumerate().filter(|_| !facts.go) {
             let me = Gid { file: f, def: i as u32 };
@@ -920,6 +942,59 @@ impl<'g, 'a> Eval<'g, 'a> {
                 }
             }
         }
+    }
+
+    /// Values and classes that lack what is wanted of them.
+    fn link_given(&mut self, f: u32, out: &mut Links) {
+        let facts = self.facts(f);
+        for g in &facts.given {
+            self.start();
+            let want = self.expected(f, g.want);
+            if facts.go {
+                let Some(need) = self.go_wanted(want) else { continue };
+                let have = self.ex(f, g.ex);
+                // One interface may well hold what another asks for.
+                if matches!(facts.ctxs[g.want as usize], Ctx::Held(_)) && self.go_wanted(have).is_some() {
+                    continue;
+                }
+                let lacks = self.go_lacks(have, &need);
+                if !self.limited && !self.tainted {
+                    let by = if let N::Inst(t, _) = *have.0 { Some(t) } else { None };
+                    out.lacking.extend(lacks.into_iter().map(|(member, differs)| Lack { file: f, line: g.line, member, by, differs }));
+                }
+                continue;
+            }
+            let Some(need) = self.required(want, 0).filter(|n| !n.is_empty()) else { continue };
+            let have = self.ex(f, g.ex);
+            if have != want && !self.is_choice(f, g.want) {
+                self.lacks(f, g.line, need, have, out);
+            }
+        }
+        for (i, d) in facts.defs.iter().enumerate().filter(|(_, d)| d.kind == Kind::Class && !d.bases.is_empty() && !facts.go) {
+            self.start();
+            let me = self.inst(Gid { file: f, def: i as u32 }, &[]);
+            for t in &d.bases {
+                let want = self.ty(f, *t, &[]);
+                if let Some(need) = self.required(want, 0) {
+                    self.lacks(f, d.line, need, me, out);
+                }
+            }
+        }
+    }
+
+    fn lacks(&mut self, file: u32, line: u32, need: Vec<(Name, Gid)>, have: V<'a>, out: &mut Links) {
+        let by = match *have.0 {
+            N::Inst(g, _) => Some(g),
+            N::Shape(..) => None,
+            _ => return,
+        };
+        let Some(keys) = self.keys(have, 0) else { return };
+        if self.limited || self.tainted {
+            return;
+        }
+        let any = &self.on_any_object;
+        let missing = need.into_iter().filter(|(n, _)| keys.binary_search(n).is_err() && !any.contains(n));
+        out.lacking.extend(missing.map(|(_, member)| Lack { file, line, member, by, differs: false }));
     }
 
     fn resolve(&mut self, f: u32, t: Target) -> (Vec<Gid>, bool) {
@@ -1391,7 +1466,7 @@ impl<'g, 'a> Eval<'g, 'a> {
         let facts = self.facts(f);
         match facts.ctxs[c as usize] {
             Ctx::Ty(t) => self.ty(f, t, &[]),
-            Ctx::To(e) => self.ex(f, e),
+            Ctx::To(e) | Ctx::Held(e) => self.ex(f, e),
             Ctx::Elem(up) => {
                 let v = self.expected(f, up);
                 self.elem(v)
@@ -1423,6 +1498,12 @@ impl<'g, 'a> Eval<'g, 'a> {
                 };
                 let is_new = facts.py || matches!(facts.exs[call as usize], Ex::New(..));
                 let mut v = self.ex(f, callee);
+                // `T(x)`
+                if facts.go
+                    && let N::Static(g) = *v.0
+                {
+                    return self.inst(g, &[]);
+                }
                 if is_new {
                     v = match v.0 {
                         N::Static(g) => self.constructor(*g),
@@ -1662,6 +1743,10 @@ impl<'g, 'a> Eval<'g, 'a> {
             Ex::Range(o, i) => {
                 let v = self.ex(f, *o);
                 self.range(v, *i)
+            }
+            Ex::Field(on, name) => {
+                let v = self.ex(f, *on);
+                self.member_value(v, *name)
             }
             Ex::At(o, ts) => {
                 let v = self.ex(f, *o);
@@ -2711,25 +2796,35 @@ impl<'g, 'a> Eval<'g, 'a> {
     fn is_choice(&mut self, f: u32, c: CtxIx) -> bool {
         let facts = self.facts(f);
         let up = match facts.ctxs[c as usize] {
-            Ctx::Ty(_) | Ctx::To(_) => return false,
+            Ctx::Ty(_) | Ctx::To(_) | Ctx::Held(_) => return false,
             Ctx::Elem(up) => Some(up),
             Ctx::Prop(s, _) => facts.shapes[s as usize].ctx,
             Ctx::Ret(fx) if facts.funcs[fx as usize].ret.is_some() => return false,
             Ctx::Ret(fx) => facts.funcs[fx as usize].ctx,
             Ctx::Arg(call, _) => {
-                let (Ex::Call(callee, ..) | Ex::New(callee, ..)) = facts.exs[call as usize] else {
+                let (Ex::Call(callee, ref args, _) | Ex::New(callee, ref args, _)) = facts.exs[call as usize] else {
                     return true;
                 };
-                let v = self.ex(f, callee);
-                return match *v.0 {
-                    N::Fn(..) => false,
-                    N::Over(g, _) => self.def(g).funcs.len() != 1,
-                    N::Static(g) => {
-                        let ctor = self.constructor(g);
-                        !matches!(ctor.0, N::Fn(..)) && !matches!(ctor.0, N::Over(g, _) if self.def(*g).funcs.len() == 1)
-                    }
-                    _ => true,
+                let spread = args.iter().any(|a| matches!(facts.exs[*a as usize], Ex::Unknown));
+                let argc = (!spread).then_some(args.len());
+                let mut v = self.ex(f, callee);
+                if let N::Static(g) = *v.0 {
+                    v = self.constructor(g);
+                }
+                let (at, fs) = match *v.0 {
+                    N::Fn(..) => return false,
+                    N::Over(g, _) => (g.file, &self.def(g).funcs),
+                    N::Shape(f, s, _) => (f, &self.facts(f).shapes[s as usize].calls),
+                    N::Inst(g, _) if let Some(s) = self.def(g).shape => (g.file, &self.facts(g.file).shapes[s as usize].calls),
+                    _ => return true,
                 };
+                let Some(n) = argc else { return fs.len() != 1 };
+                // Those that take another number of arguments are not in question.
+                let takes = |fx: &&FnIx| {
+                    let fun = &self.facts(at).funcs[**fx as usize];
+                    n >= fun.required as usize && (fun.rest || n <= fun.params.len())
+                };
+                return fs.iter().filter(takes).count() != 1;
             }
         };
         up.is_none_or(|c| self.is_choice(f, c))
@@ -2880,8 +2975,12 @@ impl<'g, 'a> Eval<'g, 'a> {
                     }
                 }
                 let env = self.bind(g.file, &self.def(g).tparams, a);
-                for b in self.bases(g, env) {
-                    ks.extend(self.keys(b, d + 1)?);
+                // What a class says it implements it still has to have.
+                let at = self.facts(g.file);
+                let promised = if self.def(g).kind == Kind::Class && !at.py && !at.go { self.def(g).bases.len() } else { 0 };
+                let bases = self.bases(g, env);
+                for b in &bases[..bases.len() - promised] {
+                    ks.extend(self.keys(*b, d + 1)?);
                 }
                 if self.facts(g.file).go && self.def(g).ty.is_some() {
                     let u = self.under(v);

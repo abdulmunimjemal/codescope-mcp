@@ -24,6 +24,8 @@ struct G<'s> {
     none: ExId,
     /// What the types being read are for: `T{}` makes a `T`, `x T` only mentions it.
     makes: bool,
+    /// Functions being read, innermost last.
+    fns: Vec<FnIx>,
 }
 
 pub fn extract(path: &str, text: &str) -> FileFacts {
@@ -44,6 +46,7 @@ pub fn declarations(path: &str, text: &str) -> Option<FileFacts> {
     let mut f = lower(false, text, file);
     (f.built, f.may_be_built) = (true, true);
     f.refs = vec![];
+    (f.given, f.ctxs) = (vec![], vec![]);
     f.quiet = vec![];
     f.spec_refs = vec![];
     // An import that only function bodies needed leads nowhere.
@@ -134,6 +137,7 @@ fn lower(is_test: bool, text: &str, mut file: goparse::File) -> FileFacts {
         parts: FxHashMap::default(),
         none: 0,
         makes: false,
+        fns: vec![],
     };
     g.none = g.ex(Ex::Prim);
     g.f.quiet = std::mem::take(&mut file.comments);
@@ -431,6 +435,7 @@ impl<'s> G<'s> {
             self.cur = first.or(up);
             let mut ty = s.ty.as_ref().map(|t| self.t(t));
             let xs: Vec<ExId> = s.values.iter().map(|v| self.e(v)).collect();
+            self.give_all(s, &xs, ty);
             self.cur = up;
             if is_const {
                 // `B` after `A Kind = iota` is a `Kind` as well.
@@ -704,7 +709,9 @@ impl<'s> G<'s> {
     fn body(&mut self, fx: FnIx, b: Option<&[S<'s>]>) {
         if let Some(b) = b {
             self.f.funcs[fx as usize].has_body = true;
+            self.fns.push(fx);
             self.scoped(|g| g.stmts(b));
+            self.fns.pop();
         }
     }
 
@@ -877,11 +884,13 @@ impl<'s> G<'s> {
                 self.ex(Ex::Part(x))
             }
             E::Assert(x, t) => {
-                self.e(x);
+                let on = self.e(x);
                 match t {
                     Some(t) => {
                         let t = self.t(t);
-                        self.ex(Ex::As(t))
+                        let to = self.ex(Ex::As(t));
+                        self.give(x, to, Ctx::Held(on));
+                        to
                     }
                     None => self.ex(Ex::Unknown),
                 }
@@ -924,11 +933,13 @@ impl<'s> G<'s> {
         let mut others = vec![];
         for (k, x) in v {
             let mut inner = None;
+            let mut to = None;
             match k {
                 Some(E::Name(n)) if elem_t.is_none() => {
                     // A field, unless `T` is a map or array with this as a key.
                     let f = self.ex(Ex::Field(on, nm(n.s)));
                     self.refer(Target::Ex(f), RefKind::Key, n.pos);
+                    to = Some(f);
                     let other = match self.find(n.s) {
                         Some(s) => self.ex(Ex::Sym(s)),
                         None => self.ex(Ex::Global(nm(n.s))),
@@ -948,7 +959,11 @@ impl<'s> G<'s> {
                 let at = *inner.get_or_insert_with(|| self.ex(Ex::Range(on, 1)));
                 self.literal(at, xv, elem_t);
             } else {
-                self.e(x);
+                let v = self.e(x);
+                if self.may_lack(v) {
+                    let to = to.unwrap_or_else(|| self.ex(Ex::Range(on, 1)));
+                    self.give(x, v, Ctx::To(to));
+                }
             }
         }
         if !others.is_empty() {
@@ -1014,7 +1029,48 @@ impl<'s> G<'s> {
         if let Some(at) = called {
             self.count(at, c, xs.first().copied());
         }
-        self.ex(Ex::Call(callee, xs.into(), Box::new([])))
+        let call = self.ex(Ex::Call(callee, xs.clone().into(), Box::new([])));
+        for (i, (e, x)) in c.args.iter().zip(xs).enumerate() {
+            if !c.spread || i + 1 < c.args.len() {
+                self.give(e, x, Ctx::Arg(call, i as u32));
+            }
+        }
+        call
+    }
+
+    /// Can this be a value of some named type?
+    fn may_lack(&self, x: ExId) -> bool {
+        !matches!(self.f.exs[x as usize], Ex::Prim | Ex::Str | Ex::Fn(_) | Ex::Unknown)
+    }
+
+    /// Notes that value `x`, written as `e`, goes where something else says its type.
+    fn give(&mut self, e: &E<'s>, x: ExId, c: Ctx) {
+        fn start(e: &E) -> Option<u32> {
+            match e {
+                E::Name(n) => Some(n.pos),
+                E::Sel(x, n) => start(x).or(Some(n.pos)),
+                E::Paren(x) | E::Star(x) | E::Same(x) | E::Recv(x) | E::Index(x, _) | E::Slice(x, _) | E::Assert(x, _) => start(x),
+                E::Lit(Some(x), _) => start(x),
+                E::Call(c) => start(&c.f),
+                _ => None,
+            }
+        }
+        if self.may_lack(x)
+            && let Some(pos) = start(e)
+        {
+            self.f.ctxs.push(c);
+            let line = self.line(pos);
+            self.f.given.push(Given { ex: x, want: self.f.ctxs.len() as u32 - 1, line });
+        }
+    }
+
+    /// `var a, b T = x, y`
+    fn give_all(&mut self, s: &ValueSpec<'s>, xs: &[ExId], ty: Option<TyId>) {
+        if let Some(t) = ty {
+            for (e, x) in s.values.iter().zip(xs) {
+                self.give(e, *x, Ctx::Ty(t));
+            }
+        }
     }
 
     fn count(&mut self, at: usize, c: &Call<'s>, first: Option<ExId>) {
@@ -1064,13 +1120,32 @@ impl<'s> G<'s> {
             S::Expr(e) => {
                 self.e(e);
             }
-            S::Exprs(v) | S::Return(v) => {
+            S::Exprs(v) => {
                 self.es(v);
+            }
+            S::Return(v) => {
+                let xs = self.es(v);
+                let ret = self.fns.last().and_then(|f| self.f.funcs[*f as usize].ret);
+                let ts: Vec<TyId> = match ret.map(|t| (t, &self.f.tys[t as usize])) {
+                    Some((_, Ty::Tuple(ts))) => ts.to_vec(),
+                    Some((t, _)) => vec![t],
+                    None => vec![],
+                };
+                if ts.len() == v.len() {
+                    for ((e, x), t) in v.iter().zip(xs).zip(ts) {
+                        self.give(e, x, Ctx::Ty(t));
+                    }
+                }
             }
             S::Assign { lhs, rhs, define } => {
                 let xs = self.es(rhs);
                 if !*define {
-                    self.es(lhs);
+                    let to = self.es(lhs);
+                    if lhs.len() == rhs.len() {
+                        for ((e, x), to) in rhs.iter().zip(xs).zip(to) {
+                            self.give(e, x, Ctx::To(to));
+                        }
+                    }
                     return;
                 }
                 let vs: Vec<ExId> =
@@ -1098,7 +1173,13 @@ impl<'s> G<'s> {
                 g.opt(init);
                 let x = g.e(x);
                 for (on, b) in clauses {
-                    let ts: Vec<TyId> = on.iter().filter(|t| !matches!(t, E::Name(n) if n.s == "nil")).map(|t| g.t(t)).collect();
+                    let mut ts: Vec<TyId> = vec![];
+                    for on in on.iter().filter(|t| !matches!(t, E::Name(n) if n.s == "nil")) {
+                        let t = g.t(on);
+                        let to = g.ex(Ex::As(t));
+                        g.give(on, to, Ctx::Held(x));
+                        ts.push(t);
+                    }
                     g.scoped(|g| {
                         if let Some(n) = name {
                             let src = if let ([t], 1) = (&ts[..], on.len()) { SymSrc::Typed(*t) } else { SymSrc::Init(x) };
@@ -1154,6 +1235,7 @@ impl<'s> G<'s> {
         for s in specs {
             let mut ty = s.ty.as_ref().map(|t| self.t(t));
             let xs = self.es(&s.values);
+            self.give_all(s, &xs, ty);
             if is_const {
                 if s.ty.is_none() && s.values.is_empty() {
                     ty = last_ty;

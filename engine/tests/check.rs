@@ -184,7 +184,7 @@ fn new_required_parameter() {
 fn new_required_member() {
     let r = Repo::new();
     r.edit("src/store.ts", "size: number;", "size: number; colour: string;");
-    let t = section(&r.check(), "OBJECTS");
+    let t = section(&r.check(), "MISSING A MEMBER");
     assert!(t.contains("src/app.ts:2") && t.contains("test/store.test.ts:3") && t.contains("colour"), "{t}");
 }
 
@@ -478,7 +478,10 @@ fn typescript_reads_installed_types() {
     let r = Repo::with(&[
         ("package.json", "{}"),
         ("tsconfig.json", "{ \"compilerOptions\": { \"strict\": true } }"),
-        ("a.ts", "import make from 'lib'\nimport { hop } from 'typed'\nconst o: make.Out = make()\nexport const n = o.size + hop({ far: 1 })\n"),
+        (
+            "a.ts",
+            "import make from 'lib'\nimport { hop } from 'typed'\nconst o: make.Out = make()\nexport const n = o.size + hop({ far: 1 })\n",
+        ),
     ]);
     r.write("node_modules/lib/package.json", "{ \"name\": \"lib\", \"main\": \"index.js\" }");
     r.write("node_modules/lib/index.js", "module.exports = () => ({ size: 1 })\n");
@@ -496,4 +499,70 @@ fn typescript_reads_installed_types() {
     r.edit("a.ts", "{ hop }", "{ hop, skip }");
     let a = r.check();
     assert!(section(&a, "BROKEN IMPORTS").contains("skip"), "{a}");
+}
+
+#[test]
+fn go_types_behind_interfaces() {
+    let go = |shape: &str| {
+        let r = Repo::with(&[
+            ("go.mod", "module example.com/app\n\ngo 1.22\n"),
+            ("shape/shape.go", shape),
+            (
+                "main.go",
+                "package main\n\nimport \"example.com/app/shape\"\n\ntype square struct{ side int }\n\nfunc (s square) Area() int { return s.side }\n\ntype failure struct{}\n\nfunc (f *failure) Error() string { return \"\" }\n\nfunc try() error {\n\treturn &failure{}\n}\n\nfunc main() {\n\tshape.Show(square{1})\n\tshape.All(square{1}, []int{}...)\n\tvar s shape.Shape = square{2}\n\t_, _ = s.(square)\n\t_ = shape.Shape(square{3})\n\tswitch s.(type) {\n\tcase square:\n\t}\n\t_ = try()\n}\n",
+            ),
+        ]);
+        r
+    };
+    let shape = "package shape\n\ntype Shape interface {\n\tArea() int\n}\n\nfunc Show(s Shape) {}\n\nfunc All(s Shape, n ...int) {}\n";
+    let lines = [18, 19, 20, 21, 22, 24];
+
+    // The interface asks for more.
+    let r = go(shape);
+    r.edit("shape/shape.go", "\tArea() int\n", "\tArea() int\n\tName() string\n");
+    let a = r.check();
+    let m = section(&a, "MISSING A MEMBER");
+    assert!(m.contains("Name") && lines.iter().all(|l| m.contains(&format!("main.go:{l}"))), "{a}");
+
+    // The type gives less, or something else.
+    for (from, to) in
+        [("Area() int { return", "Size() int { return"), ("Area() int { return s.side", "Area() (int, error) { return s.side, nil")]
+    {
+        let r = go(shape);
+        r.edit("main.go", from, to);
+        let a = r.check();
+        let m = section(&a, "MISSING A MEMBER");
+        assert!(lines.iter().all(|l| m.contains(&format!("main.go:{l}"))), "{a}");
+    }
+
+    // `error` is an interface like any other.
+    let r = go(shape);
+    r.edit("main.go", ") Error() string", ") Message() string");
+    assert!(section(&r.check(), "MISSING A MEMBER").contains("main.go:14") || !go_is_here(), "{}", r.check());
+
+    // More than is asked for is fine.
+    let r = go(shape);
+    r.edit("main.go", "func try()", "func (s square) Name() string { return \"\" }\n\nfunc try()");
+    quiet(&r.check());
+}
+
+fn go_is_here() -> bool {
+    std::process::Command::new("go").arg("version").output().is_ok_and(|o| o.status.success())
+}
+
+#[test]
+fn typescript_classes_behind_interfaces() {
+    let r = Repo::with(&[
+        ("src/shape.ts", "export interface Shape {\n  area(): number;\n  note?: string;\n}\nexport function show(s: Shape) {}\n"),
+        (
+            "src/main.ts",
+            "import { show, type Shape } from './shape';\nexport class Square implements Shape {\n  area() { return 1; }\n}\nshow(new Square());\nconst s: Shape = new Square();\nexport function make(): Shape {\n  return new Square();\n}\nshow(s);\n",
+        ),
+    ]);
+    r.edit("src/shape.ts", "note?: string;", "note?: string;\n  toString(): string;");
+    quiet(&r.check());
+    r.edit("src/shape.ts", "note?: string;", "name: string;");
+    let a = r.check();
+    let m = section(&a, "MISSING A MEMBER");
+    assert!([2, 5, 6, 8].iter().all(|l| m.contains(&format!("src/main.ts:{l}"))) && !m.contains("src/main.ts:10"), "{a}");
 }

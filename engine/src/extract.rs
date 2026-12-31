@@ -44,6 +44,7 @@ pub fn declarations(path: &str, text: &str) -> FileFacts {
     });
     f.specs = specs;
     f.refs = vec![];
+    f.given = vec![];
     f.quiet = vec![];
     f.spec_refs = vec![];
     f
@@ -333,7 +334,7 @@ impl<'s> X<'s> {
             };
             if let (Some(t), Some(init)) = (ty, &p.initializer) {
                 let e = self.lower(init);
-                self.give(e, Ctx::Ty(t));
+                self.give(e, Ctx::Ty(t), init.span().start);
             }
             if let (Some(s), None) = (sym, ty)
                 && let Some(init) = &p.initializer
@@ -495,7 +496,8 @@ impl<'s> X<'s> {
     // ── Expressions ───────────────────────────────────────────────────────
 
     /// Record where a function or object literal is written.
-    fn give(&mut self, e: ExId, c: Ctx) {
+    /// `pos` is where, or `u32::MAX` if it need not fit.
+    fn give(&mut self, e: ExId, c: Ctx, pos: u32) {
         match &self.f.exs[e as usize] {
             Ex::Fn(fx) => {
                 let fx = *fx as usize;
@@ -514,10 +516,15 @@ impl<'s> X<'s> {
             Ex::Call(..) | Ex::New(..) => {
                 self.f.ctxs.push(c);
                 self.f.call_ctx.insert(e, self.f.ctxs.len() as u32 - 1);
+                self.given(e, pos);
+            }
+            Ex::Sym(_) | Ex::Member(..) | Ex::This(_) | Ex::Await(_) if pos != u32::MAX => {
+                self.f.ctxs.push(c);
+                self.given(e, pos);
             }
             Ex::OneOf(xs) => {
                 for x in xs.clone() {
-                    self.give(x, c);
+                    self.give(x, c, pos);
                 }
             }
             Ex::Array(xs) => {
@@ -525,10 +532,18 @@ impl<'s> X<'s> {
                 self.f.ctxs.push(c);
                 let up = self.f.ctxs.len() as u32 - 1;
                 for x in xs {
-                    self.give(x, Ctx::Elem(up));
+                    self.give(x, Ctx::Elem(up), pos);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// In the context pushed last.
+    fn given(&mut self, ex: ExId, pos: u32) {
+        if pos != u32::MAX {
+            let line = self.line(pos);
+            self.f.given.push(Given { ex, want: self.f.ctxs.len() as u32 - 1, line });
         }
     }
 
@@ -548,7 +563,7 @@ impl<'s> X<'s> {
                     return EX_UNKNOWN;
                 };
                 let id = self.lower(e);
-                self.give(id, Ctx::Arg(call, i as u32));
+                self.give(id, Ctx::Arg(call, i as u32), e.span().start);
                 id
             })
             .collect()
@@ -722,7 +737,7 @@ impl<'s> X<'s> {
                 }
                 let t = self.lower_ty(&a.type_annotation);
                 let v = self.lower(&a.expression);
-                self.give(v, Ctx::Ty(t));
+                self.give(v, Ctx::Ty(t), u32::MAX);
                 if let Ex::Obj(s) = self.f.exs[v as usize] {
                     self.f.shapes[s as usize].cast = true;
                 }
@@ -731,7 +746,7 @@ impl<'s> X<'s> {
             Expression::TSTypeAssertion(a) => {
                 let t = self.lower_ty(&a.type_annotation);
                 let v = self.lower(&a.expression);
-                self.give(v, Ctx::Ty(t));
+                self.give(v, Ctx::Ty(t), u32::MAX);
                 if let Ex::Obj(s) = self.f.exs[v as usize] {
                     self.f.shapes[s as usize].cast = true;
                 }
@@ -740,7 +755,7 @@ impl<'s> X<'s> {
             Expression::TSSatisfiesExpression(a) => {
                 let v = self.lower(&a.expression);
                 let t = self.lower_ty(&a.type_annotation);
-                self.give(v, Ctx::Ty(t));
+                self.give(v, Ctx::Ty(t), a.span.start);
                 v
             }
             Expression::TSNonNullExpression(a) => self.lower(&a.expression),
@@ -1292,7 +1307,7 @@ impl<'a> Visit<'a> for X<'_> {
         if let Some(e) = f.body.as_expression() {
             let v = self.lower(e);
             self.f.funcs[fx as usize].rets.push(v);
-            self.give(v, Ctx::Ret(fx));
+            self.give(v, Ctx::Ret(fx), e.span().start);
         }
         self.depth += 1;
         walk::walk_arrow_function_expression(self, f);
@@ -1305,7 +1320,7 @@ impl<'a> Visit<'a> for X<'_> {
             let v = self.lower(a);
             if let Some(&fx) = self.fns.last() {
                 self.f.funcs[fx as usize].rets.push(v);
-                self.give(v, Ctx::Ret(fx));
+                self.give(v, Ctx::Ret(fx), r.span.start);
             }
         }
         walk::walk_return_statement(self, r);
@@ -1377,7 +1392,7 @@ impl<'a> Visit<'a> for X<'_> {
                     let kind = if p.value.as_ref().is_some_and(is_fn_like) { Kind::Method } else { Kind::Property };
                     let pd = self.member_def(shape, &name, kind, p.key.span(), p.span);
                     if let (Some(t), Some(e)) = (ty, ex) {
-                        self.give(e, Ctx::Ty(t));
+                        self.give(e, Ctx::Ty(t), p.key.span().start);
                     }
                     self.f.defs[pd as usize].ty = ty;
                     self.f.defs[pd as usize].init = ex;
@@ -1444,7 +1459,7 @@ impl<'a> Visit<'a> for X<'_> {
                     };
                     let fx = self.func_at(m.value.span.start);
                     let ex = self.ex(Ex::Fn(fx));
-                    self.give(ex, Ctx::Prop(shape, nm(&name)));
+                    self.give(ex, Ctx::Prop(shape, nm(&name)), m.key.span().start);
                     self.push_ref(Target::Key(shape, nm(&name)), RefKind::Key, m.key.span().start);
                     let d = self.new_def(&name, Kind::Method, m.key.span().start, m.span, None);
                     self.f.defs[d as usize].owner = owner;
@@ -1468,7 +1483,7 @@ impl<'a> Visit<'a> for X<'_> {
                     let ex = self.lower(&p.value);
                     let mut def = None;
                     if let Some(name) = self.key(shape, &p.key) {
-                        self.give(ex, Ctx::Prop(shape, nm(&name)));
+                        self.give(ex, Ctx::Prop(shape, nm(&name)), p.key.span().start);
                         self.push_ref(Target::Key(shape, nm(&name)), RefKind::Key, p.key.span().start);
                         if is_fn_like(&p.value) || owner.is_some() {
                             let kind = if is_fn_like(&p.value) { Kind::Method } else { Kind::Property };
@@ -1538,7 +1553,7 @@ impl<'a> Visit<'a> for X<'_> {
             }
             let init = v.init.as_ref().map(|e| self.lower(e));
             if let (Some(t), Some(i)) = (ty, init) {
-                self.give(i, Ctx::Ty(t));
+                self.give(i, Ctx::Ty(t), v.span.start);
             }
             if let Some(d) = def {
                 self.f.defs[d as usize].ty = ty;
@@ -1962,7 +1977,7 @@ impl<'a> Visit<'a> for X<'_> {
         };
         if let Some(to) = to {
             let v = self.lower(&a.right);
-            self.give(v, Ctx::To(to));
+            self.give(v, Ctx::To(to), a.span.start);
         }
         walk::walk_assignment_expression(self, a);
     }
