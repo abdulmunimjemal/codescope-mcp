@@ -114,6 +114,7 @@ jobs:
           sed -i.bak 's/total/sum/' cart.ts && rm cart.ts.bak
           codescope check | tee out.txt
           grep -q 'app.ts:1' out.txt
+          if codescope check --exit-code > /dev/null; then echo 'should have failed'; exit 1; fi
           node -e '
             const { hooks } = JSON.parse(require("fs").readFileSync(".claude/settings.json", "utf8"));
             const { command } = hooks.PostToolUse[0].hooks[0];

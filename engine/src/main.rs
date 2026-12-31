@@ -23,6 +23,7 @@ codescope: what does a change to this code really affect?
 NAME can be `name`, `Owner.name`, `file:name` or `file:line`.
   --all        never shorten a list
   --json       with check: the same answer for programs
+  --exit-code  with check: end with 1 if something is broken, for CI
   --root DIR   project to read (default: the git repository around the current directory)
 ";
 
@@ -32,10 +33,11 @@ struct Args {
     base: Option<String>,
     all: bool,
     json: bool,
+    exit_code: bool,
 }
 
 fn args() -> Result<Args, String> {
-    let mut a = Args { words: vec![], root: None, base: None, all: false, json: false };
+    let mut a = Args { words: vec![], root: None, base: None, all: false, json: false, exit_code: false };
     let mut it = std::env::args().skip(1);
     while let Some(x) = it.next() {
         let mut value = |n: &str| it.next().ok_or(format!("{n} needs a value"));
@@ -44,6 +46,7 @@ fn args() -> Result<Args, String> {
             "--base" => a.base = Some(value("--base")?),
             "--all" => a.all = true,
             "--json" => a.json = true,
+            "--exit-code" => a.exit_code = true,
             "--help" | "-h" => a.words.insert(0, "help".into()),
             "--version" | "-V" => a.words.insert(0, "version".into()),
             _ if x.starts_with("--") && a.words.first().is_none_or(|w| w != "debug") => {
@@ -60,16 +63,20 @@ fn root(given: &Option<PathBuf>) -> PathBuf {
     if given.is_some() { dir } else { git::toplevel(&dir).unwrap_or(dir) }
 }
 
-fn run() -> Result<String, String> {
+/// What to print, and what to end with.
+fn run() -> Result<(String, i32), String> {
     let a = args()?;
     let root = root(&a.root);
     let rest = a.words.get(1..).unwrap_or(&[]).join(" ");
     let need = |s: &str| {
         if rest.is_empty() { Err(format!("{s} what? Try `codescope {s} NAME`")) } else { Ok(()) }
     };
-    match a.words.first().map_or("help", |s| s.as_str()) {
-        "check" if a.json => Ok(answer::check_json(&change::check(&root, a.base.as_deref(), None)?)),
-        "check" => Ok(answer::check(&change::check(&root, a.base.as_deref(), None)?, a.all)),
+    let said: Result<String, String> = match a.words.first().map_or("help", |s| s.as_str()) {
+        "check" => {
+            let c = change::check(&root, a.base.as_deref(), None)?;
+            let bad = a.exit_code && !answer::problem_keys(&c).is_empty();
+            return Ok((if a.json { answer::check_json(&c) } else { answer::check(&c, a.all) }, bad.into()));
+        }
         "tests" if !rest.is_empty() => Ok(answer::tests_of(&project::load(&root, None), &rest, a.all)),
         // `mcp DIR` is what versions before 1.0 wrote into agents' settings.
         "serve" | "mcp" => {
@@ -109,15 +116,17 @@ fn run() -> Result<String, String> {
         "help" => Ok(HELP.into()),
         "debug" => debug(&a.words[1..]),
         w => Err(format!("unknown command `{w}`\n\n{HELP}")),
-    }
+    };
+    said.map(|s| (s, 0))
 }
 
 fn main() {
     match run() {
-        Ok(s) => {
+        Ok((s, code)) => {
             use std::io::Write;
             // A closed pipe (`| head`) is not an error.
             let _ = std::io::stdout().write_all(s.as_bytes());
+            std::process::exit(code);
         }
         Err(e) => {
             eprintln!("{}", e.trim_end());
