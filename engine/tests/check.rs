@@ -47,6 +47,8 @@ impl Repo {
         let r = Repo(dir.canonicalize().unwrap());
         files.iter().for_each(|(p, t)| r.write(p, t));
         r.git(&["init", "-q", "-b", "main"]);
+        // Git for Windows rewrites files it checks out.
+        r.git(&["config", "core.autocrlf", "false"]);
         r.commit();
         r
     }
