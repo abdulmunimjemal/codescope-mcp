@@ -157,6 +157,20 @@ fn across_units() {
     assert!(section(&t, "MISSING A MEMBER").contains("Clear"), "{t}");
     r.undo();
 
+    // Of two by one name, the one that has two type parameters goes.
+    r.edit(
+        "src/Shop/Store.cs",
+        "    public async Task",
+        "    public int Of<A, B>() => 2;\n    public int Of<A>() => 1;\n    public async Task",
+    );
+    r.edit("src/App/Program.cs", "var big", "var of = store.Of<int, string>() + store.Of<int>();\nvar big");
+    r.commit();
+    r.edit("src/Shop/Store.cs", "    public int Of<A, B>() => 2;\n", "");
+    let t = r.check();
+    assert!(section(&t, "CALLS THAT DO NOT FIT").contains("none by that name has 2 type parameters"), "{t}");
+    assert!(section(&t, "SAME CODE").is_empty(), "{t}");
+    r.undo();
+
     // An override of what is not there any more.
     r.edit("src/Shop/Store.More.cs", "Grow()", "Swell()");
     let t = r.check();

@@ -908,8 +908,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         let (ours, apart) = match v {
             V::Inst(t, _) => {
                 let up = self.supers(*t);
-                let ours = |s: &(Id, Rc<[V]>)| (s.0.0 as usize) < self.w.own || Some(s.0) == self.w.root;
-                (up.2 && up.0.iter().all(ours), up.2 && !up.0.iter().any(|s| self.is_of(s.0, "Microsoft")))
+                (self.is_all_ours(*t), up.2 && !up.0.iter().any(|s| self.is_of(s.0, "Microsoft")))
             }
             V::Prim(_) | V::Array(_) | V::Tuple(..) => (false, true),
             _ => (false, false),
@@ -921,6 +920,12 @@ impl<'w, 'g> Eval<'w, 'g> {
             let star = |(k, known): &(u64, bool)| !known && !(apart && LISTED.contains_key(k)) || listed(*k);
             v.levels.iter().any(|l| l.open && !ours || listed(key(&l.path)) || l.stars.iter().any(star))
         })
+    }
+
+    /// Is nothing `t` is based on from outside?
+    fn is_all_ours(&mut self, t: Id) -> bool {
+        let up = self.supers(t);
+        up.2 && up.0.iter().all(|s| (s.0.0 as usize) < self.w.own || Some(s.0) == self.w.root)
     }
 
     /// Is library type `t` in a space that starts so?
@@ -973,6 +978,21 @@ impl<'w, 'g> Eval<'w, 'g> {
             return vec![];
         }
         out.into_iter().map(|o| o.2).collect()
+    }
+
+    /// `x.foo<A, B>()` where none by that name has two type parameters.
+    pub fn miscounted(&mut self, f: u32, r: u32, e: Ix, given: usize, found: &Found, out: &mut Links) {
+        let E::Call(c, ..) = self.w.nom(f).exs[e as usize] else { return };
+        // On its own, the name may be one further out.
+        let E::Member(_, n) = self.w.nom(f).exs[c as usize] else { return };
+        let Some(V::Inst(t, _) | V::Static(t)) = self.receiver(f, e) else { return };
+        // A package could only add one to everything there is.
+        let own = found.hits.iter().all(|h| matches!(h.what, What::Fun(_))) && self.is_all_ours(t);
+        if own && !self.w.more.added.contains_key(&n) {
+            let Some(to) = found.hits.iter().find_map(|h| self.def_of(h)) else { return };
+            let s = if given == 1 { "" } else { "s" };
+            out.misfits.push(Misfit { at: (f, r), to, why: format!("none by that name has {given} type parameter{s}"), line: None });
+        }
     }
 
     /// Functions of the type itself, unless none of them takes what is passed.
@@ -1775,6 +1795,10 @@ impl<'w, 'g> Eval<'w, 'g> {
                     _ => continue,
                 };
                 let Some(def) = def.map(|def| Gid { file: p.0, def }) else { continue };
+                if instead > 0 && m.private {
+                    out.shut.push((def, instead));
+                    continue;
+                }
                 // `void IFoo.Bar()`: only of that one.
                 let only = m.of.map(|o| self.ty(p.0, o));
                 let mut stray = instead > 0 && supers.2 && !supers.0.iter().any(|s| self.may_have(s.0, m.name));

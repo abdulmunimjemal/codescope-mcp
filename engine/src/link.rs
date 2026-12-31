@@ -76,6 +76,8 @@ pub struct Links {
     pub doubtful: Vec<(u32, u32)>,
     /// Definitions said (on this line) to replace one of a base type, where none has it.
     pub strays: Vec<(Gid, u32)>,
+    /// Private, and said to override something, which C# does not allow.
+    pub shut: Vec<(Gid, u32)>,
     /// Python: calls that do not fit what they call, and why.
     pub misfits: Vec<Misfit>,
     /// C#: calls that fit nothing of ours by that name, where something unknown may fit.

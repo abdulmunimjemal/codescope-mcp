@@ -35,6 +35,10 @@ static class Names {
             Check(says, real);
         }
         File.WriteAllLines(a[0] + "/std_members.txt", lines);
+        // What a type is based on has to be written there too, and to be seen from it.
+        foreach (var d in mine.GetDiagnostics().Where(d => d.Id is "CS0246" or "CS0234" or "CS0305")) Console.WriteLine($"not seen {d.GetMessage()}");
+        foreach (var b in trees.SelectMany(t => t.GetRoot().DescendantNodes()).OfType<BaseTypeSyntax>())
+            if (mine.GetSemanticModel(b.SyntaxTree).GetTypeInfo(b.Type).Type is { TypeKind: not TypeKind.Error } t && !SymbolEqualityComparer.Default.Equals(t.ContainingAssembly, mine.Assembly) && t.SpecialType == SpecialType.None) Console.WriteLine($"not there {t}");
     }
 
     static string Full(INamedTypeSymbol t) => t.ContainingType != null ? $"{Full(t.ContainingType)}+{t.MetadataName}" : t.ContainingNamespace.IsGlobalNamespace ? t.MetadataName : $"{t.ContainingNamespace.ToDisplayString()}.{t.MetadataName}";

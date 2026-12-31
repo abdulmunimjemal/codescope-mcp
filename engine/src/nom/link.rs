@@ -167,6 +167,7 @@ pub fn link(files: &[File], own: usize, out: &mut Links) {
             out.inherited.extend(p.inherited);
             out.misfits.extend(p.misfits);
             out.strays.extend(p.strays);
+            out.shut.extend(p.shut);
             out.lacking.extend(p.lacking);
             out.overrides.extend(p.overrides);
             out.outward.extend(p.outward);
@@ -449,12 +450,19 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
             return;
         }
+        // A property that holds a function.
+        if self.w.lang.extends() && !found.hits.is_empty() && found.hits.iter().all(|h| h.private && matches!(h.what, What::Var(_))) {
+            if let Some(to) = found.hits.iter().find_map(|h| self.def_of(h)).filter(|g| (g.file as usize) < self.w.own) {
+                out.misfits.push(Misfit { at: (f, r), to, why: "is private to its class".into(), line: None });
+            }
+            return;
+        }
         if self.w.lang.extends()
             && let E::Call(_, _, given) = &n.exs[e as usize]
             && !given.is_empty()
             && !all.clone().any(|h| matches!(h.what, What::Fun(i) if self.fun((h.file, i)).tparams.len() == given.len()))
         {
-            return;
+            return self.miscounted(f, r, e, given.len(), found, out);
         }
         if n.named.contains_key(&e) {
             return self.misnamed(f, r, e, found, out);

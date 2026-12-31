@@ -142,6 +142,10 @@ static class Mutate {
             if (n is InvocationExpressionSyntax i) return Line(i.Expression switch { MemberAccessExpressionSyntax m => m.Name.SpanStart, MemberBindingExpressionSyntax m => m.Name.SpanStart, var x => x.SpanStart });
             if (n is not null) return Line(n.SpanStart);
         }
+        // What is called on something may stand lines below that.
+        if (d.Id is "CS1929" && tree.GetRoot().FindNode(d.Location.SourceSpan, getInnermostNodeForTie: true) is { } on) {
+            if (on.Ancestors().OfType<MemberAccessExpressionSyntax>().FirstOrDefault(m => m.Expression.Span == d.Location.SourceSpan) is { } m) return Line(m.Name.SpanStart);
+        }
         // A class that lacks something is meant by its name, not by the interface it names.
         if (d.Id is "CS0535" or "CS0737" or "CS0738" && tree.GetRoot().FindNode(d.Location.SourceSpan).FirstAncestorOrSelf<BaseTypeDeclarationSyntax>() is { } t) return Line(t.Identifier.SpanStart);
         return Line(d.Location.SourceSpan.Start);

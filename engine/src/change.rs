@@ -756,6 +756,8 @@ fn broken(
                 && was.len() == og.targets(of, or).count()
                 && !g.targets(nf, nr).any(|t| was.contains(&t) || was.iter().any(|w| g.def(*w).name != g.def(t).name))
                 && (!member(first) || g.def(first).kind == Kind::Method)
+                // One that does not fit means nothing.
+                && !(g.path(nf).ends_with(".cs") && bad_calls.iter().any(|b| b.at == (nf, nr)))
                 && seen.insert((nf, nr))
             {
                 other.push(Retargeted { at: (nf, nr), was: e.to, now: first });
@@ -1295,6 +1297,11 @@ fn faults(g: &Graph, og: Option<&Graph>, pairs: &[Pair]) -> Vec<Fault> {
     let before: FxHashSet<(String, String)> = og.map(|g| g.p.links.strays.iter().map(|(d, _)| called(g, d)).collect()).unwrap_or_default();
     for (d, line) in g.p.links.strays.iter().filter(|(d, _)| !before.contains(&called(g, d))) {
         let what = format!("`{}` is said to override something, but nothing it is based on has it with these parameters", g.title(*d));
+        out.push(Fault { at: (d.file, *line), what, kind: FaultKind::Stray });
+    }
+    let before: FxHashSet<(String, String)> = og.map(|g| g.p.links.shut.iter().map(|(d, _)| called(g, d)).collect()).unwrap_or_default();
+    for (d, line) in g.p.links.shut.iter().filter(|(d, _)| !before.contains(&called(g, d))) {
+        let what = format!("`{}` is private, but said to override something", g.title(*d));
         out.push(Fault { at: (d.file, *line), what, kind: FaultKind::Stray });
     }
     for p in pairs {
