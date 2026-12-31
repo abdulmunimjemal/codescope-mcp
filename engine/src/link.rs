@@ -264,13 +264,29 @@ fn kin(files: &[File], own: usize, amb: &Ambient) -> FxHashMap<Gid, FxHashSet<Na
     out
 }
 
+/// References of one file that a thread takes at a time.
+const PART: usize = 600;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    /// What the references of this range point at.
+    Refs(usize, usize),
+    /// Do the values and classes of the file fit?
+    Shapes,
+}
+
 /// Links the first `own` files; the others are only there to be used.
 pub fn link(files: &[File], own: usize) -> Links {
     let amb = ambient(files, own);
     let amb = &amb;
-    // Big files first, so no thread is left holding one at the end.
-    let mut order: Vec<u32> = (0..own as u32).collect();
-    order.sort_by_key(|&f| std::cmp::Reverse(files[f as usize].facts.refs.len()));
+    // Big files first and in parts, so no thread is left holding one at the end.
+    let mut order: Vec<(u32, Part)> = vec![];
+    for f in 0..own as u32 {
+        let n = files[f as usize].facts.refs.len();
+        order.extend((0..n.div_ceil(PART)).map(|i| (f, Part::Refs(i * PART, n.min((i + 1) * PART)))));
+        order.push((f, Part::Shapes));
+    }
+    order.sort_by_key(|(f, p)| std::cmp::Reverse((files[*f as usize].facts.refs.len(), *p)));
     let next = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(own.max(1));
     let parts: Vec<Links> = std::thread::scope(|s| {
@@ -278,8 +294,8 @@ pub fn link(files: &[File], own: usize) -> Links {
             let arena = Bump::new();
             let mut ev = Eval::new(files, amb, &arena);
             let mut out = Links::default();
-            while let Some(&f) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
-                ev.link_file(f, &mut out);
+            while let Some(&(f, part)) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                ev.link_part(f, part, &mut out);
             }
             out
         };
@@ -681,9 +697,11 @@ fn same_class(a: V, b: V) -> bool {
 
 const MAX_DEPTH: u32 = 160;
 /// Work allowed for one reference, and for a file before it gets much less.
-const MAX_STEPS: u32 = 100_000;
-const MAX_FILE_STEPS: u64 = 4_000_000;
+const MAX_STEPS: u32 = 10_000;
+const MAX_FILE_STEPS: u64 = 400_000;
 const FEW_STEPS: u32 = 2_000;
+/// How often a type alias may be inside itself: types that count do it a lot.
+const MAX_NESTED: usize = 10;
 
 struct Eval<'g, 'a> {
     files: &'g [File],
@@ -707,6 +725,8 @@ struct Eval<'g, 'a> {
     str: V<'a>,
     lib: &'static Lib,
     digits: FxHashMap<Name, usize>,
+    /// The generic type aliases being worked out.
+    nested: Vec<Gid>,
     /// Python: the classes a lookup goes through, in order.
     orders: FxHashMap<V<'a>, &'a [V<'a>]>,
     /// Is the file being linked Python?
@@ -770,6 +790,7 @@ impl<'g, 'a> Eval<'g, 'a> {
             spent: 0,
             tainted: false,
             limited: false,
+            nested: vec![],
             unknown,
             ext,
             prim,
@@ -890,11 +911,14 @@ impl<'g, 'a> Eval<'g, 'a> {
         self.local.clear();
     }
 
-    fn link_file(&mut self, f: u32, out: &mut Links) {
+    fn link_part(&mut self, f: u32, part: Part, out: &mut Links) {
         let facts = self.facts(f);
         (self.py, self.go) = (facts.py, facts.go);
         (self.steps, self.spent) = (0, 0);
-        for (i, r) in facts.refs.iter().enumerate() {
+        let Part::Refs(from, to) = part else {
+            return self.link_shapes(f, out);
+        };
+        for (i, r) in facts.refs.iter().enumerate().take(to).skip(from) {
             self.start();
             let (defs, unknown) = self.resolve(f, r.target);
             out.limited += self.limited as u32;
@@ -943,6 +967,10 @@ impl<'g, 'a> Eval<'g, 'a> {
                 }
             }
         }
+    }
+
+    fn link_shapes(&mut self, f: u32, out: &mut Links) {
+        let facts = self.facts(f);
         for (i, sh) in facts.shapes.iter().enumerate() {
             let Some(c) = sh.ctx else { continue };
             if sh.cast || sh.open || is_script(&self.files[f as usize].path) {
@@ -2297,7 +2325,16 @@ impl<'g, 'a> Eval<'g, 'a> {
                 Kind::Type => {
                     if let Some(t) = d.ty {
                         let env = self.bind(g.file, &d.tparams, args);
-                        vs.push(self.ty(g.file, t, env));
+                        if env.is_empty() {
+                            vs.push(self.ty(g.file, t, env));
+                        } else if self.nested.iter().filter(|x| **x == g).count() < MAX_NESTED {
+                            self.nested.push(g);
+                            vs.push(self.ty(g.file, t, env));
+                            self.nested.pop();
+                        } else {
+                            self.tainted = true;
+                            vs.push(self.unknown);
+                        }
                     }
                 }
                 Kind::Enum => vs.push(self.prim),

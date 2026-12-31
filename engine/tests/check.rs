@@ -649,7 +649,10 @@ fn python_package_in_several_folders() {
         ("src/acme/other.py", "__all__ = ['shown']\n\n\ndef shown(): pass\n\n\ndef kept(): pass\n"),
         ("packages/client/pyproject.toml", "[project]\nname = 'acme-client'\n"),
         ("packages/client/src/acme/client/__init__.py", "def connect(): pass\n"),
-        ("use.py", "from acme.client import connect\nfrom acme.vendor import third\nfrom acme.names import shown\n\nconnect()\nthird(1)\nshown()\n"),
+        (
+            "use.py",
+            "from acme.client import connect\nfrom acme.vendor import third\nfrom acme.names import shown\n\nconnect()\nthird(1)\nshown()\n",
+        ),
     ]);
     r.edit("packages/client/src/acme/client/__init__.py", "def connect(): pass", "def connect(url): pass");
     r.edit("src/acme/vendor/__init__.py", "third(a)", "third(a, b)");
