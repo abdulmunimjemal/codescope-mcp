@@ -632,6 +632,73 @@ fn more_frameworks_say_it_in_their_own_way() {
                 "DELETE /shops/{id}  -> app/Shops.php:5 Shops.destroy",
             ],
         ),
+        (
+            "grpc gateway",
+            &[
+                (
+                    "proto/users.proto",
+                    "syntax = \"proto3\";\nimport \"google/api/annotations.proto\";\n// Users\nservice UserService {\n  rpc Get(Id) returns (User) {\n    option (google.api.http).get = \"/v1/users/{id}\";\n  }\n  rpc Create(User) returns (User) {\n    option (google.api.http) = {\n      post: \"/v1/users\"\n      body: \"*\"\n      additional_bindings { put: \"/v1/users/new\" body: \"*\" }\n    };\n  }\n}\n",
+                ),
+                ("go.mod", "module a\n\ngo 1.24\n"),
+                (
+                    "users/server.go",
+                    "package users\n\ntype UserServer struct{}\n\nfunc (s *UserServer) Get(id int) int { return id }\n\nfunc (s *UserServer) Create(id int) int { return id }\n",
+                ),
+            ],
+            &[
+                "GET /v1/users/{id}  -> users/server.go:5 UserServer.Get",
+                "POST /v1/users  -> users/server.go:7 UserServer.Create",
+                "PUT /v1/users/new  -> users/server.go:7 UserServer.Create",
+            ],
+        ),
+        (
+            "next, what another file has",
+            &[
+                ("package.json", "{ \"dependencies\": { \"next\": \"16\" } }"),
+                ("app/api/users/route.ts", "import { GET, POST } from '../../../lib/users'\n\nexport { GET, POST }\n"),
+                ("app/api/shops/route.ts", "export { GET } from '../../../lib/users'\n"),
+                ("lib/users.ts", "export const GET = async () => 1\nexport async function POST() {}\n"),
+            ],
+            &["GET /api/users  -> lib/users.ts:1 GET", "POST /api/users  -> lib/users.ts:2 POST", "GET /api/shops  -> lib/users.ts:1 GET"],
+        ),
+        (
+            "go, a constant alone",
+            &[
+                ("go.mod", "module a\n\ngo 1.24\n"),
+                (
+                    "users.go",
+                    "package a\n\nconst UsersPath = \"/users\"\n\ntype H struct{}\n\nfunc (h *H) list() {}\n\nfunc (h *H) Set(r *Router) {\n\tr.GET(UsersPath, h.list)\n}\n",
+                ),
+            ],
+            &["GET /users  -> users.go:7 H.list"],
+        ),
+        (
+            "a contract",
+            &[(
+                "contract.ts",
+                "export const getUser = {\n  responseSchema: z.object({}),\n  method: 'get' as const,\n  path: '/users/:id',\n}\n",
+            )],
+            &["GET /users/:id  -> contract.ts:1 getUser"],
+        ),
+        (
+            "nextcloud",
+            &[
+                (
+                    "apps/share/appinfo/routes.php",
+                    "<?php\nreturn [\n  'resources' => [ 'Links' => ['url' => '/links'] ],\n  'routes' => [\n    ['name' => 'Page#showShare', 'url' => '/s/{token}', 'verb' => 'GET'],\n  ],\n  'ocs' => [\n    ['root' => '/cloud', 'name' => 'Page#all', 'url' => '/all', 'verb' => 'GET'],\n  ],\n];\n",
+                ),
+                (
+                    "apps/share/lib/Controller/PageController.php",
+                    "<?php\nnamespace OCA\\Share\\Controller;\nclass PageController {\n  public function showShare($token) {}\n  public function all() {}\n  #[ApiRoute(verb: 'POST', url: '/api/v1/new')]\n  public function add() {}\n}\n",
+                ),
+            ],
+            &[
+                "GET /index.php/apps/share/s/{token}  -> apps/share/lib/Controller/PageController.php:4 PageController.showShare",
+                "GET /ocs/v2.php/cloud/all  -> apps/share/lib/Controller/PageController.php:5 PageController.all",
+                "POST /ocs/v2.php/apps/share/api/v1/new  -> apps/share/lib/Controller/PageController.php:7 PageController.add",
+                "DELETE /index.php/apps/share/links/{id}",
+            ],
+        ),
     ];
     all_say(cases);
 }

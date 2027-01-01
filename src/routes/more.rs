@@ -187,8 +187,16 @@ fn js(s: &Src, out: &mut Said) {
         }
         let key = |names: &[&str]| keys.iter().find(|k| names.contains(&k.0)).map(|k| k.1);
         let p = key(&["path", "url", "route"]).and_then(|x| s.quoted(x)).filter(|p| p.starts_with('/'));
-        let (Some(p), Some(h)) = (p, key(&["handler", "handle", "controller", "action"])) else { continue };
-        let pos = s.t[o].s;
+        let (pos, h) = (s.t[o].s, key(&["handler", "handle", "controller", "action"]));
+        // `export const getUser = { method: "get", path: "/users/:id", responseSchema, .. }`: a contract.
+        let contract = ["paramsSchema", "bodySchema", "querySchema", "responseSchema", "responses", "operationId", "summary"];
+        let named = o > 2 && s.is(o - 1, b'=') && s.word(o - 2).is_some();
+        if let (Some(p), None, true) = (p, h, named && keys.iter().any(|k| contract.contains(&k.0))) {
+            let at = key(&["path", "url", "route"]).map_or(pos, |x| s.t[x].s);
+            out.routes.push(local(v, p, "", at, Some((s.t[o - 2].s, s.t[o - 2].e))));
+            continue;
+        }
+        let (Some(p), Some(h)) = (p, h) else { continue };
         let has = |r: &Local| r.path == p && r.pos <= pos && s.line(pos) - s.line(r.pos) < 3;
         if !out.routes.iter().any(has) {
             let mut end = h;

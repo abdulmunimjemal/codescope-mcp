@@ -14,6 +14,7 @@ use std::fmt::Write;
 use std::sync::Mutex;
 
 mod more;
+mod tables;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Tok {
@@ -1025,7 +1026,9 @@ fn read(path: &str, src: &Src) -> Said {
                 }
                 let Some(p) = s.first_or(c) else { continue };
                 // `cache.Delete(key)` is no address.
-                if first.is_none() && !p.contains(['/', '{']) && !answers(recv) || recv.is_empty() && c.on.is_none() {
+                // `r.GET(ClientsPath, h.list)`
+                let loud = verb(w).is_some() && w.len() > 2 && w.chars().all(|c| c.is_ascii_uppercase()) && c.args.len() > 1;
+                if first.is_none() && !p.contains(['/', '{']) && !answers(recv) && !loud || recv.is_empty() && c.on.is_none() {
                     continue;
                 }
                 let p = p.as_str();
@@ -1603,8 +1606,9 @@ pub fn web(p: &Project, g: &Graph, text: &(dyn Fn(&str) -> Option<String> + Sync
     let put: FxHashSet<Gid> = routes.iter().filter_map(|r| r.by).collect();
     let told = told.into_iter().filter(|r| r.by.is_some_and(|d| !put.contains(&d)));
     routes.extend(told.map(|r| Route { path: r.path.trim_start_matches('\u{4}').to_string(), ..r }));
-    routes.extend(by_place(p, g));
+    routes.extend(by_place(p, g, &read_one));
     routes.extend(crate::rails::routes(p, g, &read_one));
+    routes.extend(tables::routes(p, g, &read_one));
     routes.sort_by(|a, b| (segments(&a.path), &a.verb, a.file, a.line).cmp(&(segments(&b.path), &b.verb, b.file, b.line)));
     // Two programs of one project may say the same.
     let same = |a: &Route, b: &Route| if a.by.is_some() { a.by == b.by } else { a.file == b.file && a.line == b.line };
@@ -1614,6 +1618,9 @@ pub fn web(p: &Project, g: &Graph, text: &(dyn Fn(&str) -> Option<String> + Sync
     } else {
         all.par_iter().enumerate().flat_map_iter(|(f, (s, said))| asked_in(f as u32, s, said)).collect()
     };
+    // A contract says its own address.
+    let said: FxHashSet<(u32, u32)> = routes.iter().filter(|r| r.by.is_none_or(|d| d.file == r.file)).map(|r| (r.file, r.line)).collect();
+    asked.retain(|a| a.sent || !said.contains(&(a.file, a.line)));
     asked.sort_by_key(|a| (a.file, a.line));
     Web { routes, asked }
 }
@@ -2290,6 +2297,10 @@ impl<'a, 'p> Find<'a, 'p> {
                     }
                 }
             }
+            // `const getUser = { method, path, .. }`: this itself.
+            if let (true, Some((a, _)), Lang::Js) = (by.is_none() && calls.is_empty(), r.by, src.l) {
+                by = g.facts(f).defs.iter().position(|d| d.name_pos == a).map(|d| Gid { file: f, def: d as u32 });
+            }
             // WordPress: `'callback' => array( $this, 'items' )`
             if let (true, Lang::Php, Some(m)) = (by.is_none() && calls.is_empty(), src.l, &r.method) {
                 let here = g.facts(f).defs.iter().position(|d| *d.name == **m).map(|d| Gid { file: f, def: d as u32 });
@@ -2448,7 +2459,7 @@ fn join(a: &str, b: &str) -> String {
 }
 
 /// Next.js and SvelteKit: a file's place is its address.
-fn by_place(p: &Project, g: &Graph) -> Vec<Route> {
+fn by_place(p: &Project, g: &Graph, read_one: &dyn Fn(&str) -> String) -> Vec<Route> {
     let mut out = vec![];
     let mut asks: FxHashMap<String, Vec<&'static str>> = FxHashMap::default();
     let mut uses = |dir: &str| {
@@ -2496,6 +2507,33 @@ fn by_place(p: &Project, g: &Graph) -> Vec<Route> {
             .map(|(i, d)| (d.name.to_string(), Gid { file: f, def: i as u32 }))
             .collect()
         };
+        // `export { GET, POST };` of what was imported, `export { GET } from "./other"`
+        let handed = || -> Vec<(String, Option<Gid>)> {
+            let t = read_one(path);
+            let mut out = vec![];
+            for (i, _) in t.match_indices("export {").chain(t.match_indices("export{")) {
+                let Some(e) = t[i..].find('}') else { continue };
+                let open = i + t[i..].find('{').unwrap_or(0) + 1;
+                for w in t[open..i + e].split(',') {
+                    let name = w.split(" as ").last().unwrap_or("").trim();
+                    let Some(v) = (name.len() > 2 && name.chars().all(|c| c.is_ascii_uppercase())).then(|| verb(name)).flatten() else {
+                        continue;
+                    };
+                    let from = file.dests.values().filter_map(|d| match d {
+                        crate::link::Dest::File(x) => p.own().get(*x as usize).map(|y| (*x, y)),
+                        _ => None,
+                    });
+                    let own = w.split(" as ").next().unwrap_or("").trim();
+                    let by = from
+                        .filter_map(|(x, y)| {
+                            y.facts.defs.iter().position(|d| d.exported && *d.name == *own).map(|d| Gid { file: x, def: d as u32 })
+                        })
+                        .next();
+                    out.push((v.to_string(), by));
+                }
+            }
+            out
+        };
         let mut push = |verb: &str, path: String, by: Option<Gid>| {
             let line = by.map_or(1, |d| g.def(d).line);
             out.push(Route { verb: verb.into(), path, file: f, line, by, calls: vec![] });
@@ -2513,7 +2551,10 @@ fn by_place(p: &Project, g: &Graph) -> Vec<Route> {
         {
             let at = url(rest.rsplit_once('/').map_or("", |x| x.0));
             if base == "route" {
-                handlers(true).into_iter().for_each(|(v, d)| push(&v, at.clone(), Some(d)));
+                let own = handlers(true);
+                let more = handed().into_iter().filter(|x| !own.iter().any(|o| o.0 == x.0)).collect::<Vec<_>>();
+                own.iter().for_each(|(v, d)| push(v, at.clone(), Some(*d)));
+                more.into_iter().for_each(|(v, d)| push(&v, at.clone(), d));
             } else {
                 push("PAGE", at, main());
             }
@@ -2731,7 +2772,7 @@ pub fn routes(p: &Project, what: &str, all: bool) -> String {
     };
     let named: FxHashSet<Gid> =
         if path.is_empty() || path.contains('/') { FxHashSet::default() } else { g.find(path).into_iter().collect() };
-    let shown: Vec<usize> = (0..w.routes.len())
+    let shown = (0..w.routes.len())
         .filter(|i| {
             let r = &w.routes[*i];
             let test = g.is_test(r.file) && path.is_empty() && !all;
@@ -2743,7 +2784,10 @@ pub fn routes(p: &Project, what: &str, all: bool) -> String {
                     || r.by.is_some_and(|d| named.contains(&d))
                     || r.calls.iter().any(|d| named.contains(d)))
         })
-        .collect();
+        .collect::<Vec<usize>>();
+    // What a test sets up for itself is no answer of the program, unless it is all there is.
+    let ours = shown.iter().filter(|i| !g.is_test(w.routes[**i].file)).copied().collect::<Vec<_>>();
+    let shown = if ours.is_empty() || all { shown } else { ours };
     let mut out = String::new();
     if shown.is_empty() {
         let near = nearest(&w, path, say);
@@ -2839,7 +2883,7 @@ fn strsim(a: &str, b: &str) -> usize {
 
 /// Do two versions of a file say different things of addresses?
 pub fn differs(path: &str, old: &str, new: &str) -> bool {
-    if crate::rails::is_table(path) {
+    if crate::rails::is_table(path) || tables::is_table(path) {
         return old != new;
     }
     if lang(path) == Lang::No {
