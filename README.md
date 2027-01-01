@@ -160,9 +160,9 @@ Expect the first number to vary by framework: in 15 of the 36 projects it had 95
 **On the competitors' own tests.** codegraph ships 12 questions about Elasticsearch: it answers 9, codescope 10, or 12
 when it may list 40 names (codegraph lists up to 80). code-review-graph ships a search test: it scores 0.907,
 codescope 0.928. Its test of finding a place and then its neighbours is a tie. Its test of guessing which files change together
-is close: 0.159 to 0.171, on 11 commits. On 1,824 questions made from the docstrings of eight projects, the right function came first
-for 35% with codescope, 30% with code-review-graph and its language model, 20% with codegraph. In the first ten,
-code-review-graph has it more often: 71% to 65%. [All of it](./BENCHMARKS.md).
+is close: 0.159 to 0.171, on 11 commits. On 1,791 questions made
+from the docstrings of eight projects that were new to all of them, the right function came first for 34% with codescope, 25% with
+code-review-graph and its language model, 18% with codegraph. In the first ten: 70%, 66% and 42%. [All of it](./BENCHMARKS.md).
 
 **Staying quiet.** Over 2,227 commits that had been merged into 20 projects it spoke up on 14, and 11
 of those had a real problem.

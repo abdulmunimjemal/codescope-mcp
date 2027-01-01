@@ -225,6 +225,10 @@ fn find_debug(p: &Project, file: &str, set: &[String]) -> Result<String, String>
             "class" => &mut by.class,
             "value" => &mut by.value,
             "short" => &mut by.short,
+            "like" => &mut by.like,
+            "place" => &mut by.place,
+            "inside" => &mut by.inside,
+            "few" => &mut by.few,
             _ => return Err(format!("no weight `{k}`")),
         } = v;
     }

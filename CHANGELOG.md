@@ -16,6 +16,8 @@ The questions before an edit, and more languages. Still one program, no index an
 - **`map`** and **`unused`**: what is in here, and what nothing uses.
 - **23 more languages, by name**: Ruby, Kotlin, Scala, Groovy, Swift, Objective-C, Dart, Lua, Elixir, Erlang, Zig, shell, R, Julia,
   Haskell, OCaml, Perl, Solidity, SQL, Terraform, Protobuf, GraphQL and Cython. Without types, so nothing in them is called broken.
+- **`find` finds more.** It knows that `delete` can be what "remove" is about, and reads names like `nullsordering`. On questions about
+  projects it had never met, the right place is in the first ten for 69.6%, up from 63.4%.
 - **Better tests to run.** Those that used to change with the code come first, and the list is short.
 - `check --json` has `far` for each test, and `addresses`.
 

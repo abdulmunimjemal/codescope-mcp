@@ -132,17 +132,22 @@ and PHP were not compared in this way.
 ## 4. Finding a place from a question
 
 `codescope find` answers "where is that?" in words. For a test that nobody could tune to, all docstrings were taken out
-of eight Python projects (aiohttp, anyio, attrs, networkx, poetry, pytest, textual, tornado). The first sentence of each
-docstring became a question, and the function it stood in the only right answer. 1,824 questions, the same for each tool:
+of eight Python projects (dask, jinja, kombu, paramiko, sphinx, starlette, trio, xarray). The first sentence of each
+docstring became a question, and the function it stood in the only right answer. 1,791 questions, the same for each tool:
 
 | | Right one first | In the first ten | Needs |
 |---|--:|--:|---|
-| codescope | **34.6%** | 65.0% | nothing |
-| code-review-graph 2.4.0.1 with its language model | 29.9% | **70.8%** | an index and about 1 GB of packages |
-| code-review-graph without it | 20.7% | 61.2% | an index |
-| codegraph 1.6.7 | 20.3% | 45.3% | an index |
+| codescope | **33.9%** | **69.6%** | nothing |
+| code-review-graph 2.4.0.1 with its language model | 25.0% | 66.4% | an index and about 1 GB of packages |
+| code-review-graph without it | 18.6% | 55.2% | an index |
+| codegraph 1.6.7 | 18.1% | 41.8% | an index |
 
-codescope's weights were set on 2,049 questions made in the same way from six other projects.
+- codescope 1.0 had 32.3% and 63.4% here. On eight other projects it had 34.6% and 65.0%, and code-review-graph with its model
+  29.9% and 70.8%: better than codescope in the first ten. That is why the search was worked on.
+- What changed: a list of which words stand for which in names, such as `delete` and `clear` for "remove". It was learned from the doc
+  comments and names of other projects and is part of the program (`bench/search/learn.py`). And no more limit of three answers from one file.
+- The weights were set on 2,041 questions from six projects that are in neither test. The projects above were asked about only after that.
+- All questions are docstrings of Python projects. How people ask, and how other languages do, was not measured.
 
 ## 5. The competitors' own tests
 
@@ -151,7 +156,7 @@ Only tests that need no paid model could be repeated.
 
 | Their test | Theirs | codescope |
 |---|---|---|
-| codegraph: 12 questions about Elasticsearch, half of the expected names must be there | 9 of 12, recall 0.76 (up to 80 names) | 12 of 12, recall 0.91 (`--all`, up to 40 names). 10 of 12, recall 0.78 with the usual 12 names |
+| codegraph: 12 questions about Elasticsearch, half of the expected names must be there | 9 of 12, recall 0.76 (up to 80 names) | 12 of 12, recall 0.88 (`--all`, up to 40 names). 10 of 12, recall 0.78 with the usual 12 names |
 | code-review-graph: search, 18 queries, mean reciprocal rank | 0.907 | **0.928** |
 | code-review-graph: from a question to a place to its neighbours, 11 tasks | 0.909 | 0.909 |
 | code-review-graph: files changed together, guessed from one of them, F1 | 0.159 | **0.171** |

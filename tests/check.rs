@@ -2690,6 +2690,18 @@ fn finds_a_place_by_a_question() {
 }
 
 #[test]
+fn finds_a_place_that_says_it_in_other_words() {
+    let r = Repo::with(&[(
+        "store.ts",
+        "export function addUser(u: string) { return u }\nexport function deleteUser(u: string) { return u }\nexport function useruploads(u: string) { return u }\n",
+    )]);
+    let p = project::load(&r.0, None);
+    let first = |q: &str| answer::find(&p, q, false).lines().nth(1).unwrap_or("").to_string();
+    assert!(first("remove a user").contains("deleteUser"), "{}", first("remove a user"));
+    assert!(first("where are the uploads").contains("useruploads"), "{}", first("where are the uploads"));
+}
+
+#[test]
 fn show_names_calls_that_leave_the_project() {
     let r = Repo::with(&[(
         "app.js",
