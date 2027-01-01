@@ -1400,7 +1400,7 @@ fn python_calls(g: &Graph, og: &Graph, pairs: &[Pair]) -> Vec<BadCall> {
         // One odd call may be a test of the error; many mean something here is not understood.
         !before.contains(&(m.at.0, line, t.clone()))
             && often.get(&t).is_none_or(|(odd, all)| odd * 4 <= *all)
-            && !g.facts(m.at.0).excused.contains(&line)
+            && (!g.facts(m.at.0).excused.contains(&line) || g.facts(m.at.0).beside.contains(&line))
     });
     ours.map(|m| {
         let line = m.line.unwrap_or(g.rf(m.at).line);
@@ -1487,7 +1487,11 @@ fn unfinished<'g>(g: &'g Graph, og: &Graph, by_old: &FxHashMap<u32, &Pair>, now_
         None => now_ix.get(og.path(f)).copied(),
     };
     let whole: FxHashSet<(u32, String)> = og.p.links.complete.iter().filter_map(|c| Some((now(c.file)?, og.title(*c)))).collect();
-    g.p.links.unmade.iter().filter(|l| l.by.is_some_and(|c| whole.contains(&(c.file, g.title(c))))).collect()
+    // Each test may have its own `class Fake(Base)`, and some of them were never whole.
+    let key = |g: &Graph, l: &crate::link::Lack, file: u32| Some((file, g.title(l.by?), g.title(l.member)));
+    let never: FxHashSet<(u32, String, String)> = og.p.links.unmade.iter().filter_map(|l| key(og, l, now(l.file)?)).collect();
+    let new = |l: &&crate::link::Lack| key(g, l, l.file).is_some_and(|k| !never.contains(&k));
+    g.p.links.unmade.iter().filter(|l| l.by.is_some_and(|c| whole.contains(&(c.file, g.title(c))))).filter(new).collect()
 }
 
 /// The name a reference looks up outside the file, when nothing declares it.

@@ -93,6 +93,11 @@ fn read(path: &str, text: &str, outside: bool, stub: bool) -> FileFacts {
         if said.contains("type: ignore") || said.contains("pyright: ignore") || said.contains("ty: ignore") || said.contains("noqa: F821") {
             let l = p.line(a);
             p.f.excused.push(l);
+            // `call-arg`, `reportCallIssue`, `missing-argument`; `misc` may be anything.
+            let codes = said.split_once("ignore[").and_then(|x| x.1.split_once(']')).map(|x| x.0.to_ascii_lowercase());
+            if codes.is_some_and(|c| !["call", "arg", "misc", "general"].iter().any(|w| c.contains(w))) {
+                p.f.beside.push(l);
+            }
         }
         p.f.quiet.push((a, b));
     }

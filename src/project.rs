@@ -88,6 +88,8 @@ impl Project {
             return match file.dests.get(spec) {
                 _ if matches!(sub, Some(Dest::File(_))) => false,
                 Some(Dest::File(d)) if *d >= self.own as u32 && self.is_compiled(*d, f, spec, *name) => false,
+                // `from . import fast`, which is `fast.pyx`.
+                Some(Dest::File(_)) if matches!(sub, Some(Dest::External)) => false,
                 Some(Dest::File(d)) => {
                     *name != crate::facts::WHOLE
                         && (*d < self.own as u32 || crate::link::closed(&self.files, *d, 0))

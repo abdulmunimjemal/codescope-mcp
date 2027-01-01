@@ -298,6 +298,12 @@ These were TypeScript, JavaScript, Python and Go projects, and this is not a fir
 those were fixed before this one. For C and C++, 660 commits of 11 projects (curl, redis, libuv, jemalloc, systemd, RocksDB, abseil, fmt,
 spdlog, SFML, CLI11) were replayed in the same way. The last round had one objection. It was wrong, in RocksDB, and is fixed too.
 
+For 1.2 the newest commits of eight more large projects were replayed: Home Assistant, pandas, Zulip, Sentry, Grafana, Strapi, Keycloak and EF Core.
+**Two mistakes came out that the 20 projects had not shown**, and 1.0 and 1.1 have both. In Home Assistant they object to every single commit, because one test file has many classes
+of the same name and only some of them are complete. And they say that a module which exists only as Cython or as a stub is not there, as in pandas.
+Both are fixed, with tests. After that, 359 commits of nine Python projects (pandas, Django, Home Assistant, Zulip, Sphinx, pip, Rich, attrs, click) and 150 of Sentry, Grafana,
+Strapi, Keycloak and EF Core had no objection.
+
 ## 11. Speed and memory
 
 |  | Files | `check` after an edit | Memory | `uses`, from nothing | Memory | codegraph, first index |

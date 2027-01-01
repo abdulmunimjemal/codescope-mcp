@@ -13,6 +13,10 @@ The weak places of 1.1: web addresses it had not met before, and C++.
 - Addresses that only a test sets up, and those that a Go client asks for, are not listed as the program's.
 - **C++: more broken edits noticed.** 78% of them in 25 projects it had never met, where 1.1 notices 72% of the same ones. It knows what the headers
   of Windows, Linux, macOS and about 70 well-known libraries have, which header of `std` a name needs, and that a type named inside a function is gone.
+- **Python: two wrong objections gone** that 1.0 and 1.1 have. Test files with several fakes of the same name were reported at every change, and a module that is only there
+  as `.pyx`, `.pyi` or C was "no such file".
+- Python: a call that no longer fits is also found on what may be `None`, and beside an ignore comment that speaks of something else, such as
+  `# type: ignore[union-attr]`.
 - **C and C++: fewer wrong objections** to code nobody touched, for example around `EXPORT using Name = Type;`.
 - An edit of a header's template (`config.h.in`) or of a table (`ops.def`) is now compared with what it was before.
 

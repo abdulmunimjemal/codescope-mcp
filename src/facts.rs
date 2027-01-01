@@ -583,6 +583,8 @@ pub struct FileFacts {
     pub quoted: Vec<u32>,
     /// Lines the author marked as errors on purpose: `@ts-expect-error`.
     pub excused: Vec<u32>,
+    /// Python: those of them that speak of something else than what a call passes: `# type: ignore[union-attr]`.
+    pub beside: Vec<u32>,
     pub exs: Vec<Ex>,
     pub tys: Vec<Ty>,
     pub defs: Vec<Def>,
