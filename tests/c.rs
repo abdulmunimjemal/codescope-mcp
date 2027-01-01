@@ -498,14 +498,14 @@ fn cpp_part_of_a_library() {
 #[test]
 fn names_that_may_be_of_a_header_that_is_not_here() {
     let r = Repo::with(&[
-        ("a.h", "#include <openssl/ssl.h>\nint my_one(int a);\n"),
-        ("a.c", "#include \"a.h\"\nint my_one(int a) { return a; }\nint go(void *s) { SSL_new(s); return my_one(1); }\n"),
+        ("a.h", "#include <acme/ssl.h>\nint my_one(int a);\n"),
+        ("a.c", "#include \"a.h\"\nint my_one(int a) { return a; }\nint go(void *s) { ACME_new(s); return my_one(1); }\n"),
     ]);
     r.edit("a.c", "return my_one(1)", "return my_two(1)");
     let out = r.check();
     assert!(out.contains("Nothing is broken for certain") && out.contains("nothing here declares `my_two`"), "{out}");
     r.undo();
-    r.edit("a.c", "SSL_new(s);", "SSL_new(s); SSL_free(s);");
+    r.edit("a.c", "ACME_new(s);", "ACME_new(s); ACME_free(s);");
     quiet(&r.check());
 }
 
@@ -547,4 +547,80 @@ fn cpp_renames_far_from_their_uses() {
     r.edit("lib.h", "void drop(int id);", "void drop(int id);\ninline int two() { return early(2); }");
     let t = r.check();
     assert!(section(&t, "UNDECLARED").contains("lib.h:8"), "of a header that includes this one first:\n{t}");
+}
+
+/// A name that no header can have: those of Windows and of OpenSSL are not here, but what is in them is known.
+#[test]
+fn cpp_knows_what_headers_that_are_not_here_have() {
+    let r = Repo::with(&[
+        (
+            "net.h",
+            "#pragma once\n#ifdef _WIN32\n#include <winsock2.h>\n#include <windows.h>\n#endif\n#ifdef NET_TLS\n#include <openssl/ssl.h>\n#endif\n\
+             #ifdef NET_ODD\n#ifdef NET_ODDER\n#include <odd/one.h>\n#else\n#include <odd/two.h>\n#endif\n#endif\n#include <chrono>\n\
+             using namespace std::chrono;\ninline int net_wait(int ms) { return ms; }\ninline int net_open(int fd) { return net_wait(fd); }\n",
+        ),
+        ("main.cc", "#include \"net.h\"\nint main() {\n  return net_open(1) + net_wait(2);\n}\n"),
+    ]);
+    quiet(&r.check());
+    r.edit("net.h", "return net_wait(fd)", "return net_wait_for(fd)");
+    let t = r.check();
+    assert!(section(&t, "UNDECLARED").contains("net.h:19"), "no header has it:\n{t}");
+    r.undo();
+    for known in ["WSAGetLastError", "SSL_library_init", "X509_free", "duration_cast", "memset"] {
+        r.edit("net.h", "return net_wait(fd)", &format!("return {known}(fd)"));
+        quiet(&r.check());
+        r.undo();
+    }
+}
+
+#[test]
+fn c_struct_and_variable_of_one_name() {
+    let r = Repo::with(&[(
+        "a.c",
+        "int f(void) {\n  struct cpu { int idle; };\n  unsigned cpu = 1;\n  struct cpu t;\n  t.idle = 2;\n  return t.idle + cpu;\n}\n",
+    )]);
+    let p = project::load(&r.0, None);
+    assert_eq!(change::audit(&p), Vec::<String>::new());
+}
+
+#[test]
+fn cpp_definitions_and_calls_that_do_not_fit() {
+    let r = Repo::with(&[
+        (
+            "api.h",
+            "#pragma once\n#define API __attribute__((visibility(\"default\")))\n#define OLD(why) __attribute__((deprecated(why)))\n#define NOTE(x) do_note(x)\nvoid do_note(int);\n",
+        ),
+        (
+            "reader.h",
+            "#pragma once\n#include <string>\n#include \"api.h\"\nstruct Node { int id; };\nclass API Reader {\n public:\n  OLD(\"use the other\")\n  Reader();\n\
+             \x20 bool read(int a);\n  bool add(Node* n, std::string* err, int at);\n  Node* add(const std::string& name, std::string* err);\n};\n",
+        ),
+        (
+            "reader.cc",
+            "#include \"reader.h\"\nReader::Reader() {}\nbool Reader::read(int a) { NOTE(a); return a > 0; }\n\
+             bool Reader::add(Node* n, std::string* err, int at) { return n && err && at; }\n\
+             Node* Reader::add(const std::string& name, std::string* err) { Node* n = nullptr; add(n, err, 1); return n; }\n",
+        ),
+        ("other.cc", "static int helper(int a) { return a; }\nint other() { return helper(1); }\n"),
+        (
+            "main.cc",
+            "#include \"reader.h\"\nstatic int helper(int a, int b) { return a + b; }\nint main() { Reader r; return r.read(helper(1, 2)); }\n",
+        ),
+    ]);
+    quiet(&r.check());
+    r.edit("reader.cc", "Reader::read(int a)", "Reader::read(int a, int b)");
+    let t = r.check();
+    assert!(t.contains("DECLARED ANOTHER WAY") && t.contains("reader.cc:3"), "its class says otherwise:\n{t}");
+    r.undo();
+    r.edit("reader.cc", "add(n, err, 1)", "add(n, err)");
+    let t = r.check();
+    assert!(section(&t, "CALLS THAT DO NOT FIT").contains("reader.cc:5"), "a `Node*` is no string:\n{t}");
+    r.undo();
+    r.edit("main.cc", "helper(1, 2)", "helper(1)");
+    let t = r.check();
+    assert!(section(&t, "CALLS THAT DO NOT FIT").contains("main.cc:3"), "that of another source cannot be meant:\n{t}");
+    r.undo();
+    r.edit("api.h", "#define NOTE(x) do_note(x)\n", "#undef NOTE\n");
+    let t = r.check();
+    assert!(t.contains("reader.cc:3"), "`#undef` is no promise that it is defined:\n{t}");
 }

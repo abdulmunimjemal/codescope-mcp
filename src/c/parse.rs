@@ -210,10 +210,11 @@ impl<'s> Px<'s> {
                     self.f.specs.push(spec);
                 }
             }
-            self.c.includes.push(Include { path: path.into(), quoted, line, cond: l.build(cond), fork: l.fork[cond as usize] });
+            self.c.includes.push(Include { path: path.into(), quoted, line, cond: l.build(cond) });
         }
         self.f.quiet = std::mem::take(&mut l.quiet);
         self.c.about = std::mem::take(&mut l.about);
+        self.c.within = (0..l.holds.len()).map(|i| (l.around(i as u32), l.fork[i])).collect();
         self.c.holds = std::mem::take(&mut l.holds);
         for t in std::mem::take(&mut l.asked) {
             let n = name(self.said(&t));
@@ -398,6 +399,12 @@ impl<'s> Px<'s> {
 
     fn local_type(&self, n: Name) -> Option<Ix> {
         self.local(n).filter(|d| matches!(self.c.decls[*d as usize].sort, Sort::Type | Sort::Tag | Sort::TParam | Sort::Alias))
+    }
+
+    /// After `struct`, where a variable by that name is not in the way.
+    fn local_tag(&self, n: Name) -> Option<Ix> {
+        let is_type = |d: Ix| matches!(self.c.decls[d as usize].sort, Sort::Type | Sort::Tag);
+        self.blocks.iter().rev().flat_map(|b| b.iter().rev()).find(|v| v.0 == n && is_type(v.1)).map(|v| v.1)
     }
 
     /// The words from `a` to `b`, not understood.
@@ -786,7 +793,7 @@ impl<'s> Px<'s> {
             self.i += 1;
         }
         self.eat(SEMI);
-        self.c.includes.push(Include { path: "".into(), quoted: false, line, cond: 0, fork: (0, 0) });
+        self.c.includes.push(Include { path: "".into(), quoted: false, line, cond: 0 });
     }
 
     /// What is in the braces here.
@@ -833,7 +840,12 @@ impl<'s> Px<'s> {
             next = if self.at(next + 1) == OPEN { self.end_of(next + 1) + 1 } else { next + 1 };
         }
         let named = after == k::ID && self.at(next + 1) == OPEN && self.say(end + 1) != word;
-        let whole = || matches!(self.at(self.end_of(next + 1) + 1), SEMI | CURL) && !self.loud(next);
+        // `GTEST_DECLARE_bool_(name);` on the next line: another macro, and no function that takes a `name`.
+        let other = self.nl(next)
+            && self.at(next + 2) == k::ID
+            && self.at(next + 3) == CLOSE
+            && self.say(next).split('_').take(2).filter(|w| w.len() > 2 && w.bytes().all(|b| b.is_ascii_uppercase())).count() == 2;
+        let whole = || matches!(self.at(self.end_of(next + 1) + 1), SEMI | CURL) && !self.loud(next) && !other;
         let goes_on = named && (typed || whole());
         // `BENCHMARK(foo)->Arg(1);`, `FIXTURE(Foo, bar)(int x) {`
         if self.cpp && matches!(after, k::ARROW | DOT) {
@@ -1340,7 +1352,7 @@ impl<'s> Px<'s> {
         let n = name(self.say(self.i));
         if self.k(0) == k::ID
             && self.path_end(self.i) == self.i + 1
-            && let Some(d) = self.local_type(n)
+            && let Some(d) = if tag { self.local_tag(n) } else { self.local_type(n) }
         {
             // One written out in a function has a definition to point at.
             let r = if self.c.decls[d as usize].def.is_some() { R::Ex(self.ex(E::Local(d))) } else { R::Local };

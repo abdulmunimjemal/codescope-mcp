@@ -170,6 +170,10 @@ pub struct Lexed {
 
 impl Lexed {
     /// The innermost branch at or around `c` that differs between builds, or 0.
+    pub fn around(&self, c: u32) -> u32 {
+        self.build(self.up[c as usize])
+    }
+
     pub fn build(&self, mut c: u32) -> u32 {
         while c != 0 && !self.soft[c as usize] {
             c = self.up[c as usize];
@@ -592,7 +596,9 @@ pub fn lex(text: &str, cpp: bool) -> Lexed {
                 // The other two: what a header is made from.
                 "undef" | "cmakedefine" | "cmakedefine01" | "mesondefine" => {
                     let r = l.rest(cond);
-                    l.out.asked.extend(r.into_iter().filter(|t| t.k == k::ID));
+                    if what != "undef" {
+                        l.out.asked.extend(r.into_iter().filter(|t| t.k == k::ID));
+                    }
                 }
                 _ => {
                     // `#error`, `#pragma`: text.

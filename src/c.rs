@@ -9,6 +9,7 @@ use crate::facts::*;
 pub mod lex;
 pub mod libc;
 pub mod link;
+pub mod outside;
 pub mod parse;
 pub mod paths;
 
@@ -302,8 +303,6 @@ pub struct Include {
     pub line: u32,
     /// The branch of an `#if` it is in, by number in [`C::about`], or 0.
     pub cond: u32,
-    /// The `#if` with an `#else` around it, and how many branches that has.
-    pub fork: (u32, u32),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -336,6 +335,8 @@ pub struct C {
     pub words: rustc_hash::FxHashMap<Name, Str>,
     /// What each branch of an `#if` has to do with.
     pub about: Vec<Vec<Name>>,
+    /// The branch around each, and its `#if`, where that has an `#else`: the first of its branches, and how many there are.
+    pub within: Vec<(u32, (u32, u32))>,
     /// And what is so in it: a question, and the answer.
     pub holds: Vec<Vec<(u64, bool)>>,
     /// A test program: it has `main`.

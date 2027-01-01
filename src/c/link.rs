@@ -59,6 +59,8 @@ struct View {
     odd: FxHashSet<Name>,
     /// Those that are not known: the file and the branch they are asked for in.
     miss: Vec<(u32, u32)>,
+    /// Those that are not here, but of which it is known what they have.
+    lent: Vec<(u32, u32)>,
     /// The folders those are asked for in: `folly/Executor.h` is from a library that has a space `folly`.
     outer: FxHashSet<Name>,
     /// One of them is only the likeliest of several.
@@ -287,7 +289,8 @@ impl<'g> World<'g> {
             v.config |= c.config;
             let miss = |v: &mut View, i: &Include| {
                 v.odd.extend(c.about.get(i.cond as usize).into_iter().flatten());
-                v.miss.push((f, i.cond));
+                let known = (!i.quoted || i.path.contains('/')) && super::outside::is_known(&i.path);
+                if known { &mut v.lent } else { &mut v.miss }.push((f, i.cond));
                 v.outer.extend(i.path.split_once('/').map(|(lib, _)| name(lib)));
             };
             for i in &c.includes {
@@ -345,35 +348,30 @@ impl<'g> World<'g> {
                 if short.contains(&f) {
                     continue;
                 }
-                // By `#if`: how many of its branches have one that is not known.
-                let mut forks: Vec<((u32, u32), Vec<u32>)> = vec![];
+                let c = self.c(f);
                 let dests = &self.files[f as usize].dests;
                 let to = |i: &Include| match dests.get(&*format!("{}{}", if i.quoted { '"' } else { '<' }, i.path)) {
                     Some(Dest::File(t)) => Some(*t),
                     _ => None,
                 };
-                let is_short = self.c(f).includes.iter().any(|i| {
-                    if !lost.contains(&(f, i.cond)) && short.is_empty()
-                        || !to(i).map_or(lost.contains(&(f, i.cond)), |t| short.contains(&t))
-                    {
-                        return false;
+                let mut gone: Vec<u32> = vec![];
+                for i in &c.includes {
+                    if lost.contains(&(f, i.cond)) || to(i).is_some_and(|t| short.contains(&t)) {
+                        if !gone.contains(&i.cond) {
+                            gone.push(i.cond);
+                        }
                     }
-                    if i.cond == 0 {
-                        return true;
+                }
+                // Where each branch of an `#if` has one, so has what is around it.
+                let mut n = 0;
+                while let Some(&(up, fork)) = gone.get(n).and_then(|g| c.within.get(*g as usize)) {
+                    n += 1;
+                    let all = gone.iter().filter(|g| c.within[**g as usize].1 == fork).count();
+                    if fork.0 != 0 && all as u32 == fork.1 && !gone.contains(&up) {
+                        gone.push(up);
                     }
-                    let (fork, n) = (i.fork, i.fork.1);
-                    if fork.0 == 0 {
-                        return false;
-                    }
-                    let at = forks.iter().position(|x| x.0 == fork).unwrap_or_else(|| {
-                        forks.push((fork, vec![]));
-                        forks.len() - 1
-                    });
-                    if !forks[at].1.contains(&i.cond) {
-                        forks[at].1.push(i.cond);
-                    }
-                    forks[at].1.len() as u32 == n
-                });
+                }
+                let is_short = gone.contains(&0);
                 if is_short {
                     short.insert(f);
                 }
@@ -474,10 +472,17 @@ pub fn explain(files: &[File], own: usize, f: u32, line: u32) -> String {
             if files[*g as usize].nowhere.contains(&spec) {
                 let _ = writeln!(out, "  one of several: {} in {}", i.path, files[*g as usize].path);
             }
-            if !matches!(files[*g as usize].dests.get(&spec), Some(Dest::File(_))) && !super::libc::is_known(&i.path) {
-                let _ = writeln!(out, "  not known: {} in {} fork {:?} branch {}", i.path, files[*g as usize].path, i.fork, i.cond);
+            if !matches!(files[*g as usize].dests.get(&spec), Some(Dest::File(_)))
+                && !super::libc::is_known(&i.path)
+                && !super::outside::is_known(&i.path)
+            {
+                let _ = writeln!(out, "  not known: {} in {} branch {}", i.path, files[*g as usize].path, i.cond);
             }
         }
+    }
+    for (v, what) in [(Some(&*ev.near), "near"), (ev.wide.as_ref(), "wide")] {
+        let Some(v) = v else { continue };
+        let _ = writeln!(out, "  {what}: whole={} doubt={} tests={} config={} miss={:?}", v.whole, v.doubt, v.tests, v.config, v.miss);
     }
     for (i, r) in facts.refs.iter().enumerate().filter(|(_, r)| r.line == line) {
         let Target::Nom(_, n) = r.target else { continue };
@@ -493,14 +498,17 @@ pub fn explain(files: &[File], own: usize, f: u32, line: u32) -> String {
         if found.hits.is_empty() {
             let about: Vec<&Name> = c.about.get(p.cond as usize).into_iter().flatten().filter(|a| ev.near.odd.contains(a)).collect();
             let _ = writeln!(out, "   about {about:?}");
+            let claim = ev.claim(n, word, &p, r);
+            let (why, given) = (ev.why, ev.is_given(&p));
             let _ = writeln!(
                 out,
-                "   {:?} cond={} doubt={} whole={} given={}",
-                ev.claim(n, word, &p, r),
+                "   {:?} ({}) cond={} doubt={} whole={} given={}",
+                claim,
+                why,
                 p.cond,
                 ev.is_doubtful(),
                 ev.is_whole(),
-                ev.is_given(&p)
+                given
             );
         }
         for h in found.hits.iter().take(6) {
@@ -538,6 +546,7 @@ struct Eval<'w, 'g> {
     looks: FxHashMap<(u64, Name), Rc<[Id]>>,
     depth: u32,
     steps: u32,
+    why: u32,
     elsewhere: bool,
     /// Classes that were asked whether they have all they must.
     checked: Vec<Id>,
@@ -567,6 +576,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             looks: FxHashMap::default(),
             depth: 0,
             steps: 0,
+            why: 0,
             checked: vec![],
             elsewhere: false,
         };
@@ -598,7 +608,7 @@ impl<'w, 'g> Eval<'w, 'g> {
     fn is_elsewhere(&self) -> bool {
         let path = self.w.files[self.f as usize].path.to_ascii_lowercase();
         let odd = |v: &View| {
-            !(v.odd.is_empty() && v.miss.is_empty())
+            !(v.odd.is_empty() && v.miss.is_empty() && v.lent.is_empty())
                 && (path.contains("win")
                     || path.contains("msvc")
                     || v.list.iter().any(|f| {
@@ -730,6 +740,8 @@ impl<'w, 'g> Eval<'w, 'g> {
                 out.absent.push((f, i));
             } else if found.absent {
                 out.inherited.push((f, i));
+            } else if found.unknown && self.is_without_std(n, &place) {
+                out.undeclared.push((f, i));
             } else if found.unknown && self.is_through(f, place.r) {
                 // `a::b` of `a::b::c`, where that is a namespace.
             } else if found.unknown {
@@ -744,10 +756,16 @@ impl<'w, 'g> Eval<'w, 'g> {
                     }
                     Claim::Likely => {
                         if self.is_odd(n, word, &place, r) {
-                            out.doubtful.push((f, i));
+                            out.apart.push((f, i));
+                            if !self.has_kin(n, word) {
+                                out.doubtful.push((f, i));
+                            }
                         }
                         out.inherited.push((f, i));
-                        out.loose.push(f);
+                        // One that nothing here explains is of a header that is not here.
+                        if self.is_stranger(n, word, &place, r) {
+                            out.loose.push(f);
+                        }
                     }
                     Claim::None => {}
                 }
@@ -892,6 +910,13 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     /// Can a pointer to `a` never stand for one to `b`? Both are classes written out here.
     fn is_other(&mut self, a: &V, b: &V) -> bool {
+        // A `Node*` is no string, and a string no `char*`.
+        let text = |v: &V| matches!(v, V::Std(n, _) if ["string", "string_view", "basic_string"].iter().any(|w| name(w) == *n));
+        match (a, b) {
+            (V::Ptr(a), b) if text(b) => return matches!(**a, V::Rec(..)) && self.is_known(a),
+            (a, V::Ptr(b)) if text(a) => return matches!(**b, V::Prim(_) | V::Rec(..)),
+            _ => {}
+        }
         let (V::Ptr(a), V::Ptr(b)) = (a, b) else { return false };
         let (V::Rec(r, _), V::Rec(to, _)) = (&**a, &**b) else { return false };
         if !self.is_known(a) || !self.is_known(b) {
@@ -918,8 +943,10 @@ impl<'w, 'g> Eval<'w, 'g> {
         let c = &self.w.c(self.f).calls[call as usize];
         let args: Vec<V> = c.args.iter().map(|a| self.ex(self.f, *a)).collect();
         let sure = |h: &Id| self.w.decl(*h).sort == Sort::Fun && !self.w.decl(*h).cond;
-        args.iter().any(|a| matches!(a, V::Ptr(_)))
+        let n = args.len() as u32;
+        args.iter().any(|a| matches!(a, V::Ptr(_) | V::Std(..)))
             && hits.iter().all(sure)
+            && hits.iter().any(|h| self.fits(*h, n).is_ok())
             && hits.iter().all(|h| {
                 let Some((f, x)) = self.called(*h) else { return false };
                 let fun = &self.w.c(f).funs[x as usize];
@@ -927,6 +954,9 @@ impl<'w, 'g> Eval<'w, 'g> {
                     return false;
                 }
                 let params = fun.params.clone();
+                if self.fits(*h, n).is_err() {
+                    return true;
+                }
                 args.iter().zip(params).any(|(a, p)| {
                     let p = self.ty(f, p);
                     self.is_other(a, &p)
@@ -944,7 +974,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         // One is that of another of its kind, which goes without saying. `using Base::Base` brings more.
         if !x.body
             || x.open
-            || !x.macros.is_empty()
+            || !self.is_bare(r.0, x, x.name)
             || all.is_empty()
             || n == 1
             || x.fields.iter().any(|d| c.decls[*d as usize].sort == Sort::Alias)
@@ -1074,6 +1104,19 @@ impl<'w, 'g> Eval<'w, 'g> {
                 }
             }
         }
+    }
+
+    /// `std::`, in a source that includes nothing that could have it.
+    fn is_without_std(&self, n: Name, at: &Place) -> bool {
+        let v = &self.near;
+        n == STD
+            && at.cond == 0
+            && !at.soft
+            && matches!(at.r, R::Ty(_, 1))
+            && is_source(&self.w.files[self.f as usize].path)
+            && v.heads.is_empty()
+            && !(v.cpp || v.tests || v.config || v.doubt || !v.miss.is_empty() || !v.lent.is_empty())
+            && !self.w.files.iter().filter_map(c).any(|c| c.spaces.contains(&STD))
     }
 
     /// `a.b`, `a->b`
@@ -1222,6 +1265,23 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     fn is_macro(&mut self, m: Name) -> bool {
         self.look(0, m).iter().any(|h| self.w.decl(*h).mac.is_some())
+    }
+
+    /// Do the macros in this class, such as `FOO_API`, leave it without another `n`?
+    fn is_bare(&mut self, f: u32, x: &Rec, n: Name) -> bool {
+        let given = |m: &Name| self.w.c(f).makers.iter().any(|(by, words)| by == m && words.iter().any(|w| name(w) == n));
+        !x.macros.iter().any(given)
+            && x.macros.iter().all(|m| {
+                let hits = self.look(0, *m);
+                let plain = |h: &Id| {
+                    self.w.decl(*h).mac.is_some_and(|i| {
+                        let m = &self.w.c(h.0).macros[i as usize];
+                        m.glues.is_empty() && m.makes.is_empty()
+                    })
+                };
+                !hits.is_empty() && hits.iter().all(plain)
+            })
+            && (x.macros.is_empty() || !self.w.in_macros().contains_key(&n))
     }
 
     /// Is all of this type before us, and all it is based on?
@@ -2431,7 +2491,7 @@ impl<'w, 'g> Eval<'w, 'g> {
             if self.by.is_empty() && self.near.list.len() < 2 && self.near.heads.is_empty() {
                 return Claim::None;
             }
-            let there = |v: &View| v.cpp || !v.whole || from.iter().any(|h| v.heads.contains(h));
+            let there = |v: &View| v.cpp || !v.whole || !v.lent.is_empty() || from.iter().any(|h| v.heads.contains(h));
             // A header may count on the sources to bring it, but then on each of them.
             let seen = there(&self.near)
                 || self.wide.as_ref().is_some_and(there)
@@ -2458,7 +2518,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         let apart_from = |v: &View| {
             about.zip(holds).is_some_and(|(a, h)| {
                 !a.iter().all(|w| self.w.common.contains(w))
-                    && v.miss.iter().all(|(f, i)| {
+                    && v.miss.iter().chain(&v.lent).all(|(f, i)| {
                         let c = self.w.c(*f);
                         // It is about something else, or never there together with this.
                         !c.about[*i as usize].iter().any(|w| a.contains(w) && !self.w.common.contains(w))
@@ -2481,26 +2541,35 @@ impl<'w, 'g> Eval<'w, 'g> {
                 && apart_from(&self.near)
                 && self.wide.as_ref().is_none_or(apart_from));
         let seen = !apart && self.is_seen(n);
+        let lent = |v: &View| !v.lent.is_empty();
+        if lent(&self.near) || self.wide.as_ref().is_some_and(lent) {
+            // One of those has it, or it is in a branch that may be for the system they are of.
+            let apart = || apart_from(&self.near) && self.wide.as_ref().is_none_or(apart_from);
+            if super::outside::may_have(word) || at.cond != 0 && !apart() || super::outside::is_for_one(&self.w.files[self.f as usize].path)
+            {
+                return self.likely(line!());
+            }
+        }
         if self.elsewhere || soft || me.strange || !seen && !(at.cond == 0 && self.is_on_its_own(n)) || self.is_given(at) {
-            return Claim::Likely;
+            return self.likely(line!());
         }
         // Where a macro opens the spaces, which of them one is in is not known.
         if self.cpp && !self.w.hazy.is_empty() && !self.is_nowhere(n) {
-            return Claim::Likely;
+            return self.likely(line!());
         }
         if self.is_made_up(n, word) || self.w.hazy.iter().any(|h| h.1.contains(&n)) {
-            return Claim::Likely;
+            return self.likely(line!());
         }
         if !self.near.miss.is_empty() && self.has_kin(n, word) {
-            return Claim::Likely;
+            return self.likely(line!());
         }
         // A macro that makes a test may name something for it.
         let test = |d: DefIx| self.w.files[self.f as usize].facts.defs[d as usize].kind == Kind::Test;
         if self.cpp && r.from.is_some_and(test) && self.w.in_macros().contains_key(&n) {
-            return Claim::Likely;
+            return self.likely(line!());
         }
         if self.is_handed(n, r.from) {
-            return Claim::Likely;
+            return self.likely(line!());
         }
         if self.cpp {
             // Often used without saying that it is of `std`.
@@ -2511,17 +2580,23 @@ impl<'w, 'g> Eval<'w, 'g> {
             let lent = self.wide.as_ref().is_some_and(|w| w.tests) && self.w.files[self.f as usize].path.contains("test");
             let small = |w: &str| w.len() > 1 && w.starts_with(|c: char| c.is_ascii_lowercase() || c == '_');
             if (self.near.tests || lent) && (!small(word) || TESTS.contains(&n) || word == "info") {
-                return Claim::Likely;
+                return self.likely(line!());
             }
             // A function is found by what it is given, too, wherever that is from.
             let later =
                 matches!(at.r, R::Call(x) if self.w.called().contains_key(&n) || me.calls[x as usize].args.iter().any(|a| self.waits(*a)));
-            return match if later { Claim::Likely } else { self.in_reach() } {
+            return match if later { self.likely(line!()) } else { self.in_reach(word) } {
                 Claim::Sure if !seen => Claim::Apart,
                 other => other,
             };
         }
         Claim::Sure
+    }
+
+    /// For `explain`: where it was decided that it is not sure.
+    fn likely(&mut self, line: u32) -> Claim {
+        self.why = line;
+        Claim::Likely
     }
 
     /// C++: a header brings all it needs itself, as far as can be seen, and the project does not have
@@ -2552,11 +2627,16 @@ impl<'w, 'g> Eval<'w, 'g> {
         if !own && start.to_lowercase() == start && self.w.starts(start) > 40 {
             return false;
         }
+        // `CPPHTTPLIB_` is long enough to be of one project alone.
+        if !own && k > 4 && self.w.starts(&word[..=k]) > 9 {
+            return false;
+        }
         let (c, facts) = (self.w.c(self.f), &self.w.files[self.f as usize].facts);
         let mine = |m: Name| c.decls.iter().any(|d| d.name == m);
         c.refs.iter().zip(&facts.refs).any(|(p, r)| {
             let Target::Nom(_, m) = r.target else { return false };
-            let like = |w: &Str| w.starts_with(start) && !super::libc::may_have(w);
+            // `_fseeki64`: one that is known to be of Windows says nothing of the others.
+            let like = |w: &Str| w.starts_with(start) && !super::libc::may_have(w) && !super::outside::may_have(w);
             // Not `is_same` in what could not be read.
             let bare = !self.is_member(p.r) && !matches!(p.r, R::Local) && !(self.cpp && matches!(p.r, R::Word(..)));
             m != n && bare && c.words.get(&m).is_some_and(like) && self.is_nowhere(m) && !mine(m)
@@ -2640,12 +2720,20 @@ impl<'w, 'g> Eval<'w, 'g> {
         let ours = word.find('_').is_some_and(|k| k > 1 && word.is_ascii() && self.w.starts(&word[..=k]) > 9);
         word.len() > 2
             && !matches!(at.r, R::Ty(..))
-            && (ours || at.cond == 0 && !self.has_kin(n, word))
-            && (!self.near.miss.is_empty() || self.wide.as_ref().is_some_and(|w| !w.miss.is_empty()))
+            && (ours || at.cond == 0)
+            && (!self.near.miss.is_empty()
+                || !self.near.lent.is_empty()
+                || self.wide.as_ref().is_some_and(|w| !w.miss.is_empty() || !w.lent.is_empty()))
             && !self.elsewhere
             && !self.near.tests
             && !(self.wide.as_ref().is_some_and(|w| w.tests) && self.w.files[self.f as usize].path.contains("test"))
-            && self.is_nowhere(n)
+            && self.is_stranger(n, word, at, r)
+    }
+
+    /// Nothing that can be read has this name, and no macro that can be read makes it.
+    fn is_stranger(&mut self, n: Name, word: &str, at: &Place, r: &Ref) -> bool {
+        self.is_nowhere(n)
+            && !(!self.near.lent.is_empty() && super::outside::may_have(word))
             && !self.w.in_macros().contains_key(&n)
             && !(self.cpp && super::libc::is_std(n))
             && !self.is_given(at)
@@ -2691,16 +2779,21 @@ impl<'w, 'g> Eval<'w, 'g> {
     }
 
     /// C++: is every `using namespace` seen from here one that is known?
-    fn in_reach(&mut self) -> Claim {
+    fn in_reach(&mut self, word: &str) -> Claim {
         // What a source says for itself comes after the headers it includes.
         let after = |f: u32| f != self.f && is_source(&self.w.files[f as usize].path);
         let has = |f: u32| !after(f) && (self.near.has(f) || self.wide.as_ref().is_some_and(|w| w.has(f)));
         let all: Vec<Id> = self.w.usings.values().flatten().filter(|u| has(u.0)).copied().collect();
-        let std = |w: &World, (f, t): Id| matches!(&w.c(f).tys[t as usize], T::Path { segs, .. } if segs[0] == STD && (segs.len() == 1 || ["literals", "string_literals", "string_view_literals", "chrono_literals", "placeholders"].iter().any(|w| segs[1] == name(w))));
-        match all.into_iter().all(|(f, t)| std(self.w, (f, t)) || self.space(f, t).is_some_and(|k| !self.is_std(k))) {
-            true => Claim::Sure,
-            false => Claim::Likely,
+        // `std` itself was asked already. What is in the spaces in it, the list of outside names has.
+        let plain = ["literals", "string_literals", "string_view_literals", "chrono_literals", "placeholders"].map(name);
+        let other = !super::outside::may_have(word);
+        let std = |w: &World, (f, t): Id| matches!(&w.c(f).tys[t as usize], T::Path { segs, .. } if segs[0] == STD && (segs.len() == 1 || other || plain.contains(&segs[1])));
+        for (f, t) in all {
+            if !std(self.w, (f, t)) && self.space(f, t).is_none_or(|k| self.is_std(k)) {
+                return self.likely(line!());
+            }
         }
+        Claim::Sure
     }
 
     /// Is it an argument of something that may be a macro and do with it as it likes?
@@ -2846,7 +2939,10 @@ impl<'w, 'g> Eval<'w, 'g> {
                     // Or the namespace of what it is given has.
                     let of_rec = |d: &Decl, f: u32| matches!(self.w.c(f).scopes[d.scope as usize].around, Around::Rec(_));
                     let all = self.w.called().get(&n).filter(|a| !c.args.is_empty() && a.len() < 200).cloned().unwrap_or_default();
-                    let all: Vec<Id> = all.into_iter().filter(|h| !of_rec(self.w.decl(*h), h.0)).collect();
+                    // One of a source that is not included here cannot be meant, nor one that is said to be of a class.
+                    let out = |h: &Id| !self.near.has(h.0) && h.0 != f && is_source(&self.w.files[h.0 as usize].path);
+                    let all: Vec<Id> =
+                        all.into_iter().filter(|h| !of_rec(self.w.decl(*h), h.0) && self.w.decl(*h).of.is_none() && !out(h)).collect();
                     let other = all.iter().any(|h| c.argc.is_none_or(|n| self.fits(*h, n).is_ok()));
                     other || !matches!(self.w.c(found.hits[0].0).scopes[d.scope as usize].around, Around::Rec(_)) && self.is_vague(f, s)
                 }
@@ -2873,7 +2969,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 && self.is_mixed(&found.hits, call)
                 && let Some(to) = self.targets(found.hits[0]).into_iter().next().filter(|t| (t.file as usize) < self.w.own)
             {
-                let why = if found.hits.len() > 1 { "none of that name takes such a pointer" } else { "takes a pointer to something else" };
+                let why = if found.hits.len() > 1 { "none of that name takes these" } else { "takes something else" };
                 out.misfits.push(Misfit { at: (f, i), to, why: why.into(), line: None });
                 return;
             }
@@ -3040,7 +3136,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         let me = self.w.decl(d);
         let V::Rec(r, _) = self.ty(d.0, me.of.unwrap_or(0)) else { return };
         let (x, c) = (self.w.rec(r), self.w.c(r.0));
-        if !x.body || x.open || !x.macros.is_empty() {
+        if !x.body || x.open || !self.is_bare(r.0, x, me.name) {
             return;
         }
         let mut other = None;
@@ -3068,7 +3164,7 @@ impl<'w, 'g> Eval<'w, 'g> {
         let c = self.w.c(d.0);
         let Around::Rec(r) = c.scopes[self.w.decl(d).scope as usize].around else { return };
         let x = &c.recs[r as usize];
-        let (mut hits, mut known) = (vec![], !x.open && x.macros.is_empty());
+        let (mut hits, mut known) = (vec![], !x.open && self.is_bare(d.0, x, self.w.decl(d).name));
         for b in &x.bases {
             let v = self.ty(d.0, *b);
             known &= self.is_known(&v);
@@ -3099,15 +3195,9 @@ impl<'w, 'g> Eval<'w, 'g> {
             }
         }
         let word = &self.w.files[d.0 as usize].facts.defs[gid.def as usize].name;
-        if same.is_empty() && known && f.instead > 0 && x.params_known() && !word.contains('~') && !word.ends_with("what") {
+        if same.is_empty() && known && f.instead > 0 && x.body && !word.contains('~') && !word.ends_with("what") {
             out.strays.push((gid, f.instead));
         }
-    }
-}
-
-impl Rec {
-    fn params_known(&self) -> bool {
-        self.body && !self.open && self.macros.is_empty()
     }
 }
 
