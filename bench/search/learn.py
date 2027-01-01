@@ -6,7 +6,7 @@
 The first sentence of a doc comment says in words what the name says in code. Over many projects that
 tells that `create` is often `make` or `new` (IBM's model 1, as for translating between languages).
 OUT gets lines "asked name:weight ...", all as stems. No text of the projects is kept, only these pairs."""
-import ast, collections, math, os, re, sys
+import ast, collections, os, re, sys
 
 ENDS = [("izations", "iz"), ("ization", "iz"), ("ations", ""), ("ation", ""), ("ators", ""), ("ator", ""), ("ating", ""), ("ated", ""),
         ("ates", ""), ("ate", ""), ("ions", ""), ("ion", ""), ("ings", ""), ("ing", ""), ("ies", "y"), ("ied", "y"), ("ers", ""), ("er", ""),
