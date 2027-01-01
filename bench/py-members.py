@@ -2,7 +2,7 @@
 the built-in types, from the official type stubs (typeshed) and the running Python.
 usage: python3 -I py-members.py <typeshed>/stdlib > src/py_std.txt
 """
-import ast, builtins, collections, contextvars, enum, importlib, io, os, queue, sys, warnings
+import ast, builtins, collections, contextvars, enum, importlib, os, queue, sys, warnings
 
 warnings.simplefilter("ignore")
 root = sys.argv[1]
