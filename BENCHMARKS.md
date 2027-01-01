@@ -3,7 +3,7 @@
 How codescope is measured, what came out, and how to repeat it. Sections 1 to 4, 10 and the Elasticsearch, search and token rows of 5
 were measured with version 1.0.0. On ten projects in C, C++, C#, Go, Java, PHP, Python, Rust and TypeScript, 1.1.0 finds the same 1,312,632 links,
 not one more or less, and objects to the same things, so they still hold. The C++ row of 2 and all of 6 are
-1.2.0, as is the larger run of code-review-graph's tests in 5. The rest is 1.1.0.
+1.2.0, as are the larger run of code-review-graph's tests in 5 and all of 12. The rest is 1.1.0.
 
 The rules:
 
@@ -316,8 +316,32 @@ Median of five runs on an Apple M4 Pro with 14 cores, with the files in the syst
 The hook takes as long as `check`. codegraph then keeps its index up to date and answers from it in well under a second, so for many questions in a
 row on a very large project an index is faster. The index takes 183 MB for Django, 1.2 GB for Kubernetes and 2.6 GB for VS Code. codescope keeps none.
 
+## 12. Do agents finish their work better with it?
+
+**Not in this trial: it is a tie.** Claude Sonnet, in Claude Code, did 19 tasks in Django, Sphinx, Twisted, pip and Rich, once with codescope 1.2 installed and once
+without. Ten asked for every call of a function. Nine asked for a new required parameter, with all callers brought along. About half of the
+functions share their name with others. The tasks were picked before any agent ran, and pyright judged the results.
+
+|  | Fully right, with | Fully right, without | Time, with | Time, without | Cost, with | Cost, without |
+|---|--:|--:|--:|--:|--:|--:|
+| Find every call (10) | 10 | 10 | 100 s | 126 s | $0.44 | $0.51 |
+| Change and bring callers along (9) | 9 | 9 | 505 s | 381 s | $1.53 | $1.42 |
+
+The agent missed none of the 263 calls either way. Finding was somewhat quicker with codescope, in 8 of 10 tasks. Changing took longer with it, in 6 of 9. Each task
+was run once per side, so small differences in time and cost may be chance.
+
+What to take from it: for a clear task with 6 to 30 calls, a current model with `grep` does not need codescope to get it right. These tasks were too easy to show
+whether it helps on harder ones, and that is not proven. What codescope does show is in section 1: it finds
+breakage in patches that agents had handed in as finished.
+
+```bash
+python3 -I bench/trial/trial.py bench/trial/tasks.json SOURCES PYRIGHT_DIR codescope OUT.jsonl --model sonnet --each 1.00 --total 20   # costs money
+python3 -I bench/trial/trial.py --sum bench/trial/sonnet.jsonl   # every run of this table
+```
+
 ## What this does not show
 
+- That agents finish more work with codescope. The one trial so far is a tie (section 12).
 - Random edits are not the edits agents make, and benchmark patches are not your project. That is why both are here.
 - "Lines right" counts what the judge agrees with. Some of the rest are real mistakes that pyright does not report.
 - An edit that no tool can see by reading, such as a changed default value, is not part of any of these.
