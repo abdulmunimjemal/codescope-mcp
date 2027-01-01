@@ -722,6 +722,16 @@ fn check_follows_a_rails_table() {
     assert!(!check(&r).contains("asks for"));
 }
 
+#[test]
+fn go_clients_are_no_routes() {
+    let client = "package base\n\nfunc (c *Client) Labels() error {\n\treturn c.C.Get(c.Base()+\"/labels?scope=g\", &labels)\n}\n\n\
+                  func (c *Client) Create(p *Project) error {\n\treturn c.C.Post(c.Base()+\"/projects\", p)\n}\n";
+    let server = "package api\n\nfunc list(c *gin.Context) {}\n\nfunc Run() {\n\tr := gin.New()\n\tr.GET(\"/projects\", list)\n}\n";
+    let r = Repo::with(&[("go.mod", "module shop\n"), ("base/client.go", client), ("api/api.go", server)]);
+    let t = routes::routes(&r.load(), "", true);
+    assert!(t.contains("GET /projects") && !t.contains("labels") && !t.contains("POST /projects"), "{t}");
+}
+
 type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
 
 fn all_say(cases: &[Case]) {

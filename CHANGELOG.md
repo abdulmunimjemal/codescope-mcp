@@ -2,6 +2,20 @@
 
 What changed in codescope, newest first. It follows [Semantic Versioning](https://semver.org).
 
+## 1.2.0
+
+The weak places of 1.1: web addresses it had not met before, and C++.
+
+- **`routes` knows many more ways to say an address**: Rails (with nested, shallow and drawn routes, engines and Devise), gRPC gateways,
+  Nuxt and Nitro, Astro, Medusa, tsoa, Hono with OpenAPI, WebFlux, Micronaut, Javalin, Vert.x, Ktor, WordPress, Nextcloud, Slim,
+  CodeIgniter, Tornado, Falcon, Sanic, Litestar, Bottle, django-ninja, poem and FastEndpoints. Also handlers that a Next.js file only
+  passes on, contracts such as `{ method, path, responseSchema }`, and Go paths kept in a constant.
+- Addresses that only a test sets up, and those that a Go client asks for, are not listed as the program's.
+- **C++: more broken edits noticed.** 78% of them in 25 projects it had never met, where 1.1 notices 72% of the same ones. It knows what the headers
+  of Windows, Linux, macOS and about 70 well-known libraries have, which header of `std` a name needs, and that a type named inside a function is gone.
+- **C and C++: fewer wrong objections** to code nobody touched, for example around `EXPORT using Name = Type;`.
+- An edit of a header's template (`config.h.in`) or of a table (`ops.def`) is now compared with what it was before.
+
 ## 1.1.0
 
 The questions before an edit, and more languages. Still one program, no index and one MCP tool.

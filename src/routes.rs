@@ -1233,6 +1233,15 @@ fn read(path: &str, src: &Src) -> Said {
         }
     }
     if s.l == Lang::Go {
+        // `c.Get(base+"/labels?scope=g", &labels)` asks, and so does all else on `c` here.
+        let asking = |c: &&Call| {
+            let Some(&(a, b)) = c.args.first() else { return false };
+            let query = (a..b).filter_map(|i| s.quoted(i)).any(|t| t.split_once('?').is_some_and(|x| x.1.contains('=')));
+            let fills = c.args.len() > 1 && c.args.last().is_some_and(|&(a, b)| b == a + 2 && s.is(a, b'&'));
+            verb(s.last(c)).is_some() && (query || fills)
+        };
+        let clients: FxHashSet<&str> = s.calls.iter().filter(asking).map(|c| s.recv(c)).filter(|r| !r.is_empty()).collect();
+        out.routes.retain(|r| !clients.contains(r.recv.as_str()));
         out.routes.extend(tables(s));
     }
     more::read(path, s, &mut out);
