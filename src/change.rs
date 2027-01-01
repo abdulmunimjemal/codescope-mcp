@@ -391,7 +391,10 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
 
     // The project's folder as it was, for what is looked up there and not in the sources.
     let mut was: FxHashMap<std::path::PathBuf, Option<Vec<u8>>> = FxHashMap::default();
-    let configs: Vec<&str> = changes.iter().filter_map(|c| c.old.as_deref()).filter(|p| says(p)).collect();
+    // C includes files of any name: `config.h.in`, `ops.def`.
+    let c = files.iter().any(|f| f.facts.c.is_some());
+    let included = |p: &str| c && !supported(p) && !is_binary(p);
+    let configs: Vec<&str> = changes.iter().filter_map(|c| c.old.as_deref()).filter(|p| says(p) || included(p)).collect();
     let texts = git::show(&root, &commit, &configs)?;
     for c in &changes {
         was.extend(c.new.as_deref().map(|p| (root.join(p), None)));
@@ -2115,8 +2118,10 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
             names.push((at, word.to_string(), g.find_exported(word)));
         }
     }
+    let places = places(g, og, pairs);
     names.extend(
         since(g, og, pairs, |l| &l.undeclared)
+            .filter(|u| g.facts(u.0).c.is_none() || !was_unknown(g, og, &places, *u))
             .filter(|u| !told.contains(u) && nom_word(g.rf(*u)).is_some_and(|n| !usual.contains(&n)))
             .map(|u| {
                 let word = g.facts(u.0).c.as_ref().and_then(|c| c.words.get(&nom_word(g.rf(u))?)).map_or(String::new(), |w| w.to_string());
@@ -2225,22 +2230,39 @@ fn since<'a>(
     })
 }
 
+/// By its name, something that no program is made of.
+fn is_binary(path: &str) -> bool {
+    const ENDS: &[&str] = &[
+        "png", "jpg", "jpeg", "gif", "webp", "ico", "icns", "svg", "pdf", "zip", "gz", "xz", "bz2", "zst", "tar", "jar", "a", "o", "so",
+        "dll", "dylib", "exe", "lib", "woff", "woff2", "ttf", "otf", "mp3", "mp4", "wav", "ogg", "webm", "bin", "dat", "db", "md", "rst",
+        "lock",
+    ];
+    path.rsplit('/').next().and_then(|n| n.rsplit_once('.')).is_some_and(|(_, e)| ENDS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// Where each file was before.
+fn places<'a>(g: &'a Graph, og: &'a Graph, pairs: &[Pair]) -> FxHashMap<&'a str, u32> {
+    let mut places: FxHashMap<&str, u32> = og.p.own().iter().enumerate().map(|(i, f)| (f.path.as_str(), i as u32)).collect();
+    places.extend(pairs.iter().filter_map(|p| Some((g.path(p.new?.0), p.old?.0))));
+    places
+}
+
+/// The file had this name before, and as little was known about it.
+fn was_unknown(g: &Graph, og: &Graph, places: &FxHashMap<&str, u32>, u: (u32, u32)) -> bool {
+    let (Some(o), Some(n)) = (places.get(g.path(u.0)), nom_word(g.rf(u))) else { return false };
+    let known = &og.p.links.inherited;
+    known[known.partition_point(|k| k.0 < *o)..].iter().take_while(|k| k.0 == *o).any(|k| nom_word(og.rf(*k)) == Some(n))
+}
+
 /// C++: names that only a header nobody can find might declare, in files that needed none until now.
 fn left_alone(g: &Graph, og: &Graph, pairs: &[Pair]) -> Vec<Undeclared> {
     if g.p.links.apart.is_empty() {
         return vec![];
     }
-    let mut places: FxHashMap<&str, u32> = og.p.own().iter().enumerate().map(|(i, f)| (f.path.as_str(), i as u32)).collect();
-    places.extend(pairs.iter().filter_map(|p| Some((g.path(p.new?.0), p.old?.0))));
+    let places = places(g, og, pairs);
     let stood = |f: u32| places.get(g.path(f)).is_some_and(|o| og.facts(*o).c.is_some() && og.p.links.loose.binary_search(o).is_err());
     let word = |u: (u32, u32)| Some(g.facts(u.0).c.as_ref()?.words.get(&nom_word(g.rf(u))?)?.to_string());
-    // Not one that was there and as unknown before.
-    let known = &og.p.links.inherited;
-    let anew = |u: &(u32, u32)| {
-        let (Some(o), Some(n)) = (places.get(g.path(u.0)), nom_word(g.rf(*u))) else { return true };
-        !known[known.partition_point(|k| k.0 < *o)..].iter().take_while(|k| k.0 == *o).any(|k| nom_word(og.rf(*k)) == Some(n))
-    };
-    let all = g.p.links.apart.iter().filter(|u| stood(u.0) && anew(u));
+    let all = g.p.links.apart.iter().filter(|u| stood(u.0) && !was_unknown(g, og, &places, **u));
     all.filter_map(|u| word(*u).map(|w| (*u, w, None))).collect()
 }
 

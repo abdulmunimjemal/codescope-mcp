@@ -1133,7 +1133,9 @@ impl<'w, 'g> Eval<'w, 'g> {
             _ => false,
         };
         let clean = |v: &View| v.whole && !(v.tests || v.config || v.doubt) && v.miss.is_empty() && v.lent.is_empty();
-        let Some((from, _)) = super::libc::std_from(n).filter(|_| said && (!at.soft || at.cond != 0) && !self.elsewhere) else { return false };
+        let Some((from, _)) = super::libc::std_from(n).filter(|_| said && (!at.soft || at.cond != 0) && !self.elsewhere) else {
+            return false;
+        };
         let wide = self.wide.as_ref();
         let has = self.near.std | wide.map_or(0, |w| w.std);
         // What C has too may come with a header of C.
@@ -3178,7 +3180,9 @@ impl<'w, 'g> Eval<'w, 'g> {
                 return;
             };
             let mut other = |h: &Id| {
-                fun(h).is_some_and(|g| !(g.vague || g.generic || g.rest) && g.params.len() != f.params.len() && !self.has_macro(h.0, &g.params))
+                fun(h).is_some_and(|g| {
+                    !(g.vague || g.generic || g.rest) && g.params.len() != f.params.len() && !self.has_macro(h.0, &g.params)
+                })
             };
             if !f.rest && !f.generic && all.iter().all(&mut other) {
                 out.odd.push((d.0, me.line, self.takes_other(d, def, f, g, at)));

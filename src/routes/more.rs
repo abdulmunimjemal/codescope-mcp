@@ -203,15 +203,27 @@ fn js(s: &Src, out: &mut Said) {
 fn py(s: &Src, out: &mut Said) {
     let span = |(a, b): (usize, usize)| (s.t[a].s, s.t[b - 1].e);
     let django = s.text.contains("urlpatterns");
+    // Litestar: `path = "/users"` in a class
+    if s.text.contains("litestar") {
+        for i in 1..s.t.len().saturating_sub(2) {
+            let own = s.word(i) == Some("path") && s.is(i + 1, b'=') && !s.is(i - 1, b',') && !s.is(i - 1, b'(') && !s.is(i - 1, b'.');
+            if let Some(p) = s.quoted(i + 2).filter(|_| own) {
+                out.bases.push((s.t[i].s, p.into()));
+            }
+        }
+    }
     for c in &s.calls {
         let (w, recv, pos) = (s.last(c), s.recv(c), s.pos(c));
         let first = s.text_arg(c, 0);
         if c.marks {
             // Litestar and Bottle: `@get("/x")`
-            if let (Some(v), Some(p), true) = (verb(w), first, c.words.len() == 1)
-                && (s.text.contains("litestar") || s.text.contains("bottle"))
+            let litestar = s.text.contains("litestar");
+            let p = first.or((litestar && c.args.iter().all(|a| s.is(a.0 + 1, b'='))).then_some(""));
+            if let (Some(v), Some(p), true) = (verb(w), p, c.words.len() == 1)
+                && (litestar || s.text.contains("bottle"))
             {
-                let mut r = local(v, &format!("/{}", p.trim_start_matches('/')), "", pos, None);
+                let p = p.trim_start_matches('/');
+                let mut r = local(v, &if p.is_empty() { String::new() } else { format!("/{p}") }, "", pos, None);
                 r.marks = true;
                 out.routes.push(r);
             }

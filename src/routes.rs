@@ -794,6 +794,14 @@ fn read(path: &str, src: &Src) -> Said {
                             };
                             out.mounts.push(Mount { prefix: format!("/{p}"), recv: "urlpatterns".into(), pos, target });
                         }
+                        // django-ninja: `path("api/", api.urls)`, here or from another file
+                        None if c.args[1].1 == c.args[1].0 + 3 && s.is(c.args[1].0 + 1, b'.') && s.s(c.args[1].0 + 2) == "urls" => {
+                            let a = c.args[1].0;
+                            let (prefix, recv) = (format!("/{p}"), String::from("urlpatterns"));
+                            for target in [Onto::Var(s.s(a).into()), Onto::Said(s.t[a].s, s.t[a].e)] {
+                                out.mounts.push(Mount { prefix: prefix.clone(), recv: recv.clone(), pos, target });
+                            }
+                        }
                         None => route("ANY", &format!("/{p}"), "urlpatterns", Some(span(c.args[1])), None),
                     }
                 } else if w == "register" && django && c.args.len() > 1 {

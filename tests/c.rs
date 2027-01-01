@@ -624,3 +624,92 @@ fn cpp_definitions_and_calls_that_do_not_fit() {
     let t = r.check();
     assert!(t.contains("reader.cc:3"), "`#undef` is no promise that it is defined:\n{t}");
 }
+
+/// What a file made by the build is made from is included under its later name.
+#[test]
+fn c_an_edit_of_what_a_header_is_made_from() {
+    let r = Repo::with(&[
+        ("t/all.h.in", "#include <stdlib.h>\n#include \"made/@name@.h\"\n"),
+        ("t/bench.h", "static inline void bench(void *p) { free_sized(p, 0); }\n"),
+        ("t/one.c", "#include \"all.h\"\n#include \"bench.h\"\nint main(void) { bench(0); return 0; }\n"),
+        ("other.c", "int other(void) { return 1; }\n"),
+    ]);
+    r.edit("t/all.h.in", "#include <stdlib.h>\n", "#include <stdio.h>\n#include <stdlib.h>\n");
+    r.edit("other.c", "return 1", "return 2");
+    quiet(&r.check());
+}
+
+#[test]
+fn cpp_a_header_of_std_that_is_needed() {
+    let r = Repo::with(&[
+        (
+            "a.cc",
+            "#include <regex>\n#include <string>\nbool fits(const std::string& s) { return std::regex_match(s, std::regex(\"a+\")); }\n",
+        ),
+        ("b.cc", "#include <iostream>\n#include <vector>\nvoid f(const std::vector<int>& v) { for (int i : v) std::cout << i; }\n"),
+    ]);
+    quiet(&r.check());
+    r.edit("a.cc", "#include <regex>\n", "");
+    let t = r.check();
+    assert!(section(&t, "UNDECLARED").contains("a.cc:2"), "nothing brings std::regex:\n{t}");
+    r.undo();
+    // `<string>` comes with `<regex>` in every library.
+    r.edit("a.cc", "#include <string>\n", "");
+    quiet(&r.check());
+}
+
+/// `#ifndef NO_X` around a whole file says nothing about what is in it.
+#[test]
+fn cpp_a_file_in_one_big_condition() {
+    let r = Repo::with(&[
+        (
+            "log.h",
+            "#pragma once\n#ifndef LOG_DISABLED\n#include <string>\nnamespace log {\nstruct Sink { int level; void put(const std::string& s); };\n\
+             inline int level_of(const Sink& s) { return s.level; }\n}\n#endif\n",
+        ),
+        ("main.cc", "#include \"log.h\"\nint main() { log::Sink s{}; return log::level_of(s); }\n"),
+    ]);
+    quiet(&r.check());
+    r.edit("log.h", "int level_of(const Sink& s) { return s.level; }", "int level_of(const Sink& s) { return lvel(s); }");
+    let t = r.check();
+    assert!(t.contains("log.h:6"), "there is no `lvel`:\n{t}");
+}
+
+#[test]
+fn cpp_functions_of_a_namespace_are_declared_as_they_are() {
+    let r = Repo::with(&[
+        ("net.h", "#pragma once\n#include <string>\nnamespace net {\nvoid open(const std::string& host, int port);\nint count();\n}\n"),
+        (
+            "net.cc",
+            "#include \"net.h\"\nvoid net::open(const std::string& host, int port) { (void)host; (void)port; count(); }\nint net::count() { return 1; }\n",
+        ),
+    ]);
+    quiet(&r.check());
+    r.edit(
+        "net.cc",
+        "net::open(const std::string& host, int port) { (void)host; (void)port;",
+        "net::open(const std::string& host) { (void)host;",
+    );
+    let t = r.check();
+    assert!(t.contains("net.cc:2"), "the namespace declares none that takes this:\n{t}");
+    r.undo();
+    r.edit("net.cc", "count(); }\n", "coutn(); }\n");
+    let t = r.check();
+    assert!(t.contains("net.cc:2"), "there is no `coutn`:\n{t}");
+}
+
+#[test]
+fn cpp_an_exported_alias_is_a_name() {
+    let r = Repo::with(&[
+        (
+            "api.h",
+            "#pragma once\n#define LIB_EXPORT __attribute__((visibility(\"default\")))\nnamespace lib {\nstruct Text { int size; };\nLIB_EXPORT using Name = Text;\n}\n",
+        ),
+        ("main.cc", "#include \"api.h\"\nint main() { lib::Name n{}; return n.size; }\n"),
+    ]);
+    quiet(&r.check());
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    r.edit("api.h", "Name = Text", "Label = Text");
+    let t = r.check();
+    assert!(t.contains("main.cc:2"), "`lib::Name` is gone:\n{t}");
+}
