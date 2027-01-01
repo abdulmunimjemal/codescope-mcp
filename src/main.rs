@@ -1,7 +1,7 @@
 use codescope::change;
 use codescope::graph::Graph;
 use codescope::project::Project;
-use codescope::{answer, facts, git, hook, install, link, project, serve};
+use codescope::{answer, explore, facts, git, hook, install, link, project, rename, routes, serve, survey};
 use std::path::{Path, PathBuf};
 
 #[global_allocator]
@@ -10,12 +10,28 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const HELP: &str = "\
 codescope: what does a change to this code really affect?
 
+After an edit
   codescope check [--base BRANCH]   what your edits broke, what they affect, which tests to run
-  codescope uses NAME               everything that uses a function, type, field or constant
-  codescope show NAME|FILE ...      source, what it uses, who uses it; or a file's outline
-  codescope find WORDS ...           where something is, when you do not know its name
   codescope tests [NAME]            the tests that reach NAME, or that can notice your edits
 
+Before one
+  codescope uses NAME               everything that uses a function, type, field or constant
+  codescope callers NAME            who calls it, who calls those, and so on
+  codescope calls NAME              what it calls, and what those call
+  codescope family NAME             the types above and below a type, or the same method on them
+  codescope history NAME|FILE       who changed it and why, and which files change along with it
+  codescope rename NAME NEW         a new name everywhere it is meant, proven before `--write` writes it
+
+To find your way
+  codescope map                     languages, folders, where it starts, what most stands on, import cycles
+  codescope find WORDS ...          where something is, when you do not know its name
+  codescope explore WORDS ...       how something works: the likeliest code, and how it hangs together
+  codescope show NAME|FILE ...      source, what it uses, who uses it; or a file's outline
+  codescope path NAME NAME          how the one leads to the other
+  codescope routes [ADDRESS]        web addresses, what answers them and who asks for them
+  codescope unused [FOLDER]         what nothing uses
+
+Agents
   codescope install AGENT           set up claude, codex, cursor or vscode in this project
   codescope uninstall AGENT         take that back
   codescope serve                   MCP server on stdin and stdout (what agents start)
@@ -23,6 +39,7 @@ codescope: what does a change to this code really affect?
 
 NAME can be `name`, `Owner.name`, `file:name` or `file:line`.
   --all        never shorten a list
+  --write      with rename: do it (without: only show it)
   --json       with check: the same answer for programs
   --exit-code  with check: end with 1 if something is broken, for CI
                (uses, show and tests end with 1 if there is nothing of that name)
@@ -36,10 +53,11 @@ struct Args {
     all: bool,
     json: bool,
     exit_code: bool,
+    write: bool,
 }
 
 fn args() -> Result<Args, String> {
-    let mut a = Args { words: vec![], root: None, base: None, all: false, json: false, exit_code: false };
+    let mut a = Args { words: vec![], root: None, base: None, all: false, json: false, exit_code: false, write: false };
     let mut it = std::env::args().skip(1);
     while let Some(mut x) = it.next() {
         // `--base=main` and `--base main`
@@ -54,6 +72,7 @@ fn args() -> Result<Args, String> {
             "--base" => a.base = Some(value("--base")?),
             "--all" => a.all = true,
             "--json" => a.json = true,
+            "--write" => a.write = true,
             "--exit-code" => a.exit_code = true,
             "--help" | "-h" => a.words.insert(0, "help".into()),
             "--version" | "-V" => a.words.insert(0, "version".into()),
@@ -144,6 +163,19 @@ fn run() -> Result<(String, i32), String> {
         "uses" => need("uses").map(|_| answer::uses_of(&project::load(&root, None), &rest, a.all)),
         "find" => need("find").map(|_| answer::find(&project::load(&root, None), &rest, a.all)),
         "show" => need("show").map(|_| answer::show(&project::load(&root, None), &rest, a.all)),
+        "explore" => need("explore").map(|_| explore::explore(&project::load(&root, None), &rest, a.all)),
+        "path" => need("path").map(|_| explore::path(&project::load(&root, None), &rest)),
+        "callers" => need("callers").map(|_| explore::tree(&project::load(&root, None), &rest, false, a.all)),
+        "calls" => need("calls").map(|_| explore::tree(&project::load(&root, None), &rest, true, a.all)),
+        "family" => need("family").map(|_| explore::family(&project::load(&root, None), &rest, a.all)),
+        "rename" => {
+            let [_, what, new] = &a.words[..] else { return Err("rename what to what? `codescope rename NAME NEW`".into()) };
+            rename::rename(&root, &project::from_here(&root, &here, what), new, a.write, a.all, None)
+        }
+        "history" => need("history").map(|_| explore::history(&project::load(&root, None), &rest, a.all)),
+        "routes" => Ok(routes::routes(&project::load(&root, None), &rest, a.all)),
+        "map" => Ok(survey::map(&project::load(&root, None), a.all)),
+        "unused" => Ok(survey::unused(&project::load(&root, None), &rest, a.all)),
         "version" => Ok(format!("codescope {}\n", env!("CARGO_PKG_VERSION"))),
         "help" => Ok(HELP.into()),
         "debug" => debug(&a.words[1..]),
@@ -193,6 +225,10 @@ fn find_debug(p: &Project, file: &str, set: &[String]) -> Result<String, String>
             "class" => &mut by.class,
             "value" => &mut by.value,
             "short" => &mut by.short,
+            "like" => &mut by.like,
+            "place" => &mut by.place,
+            "inside" => &mut by.inside,
+            "few" => &mut by.few,
             _ => return Err(format!("no weight `{k}`")),
         } = v;
     }
@@ -340,5 +376,13 @@ fn dump(p: &Project) -> String {
         .flat_map(|f| (0..p.files[f as usize].facts.refs.len() as u32).map(move |r| (f, r)))
         .map(|(f, r)| pos(f, r))
         .collect();
-    serde_json::json!({"proven": list(false), "possible": possible, "seen": seen, "keys": list(true)}).to_string()
+    let named: Vec<_> = p
+        .own()
+        .iter()
+        .filter_map(|f| Some((f, f.facts.plain?)))
+        .flat_map(|(f, l)| {
+            f.facts.defs.iter().map(move |d| serde_json::json!([f.path, d.line, d.end_line, d.name, d.kind.label(), l, d.more_lines]))
+        })
+        .collect();
+    serde_json::json!({"named": named, "proven": list(false), "possible": possible, "seen": seen, "keys": list(true)}).to_string()
 }

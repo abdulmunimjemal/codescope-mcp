@@ -2,7 +2,7 @@
 //! both the handshake versions of the protocol and the stateless one after.
 
 use crate::project::{Cache, load};
-use crate::{answer, change, git};
+use crate::{answer, change, explore, git, rename, routes, survey};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -12,28 +12,40 @@ const LEGACY: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"
 const MODERN: &str = "2026-07-28";
 
 const INSTRUCTIONS: &str = "Answers come from the files as they are now; there is no index to build or refresh. \
-After editing JavaScript, TypeScript, Python, Java, C#, C, C++, Rust, PHP or Go, call codescope with do=check: it says what the edits broke and which tests to run. \
-Before changing something shared, do=uses says who depends on it.";
+After editing code, call codescope with do=check: it says what the edits broke and which tests to run. \
+Before changing something shared, do=uses says who depends on it. In code you do not know, start with do=explore.";
+
+const DOES: &[&str] = &[
+    "check", "uses", "explore", "find", "show", "tests", "callers", "calls", "path", "family", "routes", "history", "rename", "map",
+    "unused",
+];
 
 fn tool() -> Value {
     json!({
         "name": "codescope",
         "title": "CodeScope",
-        "description": "Follows code by meaning, not text: real imports, scopes and types (JavaScript, TypeScript, Python, Java, C#, C, C++, Rust, PHP, Go). \
-    Always reads the current files.\n\
+        "description": "Follows code by meaning, not text: real imports, scopes and types in JavaScript, TypeScript, Python, Java, C#, C, C++, Rust, PHP and Go; \
+    by name only in Ruby, Kotlin, Swift, Scala, Dart, Shell and others. Always reads the current files.\n\
     - check: compare the working tree with git and report what your edits broke (renamed or removed things still in use, \
-    wrong imports, members that do not exist, wrong numbers of arguments or values, names declared twice, missing returns), what they affect, and which tests to run. Use after editing.\n\
-    - uses: everything that uses a function, method, type, field or constant, with the code of each line. \
-    Use before changing it, instead of grep.\n\
-    - find: the likeliest definitions for a question in words, when you do not know the name.\n\
-    - show: source of one or more definitions with what they use and who uses them; or the outline of a file.\n\
+    wrong imports, members that do not exist, wrong numbers of arguments or values, web addresses that nothing answers), what they affect, and which tests to run. Use after editing.\n\
+    - uses: everything that uses a function, method, type, field or constant, with the code of each line. Use before changing it, instead of grep.\n\
+    - explore: how something works, from a question in words: the likeliest code, and how it hangs together.\n\
+    - find: the likeliest definitions for some words, without their code.\n\
+    - show: source of definitions with what they use and who uses them; or the outline of a file.\n\
     - tests: the test files that run a definition, likeliest first.\n\
+    - callers, calls: who calls it, or what it calls, several steps far. path: how one definition leads to another.\n\
+    - family: types above and below a type, or the same method on them.\n\
+    - routes: web addresses, what answers each and who asks for it.\n\
+    - history: who changed it and why, and which files change along with it.\n\
+    - rename: every edit a new name needs, proven on the whole project; nothing is written.\n\
+    - map: the project at a glance. unused: what nothing uses.\n\
     Answers say when something could not be determined.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "do": { "type": "string", "enum": ["check", "uses", "find", "show", "tests"] },
-                "what": { "type": "string", "description": "For find: the words to look for. For uses, show, tests: `name`, `Owner.name`, `file:name` or `file:line`. For show also a file, or several names separated by commas." },
+                "do": { "type": "string", "enum": DOES },
+                "what": { "type": "string", "description": "`name`, `Owner.name`, `file:name` or `file:line`. For find and explore: words. For show also a file, or several names separated by commas. For path: two names. For history also a file. For routes: an address, a method or a file; for unused: a folder; both may be left out." },
+                "new": { "type": "string", "description": "For rename: the new name." },
                 "base": { "type": "string", "description": "For check: branch or commit to compare with. Default: the last commit, or the branch point if nothing is uncommitted." },
                 "all": { "type": "boolean", "description": "Do not shorten long lists." },
                 "root": { "type": "string", "description": "Project directory, if it is not the one this server was started in (for example another worktree)." }
@@ -64,8 +76,22 @@ pub fn ask(args: &Value, dir: &Path, cache: &Cache) -> Result<String, String> {
         Some("uses") => what().map(|w| answer::uses_of(&load(&root, Some(cache)), &w, all)),
         Some("show") => what().map(|w| answer::show(&load(&root, Some(cache)), &w, all)),
         Some("tests") => what().map(|w| answer::tests_of(&load(&root, Some(cache)), &w, all)),
-        Some(o) => Err(format!("`do` is check, uses, show or tests, not `{o}`")),
-        None => Err("`do` is needed: check, uses, show or tests".into()),
+        Some("explore") => what().map(|w| explore::explore(&load(&root, Some(cache)), &w, all)),
+        Some("path") => what().map(|w| explore::path(&load(&root, Some(cache)), &w)),
+        Some("callers") => what().map(|w| explore::tree(&load(&root, Some(cache)), &w, false, all)),
+        Some("calls") => what().map(|w| explore::tree(&load(&root, Some(cache)), &w, true, all)),
+        Some("family") => what().map(|w| explore::family(&load(&root, Some(cache)), &w, all)),
+        Some("history") => what().map(|w| explore::history(&load(&root, Some(cache)), &w, all)),
+        Some("routes") => Ok(routes::routes(&load(&root, Some(cache)), &what().unwrap_or_default(), all)),
+        Some("map") => Ok(survey::map(&load(&root, Some(cache)), all)),
+        Some("unused") => Ok(survey::unused(&load(&root, Some(cache)), &what().unwrap_or_default(), all)),
+        Some("rename") => {
+            let new = text("new").ok_or("`new` is needed: the new name")?;
+            let t = rename::rename(&root, &what()?, new, false, all, Some(cache))?;
+            Ok(t.replace("`--write` does it", &format!("`codescope rename {} {new} --write` in a shell does it", what()?)))
+        }
+        Some(o) => Err(format!("`do` is one of {}, not `{o}`", DOES.join(", "))),
+        None => Err(format!("`do` is needed: one of {}", DOES.join(", "))),
     }
 }
 

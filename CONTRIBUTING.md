@@ -37,10 +37,13 @@ now and then in the project.
 | `src/c.rs`, `src/c/` | C and C++: includes, macros, `#if`, templates |
 | `src/rust.rs`, `src/rust/` | Rust: crates, traits, inferred types |
 | `src/php.rs`, `src/php/` | PHP: classes as Composer finds them, types from comments |
+| `src/plain.rs` | 23 more languages, by name only |
 | `src/facts.rs` | What is kept of a file: definitions, references, scopes, types |
 | `src/link.rs` | Which definition does each reference mean? |
 | `src/outside.rs`, `src/nom/depends.rs` | Installed packages and standard libraries |
 | `src/change.rs` | The project as it was against the project as it is |
+| `src/routes.rs` | Web addresses: who answers, who asks |
+| `src/explore.rs`, `survey.rs`, `history.rs`, `rename.rs` | The questions before an edit |
 | `src/answer.rs` | What is printed |
 | `src/hook.rs`, `serve.rs`, `install.rs` | Agents |
 | `bench/` | What measures it, see [BENCHMARKS.md](./BENCHMARKS.md) |

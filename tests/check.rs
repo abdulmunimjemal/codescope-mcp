@@ -2690,6 +2690,18 @@ fn finds_a_place_by_a_question() {
 }
 
 #[test]
+fn finds_a_place_that_says_it_in_other_words() {
+    let r = Repo::with(&[(
+        "store.ts",
+        "export function addUser(u: string) { return u }\nexport function deleteUser(u: string) { return u }\nexport function useruploads(u: string) { return u }\n",
+    )]);
+    let p = project::load(&r.0, None);
+    let first = |q: &str| answer::find(&p, q, false).lines().nth(1).unwrap_or("").to_string();
+    assert!(first("remove a user").contains("deleteUser"), "{}", first("remove a user"));
+    assert!(first("where are the uploads").contains("useruploads"), "{}", first("where are the uploads"));
+}
+
+#[test]
 fn show_names_calls_that_leave_the_project() {
     let r = Repo::with(&[(
         "app.js",
@@ -2717,4 +2729,33 @@ fn a_call_on_one_of_two_classes_fits_both() {
     r.edit("a.ts", "class Ok { isOk() {", "class Ok { isOk(strict?: boolean) {");
     let t = r.check();
     assert!(!t.contains("DO NOT FIT"), "{t}");
+}
+
+#[test]
+fn what_used_to_change_together_comes_first() {
+    let r = Repo::with(&[
+        ("package.json", r#"{ "devDependencies": { "vitest": "1" } }"#),
+        ("src/core.ts", "export function core(n: number) {\n  return n\n}\n"),
+        ("src/late.ts", "const known: Record<string, unknown> = {}\nexport const add = (n: string, f: unknown) => { known[n] = f }\n"),
+        ("test/a.test.ts", "import { test } from 'vitest'\nimport { core } from '../src/core'\ntest('a', () => { core(1) })\n"),
+        ("test/b.test.ts", "import { test } from 'vitest'\nimport { core } from '../src/core'\ntest('b', () => { core(1) })\n"),
+        ("test/far.test.ts", "import { test } from 'vitest'\ntest('far', () => {})\n"),
+    ]);
+    for n in 2..5 {
+        r.write("src/core.ts", &format!("export function core(n: number) {{\n  return n + {n}\n}}\n"));
+        r.write(
+            "test/b.test.ts",
+            &format!("import {{ test }} from 'vitest'\nimport {{ core }} from '../src/core'\ntest('b', () => {{ core({n}) }})\n"),
+        );
+        r.write("test/far.test.ts", &format!("import {{ test }} from 'vitest'\ntest('far', () => {{ {n} }})\n"));
+        r.commit();
+    }
+    r.write("src/core.ts", "export function core(n: number) {\n  return n * 2\n}\n");
+    let t = section(&r.check(), "TESTS TO RUN");
+    let at = |s: &str| t.find(s).unwrap_or(usize::MAX);
+    assert!(at("test/b.test.ts") < at("test/a.test.ts"), "{t}");
+    assert!(t.contains("test/far.test.ts") && t.contains("changed with this in 4 of 4 commits"), "{t}");
+    // A comment needs no tests, whatever used to change with it.
+    r.write("src/core.ts", "// says\nexport function core(n: number) {\n  return n + 4\n}\n");
+    assert!(!r.check().contains("TESTS TO RUN"));
 }

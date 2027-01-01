@@ -51,6 +51,11 @@ pub fn ref_name(f: &FileFacts, r: &Ref) -> Option<Name> {
     }
 }
 
+/// Names of languages that are read by name only are no names of others.
+fn by_name(f: &FileFacts, n: Name) -> Name {
+    f.plain.map_or(n, |l| n ^ (u64::from(crate::plain::family(l)) << 56 | 0x5aa5))
+}
+
 impl<'p> Graph<'p> {
     pub fn new(p: &'p Project) -> Self {
         let edges = &p.links.edges;
@@ -71,7 +76,7 @@ impl<'p> Graph<'p> {
             let facts = &p.files[f as usize].facts;
             if let Some(n) = ref_name(facts, &facts.refs[r as usize]) {
                 // PHP: a text that may name a function is no use of a method of that name.
-                let n = if facts.php.is_some() && crate::php::is_word(facts, r) { !n } else { n };
+                let n = if facts.php.is_some() && crate::php::is_word(facts, r) { !n } else { by_name(facts, n) };
                 possible.entry(n).or_default().push((f, r));
             }
         }
@@ -82,6 +87,10 @@ impl<'p> Graph<'p> {
             derived.entry(b).or_default().push(m);
         }
         Graph { p, ranges, targets, possible, bases, derived }
+    }
+
+    pub fn p(&self) -> &'p Project {
+        self.p
     }
 
     pub fn facts(&self, f: u32) -> &'p FileFacts {
@@ -136,15 +145,16 @@ impl<'p> Graph<'p> {
         if self.by_text(g) {
             return self.possible.get(&!name(&d.name)).map_or(&[], |v| v);
         }
-        if d.owner.is_none() && d.kind != Kind::Method {
+        let facts = self.facts(g.file);
+        if d.owner.is_none() && d.kind != Kind::Method && facts.plain.is_none() {
             return &[];
         }
-        self.possible.get(&name(&d.name)).map_or(&[], |v| v)
+        self.possible.get(&by_name(facts, name(&d.name))).map_or(&[], |v| v)
     }
 
     /// The same for what is not there any more; `of` is where it was.
     pub fn possible_named(&self, of: (&Graph, Gid)) -> Vec<(u32, u32)> {
-        let n = name(&of.0.def(of.1).name);
+        let n = by_name(of.0.facts(of.1.file), name(&of.0.def(of.1).name));
         self.possible.get(&if of.0.by_text(of.1) { !n } else { n }).cloned().unwrap_or_default()
     }
 

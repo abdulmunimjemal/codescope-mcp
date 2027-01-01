@@ -1,6 +1,8 @@
 # Benchmarks
 
-How codescope is measured, what came out, and how to repeat it. The numbers are for version 1.0.0.
+How codescope is measured, what came out, and how to repeat it. Sections 1 to 4, 10 and the Elasticsearch, search and token rows of 5
+were measured with version 1.0.0. On ten projects in C, C++, C#, Go, Java, PHP, Python, Rust and TypeScript, 1.1.0 finds the same 1,312,632 links,
+not one more or less, and objects to the same things, so they still hold. The rest is 1.1.0.
 
 The rules:
 
@@ -130,17 +132,22 @@ and PHP were not compared in this way.
 ## 4. Finding a place from a question
 
 `codescope find` answers "where is that?" in words. For a test that nobody could tune to, all docstrings were taken out
-of eight Python projects (aiohttp, anyio, attrs, networkx, poetry, pytest, textual, tornado). The first sentence of each
-docstring became a question, and the function it stood in the only right answer. 1,824 questions, the same for each tool:
+of eight Python projects (dask, jinja, kombu, paramiko, sphinx, starlette, trio, xarray). The first sentence of each
+docstring became a question, and the function it stood in the only right answer. 1,791 questions, the same for each tool:
 
 | | Right one first | In the first ten | Needs |
 |---|--:|--:|---|
-| codescope | **34.6%** | 65.0% | nothing |
-| code-review-graph 2.4.0.1 with its language model | 29.9% | **70.8%** | an index and about 1 GB of packages |
-| code-review-graph without it | 20.7% | 61.2% | an index |
-| codegraph 1.6.7 | 20.3% | 45.3% | an index |
+| codescope | **33.9%** | **69.6%** | nothing |
+| code-review-graph 2.4.0.1 with its language model | 25.0% | 66.4% | an index and about 1 GB of packages |
+| code-review-graph without it | 18.6% | 55.2% | an index |
+| codegraph 1.6.7 | 18.1% | 41.8% | an index |
 
-codescope's weights were set on 2,049 questions made in the same way from six other projects.
+- codescope 1.0 had 32.3% and 63.4% here. On eight other projects it had 34.6% and 65.0%, and code-review-graph with its model
+  29.9% and 70.8%: better than codescope in the first ten. That is why the search was worked on.
+- What changed: a list of which words stand for which in names, such as `delete` and `clear` for "remove". It was learned from the doc
+  comments and names of other projects and is part of the program (`bench/search/learn.py`). And no more limit of three answers from one file.
+- The weights were set on 2,041 questions from six projects that are in neither test. The projects above were asked about only after that.
+- All questions are docstrings of Python projects. How people ask, and how other languages do, was not measured.
 
 ## 5. The competitors' own tests
 
@@ -149,10 +156,10 @@ Only tests that need no paid model could be repeated.
 
 | Their test | Theirs | codescope |
 |---|---|---|
-| codegraph: 12 questions about Elasticsearch, half of the expected names must be there | 9 of 12, recall 0.76 (up to 80 names) | 12 of 12, recall 0.91 (`--all`, up to 40 names). 10 of 12, recall 0.78 with the usual 12 names |
+| codegraph: 12 questions about Elasticsearch, half of the expected names must be there | 9 of 12, recall 0.76 (up to 80 names) | 12 of 12, recall 0.88 (`--all`, up to 40 names). 10 of 12, recall 0.78 with the usual 12 names |
 | code-review-graph: search, 18 queries, mean reciprocal rank | 0.907 | **0.928** |
 | code-review-graph: from a question to a place to its neighbours, 11 tasks | 0.909 | 0.909 |
-| code-review-graph: files changed together, guessed from one of them, F1 | **0.159** | 0.074 |
+| code-review-graph: files changed together, guessed from one of them, F1 | 0.159 | **0.171** |
 | code-review-graph: tokens for a commit, 13 commits | 3,439 to 30,780 | **30 to 1,406** |
 
 What to know about these:
@@ -161,14 +168,103 @@ What to know about these:
   written because of that. On its first run it got 9 of 12 and recall 0.76, the same as codegraph.
 - Elasticsearch was its `server/src/main` folder, 5,234 files. codegraph took 35 s and 568 MB of disk to prepare it.
 - The tokens are not quite like for like. code-review-graph's answer contains source code, codescope's is a verdict.
-- codescope has no command for "which files change together". Its answers were joined from `uses`.
+- "Files changed together" is 11 commits, so 0.159 and 0.171 are nearly the same. codescope 1.0 got 0.074, because it had no such command.
+  Now `codescope history FILE` answers it from the commits before that one. How many files it names was set on 1,144 commits of eight other projects.
 
 ```bash
 python3 -I bench/search/questions.py PROJECT OUT          # OUT and OUT.json
 codescope debug OUT --find OUT.json
 ```
 
-## 6. Staying quiet
+## 6. Web addresses
+
+Many projects publish a description of their own web API (OpenAPI), made from the running program or kept by hand. That is a list of addresses
+nobody at codescope wrote. `codescope routes` reads the same addresses from the code. An address counts when method and path agree,
+with parameters of any name. What a description leaves out at the start of all its addresses, such as `/api`, is allowed for, for both tools.
+
+Projects were taken in three rounds. Each round is given twice: the first run of a build that had never met those projects, and
+the build after it, once their patterns had been worked in.
+
+| Round | Projects | Addresses | codegraph 1.6.7, whole address | codegraph, at least the end of it | codescope, first run | codescope 1.1.0 |
+|---|--:|--:|--:|--:|--:|--:|
+| 1 | 11 | 3,744 | 840 | 2,523 | **2,640** | 3,523 |
+| 2 | 14 | 3,507 | 613 | 2,239 | **1,203** | 3,389 |
+| 3 | 11 | 3,073 | 586 | 1,557 | **1,201** | 1,602 |
+| All | 36 | 10,324 | 19.7% | 61.2% | **48.9%** | 82.5% |
+
+- **Expect the first-run column on a project of your own**, and expect it to depend on the framework. At first sight 15 of the 36 projects had
+  95% or more, and 11 had less than 10%. The last column is not a fair test: those projects were looked at.
+- codegraph keeps an address as it stands at the route, mostly without what the router is mounted under. "At least the end of it" counts those.
+- 1,194 of the 1,471 still missing in round 3 are authentik's, which registers its views in a way of its own.
+- What codescope lists and a description does not have was checked by hand in five projects, by sample: all were real addresses that the project keeps out of
+  its public description.
+- Round 1: Answer, Cal.com, Coolify, Frigate, InvokeAI, Komga, NetBox, Prowlarr, Radarr, Qdrant, Windmill. Round 2: Dispatch, Casdoor, Traccar, Karakeep,
+  Polar, Flagsmith, Convoy, Novu, Prefect, Gitea, evcc, Langflow, Harness, Umbraco. Round 3: Audiobookshelf, Seerr, Gotify, crates.io, NocoDB,
+  Authelia, authentik, changedetection.io, Superset, LibrePhotos, Grafana.
+
+```bash
+python3 bench/routes/spec.py target/release/codescope PROJECT=ITS_OPENAPI_FILE ...
+```
+
+## 7. Renaming
+
+Functions, types, methods and fields were drawn at random from all that something uses, renamed with `codescope rename NAME NEW --write`, and the
+project was compiled. The compiler has to accept it.
+
+| Language | Renamed | Edits | Accepted |
+|---|--:|--:|--:|
+| Go | 25 | 212 | 25 |
+| TypeScript | 25 | 155 | 25 |
+| Java | 25 | 321 | 25 |
+| C | 25 | 302 | 25 |
+| Rust | 12 | 568 | 12 |
+| C# | 20 | 108 | 19 |
+
+The one that was not: a method on a value whose type codescope could not follow. It now lists such places under "NOT CHANGED, and may be meant".
+In C it refused seven more, because a macro puts the name together.
+
+```bash
+python3 bench/rename/compile.py target/release/codescope PROJECT 25 1 -- go build ./...
+```
+
+## 8. Which tests to run
+
+500 fixes from SWE-bench Verified, twelve Python projects. codescope gets the fix without its test, and is asked which tests to run. Right means
+the test file that the maintainers' own test for the fix is in, for the 493 fixes where that file was there before.
+
+| | First in the list | Among those shown (8 at most, 7 on average) |
+|---|--:|--:|
+| codescope 1.0.0 | 58% | 80% |
+| codescope 1.1.0 | **70%** | **90%** |
+
+The order was set on 289 of these fixes, in five projects. The 204 in the other seven are the fairer half:
+
+| | First in the list | Among those shown |
+|---|--:|--:|
+| codescope 1.0.0 | 70% | 87% |
+| codescope 1.1.0 | **80%** | **92%** |
+
+1.1 also looks at which tests used to change with the code.
+
+## 9. Languages by name
+
+For 23 languages codescope reads names and not types. The judge is the full grammar of each language (tree-sitter): how many of its functions, methods and
+types does codescope see on the same line?
+
+| Found | |
+|---|---|
+| 99.7% or more | Ruby, Kotlin, Swift, Scala, Objective-C, Elixir, Erlang, Lua, R, Perl, shell, Solidity, Terraform, Protobuf, GraphQL, Haskell, Julia |
+| 95.5% | Dart (what it misses are functions inside of functions) |
+| 93.8% | OCaml (modules and values inside of others) |
+
+33,572 declarations in 2,758 files of 19 projects. Groovy, SQL, Zig and Cython were not measured. Who uses what was not measured for any of them,
+because there is no judge for it that reads by name.
+
+```bash
+PYTHONPATH=GRAMMARS python3 bench/plain/defs.py target/release/codescope ruby=PROJECT ...
+```
+
+## 10. Staying quiet
 
 2,227 commits that had been merged into 20 projects were each checked against the commit before. codescope spoke up on 14. Read by
 hand, 11 of those had a real problem at that commit and 3 were codescope's mistake.
@@ -177,7 +273,7 @@ These were TypeScript, JavaScript, Python and Go projects, and this is not a fir
 those were fixed before this one. For C and C++, 660 commits of 11 projects (curl, redis, libuv, jemalloc, systemd, RocksDB, abseil, fmt,
 spdlog, SFML, CLI11) were replayed in the same way. The last round had one objection. It was wrong, in RocksDB, and is fixed too.
 
-## 7. Speed and memory
+## 11. Speed and memory
 
 |  | Files | `check` after an edit | Memory | `uses`, from nothing | Memory | codegraph, first index |
 |---|--:|--:|--:|--:|--:|--:|

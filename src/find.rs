@@ -86,17 +86,20 @@ fn words(text: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
-/// How much each thing counts for.
+/// How much each thing counts for. Set on questions from celery, click, flask, rich, scrapy and sqlalchemy.
 #[derive(Clone, Copy)]
 pub struct Weights {
     pub name: f32,
+    /// In the name of its class, or in the path.
     pub around: f32,
+    pub place: f32,
     pub above: f32,
     pub body: f32,
     /// How soon more of the same word adds nothing.
     pub enough: f32,
     pub met: f32,
     pub apt: f32,
+    pub few: f32,
     pub used: f32,
     /// Length of a body, in bytes, that halves what a word in it says.
     pub long: f32,
@@ -104,27 +107,55 @@ pub struct Weights {
     pub value: f32,
     /// `req` where `request` was asked for.
     pub short: f32,
+    /// `nullsordering` where `ordering` was asked for.
+    pub inside: f32,
+    /// `delete` where `remove` was asked for.
+    pub like: f32,
 }
 
 pub const WEIGHTS: Weights = Weights {
     name: 5.0,
-    around: 1.2,
+    around: 4.0,
+    place: 0.5,
     above: 1.2,
-    body: 0.5,
-    enough: 2.0,
+    body: 0.6,
+    enough: 2.5,
     met: 0.2,
-    apt: 0.6,
+    apt: 0.5,
+    few: 0.4,
     used: 0.06,
-    long: 1500.0,
+    long: 720.0,
     class: 1.15,
     value: 0.5,
-    short: 0.5,
+    short: 0.4,
+    inside: 1.1,
+    like: 5.0,
 };
+
+/// Words of names that stand for a word of a question, as `bench/search/learn.py` learned them.
+const LIKE: &str = include_str!("words.txt");
+
+/// By word of a name: which word asked for it stands for, and how surely.
+fn alike(asked: &[String]) -> FxHashMap<&'static str, Vec<(usize, f32)>> {
+    let mut out: FxHashMap<&str, Vec<(usize, f32)>> = FxHashMap::default();
+    for l in LIKE.lines() {
+        let mut parts = l.split(' ');
+        let Some(i) = parts.next().and_then(|w| asked.iter().position(|a| a == w)) else { continue };
+        for p in parts {
+            if let Some((w, v)) = p.split_once(':') {
+                if !asked.iter().any(|a| a == w) {
+                    out.entry(w).or_default().push((i, v.parse::<f32>().unwrap_or(0.0).sqrt()));
+                }
+            }
+        }
+    }
+    out
+}
 
 struct Hit {
     def: Gid,
     /// By word asked for: how often in the name, around it, in the comment above, in the body.
-    of: Vec<[f32; 4]>,
+    of: Vec<[f32; 5]>,
 }
 
 /// The likeliest definitions, best first, with how many of the words each one has.
@@ -143,13 +174,14 @@ pub fn find(g: &Graph, question: &str, limit: usize, by: &Weights) -> (Vec<(Gid,
     }
     let on_tests = asked.iter().any(|w| w == "test");
     let files: Vec<u32> = (0..g.p.own().len() as u32).filter(|f| on_tests || !g.is_test(*f)).collect();
-    let hits: Vec<Hit> = files.par_iter().flat_map_iter(|f| in_file(g, *f, &asked, by)).collect();
+    let like = alike(&asked);
+    let hits: Vec<Hit> = files.par_iter().flat_map_iter(|f| in_file(g, *f, &asked, &like, by)).collect();
 
     let all = files.iter().map(|f| g.facts(*f).defs.len()).sum::<usize>() as f32;
     // A word that is in few definitions says more.
     let rare: Vec<f32> = (0..asked.len())
         .map(|w| {
-            let n = hits.iter().filter(|h| h.of[w].iter().any(|x| *x > 0.0)).count() as f32;
+            let n = hits.iter().filter(|h| h.of[w][..4].iter().any(|x| *x > 0.0)).count() as f32;
             (1.0 + (all - n + 0.5).max(0.5) / (n + 0.5)).ln()
         })
         .collect();
@@ -166,10 +198,15 @@ pub fn find(g: &Graph, question: &str, limit: usize, by: &Weights) -> (Vec<(Gid,
         .map(|h| {
             let (mut score, mut met, mut n) = (0.0, 0.0, 0);
             for (of, rare) in h.of.iter().zip(&rare) {
-                let tf = by.name * of[0] + by.around * of[1] + by.above * of[2] + by.body * of[3];
+                let tf = by.name * of[0]
+                    + by.around * of[1]
+                    + by.above * of[2]
+                    + by.body * of[3]
+                    + if of[0] == 0.0 { by.like * of[4] } else { 0.0 };
                 if tf > 0.0 {
                     score += rare * tf / (tf + by.enough);
-                    met += rare;
+                    // What only stands for the word is less sure.
+                    met += if of[..4].iter().any(|x| *x > 0.0) { *rare } else { 0.0 };
                     n += 1;
                 }
             }
@@ -192,23 +229,23 @@ pub fn find(g: &Graph, question: &str, limit: usize, by: &Weights) -> (Vec<(Gid,
             };
             let apart = if g.path(h.def.file).split('/').any(side) { 0.6 } else { 1.0 };
             let used = (1.0 + g.uses(h.def).take(200).count() as f32).ln();
-            let several = if said > 1 { by.apt * apt } else { 0.4 * by.apt * apt };
+            let several = if said > 1 { by.apt * apt } else { by.few * by.apt * apt };
             (score * exact(d) * (1.0 - by.met + by.met * met / total) * (1.0 + several) * kind * apart * (1.0 + by.used * used), h.def, n)
         })
         .collect();
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    let (mut out, mut per): (Vec<(Gid, usize)>, FxHashMap<u32, usize>) = (vec![], FxHashMap::default());
+    let mut out: Vec<(Gid, usize)> = vec![];
     // `Cart total` is `Cart.total`, if there is one.
     if (2..=3).contains(&names.len()) {
         out.extend(g.find(&names.join(".")).into_iter().take(3).map(|d| (d, asked.len())));
         scored.retain(|s| !out.iter().any(|o| o.0 == s.1));
     }
-    // One file or name does not fill the list.
+    // One name does not fill the list.
     let mut named: FxHashMap<&str, usize> = FxHashMap::default();
     for (_, d, n) in scored {
-        let (a, b) = (per.entry(d.file).or_default(), named.entry(&g.def(d).name).or_default());
-        if *a < 3 && *b < 2 {
-            (*a, *b) = (*a + 1, *b + 1);
+        let same = named.entry(&g.def(d).name).or_default();
+        if *same < 4 {
+            *same += 1;
             out.push((d, n));
             if out.len() == limit {
                 break;
@@ -218,7 +255,7 @@ pub fn find(g: &Graph, question: &str, limit: usize, by: &Weights) -> (Vec<(Gid,
     (out, asked.len())
 }
 
-fn in_file(g: &Graph, f: u32, asked: &[String], by: &Weights) -> Vec<Hit> {
+fn in_file(g: &Graph, f: u32, asked: &[String], like: &FxHashMap<&str, Vec<(usize, f32)>>, by: &Weights) -> Vec<Hit> {
     let facts = g.facts(f);
     let path = g.path(f);
     let Ok(text) = std::fs::read_to_string(g.p.root.join(path.split('#').next().unwrap_or(path))) else { return vec![] };
@@ -241,8 +278,8 @@ fn in_file(g: &Graph, f: u32, asked: &[String], by: &Weights) -> Vec<Hit> {
     if defs.is_empty() {
         return vec![];
     }
-    let none = || vec![[0.0f32; 4]; asked.len()];
-    let mut of: Vec<Vec<[f32; 4]>> = defs.iter().map(|_| none()).collect();
+    let none = || vec![[0.0f32; 5]; asked.len()];
+    let mut of: Vec<Vec<[f32; 5]>> = defs.iter().map(|_| none()).collect();
     let place: Vec<usize> = words(path).filter_map(|w| which(w.1)).collect();
     // Which definition stands around a place, and which one starts next.
     let (mut open, mut next): (Vec<usize>, usize) = (vec![], 0);
@@ -297,7 +334,19 @@ fn in_file(g: &Graph, f: u32, asked: &[String], by: &Weights) -> Vec<Hit> {
             for (_, w) in words(name) {
                 match which(w) {
                     Some(i) => of[i][at] = 1.0,
-                    None => short(w).into_iter().for_each(|i| of[i][at] = of[i][at].max(by.short)),
+                    None => match short(w) {
+                        Some(i) => of[i][at] = of[i][at].max(by.short),
+                        // `nullsordering`
+                        None if by.inside > 0.0 && w.len() > 5 => {
+                            let w = w.to_ascii_lowercase();
+                            for (i, a) in asked.iter().enumerate() {
+                                if a.len() > 2 && (w.ends_with(&**a) || w.starts_with(&**a) || a.len() > 3 && w.contains(&**a)) {
+                                    of[i][at] = of[i][at].max(by.inside);
+                                }
+                            }
+                        }
+                        None => {}
+                    },
                 }
             }
         };
@@ -305,9 +354,16 @@ fn in_file(g: &Graph, f: u32, asked: &[String], by: &Weights) -> Vec<Hit> {
         if let Some(o) = d.owner {
             said(&facts.defs[o as usize].name, 1);
         }
-        place.iter().for_each(|i| of[*i][1] = of[*i][1].max(0.5));
+        if !like.is_empty() {
+            for (_, w) in words(&d.name) {
+                for (i, v) in like.get(&*stem(w)).into_iter().flatten() {
+                    of[*i][4] = of[*i][4].max(*v);
+                }
+            }
+        }
+        place.iter().for_each(|i| of[*i][1] = of[*i][1].max(by.place));
         // A place alone is no answer.
-        if of.iter().any(|o| o[0] + o[2] + o[3] > 0.0) {
+        if of.iter().any(|o| o[0] + o[2] + o[3] + o[4] > 0.0) {
             out.push(Hit { def: Gid { file: f, def: *i }, of });
         }
     }

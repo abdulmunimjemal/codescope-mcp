@@ -34,6 +34,11 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     if out.status.success() { Ok(out.stdout) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
 }
 
+/// What git answers, as text.
+pub fn said(root: &Path, args: &[&str]) -> Option<String> {
+    Some(String::from_utf8_lossy(&git(root, args).ok()?).into_owned())
+}
+
 fn line(root: &Path, args: &[&str]) -> Option<String> {
     let s = String::from_utf8(git(root, args).ok()?).ok()?;
     let s = s.trim();
