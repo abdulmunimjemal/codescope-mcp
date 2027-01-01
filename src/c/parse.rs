@@ -750,8 +750,8 @@ impl<'s> Px<'s> {
             {
                 self.word_ref()
             }
-            // `API_EXPORT template <typename T> class foo {`
-            k::ID if self.k(1) == k::TEMPLATE && self.loud(self.i) => self.word_ref(),
+            // `API_EXPORT template <typename T> class foo {`, `API_EXPORT using foo = bar;`
+            k::ID if matches!(self.k(1), k::TEMPLATE | k::USING) && self.loud(self.i) => self.word_ref(),
             // `END_TEST` and then `START_TEST(b) {`, or two lines of what is said of the next one.
             k::ID
                 if self.k(1) == k::ID

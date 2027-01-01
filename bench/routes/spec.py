@@ -15,7 +15,11 @@ def shape(p):
 
 for a in sys.argv[2:]:
     d, spec = a.split("=")
-    text = open(spec).read()
+    parts = [os.path.join(spec, f) for f in sorted(os.listdir(spec))] if os.path.isdir(spec) else [spec]
+    text = "\n".join(open(f).read() for f in parts)
+    if len(parts) > 1 and parts[0].endswith("json"):
+        # One description in many files.
+        spec, text = spec + "json", json.dumps({"paths": {p: o for f in parts for p, o in json.load(open(f)).get("paths", {}).items()}})
     if spec.endswith("json"):
         j = json.loads(text)
         base = (j.get("basePath") or (j.get("servers") or [{}])[0].get("url", "")).strip("/")
@@ -24,9 +28,9 @@ for a in sys.argv[2:]:
     else:
         base, want, p = "", set(), None
         for l in text.splitlines():
-            if m := re.match(r"  ['\"]?(/[^'\":]*)['\"]?:$", l):
+            if m := re.match(r"(?:  |    )?['\"]?(/[^'\":]*)['\"]?:\s*$", l):
                 p = m[1]
-            elif p and (m := re.match(r"    (\w+):$", l)) and m[1] in VERBS:
+            elif p and (m := re.match(r" {2,8}(\w+):\s*$", l)) and m[1] in VERBS:
                 want.add((m[1].upper(), shape(p)))
     if other := sys.argv[1].startswith("codegraph:"):
         # What codegraph keeps as routes, in the folder where the same projects were indexed.

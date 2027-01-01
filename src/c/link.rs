@@ -53,6 +53,8 @@ struct View {
     heads: FxHashSet<u16>,
     /// A header of the C++ library.
     cpp: bool,
+    /// Which of them, see [`super::libc::std_bit`].
+    std: u128,
     /// Every header in it is known.
     whole: bool,
     /// What the conditions around those that are not known have to do with.
@@ -303,7 +305,7 @@ impl<'g> World<'g> {
                     _ if i.path.is_empty() => miss(&mut v, i),
                     _ => match super::libc::header(&i.path) {
                         Some(h) => _ = v.heads.insert(h),
-                        None if super::libc::is_cpp(&i.path) => v.cpp = true,
+                        None if super::libc::is_cpp(&i.path) => (v.cpp, v.std) = (true, v.std | super::libc::std_bit(&i.path)),
                         None if super::libc::is_of_compiler(&i.path) => {}
                         None if super::libc::is_for_tests(&i.path) => (v.tests, v.cpp) = (true, true),
                         None => miss(&mut v, i),
@@ -714,6 +716,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                     && self.wide.is_some()
                     && !found.hits.iter().any(|h| self.near.has(h.0))
                     && !super::libc::may_have(word)
+                    && (self.near.lent.is_empty() || !super::outside::may_have(word))
                     && (self.is_missed(&found.hits) || found.hits.iter().all(|h| self.comes_after(*h)))
                     && !self.is_handed(n, facts.refs[i as usize].from)
                     && !self.is_made_up(n, word)
@@ -740,7 +743,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 out.absent.push((f, i));
             } else if found.absent {
                 out.inherited.push((f, i));
-            } else if found.unknown && self.is_without_std(n, &place) {
+            } else if found.unknown && (self.is_without_std(n, &place) || self.is_not_brought(n, &place)) {
                 out.undeclared.push((f, i));
             } else if found.unknown && self.is_through(f, place.r) {
                 // `a::b` of `a::b::c`, where that is a namespace.
@@ -1114,9 +1117,34 @@ impl<'w, 'g> Eval<'w, 'g> {
             && !at.soft
             && matches!(at.r, R::Ty(_, 1))
             && is_source(&self.w.files[self.f as usize].path)
-            && v.heads.is_empty()
+            && !v.heads.iter().any(|h| super::libc::is_both(*h))
             && !(v.cpp || v.tests || v.config || v.doubt || !v.miss.is_empty() || !v.lent.is_empty())
             && !self.w.files.iter().filter_map(c).any(|c| c.spaces.contains(&STD))
+    }
+
+    /// `std::regex`, and no header here brings it, in whichever library.
+    fn is_not_brought(&self, n: Name, at: &Place) -> bool {
+        let c = self.w.c(self.f);
+        let of_std = |t: Ix| matches!(&c.tys[t as usize], T::Path { segs, .. } if segs.len() > 1 && segs[0] == STD && segs[1] == n);
+        let said = match at.r {
+            R::Ty(t, 2) => of_std(t),
+            R::Ex(e) => matches!(c.exs[e as usize], E::Path(t) if of_std(t)),
+            R::Call(x) => matches!(c.exs[c.calls[x as usize].callee as usize], E::Path(t) if of_std(t)),
+            _ => false,
+        };
+        let clean = |v: &View| v.whole && !(v.tests || v.config || v.doubt) && v.miss.is_empty() && v.lent.is_empty();
+        let Some((from, _)) = super::libc::std_from(n).filter(|_| said && (!at.soft || at.cond != 0) && !self.elsewhere) else { return false };
+        let wide = self.wide.as_ref();
+        let has = self.near.std | wide.map_or(0, |w| w.std);
+        // What C has too may come with a header of C.
+        let of_c = super::libc::sources(n).is_some();
+        has != 0
+            && has & from == 0
+            && !of_c
+            && clean(&self.near)
+            && wide.is_none_or(clean)
+            && (wide.is_some() || is_source(&self.w.files[self.f as usize].path))
+            && !self.w.files.iter().filter_map(self::c).any(|c| c.spaces.contains(&STD))
     }
 
     /// `a.b`, `a->b`
@@ -1238,7 +1266,12 @@ impl<'w, 'g> Eval<'w, 'g> {
                     None
                 }
                 Around::Rec(r) => Some(V::Rec((f, r), [].into())),
-                Around::Out(t) => Some(self.ty(f, t)),
+                Around::Out(t) => {
+                    let v = self.ty(f, t);
+                    // `void ns::foo() {`: a space has no bases.
+                    let space = !matches!(v, V::Rec(..)) && self.space(f, t).is_some_and(|k| !self.is_std(k));
+                    (!space).then_some(v)
+                }
                 // Only a name for the test, if it is no class.
                 Around::Made(t) => Some(self.ty(f, t)).filter(|v| matches!(v, V::Rec(..))),
                 _ => None,
@@ -1943,6 +1976,9 @@ impl<'w, 'g> Eval<'w, 'g> {
                     && !self.look(0, x.name).iter().any(|h| self.w.decl(*h).mac.is_some())
                     && self.is_whole()
                     && !self.is_doubtful()
+                    // All of it may be in a header of a library that is not here.
+                    && self.near.lent.is_empty()
+                    && self.wide.as_ref().is_none_or(|w| w.lent.is_empty())
                     && !me.strange;
                 let mut unknown = x.open || !x.body && !bare;
                 for d in &x.fields {
@@ -2716,11 +2752,8 @@ impl<'w, 'g> Eval<'w, 'g> {
 
     /// Nothing here says this name, and only a header that is not here could. Worth a look where it is new.
     fn is_odd(&mut self, n: Name, word: &str, at: &Place, r: &Ref) -> bool {
-        // `uv_foo` in a project of `uv_` names. Else one that has no like in this file, and is in every build.
-        let ours = word.find('_').is_some_and(|k| k > 1 && word.is_ascii() && self.w.starts(&word[..=k]) > 9);
         word.len() > 2
             && !matches!(at.r, R::Ty(..))
-            && (ours || at.cond == 0)
             && (!self.near.miss.is_empty()
                 || !self.near.lent.is_empty()
                 || self.wide.as_ref().is_some_and(|w| !w.miss.is_empty() || !w.lent.is_empty()))
@@ -3078,7 +3111,7 @@ impl<'w, 'g> Eval<'w, 'g> {
                 out.orphans.push(gid);
             }
         }
-        if me.body && self.cpp && me.of.is_some() && !f.vague && !me.cond && !self.near.doubt && !self.has_macro(d.0, &f.params) {
+        if me.body && self.cpp && me.of.is_some() && !f.vague && !self.near.doubt && !self.has_macro(d.0, &f.params) {
             self.outside(d, def, f, out);
         }
         // `int foo(int)` in a header and `int foo(int, int)` in the source.
@@ -3134,7 +3167,24 @@ impl<'w, 'g> Eval<'w, 'g> {
     /// `void Foo::bar(int) { .. }`: does the class have one that takes as much?
     fn outside(&mut self, d: Id, def: DefIx, f: &Fun, out: &mut Links) {
         let me = self.w.decl(d);
-        let V::Rec(r, _) = self.ty(d.0, me.of.unwrap_or(0)) else { return };
+        let of = me.of.unwrap_or(0);
+        let V::Rec(r, _) = self.ty(d.0, of) else {
+            // `void ns::foo(int) { .. }`: what the namespace says of it.
+            let Some(space) = self.space(d.0, of).filter(|k| !self.is_std(*k)) else { return };
+            let all: Vec<Id> = self.look(space, me.name).iter().filter(|h| **h != d).copied().collect();
+            let w = self.w;
+            let fun = |h: &Id| w.decl(*h).fun.map(|g| &w.c(h.0).funs[g as usize]);
+            let Some((at, g)) = all.iter().filter(|h| self.near.has(h.0) && !w.decl(**h).body).find_map(|h| Some((h.0, fun(h)?))) else {
+                return;
+            };
+            let mut other = |h: &Id| {
+                fun(h).is_some_and(|g| !(g.vague || g.generic || g.rest) && g.params.len() != f.params.len() && !self.has_macro(h.0, &g.params))
+            };
+            if !f.rest && !f.generic && all.iter().all(&mut other) {
+                out.odd.push((d.0, me.line, self.takes_other(d, def, f, g, at)));
+            }
+            return;
+        };
         let (x, c) = (self.w.rec(r), self.w.c(r.0));
         if !x.body || x.open || !self.is_bare(r.0, x, me.name) {
             return;
@@ -3143,20 +3193,23 @@ impl<'w, 'g> Eval<'w, 'g> {
         for i in &x.fields {
             let y = &c.decls[*i as usize];
             let Some(g) = y.fun.filter(|_| y.name == me.name).map(|g| &c.funs[g as usize]) else { continue };
-            if g.vague || g.rest || f.rest || y.cond || g.params.len() == f.params.len() || self.has_macro(r.0, &g.params) {
+            if g.vague || g.rest || f.rest || y.cond && !me.cond || g.params.len() == f.params.len() || self.has_macro(r.0, &g.params) {
                 return;
             }
             other = Some(g);
         }
         let Some(g) = other else { return };
-        let what = format!(
+        out.odd.push((d.0, me.line, self.takes_other(d, def, f, g, r.0)));
+    }
+
+    fn takes_other(&self, d: Id, def: DefIx, f: &Fun, g: &Fun, at: u32) -> String {
+        format!(
             "`{}` {} here, and {} where it is declared ({})",
             self.w.files[d.0 as usize].facts.defs[def as usize].name,
             takes(f.params.len() as u32, Some(f.params.len() as u32)),
             takes(g.params.len() as u32, Some(g.params.len() as u32)),
-            self.w.files[r.0 as usize].path
-        );
-        out.odd.push((d.0, me.line, what));
+            self.w.files[at as usize].path
+        )
     }
 
     /// C++: which function of a base this one stands for.

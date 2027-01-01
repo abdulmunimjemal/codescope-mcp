@@ -29,6 +29,7 @@ pub mod plain;
 pub mod project;
 pub mod pyimport;
 pub mod python;
+pub mod rails;
 pub mod rename;
 pub mod routes;
 pub mod runner;

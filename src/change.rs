@@ -2234,7 +2234,13 @@ fn left_alone(g: &Graph, og: &Graph, pairs: &[Pair]) -> Vec<Undeclared> {
     places.extend(pairs.iter().filter_map(|p| Some((g.path(p.new?.0), p.old?.0))));
     let stood = |f: u32| places.get(g.path(f)).is_some_and(|o| og.facts(*o).c.is_some() && og.p.links.loose.binary_search(o).is_err());
     let word = |u: (u32, u32)| Some(g.facts(u.0).c.as_ref()?.words.get(&nom_word(g.rf(u))?)?.to_string());
-    let all = g.p.links.apart.iter().filter(|u| stood(u.0));
+    // Not one that was there and as unknown before.
+    let known = &og.p.links.inherited;
+    let anew = |u: &(u32, u32)| {
+        let (Some(o), Some(n)) = (places.get(g.path(u.0)), nom_word(g.rf(*u))) else { return true };
+        !known[known.partition_point(|k| k.0 < *o)..].iter().take_while(|k| k.0 == *o).any(|k| nom_word(og.rf(*k)) == Some(n))
+    };
+    let all = g.p.links.apart.iter().filter(|u| stood(u.0) && anew(u));
     all.filter_map(|u| word(*u).map(|w| (*u, w, None))).collect()
 }
 

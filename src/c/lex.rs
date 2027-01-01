@@ -620,6 +620,15 @@ pub fn lex(text: &str, cpp: bool) -> Lexed {
         l.out.toks.push(t);
     }
     let mut out = l.out;
+    // `#ifndef FOO_DISABLE` around all there is in a file: who builds without it has no use for any of
+    // it, and for everybody else it is no condition. One that asks for a system or a compiler is.
+    for g in done.iter().filter(|g| g.parts.len() == 1 && g.parts[0].1 > g.parts[0].0 && g.words[0].starts_with('!')) {
+        let system = |w: &str| w.starts_with('_') || w.contains("WIN") || w.contains("MSC") || w.contains("APPLE") || w.contains("LINUX");
+        let plain = !g.words[0].split(|c: char| !(c.is_alphanumeric() || c == '_')).any(system);
+        if plain && (g.parts[0].1 - g.parts[0].0) * 10 > out.toks.len() * 9 {
+            out.soft[g.ids[0] as usize] = false;
+        }
+    }
     choose(&mut out, done, cpp);
     out
 }
