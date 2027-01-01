@@ -434,6 +434,51 @@ fn python_rename_and_signature() {
 }
 
 #[test]
+fn python_calls_on_what_may_be_none_and_beside_other_ignores() {
+    let file = "class Writer:\n    def stop(self):\n        pass\n\n\nclass Port:\n    writer = None\n\n    def open(self):\n        \
+                self.writer = Writer()\n\n\ndef close(port: Port):\n    port.writer.stop()\n    port.writer.stop()  # ty: ignore[unresolved-attribute]\n    \
+                port.writer.stop()  # type: ignore\n    port.writer.stop()  # type: ignore[call-arg]\n\n\ndef end(w: Writer | None):\n    w.stop()\n";
+    let r = Repo::with(&[("port.py", file)]);
+    r.edit("port.py", "def stop(self)", "def stop(self, *, now)");
+    let t = section(&r.check(), "CALLS THAT DO NOT FIT");
+    assert!(["port.py:14", "port.py:15", "port.py:21"].iter().all(|l| t.contains(l)), "{t}");
+    assert!(!t.contains("port.py:16") && !t.contains("port.py:17"), "{t}");
+}
+
+#[test]
+fn python_fakes_of_one_name_in_many_tests() {
+    let base = "from abc import ABC, abstractmethod\n\n\nclass Base(ABC):\n    @abstractmethod\n    def run(self):\n        ...\n";
+    let tests = "from base import Base\n\n\ndef test_whole():\n    class Fake(Base):\n        def run(self):\n            return 1\n\n    assert Fake().run() == 1\n\n\n\
+                 def test_by_name():\n    class Fake(Base):\n        pass\n\n    assert Fake.__name__ == \"Fake\"\n";
+    let r = Repo::with(&[("base.py", base), ("test_base.py", tests), ("other.py", "def f():\n    return 1\n")]);
+    r.edit("other.py", "return 1", "return 2");
+    assert!(!r.check().contains("MISSING A MEMBER"), "{}", r.check());
+    r.edit(
+        "base.py",
+        "def run(self):\n        ...\n",
+        "def run(self):\n        ...\n\n    @abstractmethod\n    def stop(self):\n        ...\n",
+    );
+    assert!(section(&r.check(), "MISSING A MEMBER").contains("Base.stop"), "{}", r.check());
+}
+
+#[test]
+fn python_modules_that_are_built() {
+    let r = Repo::with(&[
+        ("p/__init__.py", ""),
+        ("p/fast.pyx", "class Oob(ValueError): pass\n"),
+        ("p/stub.pyi", "class Far(ValueError): ...\n"),
+        ("p/slow.py", "def go(): pass\n"),
+        ("p/errors.py", "from p.fast import Oob\nfrom .stub import Far\n"),
+        ("a.py", "x = 1\n"),
+    ]);
+    r.edit("a.py", "x = 1", "from p.fast import Oob\nfrom p import stub, fast\nfrom p.errors import Far\nfrom p.stub import Far as F\nx = Oob, stub, fast, Far, F");
+    assert!(!r.check().contains("BROKEN"), "{}", r.check());
+    r.edit("a.py", "from p.fast import Oob\n", "from p.fats import Oob\nfrom p.slow import og\n");
+    let t = section(&r.check(), "BROKEN IMPORTS");
+    assert!(t.contains("a.py:1") && t.contains("a.py:2"), "{t}");
+}
+
+#[test]
 fn python_constructors() {
     let r = py();
     r.edit("app/store.py", "    name: str\n", "    name: str\n    price: int\n");

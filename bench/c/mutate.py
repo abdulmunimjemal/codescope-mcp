@@ -1,11 +1,13 @@
 """Breaks a C or C++ project on purpose, one edit at a time, and asks `codescope check` and
 clang what is wrong with it. clang only reads: nothing of the project is built or run.
 
-  python3 -I mutate.py ROOT CODESCOPE REFDUMP [-n 60] [--seed 1] [--show 20] [--cpp] [-- FLAGS]
+  python3 -I mutate.py ROOT CODESCOPE REFDUMP [-n 60] [--seed 1] [--show 20] [--save FILE] [--cpp] [-- FLAGS]
 
 Only sources that clang takes without an error to begin with are asked about. A line codescope
 names is right if clang objects to it, or if it used what the edit took away (clang tells of an
-undeclared function once and no more)."""
+undeclared function once and no more).
+
+--save keeps each edit and what clang said of it, for `again.py` to ask another build about the same."""
 import collections, concurrent.futures, json, os, random, re, subprocess, sys
 
 args = sys.argv[1:]
@@ -13,7 +15,7 @@ flags = []
 if "--" in args:
     flags = args[args.index("--") + 1:]
     args = args[:args.index("--")]
-opt = {"-n": "60", "--seed": "1", "--show": "20", "--only": ""}
+opt = {"-n": "60", "--seed": "1", "--show": "20", "--only": "", "--save": ""}
 for k in list(opt):
     if k in args:
         i = args.index(k)
@@ -289,6 +291,7 @@ while len(order) < int(opt["-n"]) * 3 and any(pots.values()):
         if pots[k]:
             order.append((k, pots[k].pop()))
 
+kept = [{"seen": sorted(seen), "where": {f: sorted(x) for f, x in where.items() if x}}]
 tally = collections.Counter()
 per = collections.defaultdict(collections.Counter)
 shown = 0
@@ -330,6 +333,9 @@ for kind, one in order:
         truth |= lines_of(one[0]) if not kind.startswith(("invented", "argument")) else set()
     # A function that is not declared is told of once in a source, however often it is called.
     unknown = {w for m in errs.values() if re.search("undeclared|unknown type|no member|no type named|unknown class", m) for w in re.findall(r"'(\w+)'", m)[:1]}
+    kept.append({"kind": kind, "about": one[1], "edits": [[f, o, n, new.decode("latin-1")] for f, o, n, new in sorted(set(es))], "broken": broken,
+                 "truth": sorted(truth), "unknown": sorted(unknown), "abstract": any("abstract" in m for m in errs.values()),
+                 "said": [f"{k[0]}:{k[1]} {v[:160]}" for k, v in list(errs.items())[:3]]})
     here = {(f, text(f)[:o].count(b"\n") + 1) for f, o, _, _ in es}
     lines, odd = set(), []
     for p in said["problems"] + [{"file": s["file"], "line": s["line"], "problem": "syntax"} for s in said["syntax_errors"]]:
@@ -372,6 +378,8 @@ for kind, one in order:
             print("     clang:", [f"{k[0]}:{k[1]} {v[:80]}" for k, v in list(errs.items())[:2]], "unsure:", len(said.get("unsure", [])))
         for o in odd[:3]:
             print("     said:", o[0], f"{o[1][0]}:{o[1][1]}", (o[2] if isinstance(o[2], str) else (o[2] or {}).get("name")))
+if opt["--save"]:
+    json.dump(kept, open(opt["--save"], "w"))
 for k, c in sorted(per.items()):
     print(f"  {k:42} " + (f"noticed {c['noticed']} of {c['breaks']}  " if c["breaks"] else "") + (f"alarms {c['alarms']} of {c['harmless']}" if c["harmless"] else ""))
 b, n = sum(c["breaks"] for c in per.values()), sum(c["noticed"] for c in per.values())

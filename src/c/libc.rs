@@ -93,6 +93,37 @@ simd indirect polymorphic execution latch barrier osyncstream format_to out_ptr 
     ALL.contains(&n)
 }
 
+/// Of a name of `std`, the headers that may bring it in any of the three libraries there are, by their
+/// bits, and the one that says it does: `std_headers.txt`, made by `bench/c/std_headers.py`.
+pub fn std_from(n: Name) -> Option<(u128, &'static str)> {
+    STD_HEADERS.1.get(&n).copied()
+}
+
+/// The bit of a header of the C++ library. One that is not in the list may bring anything.
+pub fn std_bit(path: &str) -> u128 {
+    STD_HEADERS.0.get(path).copied().unwrap_or(u128::MAX)
+}
+
+type StdHeaders = (FxHashMap<&'static str, u128>, FxHashMap<Name, (u128, &'static str)>);
+
+static STD_HEADERS: LazyLock<StdHeaders> = LazyLock::new(|| {
+    let mut lines = include_str!("std_headers.txt").lines();
+    let heads = lines.next().unwrap_or("").split(' ').enumerate().map(|(i, h)| (h, 1 << i)).collect();
+    let mut names = FxHashMap::default();
+    for l in lines {
+        let mut w = l.split(' ');
+        let bits = u128::from_str_radix(w.next().unwrap_or(""), 16).unwrap_or(u128::MAX);
+        let head = w.next().unwrap_or("");
+        names.extend(w.map(|n| (name(n), (bits, head))));
+    }
+    (heads, names)
+});
+
+/// Headers of C that are more in C++: some library puts what they have into `std` too.
+pub fn is_both(h: u16) -> bool {
+    ["stdlib.h", "math.h", "complex.h", "fenv.h", "tgmath.h", "stdatomic.h"].iter().any(|p| header(p) == Some(h))
+}
+
 /// The headers that bring `n`, if one of them does.
 pub fn sources(n: Name) -> Option<&'static [u16]> {
     TABLE.names.get(&n).map(|g| &TABLE.groups[*g as usize][..])

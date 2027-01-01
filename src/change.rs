@@ -391,7 +391,10 @@ pub fn check(root: &Path, base: Option<&str>, cache: Option<&Cache>) -> Result<C
 
     // The project's folder as it was, for what is looked up there and not in the sources.
     let mut was: FxHashMap<std::path::PathBuf, Option<Vec<u8>>> = FxHashMap::default();
-    let configs: Vec<&str> = changes.iter().filter_map(|c| c.old.as_deref()).filter(|p| says(p)).collect();
+    // C includes files of any name: `config.h.in`, `ops.def`.
+    let c = files.iter().any(|f| f.facts.c.is_some());
+    let included = |p: &str| c && !supported(p) && !is_binary(p);
+    let configs: Vec<&str> = changes.iter().filter_map(|c| c.old.as_deref()).filter(|p| says(p) || included(p)).collect();
     let texts = git::show(&root, &commit, &configs)?;
     for c in &changes {
         was.extend(c.new.as_deref().map(|p| (root.join(p), None)));
@@ -1397,7 +1400,7 @@ fn python_calls(g: &Graph, og: &Graph, pairs: &[Pair]) -> Vec<BadCall> {
         // One odd call may be a test of the error; many mean something here is not understood.
         !before.contains(&(m.at.0, line, t.clone()))
             && often.get(&t).is_none_or(|(odd, all)| odd * 4 <= *all)
-            && !g.facts(m.at.0).excused.contains(&line)
+            && (!g.facts(m.at.0).excused.contains(&line) || g.facts(m.at.0).beside.contains(&line))
     });
     ours.map(|m| {
         let line = m.line.unwrap_or(g.rf(m.at).line);
@@ -1484,7 +1487,11 @@ fn unfinished<'g>(g: &'g Graph, og: &Graph, by_old: &FxHashMap<u32, &Pair>, now_
         None => now_ix.get(og.path(f)).copied(),
     };
     let whole: FxHashSet<(u32, String)> = og.p.links.complete.iter().filter_map(|c| Some((now(c.file)?, og.title(*c)))).collect();
-    g.p.links.unmade.iter().filter(|l| l.by.is_some_and(|c| whole.contains(&(c.file, g.title(c))))).collect()
+    // Each test may have its own `class Fake(Base)`, and some of them were never whole.
+    let key = |g: &Graph, l: &crate::link::Lack, file: u32| Some((file, g.title(l.by?), g.title(l.member)));
+    let never: FxHashSet<(u32, String, String)> = og.p.links.unmade.iter().filter_map(|l| key(og, l, now(l.file)?)).collect();
+    let new = |l: &&crate::link::Lack| key(g, l, l.file).is_some_and(|k| !never.contains(&k));
+    g.p.links.unmade.iter().filter(|l| l.by.is_some_and(|c| whole.contains(&(c.file, g.title(c))))).filter(new).collect()
 }
 
 /// The name a reference looks up outside the file, when nothing declares it.
@@ -2115,8 +2122,10 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
             names.push((at, word.to_string(), g.find_exported(word)));
         }
     }
+    let places = places(g, og, pairs);
     names.extend(
         since(g, og, pairs, |l| &l.undeclared)
+            .filter(|u| g.facts(u.0).c.is_none() || !was_unknown(g, og, &places, *u))
             .filter(|u| !told.contains(u) && nom_word(g.rf(*u)).is_some_and(|n| !usual.contains(&n)))
             .map(|u| {
                 let word = g.facts(u.0).c.as_ref().and_then(|c| c.words.get(&nom_word(g.rf(u))?)).map_or(String::new(), |w| w.to_string());
@@ -2125,6 +2134,7 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
             }),
     );
     names.extend(left_alone(g, og, pairs).into_iter().filter(|u| !told.contains(&u.0)));
+    names.extend(pairs.iter().flat_map(|p| local_gone(g, og, p)).filter(|u| !told.contains(&u.0)));
     for (at, word) in no_longer(g, og, pairs, &told) {
         if !word.starts_with('.') {
             names.push((at, word.clone(), g.find_exported(&word)));
@@ -2225,17 +2235,94 @@ fn since<'a>(
     })
 }
 
+/// By its name, something that no program is made of.
+fn is_binary(path: &str) -> bool {
+    const ENDS: &[&str] = &[
+        "png", "jpg", "jpeg", "gif", "webp", "ico", "icns", "svg", "pdf", "zip", "gz", "xz", "bz2", "zst", "tar", "jar", "a", "o", "so",
+        "dll", "dylib", "exe", "lib", "woff", "woff2", "ttf", "otf", "mp3", "mp4", "wav", "ogg", "webm", "bin", "dat", "db", "md", "rst",
+        "lock",
+    ];
+    path.rsplit('/').next().and_then(|n| n.rsplit_once('.')).is_some_and(|(_, e)| ENDS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// Where each file was before.
+fn places<'a>(g: &'a Graph, og: &'a Graph, pairs: &[Pair]) -> FxHashMap<&'a str, u32> {
+    let mut places: FxHashMap<&str, u32> = og.p.own().iter().enumerate().map(|(i, f)| (f.path.as_str(), i as u32)).collect();
+    places.extend(pairs.iter().filter_map(|p| Some((g.path(p.new?.0), p.old?.0))));
+    places
+}
+
+/// The file had this name before, and as little was known about it.
+fn was_unknown(g: &Graph, og: &Graph, places: &FxHashMap<&str, u32>, u: (u32, u32)) -> bool {
+    let (Some(o), Some(n)) = (places.get(g.path(u.0)), nom_word(g.rf(u))) else { return false };
+    let known = &og.p.links.inherited;
+    known[known.partition_point(|k| k.0 < *o)..].iter().take_while(|k| k.0 == *o).any(|k| nom_word(og.rf(*k)) == Some(n))
+}
+
 /// C++: names that only a header nobody can find might declare, in files that needed none until now.
 fn left_alone(g: &Graph, og: &Graph, pairs: &[Pair]) -> Vec<Undeclared> {
     if g.p.links.apart.is_empty() {
         return vec![];
     }
-    let mut places: FxHashMap<&str, u32> = og.p.own().iter().enumerate().map(|(i, f)| (f.path.as_str(), i as u32)).collect();
-    places.extend(pairs.iter().filter_map(|p| Some((g.path(p.new?.0), p.old?.0))));
+    let places = places(g, og, pairs);
     let stood = |f: u32| places.get(g.path(f)).is_some_and(|o| og.facts(*o).c.is_some() && og.p.links.loose.binary_search(o).is_err());
     let word = |u: (u32, u32)| Some(g.facts(u.0).c.as_ref()?.words.get(&nom_word(g.rf(u))?)?.to_string());
-    let all = g.p.links.apart.iter().filter(|u| stood(u.0));
+    let all = g.p.links.apart.iter().filter(|u| stood(u.0) && !was_unknown(g, og, &places, **u));
     all.filter_map(|u| word(*u).map(|w| (*u, w, None))).collect()
+}
+
+/// C++: a type that was named in this file, often inside a function, and is not any more:
+/// `using T = decltype(x);`. A header from outside may know the word, but it was not meant.
+fn local_gone(g: &Graph, og: &Graph, p: &Pair) -> Vec<Undeclared> {
+    let (Some((of, was)), Some((nf, text))) = (p.old, p.new) else { return vec![] };
+    let (Some(old), Some(new)) = (og.facts(of).c.as_ref(), g.facts(nf).c.as_ref()) else { return vec![] };
+    if new.includes.iter().any(|i| !old.includes.iter().any(|o| o.path == i.path)) {
+        return vec![];
+    }
+    /// Each, and where.
+    fn named(t: &str) -> Vec<(usize, &str)> {
+        let word = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_alphanumeric() || c == '_');
+        let (mut at, mut out) = (0, vec![]);
+        for l in t.split_inclusive('\n') {
+            let s = l.trim();
+            let w = match s.strip_prefix("using ") {
+                Some(r) => r.split_once('=').map(|x| x.0.trim()),
+                None => s.strip_prefix("typedef ").and_then(|s| s.strip_suffix(';')).and_then(|s| s.rsplit([' ', '*', '&']).next()),
+            };
+            out.extend(w.filter(|w| word(w)).map(|w| (at, w)));
+            at += l.len();
+        }
+        out
+    }
+    let (before, now) = (named(was), named(text));
+    let count = |all: &[(usize, &str)], w: &str| all.iter().filter(|x| x.1 == w).count();
+    let gone: FxHashMap<Name, &str> =
+        before.iter().filter(|(_, w)| count(&now, w) < count(&before, w)).map(|(_, w)| (crate::facts::name(w), *w)).collect();
+    // Those inside other functions are no answer.
+    let said = |w: &str| {
+        let n = crate::facts::name(w);
+        g.p.files.iter().filter_map(|f| f.facts.c.as_deref()).any(|c| {
+            c.decls.iter().any(|d| d.name == n && (d.def.is_some() || d.mac.is_some()))
+                || c.macros.iter().any(|m| m.makes.contains(&n) || m.opens.contains(&n))
+        })
+    };
+    let gone: FxHashMap<Name, &str> = gone.into_iter().filter(|(_, w)| !said(w)).collect();
+    let l = &g.p.links.inherited;
+    let mine = l[l.partition_point(|u| u.0 < nf)..].iter().take_while(|u| u.0 == nf && !gone.is_empty());
+    mine.filter_map(|u| {
+        let (r, w) = (g.rf(*u), nom_word(g.rf(*u)).and_then(|n| gone.get(&n))?);
+        // Another one of that name, in this function or outside of all of them.
+        let defs = &g.facts(nf).defs;
+        let within = |at: usize| defs.iter().any(|d| d.start as usize <= at && at < d.end as usize);
+        let mine = r.from.map(|d| defs[d as usize].start as usize);
+        if now.iter().any(|(at, x)| x == w && (!within(*at) || mine.is_none_or(|m| *at >= m && *at < r.pos as usize))) {
+            return None;
+        }
+        // Not a member, and not in a space.
+        let before = text[..g.rf(*u).pos as usize].trim_end();
+        (!["::", "->", "."].iter().any(|e| before.ends_with(e))).then(|| (*u, w.to_string(), None))
+    })
+    .collect()
 }
 
 /// The packages of every unit, and what of them could be read.

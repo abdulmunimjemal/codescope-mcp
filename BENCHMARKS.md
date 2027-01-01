@@ -2,7 +2,8 @@
 
 How codescope is measured, what came out, and how to repeat it. Sections 1 to 4, 10 and the Elasticsearch, search and token rows of 5
 were measured with version 1.0.0. On ten projects in C, C++, C#, Go, Java, PHP, Python, Rust and TypeScript, 1.1.0 finds the same 1,312,632 links,
-not one more or less, and objects to the same things, so they still hold. The rest is 1.1.0.
+not one more or less, and objects to the same things, so they still hold. The C++ row of 2 and all of 6 are
+1.2.0, as is the larger run of code-review-graph's tests in 5. The rest is 1.1.0.
 
 The rules:
 
@@ -65,7 +66,7 @@ edit counts as noticed when codescope names at least one of those lines.
 | C# | Roslyn | 3 | 95.0% of 100 | 99.6% of 253 | 97.3% of 259 | 0 of 79 |
 | Rust | `cargo check` | 2 | 90.3% of 72 | 100.0% of 221 | 74.9% of 295 | 0 of 5 |
 | C | clang | 5 | 86.9% of 137 | 99.9% of 896 | 76.1% of 1,120 | 0 of 63 |
-| C++ | clang | 5 | 78.0% of 127 | 100.0% of 378 | 25.6% of 1,379 | 0 of 73 |
+| C++ | clang | 25 | 78.4% of 462 | 99.8% of 1,187 | see below | 0 of 264 |
 | PHP | PHPStan | 4 | 94.0% of 167 | 93.9% of 820 | 83.0% of 926 | 0 of 72 |
 
 What to know about this table:
@@ -79,7 +80,12 @@ What to know about this table:
 - **C and C++ were weak at first.** The first projects they met came out at 36 to 100% noticed (libuv 21 of 36, CLI11 22 of 41, fmt 31 of 42, jansson 40 of 42,
   cJSON 42 of 42). Those five were then used to improve the engine and are not in the table. The table is the first look at ten others: jq, mpc, utf8proc,
   nanopb and mimalloc for C, and tinyxml2, googletest, cpp-httplib, json and Catch2 for C++.
-- jq is one of those ten and was run twice with the same build and the same edits. Its `parser.c` is generated and carries marks that make clang report errors in
+- **C++ was measured again for 1.2**, on 25 projects instead of 5: 12 that one build had never met (180 of 231), and then 14 that the build after it had
+  never met (182 of 231; in one of them, robin-map, clang could compile nothing, so it is not counted). Version 1.1.0 notices 333 of the same 462, 72.1%. The two lines
+  that clang does not confirm are two classes in snappy that lack a method they must have, which clang only says where one is made.
+  After learning from them 1.2 notices 384. It is still the weakest row: templates, and headers that are not on the machine.
+  With five projects 1.0 had 78.0% of 127 here, which was luck in the choice of projects.
+- jq is one of the ten of the first run and was run twice with the same build and the same edits. Its `parser.c` is generated and carries marks that make clang report errors in
   another file. The marks were blanked for the second run, which is the one counted. The first gave 25 of 27.
 - clang can only judge the sources it compiles without an error to begin with, and nothing was built or configured for it. That was 3 of 201
   sources in Catch2 (one of them is the whole library in one file), 10 of 151 in nanopb and 43 of 186 in json. In the others it was most of them.
@@ -159,7 +165,9 @@ Only tests that need no paid model could be repeated.
 | codegraph: 12 questions about Elasticsearch, half of the expected names must be there | 9 of 12, recall 0.76 (up to 80 names) | 12 of 12, recall 0.88 (`--all`, up to 40 names). 10 of 12, recall 0.78 with the usual 12 names |
 | code-review-graph: search, 18 queries, mean reciprocal rank | 0.907 | **0.928** |
 | code-review-graph: from a question to a place to its neighbours, 11 tasks | 0.909 | 0.909 |
-| code-review-graph: files changed together, guessed from one of them, F1 | 0.159 | **0.171** |
+| The same kind of task, 540 of them in four other projects | 0.703 | **0.823** |
+| code-review-graph: files changed together, guessed from one of them, F1, 11 commits | 0.159 | **0.171** |
+| The same test, 270 commits of twelve other projects | 0.127 | **0.272** |
 | code-review-graph: tokens for a commit, 13 commits | 3,439 to 30,780 | **30 to 1,406** |
 
 What to know about these:
@@ -168,8 +176,16 @@ What to know about these:
   written because of that. On its first run it got 9 of 12 and recall 0.76, the same as codegraph.
 - Elasticsearch was its `server/src/main` folder, 5,234 files. codegraph took 35 s and 568 MB of disk to prepare it.
 - The tokens are not quite like for like. code-review-graph's answer contains source code, codescope's is a verdict.
-- "Files changed together" is 11 commits, so 0.159 and 0.171 are nearly the same. codescope 1.0 got 0.074, because it had no such command.
-  Now `codescope history FILE` answers it from the commits before that one. How many files it names was set on 1,144 commits of eight other projects.
+- **Eleven tasks say little, so two of its tests were run again on more**, with its own code where it has some (`bench/neighbours/`).
+  - *Files changed together*: the latest commits with 2 to 20 files, 30 each of attrs, axios, axum, chi, click, cobra, gson, koa, requests, rich,
+    viper and zustand. Both start from the same file, the one its code picks. 90 commits have no such file or one that holds no code, and are left out. codescope is better on
+    143 of the 270, code-review-graph on 52. Its graph is one of today's project, as in its own test, so it knows what came later. codescope sees only the commits before.
+  - *Question, place, callers*: questions from the docstrings of attrs, click, requests and rich, which are then taken out. The callers are what pyright says.
+    code-review-graph has its language model; without it, it scores 0.615. Both have the place among the first ten equally often (83.5% for it, 83.0% for codescope).
+    Then codescope names 99% of the callers and it names 84%.
+  - Both were new to codescope, and nothing was changed after seeing them.
+- codescope 1.0 got 0.074 for files changed together, because it had no such command. Now `codescope history FILE` answers it from the commits
+  before that one. How many files it names was set on 1,144 commits of eight other projects.
 
 ```bash
 python3 -I bench/search/questions.py PROJECT OUT          # OUT and OUT.json
@@ -182,25 +198,34 @@ Many projects publish a description of their own web API (OpenAPI), made from th
 nobody at codescope wrote. `codescope routes` reads the same addresses from the code. An address counts when method and path agree,
 with parameters of any name. What a description leaves out at the start of all its addresses, such as `/api`, is allowed for, for both tools.
 
-Projects were taken in three rounds. Each round is given twice: the first run of a build that had never met those projects, and
+Projects were taken in five rounds. Each round is given twice: the first run of a build that had never met those projects, and
 the build after it, once their patterns had been worked in.
 
-| Round | Projects | Addresses | codegraph 1.6.7, whole address | codegraph, at least the end of it | codescope, first run | codescope 1.1.0 |
+| Round | Projects | Addresses | codegraph 1.6.7, whole address | codegraph, at least the end of it | codescope, first run | codescope 1.2.0 |
 |---|--:|--:|--:|--:|--:|--:|
 | 1 | 11 | 3,744 | 840 | 2,523 | **2,640** | 3,523 |
-| 2 | 14 | 3,507 | 613 | 2,239 | **1,203** | 3,389 |
-| 3 | 11 | 3,073 | 586 | 1,557 | **1,201** | 1,602 |
-| All | 36 | 10,324 | 19.7% | 61.2% | **48.9%** | 82.5% |
+| 2 | 14 | 3,511 | 613 | 2,239 | **1,203** | 3,393 |
+| 3 | 11 | 3,073 | 586 | 1,557 | **1,201** | 1,605 |
+| 4 | 15 | 4,901 | 1,387 | 2,569 | **2,469** | 4,346 |
+| 5 | 14 | 2,142 | 922 | 1,088 | **1,004** | 1,705 |
+| All | 65 | 17,371 | 25.0% | 57.4% | **49.0%** | 83.9% |
 
-- **Expect the first-run column on a project of your own**, and expect it to depend on the framework. At first sight 15 of the 36 projects had
-  95% or more, and 11 had less than 10%. The last column is not a fair test: those projects were looked at.
+- **Expect the first-run column on a project of your own**, and expect it to depend on the framework. At first sight 25 of the 65 projects had
+  95% or more, and 21 had less than 10%. The last column is not a fair test: those projects were looked at.
+- **Learning from some projects helps with others, up to a point.** Round 5 was kept closed until the work on round 4 was done. Version 1.1 finds 654 of
+  its addresses (31%), fewer than codegraph's 922 (43%). The build that had learned from round 4 finds 1,004 (47%). In 8 of the 14 projects that is 93% or more, and
+  the rest use something it did not know yet.
 - codegraph keeps an address as it stands at the route, mostly without what the router is mounted under. "At least the end of it" counts those.
-- 1,194 of the 1,471 still missing in round 3 are authentik's, which registers its views in a way of its own.
+- 1,194 of the 1,468 still missing in round 3 are authentik's, which registers its views in a way of its own.
 - What codescope lists and a description does not have was checked by hand in five projects, by sample: all were real addresses that the project keeps out of
   its public description.
 - Round 1: Answer, Cal.com, Coolify, Frigate, InvokeAI, Komga, NetBox, Prowlarr, Radarr, Qdrant, Windmill. Round 2: Dispatch, Casdoor, Traccar, Karakeep,
   Polar, Flagsmith, Convoy, Novu, Prefect, Gitea, evcc, Langflow, Harness, Umbraco. Round 3: Audiobookshelf, Seerr, Gotify, crates.io, NocoDB,
-  Authelia, authentik, changedetection.io, Superset, LibrePhotos, Grafana.
+  Authelia, authentik, changedetection.io, Superset, LibrePhotos, Grafana. Round 4: Vikunja, Immich, Moby, Chatwoot, Mattermost, Kavita, Zulip, Airflow,
+  Halo, PhotoPrism, Trilium, Lightdash, Weblate, Invoice Ninja, Medusa. Round 5: listmonk, Hydra, CrowdSec, BTCPay Server, Nextcloud, Forem, GrowthBook,
+  Formbricks, Ollama, Langfuse, Argo CD, Solidus, Harbor, eShop.
+- Still not found: servers that are generated from the description when the program is built (Harbor, where codegraph finds 20 of 208 and codescope 3), and
+  addresses put together while the program runs (Halo, 6 of 427).
 
 ```bash
 python3 bench/routes/spec.py target/release/codescope PROJECT=ITS_OPENAPI_FILE ...
@@ -272,6 +297,12 @@ hand, 11 of those had a real problem at that commit and 3 were codescope's mista
 These were TypeScript, JavaScript, Python and Go projects, and this is not a first look: the first complete round spoke up on 20, and the mistakes among
 those were fixed before this one. For C and C++, 660 commits of 11 projects (curl, redis, libuv, jemalloc, systemd, RocksDB, abseil, fmt,
 spdlog, SFML, CLI11) were replayed in the same way. The last round had one objection. It was wrong, in RocksDB, and is fixed too.
+
+For 1.2 the newest commits of eight more large projects were replayed: Home Assistant, pandas, Zulip, Sentry, Grafana, Strapi, Keycloak and EF Core.
+**Two mistakes came out that the 20 projects had not shown**, and 1.0 and 1.1 have both. In Home Assistant they object to every single commit, because one test file has many classes
+of the same name and only some of them are complete. And they say that a module which exists only as Cython or as a stub is not there, as in pandas.
+Both are fixed, with tests. After that, 359 commits of nine Python projects (pandas, Django, Home Assistant, Zulip, Sphinx, pip, Rich, attrs, click) and 150 of Sentry, Grafana,
+Strapi, Keycloak and EF Core had no objection.
 
 ## 11. Speed and memory
 

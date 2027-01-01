@@ -13,6 +13,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt::Write;
 use std::sync::Mutex;
 
+mod more;
+mod tables;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Tok {
     Word,
@@ -38,6 +41,7 @@ enum Lang {
     Go,
     Php,
     Rust,
+    Rb,
     No,
 }
 
@@ -50,6 +54,7 @@ fn lang(path: &str) -> Lang {
         "go" => Lang::Go,
         "php" => Lang::Php,
         "rs" => Lang::Rust,
+        "rb" => Lang::Rb,
         _ => Lang::No,
     }
 }
@@ -58,7 +63,7 @@ fn lang(path: &str) -> Lang {
 fn tokens(t: &str, l: Lang) -> Vec<T> {
     let b = t.as_bytes();
     let (mut out, mut i) = (Vec::with_capacity(b.len() / 5), 0);
-    let hash = matches!(l, Lang::Py | Lang::Php);
+    let hash = matches!(l, Lang::Py | Lang::Php | Lang::Rb);
     let has = |i: usize, w: &[u8]| b[i..].starts_with(w);
     while i < b.len() {
         let c = b[i];
@@ -71,11 +76,11 @@ fn tokens(t: &str, l: Lang) -> Vec<T> {
             if !(l == Lang::Cs && i == s + 1 && c == b'$') {
                 out.push(T { k: Tok::Word, s: s as u32, e: i as u32 });
             }
-        } else if has(i, b"//") && l != Lang::Py || hash && c == b'#' && !(l == Lang::Php && has(i, b"#[")) {
+        } else if has(i, b"//") && !matches!(l, Lang::Py | Lang::Rb) || hash && c == b'#' && !(l == Lang::Php && has(i, b"#[")) {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
             }
-        } else if has(i, b"/*") && l != Lang::Py {
+        } else if has(i, b"/*") && !matches!(l, Lang::Py | Lang::Rb) {
             i += 2;
             while i < b.len() && !has(i, b"*/") {
                 i += 1;
@@ -98,7 +103,9 @@ fn tokens(t: &str, l: Lang) -> Vec<T> {
             let e = e.min(b.len());
             let e = (e..=b.len()).find(|x| t.is_char_boundary(*x)).unwrap_or(b.len());
             let before = i.checked_sub(1).map_or(b' ', |x| b[x]);
-            let mut holes = c == b'`' && l == Lang::Js && t[s..e].contains("${") || l == Lang::Cs && before == b'$';
+            let mut holes = c == b'`' && l == Lang::Js && t[s..e].contains("${")
+                || l == Lang::Cs && before == b'$'
+                || l == Lang::Rb && c == b'"' && t[s..e].contains("#{");
             if l == Lang::Py
                 && let Some(p) = out.last().filter(|p: &&T| p.k == Tok::Word && p.e as usize == i && p.e - p.s < 3)
             {
@@ -487,6 +494,10 @@ struct Local {
     resource: bool,
     /// Django: it is all of a view set, or one of its things.
     view: Option<bool>,
+    /// It is there only if its handler is: pages with forms, which not every controller has.
+    form: bool,
+    /// What `by` says is the function itself.
+    inline: bool,
 }
 
 /// What puts something before the routes of something else.
@@ -592,7 +603,20 @@ fn read(path: &str, src: &Src) -> Said {
         let first = s.text_arg(c, 0);
         let mut route = |verb: &str, path: &str, recv: &str, by: Option<(u32, u32)>, method: Option<String>| {
             let (verb, path, recv) = (verb.to_string(), path.to_string(), recv.to_string());
-            out.routes.push(Local { verb, path, recv, pos, by, method, marks: c.marks, put: None, resource: false, view: None });
+            out.routes.push(Local {
+                verb,
+                path,
+                recv,
+                pos,
+                by,
+                method,
+                marks: c.marks,
+                put: None,
+                resource: false,
+                view: None,
+                form: false,
+                inline: false,
+            });
         };
         let handler = c.args.last().filter(|_| c.args.len() > 1).map(|a| span(*a));
         match s.l {
@@ -723,6 +747,8 @@ fn read(path: &str, src: &Src) -> Said {
                                 put: None,
                                 resource: true,
                                 view: None,
+                                form: false,
+                                inline: false,
                             });
                         }
                     }
@@ -769,6 +795,14 @@ fn read(path: &str, src: &Src) -> Said {
                             };
                             out.mounts.push(Mount { prefix: format!("/{p}"), recv: "urlpatterns".into(), pos, target });
                         }
+                        // django-ninja: `path("api/", api.urls)`, here or from another file
+                        None if c.args[1].1 == c.args[1].0 + 3 && s.is(c.args[1].0 + 1, b'.') && s.s(c.args[1].0 + 2) == "urls" => {
+                            let a = c.args[1].0;
+                            let (prefix, recv) = (format!("/{p}"), String::from("urlpatterns"));
+                            for target in [Onto::Var(s.s(a).into()), Onto::Said(s.t[a].s, s.t[a].e)] {
+                                out.mounts.push(Mount { prefix: prefix.clone(), recv: recv.clone(), pos, target });
+                            }
+                        }
                         None => route("ANY", &format!("/{p}"), "urlpatterns", Some(span(c.args[1])), None),
                     }
                 } else if w == "register" && django && c.args.len() > 1 {
@@ -788,6 +822,8 @@ fn read(path: &str, src: &Src) -> Said {
                             put: None,
                             resource: false,
                             view: Some(one),
+                            form: false,
+                            inline: false,
                         });
                     }
                 } else if matches!(w, "include_router" | "register_blueprint") && !c.args.is_empty() {
@@ -990,7 +1026,9 @@ fn read(path: &str, src: &Src) -> Said {
                 }
                 let Some(p) = s.first_or(c) else { continue };
                 // `cache.Delete(key)` is no address.
-                if first.is_none() && !p.contains(['/', '{']) && !answers(recv) || recv.is_empty() && c.on.is_none() {
+                // `r.GET(ClientsPath, h.list)`
+                let loud = verb(w).is_some() && w.len() > 2 && w.chars().all(|c| c.is_ascii_uppercase()) && c.args.len() > 1;
+                if first.is_none() && !p.contains(['/', '{']) && !answers(recv) && !loud || recv.is_empty() && c.on.is_none() {
                     continue;
                 }
                 let p = p.as_str();
@@ -1071,15 +1109,19 @@ fn read(path: &str, src: &Src) -> Said {
                             }
                         }
                         ("resource" | "apiResource", Some(p)) => {
-                            let one = format!("{}/{{id}}", path(p));
-                            for (v, p, m) in [
-                                ("GET", path(p), "index"),
-                                ("POST", path(p), "store"),
-                                ("GET", one.clone(), "show"),
-                                ("PUT|PATCH", one.clone(), "update"),
-                                ("DELETE", one, "destroy"),
-                            ] {
-                                route(v, &p, "Route", to(1).0, Some(m.into()));
+                            // `->only(['index', 'show'])` after it
+                            let then = |w: &str| -> Vec<&str> {
+                                let mut at = ix;
+                                while let Some(x) = s.calls.iter().position(|x| x.on == Some(at)) {
+                                    if s.last(&s.calls[x]) == w {
+                                        return (s.calls[x].open..s.calls[x].close).filter_map(|i| s.quoted(i)).collect();
+                                    }
+                                    at = x;
+                                }
+                                vec![]
+                            };
+                            if let Some(by) = to(1).0 {
+                                more::crud(&mut out, p, pos, by, w == "resource", &then("only"), &then("except"));
                             }
                         }
                         ("group", _) => {
@@ -1191,8 +1233,18 @@ fn read(path: &str, src: &Src) -> Said {
         }
     }
     if s.l == Lang::Go {
+        // `c.Get(base+"/labels?scope=g", &labels)` asks, and so does all else on `c` here.
+        let asking = |c: &&Call| {
+            let Some(&(a, b)) = c.args.first() else { return false };
+            let query = (a..b).filter_map(|i| s.quoted(i)).any(|t| t.split_once('?').is_some_and(|x| x.1.contains('=')));
+            let fills = c.args.len() > 1 && c.args.last().is_some_and(|&(a, b)| b == a + 2 && s.is(a, b'&'));
+            verb(s.last(c)).is_some() && (query || fills)
+        };
+        let clients: FxHashSet<&str> = s.calls.iter().filter(asking).map(|c| s.recv(c)).filter(|r| !r.is_empty()).collect();
+        out.routes.retain(|r| !clients.contains(r.recv.as_str()));
         out.routes.extend(tables(s));
     }
+    more::read(path, s, &mut out);
     // Laravel puts `/api` before what is in this file.
     if s.l == Lang::Php && path.ends_with("routes/api.php") {
         out.mounts.push(Mount { prefix: "/api".into(), recv: String::new(), pos: 0, target: Onto::Var("Route".into()) });
@@ -1262,6 +1314,8 @@ fn tables(s: &Src) -> Vec<Local> {
                             put: Some(s.pos(c)),
                             resource: false,
                             view: None,
+                            form: false,
+                            inline: false,
                         });
                     }
                     if deep == 0 {
@@ -1523,6 +1577,8 @@ pub fn web(p: &Project, g: &Graph, text: &(dyn Fn(&str) -> Option<String> + Sync
                             put: None,
                             resource: false,
                             view: None,
+                            form: false,
+                            inline: false,
                         });
                     }
                     Some((None, path)) => said.classes.push((pos, path)),
@@ -1559,7 +1615,9 @@ pub fn web(p: &Project, g: &Graph, text: &(dyn Fn(&str) -> Option<String> + Sync
     let put: FxHashSet<Gid> = routes.iter().filter_map(|r| r.by).collect();
     let told = told.into_iter().filter(|r| r.by.is_some_and(|d| !put.contains(&d)));
     routes.extend(told.map(|r| Route { path: r.path.trim_start_matches('\u{4}').to_string(), ..r }));
-    routes.extend(by_place(p, g));
+    routes.extend(by_place(p, g, &read_one));
+    routes.extend(crate::rails::routes(p, g, &read_one));
+    routes.extend(tables::routes(p, g, &read_one));
     routes.sort_by(|a, b| (segments(&a.path), &a.verb, a.file, a.line).cmp(&(segments(&b.path), &b.verb, b.file, b.line)));
     // Two programs of one project may say the same.
     let same = |a: &Route, b: &Route| if a.by.is_some() { a.by == b.by } else { a.file == b.file && a.line == b.line };
@@ -1569,6 +1627,9 @@ pub fn web(p: &Project, g: &Graph, text: &(dyn Fn(&str) -> Option<String> + Sync
     } else {
         all.par_iter().enumerate().flat_map_iter(|(f, (s, said))| asked_in(f as u32, s, said)).collect()
     };
+    // A contract says its own address.
+    let said: FxHashSet<(u32, u32)> = routes.iter().filter(|r| r.by.is_none_or(|d| d.file == r.file)).map(|r| (r.file, r.line)).collect();
+    asked.retain(|a| a.sent || !said.contains(&(a.file, a.line)));
     asked.sort_by_key(|a| (a.file, a.line));
     Web { routes, asked }
 }
@@ -1836,7 +1897,7 @@ impl<'a, 'p> Find<'a, 'p> {
                         let mut to = vec![];
                         for (pos, d) in f.named_at(file as u32, *a, *b) {
                             let nearer = |x: &Mount| matches!(x.target, Onto::Said(c, e) if (c..e).contains(&pos) && c >= *a && e <= *b && (c, e) != (*a, *b));
-                            if s.l != Lang::Rust || !said.mounts.iter().any(nearer) {
+                            if !matches!(s.l, Lang::Rust | Lang::Java) || !said.mounts.iter().any(nearer) {
                                 to.push(d);
                             }
                         }
@@ -1855,6 +1916,9 @@ impl<'a, 'p> Find<'a, 'p> {
                     Onto::Module(m) => {
                         let end = m.replace('.', "/");
                         let hit = p.own().iter().position(|x| {
+                            if m.ends_with(".php") {
+                                return x.path == *m || x.path.ends_with(&format!("/{m}"));
+                            }
                             let x = x.path.trim_end_matches(".py").trim_end_matches("/__init__");
                             x == end || x.strip_suffix(end.as_str()).is_some_and(|r| r.ends_with('/'))
                         });
@@ -2093,8 +2157,8 @@ impl<'a, 'p> Find<'a, 'p> {
         for _ in 0..6 {
             let Some(c) = at else { break };
             for (i, d) in self.g.facts(c.file).defs.iter().enumerate().filter(|(_, d)| d.owner == Some(c.def)) {
-                let v =
-                    verb(&d.name).filter(|_| d.name.chars().all(|c| c.is_ascii_lowercase()) && !matches!(&*d.name, "all" | "any" | "del"));
+                let v = verb(d.name.trim_start_matches("on_"))
+                    .filter(|_| d.name.chars().all(|c| c.is_ascii_lowercase() || c == '_') && !matches!(&*d.name, "all" | "any" | "del"));
                 if let Some(v) = v.filter(|v| !out.iter().any(|o| o.0 == *v)) {
                     out.push((v, Gid { file: c.file, def: i as u32 }));
                 }
@@ -2196,7 +2260,9 @@ impl<'a, 'p> Find<'a, 'p> {
                 None => by = self.next(f, r.pos),
                 Some((a, b)) => {
                     let text = &src.text[a as usize..b as usize];
-                    let inline = text.contains("=>")
+                    let inline = r.inline
+                        || text.contains("=>") && src.l != Lang::Php
+                        || src.l == Lang::Java && text.contains("->")
                         || text.contains("function")
                         || text.contains("func(")
                         || text.contains("lambda")
@@ -2217,7 +2283,7 @@ impl<'a, 'p> Find<'a, 'p> {
                             && let Some(m) = &r.method
                         {
                             let text = text.trim_matches(['\'', '"', '[', ']', ' ']);
-                            let class = text.split('@').next().unwrap_or("").rsplit('\\').next().unwrap_or("");
+                            let class = text.split(['@', ':']).next().unwrap_or("").rsplit('\\').next().unwrap_or("");
                             by = g.find(class).into_iter().find(|d| g.def(*d).kind == Kind::Class && !class.is_empty());
                             if text.contains('@') || class == m {
                                 by = by.filter(|d| {
@@ -2239,6 +2305,18 @@ impl<'a, 'p> Find<'a, 'p> {
                         }
                     }
                 }
+            }
+            // `const getUser = { method, path, .. }`: this itself.
+            if let (true, Some((a, _)), Lang::Js) = (by.is_none() && calls.is_empty(), r.by, src.l) {
+                by = g.facts(f).defs.iter().position(|d| d.name_pos == a).map(|d| Gid { file: f, def: d as u32 });
+            }
+            // WordPress: `'callback' => array( $this, 'items' )`
+            if let (true, Lang::Php, Some(m)) = (by.is_none() && calls.is_empty(), src.l, &r.method) {
+                let here = g.facts(f).defs.iter().position(|d| *d.name == **m).map(|d| Gid { file: f, def: d as u32 });
+                by = here.or_else(|| Some(g.find(m)).filter(|v| v.len() == 1).map(|v| v[0]));
+            }
+            if r.form && !by.is_some_and(|d| Some(&*g.def(d).name) == r.method.as_deref()) {
+                continue;
             }
             let mut path = self.told(f, &r.path);
             if path.contains([' ', '"', '`', '\n']) {
@@ -2390,14 +2468,19 @@ fn join(a: &str, b: &str) -> String {
 }
 
 /// Next.js and SvelteKit: a file's place is its address.
-fn by_place(p: &Project, g: &Graph) -> Vec<Route> {
+fn by_place(p: &Project, g: &Graph, read_one: &dyn Fn(&str) -> String) -> Vec<Route> {
     let mut out = vec![];
-    let mut asks: FxHashMap<String, bool> = FxHashMap::default();
-    let mut next = |dir: &str| {
-        *asks.entry(dir.to_string()).or_insert_with(|| {
-            let t = std::fs::read_to_string(p.root.join(dir).join("package.json")).unwrap_or_default();
-            t.contains("\"next\"")
-        })
+    let mut asks: FxHashMap<String, Vec<&'static str>> = FxHashMap::default();
+    let mut uses = |dir: &str| {
+        asks.entry(dir.to_string())
+            .or_insert_with(|| {
+                let t = std::fs::read_to_string(p.root.join(dir).join("package.json")).unwrap_or_default();
+                ["next\"", "@medusajs", "astro\"", "nuxt", "nitro"]
+                    .into_iter()
+                    .filter(|w| t.contains(&format!("\"{w}")))
+                    .collect::<Vec<_>>()
+            })
+            .clone()
     };
     for (f, file) in p.own().iter().enumerate() {
         let f = f as u32;
@@ -2433,6 +2516,33 @@ fn by_place(p: &Project, g: &Graph) -> Vec<Route> {
             .map(|(i, d)| (d.name.to_string(), Gid { file: f, def: i as u32 }))
             .collect()
         };
+        // `export { GET, POST };` of what was imported, `export { GET } from "./other"`
+        let handed = || -> Vec<(String, Option<Gid>)> {
+            let t = read_one(path);
+            let mut out = vec![];
+            for (i, _) in t.match_indices("export {").chain(t.match_indices("export{")) {
+                let Some(e) = t[i..].find('}') else { continue };
+                let open = i + t[i..].find('{').unwrap_or(0) + 1;
+                for w in t[open..i + e].split(',') {
+                    let name = w.split(" as ").last().unwrap_or("").trim();
+                    let Some(v) = (name.len() > 2 && name.chars().all(|c| c.is_ascii_uppercase())).then(|| verb(name)).flatten() else {
+                        continue;
+                    };
+                    let from = file.dests.values().filter_map(|d| match d {
+                        crate::link::Dest::File(x) => p.own().get(*x as usize).map(|y| (*x, y)),
+                        _ => None,
+                    });
+                    let own = w.split(" as ").next().unwrap_or("").trim();
+                    let by = from
+                        .filter_map(|(x, y)| {
+                            y.facts.defs.iter().position(|d| d.exported && *d.name == *own).map(|d| Gid { file: x, def: d as u32 })
+                        })
+                        .next();
+                    out.push((v.to_string(), by));
+                }
+            }
+            out
+        };
         let mut push = |verb: &str, path: String, by: Option<Gid>| {
             let line = by.map_or(1, |d| g.def(d).line);
             out.push(Route { verb: verb.into(), path, file: f, line, by, calls: vec![] });
@@ -2446,16 +2556,19 @@ fn by_place(p: &Project, g: &Graph) -> Vec<Route> {
             d.map(|d| Gid { file: f, def: d as u32 })
         };
         if (base == "route" || base == "page")
-            && let Some((dir, rest)) = split("app").filter(|x| next(&x.0))
+            && let Some((dir, rest)) = split("app").filter(|x| uses(&x.0).contains(&"next\""))
         {
             let at = url(rest.rsplit_once('/').map_or("", |x| x.0));
             if base == "route" {
-                handlers(true).into_iter().for_each(|(v, d)| push(&v, at.clone(), Some(d)));
+                let own = handlers(true);
+                let more = handed().into_iter().filter(|x| !own.iter().any(|o| o.0 == x.0)).collect::<Vec<_>>();
+                own.iter().for_each(|(v, d)| push(v, at.clone(), Some(*d)));
+                more.into_iter().for_each(|(v, d)| push(&v, at.clone(), d));
             } else {
                 push("PAGE", at, main());
             }
             let _ = dir;
-        } else if let Some((_, rest)) = split("pages").filter(|x| next(&x.0) && !base.starts_with('_')) {
+        } else if let Some((_, rest)) = split("pages").filter(|x| uses(&x.0).contains(&"next\"") && !base.starts_with('_')) {
             let rest = rest.rsplit_once('.').map_or("", |x| x.0);
             let at = url(rest.strip_suffix("index").unwrap_or(rest));
             push(if rest.starts_with("api/") { "ANY" } else { "PAGE" }, at, main());
@@ -2470,6 +2583,30 @@ fn by_place(p: &Project, g: &Graph) -> Vec<Route> {
             }
         }
         let _ = stem;
+        if base == "route"
+            && let Some((_, rest)) = split("src/api").or_else(|| split("api")).filter(|x| uses(&x.0).contains(&"@medusajs"))
+        {
+            let at = url(rest.rsplit_once('/').map_or("", |x| x.0));
+            handlers(true).into_iter().for_each(|(v, d)| push(&v, at.clone(), Some(d)));
+        } else if let Some((_, rest)) = split("src/pages").filter(|x| uses(&x.0).contains(&"astro\"")) {
+            let bare = rest.rsplit_once('/').map_or(base.to_string(), |x| format!("{}/{base}", x.0));
+            let at = url(bare.strip_suffix("index").unwrap_or(&bare));
+            if path.ends_with(".astro") {
+                push("PAGE", at, None);
+            } else {
+                // `/feed.xml` of `feed.xml.ts`
+                let at = if rest.matches('.').count() > 1 { url(rest.rsplit_once('.').map_or("", |x| x.0)) } else { at };
+                handlers(true).into_iter().for_each(|(v, d)| push(&v, at.clone(), Some(d)));
+            }
+        } else if let Some((top, (dir, rest))) = ["server/api", "server/routes"].iter().find_map(|d| Some((*d, split(d)?)))
+            && uses(&dir).iter().any(|w| matches!(*w, "nuxt" | "nitro"))
+        {
+            // Nitro: `server/api/users/[id].get.ts`
+            let rest = rest.rsplit_once('.').map_or("", |x| x.0);
+            let (rest, v) = rest.rsplit_once('.').and_then(|(r, v)| Some((r, verb(v)?))).unwrap_or((rest, "ANY"));
+            let at = url(rest.strip_suffix("index").unwrap_or(rest));
+            push(v, if top == "server/api" { join("/api", &at) } else { at }, main());
+        }
     }
     out
 }
@@ -2496,7 +2633,8 @@ fn asked_in(f: u32, s: &Src, said: &Said) -> Vec<Asked> {
         if !matches!(t.k, Tok::Text | Tok::Holes) || own.contains(&t.s) || t.e - t.s > 300 {
             continue;
         }
-        let Some((path, loose)) = address(s.s(i), t.k == Tok::Holes) else { continue };
+        let said = if s.l == Lang::Rb { s.s(i).replace("#{", "${") } else { s.s(i).to_string() };
+        let Some((path, loose)) = address(&said, t.k == Tok::Holes) else { continue };
         // `https://api.stripe.com/v1/refunds` is somebody else's, most likely.
         let host = s.s(i).split_once("://").map_or("", |x| x.1.split(['/', ':']).next().unwrap_or(""));
         let abroad = host.contains('.') && !is_hole(host) && !host.starts_with("127.") && host != "0.0.0.0";
@@ -2558,6 +2696,12 @@ fn asked_in(f: u32, s: &Src, said: &Said) -> Vec<Asked> {
             if verb_.is_some() && c.words.len() == 1 && c.on.is_none() && c.marks {
                 continue;
             }
+        }
+        // `get "/users/#{id}"` of a Ruby test
+        if s.l == Lang::Rb
+            && let Some(v) = i.checked_sub(1).and_then(|x| s.word(x)).filter(|w| !w.eq_ignore_ascii_case("all")).and_then(verb)
+        {
+            (verb_, sent) = (Some(v), true);
         }
         sent &= !abroad;
         out.push(Asked { path, verb: verb_, file: f, line: s.line(t.s), sent, loose: (loose || sent) && !abroad });
@@ -2637,7 +2781,7 @@ pub fn routes(p: &Project, what: &str, all: bool) -> String {
     };
     let named: FxHashSet<Gid> =
         if path.is_empty() || path.contains('/') { FxHashSet::default() } else { g.find(path).into_iter().collect() };
-    let shown: Vec<usize> = (0..w.routes.len())
+    let shown = (0..w.routes.len())
         .filter(|i| {
             let r = &w.routes[*i];
             let test = g.is_test(r.file) && path.is_empty() && !all;
@@ -2649,7 +2793,10 @@ pub fn routes(p: &Project, what: &str, all: bool) -> String {
                     || r.by.is_some_and(|d| named.contains(&d))
                     || r.calls.iter().any(|d| named.contains(d)))
         })
-        .collect();
+        .collect::<Vec<usize>>();
+    // What a test sets up for itself is no answer of the program, unless it is all there is.
+    let ours = shown.iter().filter(|i| !g.is_test(w.routes[**i].file)).copied().collect::<Vec<_>>();
+    let shown = if ours.is_empty() || all { shown } else { ours };
     let mut out = String::new();
     if shown.is_empty() {
         let near = nearest(&w, path, say);
@@ -2745,6 +2892,9 @@ fn strsim(a: &str, b: &str) -> usize {
 
 /// Do two versions of a file say different things of addresses?
 pub fn differs(path: &str, old: &str, new: &str) -> bool {
+    if crate::rails::is_table(path) || tables::is_table(path) {
+        return old != new;
+    }
     if lang(path) == Lang::No {
         return false;
     }

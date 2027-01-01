@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 static STDLIB: LazyLock<FxHashSet<&str>> = LazyLock::new(|| include_str!("py_stdlib.txt").lines().collect());
 
 pub struct Modules<'f> {
+    root: std::path::PathBuf,
     files: FxHashMap<&'f str, u32>,
     /// Folders that packages and scripts are imported from, shallowest first.
     roots: Vec<String>,
@@ -39,6 +40,7 @@ impl<'f> Modules<'f> {
         let specs = all.iter().filter(|f| f.facts.py).map(|f| (f.path.as_str(), &f.facts.specs[..])).collect();
         let asked = all.iter().filter(|f| f.facts.py).flat_map(|f| f.facts.specs.iter().map(|s| &**s)).collect();
         let mut m = Modules {
+            root: root.to_path_buf(),
             files,
             roots: vec![String::new()],
             tops: FxHashSet::default(),
@@ -127,6 +129,14 @@ impl<'f> Modules<'f> {
         self.files.get(package.as_str()).or_else(|| self.files.get(format!("{base}.py").as_str())).copied()
     }
 
+    /// A module made of `fast.pyx` or `fast.c`, or of which only the stub `fast.pyi` is here.
+    fn is_built(&self, dir: &str, dotted: &str) -> bool {
+        let base = self.root.join(join(dir, &dotted.replace('.', "/")));
+        let Some(last) = base.file_name().and_then(|n| n.to_str()).filter(|_| !dotted.is_empty()) else { return false };
+        ["pyx", "pyi", "pxd", "c", "cpp", "so", "pyd"].iter().any(|e| base.with_file_name(format!("{last}.{e}")).is_file())
+            || base.join("__init__.pyi").is_file()
+    }
+
     /// Does this file import its own package by name or by dots, or do others import it
     /// from there? Then it is not run from its own folder, and `import redis` in `app/redis.py` means the other one.
     fn is_library(&self, from: &str, above: &str) -> bool {
@@ -144,7 +154,8 @@ impl<'f> Modules<'f> {
             for _ in 1..level {
                 dir = parent(dir);
             }
-            return self.at(dir, dotted).map_or(Dest::Missing, Dest::File);
+            let none = || if self.is_built(dir, dotted) { Dest::External } else { Dest::Missing };
+            return self.at(dir, dotted).map_or_else(none, Dest::File);
         }
         let top = dotted.split('.').next().unwrap_or(dotted);
         // The folder a script is run from comes first, then the folder above its package.
@@ -184,7 +195,9 @@ impl<'f> Modules<'f> {
             }
             d = parent(d);
         }
-        if self.tops.contains(top) && !theirs && !self.is_elsewhere(dotted) { Dest::Missing } else { Dest::External }
+        let above = std::iter::successors(Some(own), |d| (!d.is_empty()).then(|| parent(d)));
+        let built = || above.chain(self.roots.iter().map(String::as_str)).any(|d| self.is_built(d, dotted));
+        if self.tops.contains(top) && !theirs && !self.is_elsewhere(dotted) && !built() { Dest::Missing } else { Dest::External }
     }
 
     /// `(package, submodule name, submodule)` for `package.submodule`.

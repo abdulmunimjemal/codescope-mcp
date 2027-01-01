@@ -498,14 +498,14 @@ fn cpp_part_of_a_library() {
 #[test]
 fn names_that_may_be_of_a_header_that_is_not_here() {
     let r = Repo::with(&[
-        ("a.h", "#include <openssl/ssl.h>\nint my_one(int a);\n"),
-        ("a.c", "#include \"a.h\"\nint my_one(int a) { return a; }\nint go(void *s) { SSL_new(s); return my_one(1); }\n"),
+        ("a.h", "#include <acme/ssl.h>\nint my_one(int a);\n"),
+        ("a.c", "#include \"a.h\"\nint my_one(int a) { return a; }\nint go(void *s) { ACME_new(s); return my_one(1); }\n"),
     ]);
     r.edit("a.c", "return my_one(1)", "return my_two(1)");
     let out = r.check();
     assert!(out.contains("Nothing is broken for certain") && out.contains("nothing here declares `my_two`"), "{out}");
     r.undo();
-    r.edit("a.c", "SSL_new(s);", "SSL_new(s); SSL_free(s);");
+    r.edit("a.c", "ACME_new(s);", "ACME_new(s); ACME_free(s);");
     quiet(&r.check());
 }
 
@@ -547,4 +547,186 @@ fn cpp_renames_far_from_their_uses() {
     r.edit("lib.h", "void drop(int id);", "void drop(int id);\ninline int two() { return early(2); }");
     let t = r.check();
     assert!(section(&t, "UNDECLARED").contains("lib.h:8"), "of a header that includes this one first:\n{t}");
+}
+
+/// A name that no header can have: those of Windows and of OpenSSL are not here, but what is in them is known.
+#[test]
+fn cpp_knows_what_headers_that_are_not_here_have() {
+    let r = Repo::with(&[
+        (
+            "net.h",
+            "#pragma once\n#ifdef _WIN32\n#include <winsock2.h>\n#include <windows.h>\n#endif\n#ifdef NET_TLS\n#include <openssl/ssl.h>\n#endif\n\
+             #ifdef NET_ODD\n#ifdef NET_ODDER\n#include <odd/one.h>\n#else\n#include <odd/two.h>\n#endif\n#endif\n#include <chrono>\n\
+             using namespace std::chrono;\ninline int net_wait(int ms) { return ms; }\ninline int net_open(int fd) { return net_wait(fd); }\n",
+        ),
+        ("main.cc", "#include \"net.h\"\nint main() {\n  return net_open(1) + net_wait(2);\n}\n"),
+    ]);
+    quiet(&r.check());
+    r.edit("net.h", "return net_wait(fd)", "return net_wait_for(fd)");
+    let t = r.check();
+    assert!(section(&t, "UNDECLARED").contains("net.h:19"), "no header has it:\n{t}");
+    r.undo();
+    for known in ["WSAGetLastError", "SSL_library_init", "X509_free", "duration_cast", "memset"] {
+        r.edit("net.h", "return net_wait(fd)", &format!("return {known}(fd)"));
+        quiet(&r.check());
+        r.undo();
+    }
+}
+
+#[test]
+fn c_struct_and_variable_of_one_name() {
+    let r = Repo::with(&[(
+        "a.c",
+        "int f(void) {\n  struct cpu { int idle; };\n  unsigned cpu = 1;\n  struct cpu t;\n  t.idle = 2;\n  return t.idle + cpu;\n}\n",
+    )]);
+    let p = project::load(&r.0, None);
+    assert_eq!(change::audit(&p), Vec::<String>::new());
+}
+
+#[test]
+fn cpp_definitions_and_calls_that_do_not_fit() {
+    let r = Repo::with(&[
+        (
+            "api.h",
+            "#pragma once\n#define API __attribute__((visibility(\"default\")))\n#define OLD(why) __attribute__((deprecated(why)))\n#define NOTE(x) do_note(x)\nvoid do_note(int);\n",
+        ),
+        (
+            "reader.h",
+            "#pragma once\n#include <string>\n#include \"api.h\"\nstruct Node { int id; };\nclass API Reader {\n public:\n  OLD(\"use the other\")\n  Reader();\n\
+             \x20 bool read(int a);\n  bool add(Node* n, std::string* err, int at);\n  Node* add(const std::string& name, std::string* err);\n};\n",
+        ),
+        (
+            "reader.cc",
+            "#include \"reader.h\"\nReader::Reader() {}\nbool Reader::read(int a) { NOTE(a); return a > 0; }\n\
+             bool Reader::add(Node* n, std::string* err, int at) { return n && err && at; }\n\
+             Node* Reader::add(const std::string& name, std::string* err) { Node* n = nullptr; add(n, err, 1); return n; }\n",
+        ),
+        ("other.cc", "static int helper(int a) { return a; }\nint other() { return helper(1); }\n"),
+        (
+            "main.cc",
+            "#include \"reader.h\"\nstatic int helper(int a, int b) { return a + b; }\nint main() { Reader r; return r.read(helper(1, 2)); }\n",
+        ),
+    ]);
+    quiet(&r.check());
+    r.edit("reader.cc", "Reader::read(int a)", "Reader::read(int a, int b)");
+    let t = r.check();
+    assert!(t.contains("DECLARED ANOTHER WAY") && t.contains("reader.cc:3"), "its class says otherwise:\n{t}");
+    r.undo();
+    r.edit("reader.cc", "add(n, err, 1)", "add(n, err)");
+    let t = r.check();
+    assert!(section(&t, "CALLS THAT DO NOT FIT").contains("reader.cc:5"), "a `Node*` is no string:\n{t}");
+    r.undo();
+    r.edit("main.cc", "helper(1, 2)", "helper(1)");
+    let t = r.check();
+    assert!(section(&t, "CALLS THAT DO NOT FIT").contains("main.cc:3"), "that of another source cannot be meant:\n{t}");
+    r.undo();
+    r.edit("api.h", "#define NOTE(x) do_note(x)\n", "#undef NOTE\n");
+    let t = r.check();
+    assert!(t.contains("reader.cc:3"), "`#undef` is no promise that it is defined:\n{t}");
+}
+
+/// What a file made by the build is made from is included under its later name.
+#[test]
+fn c_an_edit_of_what_a_header_is_made_from() {
+    let r = Repo::with(&[
+        ("t/all.h.in", "#include <stdlib.h>\n#include \"made/@name@.h\"\n"),
+        ("t/bench.h", "static inline void bench(void *p) { free_sized(p, 0); }\n"),
+        ("t/one.c", "#include \"all.h\"\n#include \"bench.h\"\nint main(void) { bench(0); return 0; }\n"),
+        ("other.c", "int other(void) { return 1; }\n"),
+    ]);
+    r.edit("t/all.h.in", "#include <stdlib.h>\n", "#include <stdio.h>\n#include <stdlib.h>\n");
+    r.edit("other.c", "return 1", "return 2");
+    quiet(&r.check());
+}
+
+#[test]
+fn cpp_a_header_of_std_that_is_needed() {
+    let r = Repo::with(&[
+        (
+            "a.cc",
+            "#include <regex>\n#include <string>\nbool fits(const std::string& s) { return std::regex_match(s, std::regex(\"a+\")); }\n",
+        ),
+        ("b.cc", "#include <iostream>\n#include <vector>\nvoid f(const std::vector<int>& v) { for (int i : v) std::cout << i; }\n"),
+    ]);
+    quiet(&r.check());
+    r.edit("a.cc", "#include <regex>\n", "");
+    let t = r.check();
+    assert!(section(&t, "UNDECLARED").contains("a.cc:2"), "nothing brings std::regex:\n{t}");
+    r.undo();
+    // `<string>` comes with `<regex>` in every library.
+    r.edit("a.cc", "#include <string>\n", "");
+    quiet(&r.check());
+}
+
+/// `#ifndef NO_X` around a whole file says nothing about what is in it.
+#[test]
+fn cpp_a_file_in_one_big_condition() {
+    let r = Repo::with(&[
+        (
+            "log.h",
+            "#pragma once\n#ifndef LOG_DISABLED\n#include <string>\nnamespace log {\nstruct Sink { int level; void put(const std::string& s); };\n\
+             inline int level_of(const Sink& s) { return s.level; }\n}\n#endif\n",
+        ),
+        ("main.cc", "#include \"log.h\"\nint main() { log::Sink s{}; return log::level_of(s); }\n"),
+    ]);
+    quiet(&r.check());
+    r.edit("log.h", "int level_of(const Sink& s) { return s.level; }", "int level_of(const Sink& s) { return lvel(s); }");
+    let t = r.check();
+    assert!(t.contains("log.h:6"), "there is no `lvel`:\n{t}");
+}
+
+#[test]
+fn cpp_functions_of_a_namespace_are_declared_as_they_are() {
+    let r = Repo::with(&[
+        ("net.h", "#pragma once\n#include <string>\nnamespace net {\nvoid open(const std::string& host, int port);\nint count();\n}\n"),
+        (
+            "net.cc",
+            "#include \"net.h\"\nvoid net::open(const std::string& host, int port) { (void)host; (void)port; count(); }\nint net::count() { return 1; }\n",
+        ),
+    ]);
+    quiet(&r.check());
+    r.edit(
+        "net.cc",
+        "net::open(const std::string& host, int port) { (void)host; (void)port;",
+        "net::open(const std::string& host) { (void)host;",
+    );
+    let t = r.check();
+    assert!(t.contains("net.cc:2"), "the namespace declares none that takes this:\n{t}");
+    r.undo();
+    r.edit("net.cc", "count(); }\n", "coutn(); }\n");
+    let t = r.check();
+    assert!(t.contains("net.cc:2"), "there is no `coutn`:\n{t}");
+}
+
+#[test]
+fn cpp_an_exported_alias_is_a_name() {
+    let r = Repo::with(&[
+        (
+            "api.h",
+            "#pragma once\n#define LIB_EXPORT __attribute__((visibility(\"default\")))\nnamespace lib {\nstruct Text { int size; };\nLIB_EXPORT using Name = Text;\n}\n",
+        ),
+        ("main.cc", "#include \"api.h\"\nint main() { lib::Name n{}; return n.size; }\n"),
+    ]);
+    quiet(&r.check());
+    assert_eq!(change::audit(&project::load(&r.0, None)), Vec::<String>::new());
+    r.edit("api.h", "Name = Text", "Label = Text");
+    let t = r.check();
+    assert!(t.contains("main.cc:2"), "`lib::Name` is gone:\n{t}");
+}
+
+/// A type named in a function, a word that outside headers know as well.
+#[test]
+fn cpp_a_name_of_a_function_s_own_that_is_gone() {
+    let r = Repo::with(&[
+        (
+            "wait.h",
+            "#pragma once\n#include <windows.h>\ntemplate <typename T>\nint one(T t) {\n  using underlying = typename T::rep;\n  return static_cast<int>(static_cast<underlying>(t));\n}\n\
+             template <typename T>\nint two(T t) {\n  using underlying = typename T::rep;\n  return static_cast<int>(static_cast<underlying>(t));\n}\n",
+        ),
+        ("main.cc", "#include \"wait.h\"\nint main() { return 0; }\n"),
+    ]);
+    quiet(&r.check());
+    r.edit("wait.h", "int one(T t) {\n  using underlying =", "int one(T t) {\n  using other =");
+    let t = r.check();
+    assert!(section(&t, "UNDECLARED").contains("wait.h:6") && !t.contains("wait.h:11"), "only the first lost it:\n{t}");
 }

@@ -124,7 +124,7 @@ engine had not seen before.
 | C# | **95%** of 100 | 99.6% of 253 | 0 of 79 |
 | Rust | **90%** of 72 | 100.0% of 221 | 0 of 5 |
 | C | **87%** of 137 | 99.9% of 896 | 0 of 63 |
-| C++ | **78%** of 127 | 100.0% of 378 | 0 of 73 |
+| C++ | **78%** of 462 | 99.8% of 1,187 | 0 of 264 |
 | PHP | **94%** of 167 | 93.9% of 820 | 0 of 72 |
 
 The edits are random: a name changed in one place, an import dropped, a parameter added. Each row is the first look at projects
@@ -146,21 +146,22 @@ first in the list for 70%, and was among the eight or fewer it showed for 90%.
 **Renaming.** 132 functions, types and methods, picked at random in Go, TypeScript, Java, C, Rust and C# projects, were renamed with
 `--write`. The compiler accepted 131. The other needed a type that could not be followed, and codescope now lists such places.
 
-**Web addresses.** 36 open-source projects publish the list of their own addresses, 10,324 in all. We compared it with
+**Web addresses.** 65 open-source projects publish the list of their own addresses, 17,371 in all. We compared it with
 what each tool reads from the code:
 
 |  | Whole address | At least the end of it |
 |---|--:|--:|
-| codegraph 1.6.7 | 20% | 61% |
+| codegraph 1.6.7 | 25% | 57% |
 | codescope, before it had seen these projects | **49%** | |
-| codescope now, after learning from them | **82%** | |
+| codescope now, after learning from them | **84%** | |
 
-Expect the first number to vary by framework: in 15 of the 36 projects it had 95% or more at first sight, in others almost nothing.
+Expect the first number to vary by framework: in 25 of the 65 projects it had 95% or more at first sight, in 21 less than 10%.
 
 **On the competitors' own tests.** codegraph ships 12 questions about Elasticsearch: it answers 9, codescope 10, or 12
 when it may list 40 names (codegraph lists up to 80). code-review-graph ships a search test: it scores 0.907,
-codescope 0.928. Its test of finding a place and then its neighbours is a tie. Its test of guessing which files change together
-is close: 0.159 to 0.171, on 11 commits. On 1,791 questions made
+codescope 0.928. Two more of its tests were too small to tell the tools apart, so we ran them on more projects. Finding a place and then
+everything that calls it, 540 questions: it scores 0.703, codescope 0.823. Guessing which files change together, 270 commits: 0.127 and 0.272.
+On 1,791 questions made
 from the docstrings of eight projects that were new to all of them, the right function came first for 34% with codescope, 25% with
 code-review-graph and its language model, 18% with codegraph. In the first ten: 70%, 66% and 42%. [All of it](./BENCHMARKS.md).
 

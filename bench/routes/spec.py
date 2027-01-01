@@ -15,18 +15,23 @@ def shape(p):
 
 for a in sys.argv[2:]:
     d, spec = a.split("=")
-    text = open(spec).read()
+    parts = [os.path.join(spec, f) for f in sorted(os.listdir(spec))] if os.path.isdir(spec) else [spec]
+    text = "\n".join(open(f).read() for f in parts)
+    if len(parts) > 1 and parts[0].endswith("json"):
+        # One description in many files.
+        spec, text = spec + "json", json.dumps({"paths": {p: o for f in parts for p, o in json.load(open(f)).get("paths", {}).items()}})
     if spec.endswith("json"):
         j = json.loads(text)
         base = (j.get("basePath") or (j.get("servers") or [{}])[0].get("url", "")).strip("/")
         base = re.sub(r"^\w+://[^/]*/?", "", base)
         want = {(v.upper(), shape(p)) for p, o in j["paths"].items() for v in o if v in VERBS}
     else:
-        base, want, p = "", set(), None
+        base = re.search(r"^basePath:\s*['\"]?/?([^\s'\"]*)", text, re.M)
+        base, want, p = (base[1].strip("/") if base else ""), set(), None
         for l in text.splitlines():
-            if m := re.match(r"  ['\"]?(/[^'\":]*)['\"]?:$", l):
+            if m := re.match(r"(?:  |    )?['\"]?(/[^'\":]*)['\"]?:\s*$", l):
                 p = m[1]
-            elif p and (m := re.match(r"    (\w+):$", l)) and m[1] in VERBS:
+            elif p and (m := re.match(r" {2,8}(\w+):\s*$", l)) and m[1] in VERBS:
                 want.add((m[1].upper(), shape(p)))
     if other := sys.argv[1].startswith("codegraph:"):
         # What codegraph keeps as routes, in the folder where the same projects were indexed.
@@ -39,6 +44,9 @@ for a in sys.argv[2:]:
         out = subprocess.run([sys.argv[1], "routes", "--all", "--root", d], capture_output=True, text=True).stdout
     got, tied = set(), set()
     for m in re.finditer(r"^  (\S+) (/.*?)  -> (.*)", out, re.M):
+        # What a test sets up for itself is not counted.
+        if re.search(r"(_test\.go|\.(test|spec)\.[jt]sx?|/tests?/|/__tests__/|Tests?\.(java|kt|cs)):\d", m[3]):
+            continue
         for v in m[1].split("|"):
             for v in [x.upper() for x in VERBS] if v == "ANY" else [v]:
                 p = shape(m[2])

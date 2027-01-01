@@ -3830,6 +3830,14 @@ impl<'g, 'a> Eval<'g, 'a> {
                     }
                     // `run = some_function` in a class receives the object.
                     Some(N::Inst(..) | N::Super(_)) if self.def(g).owner.is_some() => false,
+                    // `Writer | None`: it can only be called on the writer.
+                    Some(N::Union(u))
+                        if self.def(g).owner.is_some()
+                            && u.iter().all(|v| matches!(v.0, N::Inst(..) | N::Prim))
+                            && u.iter().any(|v| matches!(v.0, N::Inst(..))) =>
+                    {
+                        false
+                    }
                     _ => return None,
                 };
                 self.fits_none(g, p, given_self).map(|why| (g, why))
