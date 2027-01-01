@@ -104,6 +104,8 @@ struct World<'g> {
     outs: FxHashMap<Name, Vec<Id>>,
     /// `using namespace`, by the space it is written in.
     usings: FxHashMap<u64, Vec<Id>>,
+    /// Those of them that stand in a function.
+    inner: FxHashSet<Id>,
     /// Which files include each.
     by: Vec<Vec<u32>>,
     build: Option<&'g FxHashSet<Name>>,
@@ -144,6 +146,7 @@ impl<'g> World<'g> {
             tags: FxHashMap::default(),
             outs: FxHashMap::default(),
             usings: FxHashMap::default(),
+            inner: FxHashSet::default(),
             by: vec![vec![]; files.len()],
             build: files.iter().find_map(|f| c(f)?.build.as_ref()),
             common: {
@@ -233,6 +236,9 @@ impl<'g> World<'g> {
                 if matches!(x.around, Around::File | Around::Space(_)) {
                     let k = w.space_of(c, s as u32);
                     w.usings.entry(k).or_default().extend(x.usings.iter().map(|t| (i, *t)));
+                    if x.up.is_some_and(|u| c.scopes[u as usize].around == x.around) {
+                        w.inner.extend(x.usings.iter().map(|t| (i, *t)));
+                    }
                 }
             }
         }
@@ -2553,10 +2559,12 @@ impl<'w, 'g> Eval<'w, 'g> {
         let apart = self.wide.is_none() && (!is_source(&self.w.files[self.f as usize].path) || me.includes.is_empty());
         // In a branch of an `#if`, only what is nowhere at all.
         let (about, holds) = (me.about.get(at.cond as usize), me.holds.get(at.cond as usize));
+        // Those whose names are all known do not have it.
+        let may_lend = super::outside::may_have(word);
         let apart_from = |v: &View| {
             about.zip(holds).is_some_and(|(a, h)| {
                 !a.iter().all(|w| self.w.common.contains(w))
-                    && v.miss.iter().chain(&v.lent).all(|(f, i)| {
+                    && v.miss.iter().chain(v.lent.iter().filter(|_| may_lend)).all(|(f, i)| {
                         let c = self.w.c(*f);
                         // It is about something else, or never there together with this.
                         !c.about[*i as usize].iter().any(|w| a.contains(w) && !self.w.common.contains(w))
@@ -2581,10 +2589,8 @@ impl<'w, 'g> Eval<'w, 'g> {
         let seen = !apart && self.is_seen(n);
         let lent = |v: &View| !v.lent.is_empty();
         if lent(&self.near) || self.wide.as_ref().is_some_and(lent) {
-            // One of those has it, or it is in a branch that may be for the system they are of.
-            let apart = || apart_from(&self.near) && self.wide.as_ref().is_none_or(apart_from);
-            if super::outside::may_have(word) || at.cond != 0 && !apart() || super::outside::is_for_one(&self.w.files[self.f as usize].path)
-            {
+            // One of those has it. What a header has for one system only is in the list as well.
+            if super::outside::may_have(word) || super::outside::is_for_one(&self.w.files[self.f as usize].path) {
                 return self.likely(line!());
             }
         }
@@ -2818,7 +2824,8 @@ impl<'w, 'g> Eval<'w, 'g> {
         // What a source says for itself comes after the headers it includes.
         let after = |f: u32| f != self.f && is_source(&self.w.files[f as usize].path);
         let has = |f: u32| !after(f) && (self.near.has(f) || self.wide.as_ref().is_some_and(|w| w.has(f)));
-        let all: Vec<Id> = self.w.usings.values().flatten().filter(|u| has(u.0)).copied().collect();
+        let all: Vec<Id> =
+            self.w.usings.values().flatten().filter(|u| has(u.0) && (u.0 == self.f || !self.w.inner.contains(u))).copied().collect();
         // `std` itself was asked already. What is in the spaces in it, the list of outside names has.
         let plain = ["literals", "string_literals", "string_view_literals", "chrono_literals", "placeholders"].map(name);
         let other = !super::outside::may_have(word);

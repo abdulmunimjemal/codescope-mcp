@@ -713,3 +713,20 @@ fn cpp_an_exported_alias_is_a_name() {
     let t = r.check();
     assert!(t.contains("main.cc:2"), "`lib::Name` is gone:\n{t}");
 }
+
+/// A type named in a function, a word that outside headers know as well.
+#[test]
+fn cpp_a_name_of_a_function_s_own_that_is_gone() {
+    let r = Repo::with(&[
+        (
+            "wait.h",
+            "#pragma once\n#include <windows.h>\ntemplate <typename T>\nint one(T t) {\n  using underlying = typename T::rep;\n  return static_cast<int>(static_cast<underlying>(t));\n}\n\
+             template <typename T>\nint two(T t) {\n  using underlying = typename T::rep;\n  return static_cast<int>(static_cast<underlying>(t));\n}\n",
+        ),
+        ("main.cc", "#include \"wait.h\"\nint main() { return 0; }\n"),
+    ]);
+    quiet(&r.check());
+    r.edit("wait.h", "int one(T t) {\n  using underlying =", "int one(T t) {\n  using other =");
+    let t = r.check();
+    assert!(section(&t, "UNDECLARED").contains("wait.h:6") && !t.contains("wait.h:11"), "only the first lost it:\n{t}");
+}

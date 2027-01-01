@@ -2130,6 +2130,7 @@ fn invented(g: &Graph, og: &Graph, pairs: &[Pair], broken: &[Broken]) -> (Vec<((
             }),
     );
     names.extend(left_alone(g, og, pairs).into_iter().filter(|u| !told.contains(&u.0)));
+    names.extend(pairs.iter().flat_map(|p| local_gone(g, og, p)).filter(|u| !told.contains(&u.0)));
     for (at, word) in no_longer(g, og, pairs, &told) {
         if !word.starts_with('.') {
             names.push((at, word.clone(), g.find_exported(&word)));
@@ -2264,6 +2265,60 @@ fn left_alone(g: &Graph, og: &Graph, pairs: &[Pair]) -> Vec<Undeclared> {
     let word = |u: (u32, u32)| Some(g.facts(u.0).c.as_ref()?.words.get(&nom_word(g.rf(u))?)?.to_string());
     let all = g.p.links.apart.iter().filter(|u| stood(u.0) && !was_unknown(g, og, &places, **u));
     all.filter_map(|u| word(*u).map(|w| (*u, w, None))).collect()
+}
+
+/// C++: a type that was named in this file, often inside a function, and is not any more:
+/// `using T = decltype(x);`. A header from outside may know the word, but it was not meant.
+fn local_gone(g: &Graph, og: &Graph, p: &Pair) -> Vec<Undeclared> {
+    let (Some((of, was)), Some((nf, text))) = (p.old, p.new) else { return vec![] };
+    let (Some(old), Some(new)) = (og.facts(of).c.as_ref(), g.facts(nf).c.as_ref()) else { return vec![] };
+    if new.includes.iter().any(|i| !old.includes.iter().any(|o| o.path == i.path)) {
+        return vec![];
+    }
+    /// Each, and where.
+    fn named(t: &str) -> Vec<(usize, &str)> {
+        let word = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_alphanumeric() || c == '_');
+        let (mut at, mut out) = (0, vec![]);
+        for l in t.split_inclusive('\n') {
+            let s = l.trim();
+            let w = match s.strip_prefix("using ") {
+                Some(r) => r.split_once('=').map(|x| x.0.trim()),
+                None => s.strip_prefix("typedef ").and_then(|s| s.strip_suffix(';')).and_then(|s| s.rsplit([' ', '*', '&']).next()),
+            };
+            out.extend(w.filter(|w| word(w)).map(|w| (at, w)));
+            at += l.len();
+        }
+        out
+    }
+    let (before, now) = (named(was), named(text));
+    let count = |all: &[(usize, &str)], w: &str| all.iter().filter(|x| x.1 == w).count();
+    let gone: FxHashMap<Name, &str> =
+        before.iter().filter(|(_, w)| count(&now, w) < count(&before, w)).map(|(_, w)| (crate::facts::name(w), *w)).collect();
+    // Those inside other functions are no answer.
+    let said = |w: &str| {
+        let n = crate::facts::name(w);
+        g.p.files.iter().filter_map(|f| f.facts.c.as_deref()).any(|c| {
+            c.decls.iter().any(|d| d.name == n && (d.def.is_some() || d.mac.is_some()))
+                || c.macros.iter().any(|m| m.makes.contains(&n) || m.opens.contains(&n))
+        })
+    };
+    let gone: FxHashMap<Name, &str> = gone.into_iter().filter(|(_, w)| !said(w)).collect();
+    let l = &g.p.links.inherited;
+    let mine = l[l.partition_point(|u| u.0 < nf)..].iter().take_while(|u| u.0 == nf && !gone.is_empty());
+    mine.filter_map(|u| {
+        let (r, w) = (g.rf(*u), nom_word(g.rf(*u)).and_then(|n| gone.get(&n))?);
+        // Another one of that name, in this function or outside of all of them.
+        let defs = &g.facts(nf).defs;
+        let within = |at: usize| defs.iter().any(|d| d.start as usize <= at && at < d.end as usize);
+        let mine = r.from.map(|d| defs[d as usize].start as usize);
+        if now.iter().any(|(at, x)| x == w && (!within(*at) || mine.is_none_or(|m| *at >= m && *at < r.pos as usize))) {
+            return None;
+        }
+        // Not a member, and not in a space.
+        let before = text[..g.rf(*u).pos as usize].trim_end();
+        (!["::", "->", "."].iter().any(|e| before.ends_with(e))).then(|| (*u, w.to_string(), None))
+    })
+    .collect()
 }
 
 /// The packages of every unit, and what of them could be read.
