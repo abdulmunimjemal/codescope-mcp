@@ -105,6 +105,9 @@ Most of the Go patches fail anyway, so the Python row is the one to judge it by:
 What it says nothing about can still be wrong. Most failing patches fit together perfectly well
 and do the wrong thing, which only a test can tell.
 
+Does an agent finish more with codescope installed? We have not shown that. In a first small trial, Claude Sonnet got all 19 tasks right
+with it and all 19 without it, so those tasks were too easy to tell. [The trial](./BENCHMARKS.md#12-do-agents-finish-their-work-better-with-it).
+
 It also found trouble in patches that had **passed**. One removed three methods of
 matplotlib that are still called, so dropping a dragged annotation would crash. The tests did not
 notice. codescope named the lines.
